@@ -1,0 +1,500 @@
+/// Values as bytes, and back: what `structuredClone`, `postMessage`, `history.state` and IndexedDB make
+/// copies with. Neither direction calls itself, so that deeply nested data can't use up the stack.
+namespace web
+
+/// A value as bytes, and what bytes can't hold: the objects that a message hands over.
+pub struct Packed {
+    pub bytes: Vec<u8> = []
+    pub objects: Vec<js.Value> = []
+}
+
+// What comes next in the bytes.
+const C_UNDEFINED: u8 = 0
+const C_NULL: u8 = 1
+const C_FALSE: u8 = 2
+const C_TRUE: u8 = 3
+const C_NUMBER: u8 = 4
+const C_ASCII: u8 = 5
+const C_WIDE: u8 = 6
+const C_BIGINT: u8 = 7
+/// An object that came before, by its number.
+const C_AGAIN: u8 = 8
+/// One of `Packed.objects`.
+const C_GIVEN: u8 = 9
+/// Keys and values, up to `C_END`. A key is text, or a number for an index.
+const C_OBJECT: u8 = 10
+/// The length, that many elements, then keys and values as in an object.
+const C_ARRAY: u8 = 11
+/// A place in an array without an element.
+const C_HOLE: u8 = 12
+const C_END: u8 = 13
+const C_DATE: u8 = 14
+const C_REGEXP: u8 = 15
+const C_MAP: u8 = 16
+const C_SET: u8 = 17
+const C_BUFFER: u8 = 18
+/// The kind, where it starts and its length in elements, then its buffer.
+const C_VIEW: u8 = 19
+/// The class, message, stack and cause.
+const C_ERROR: u8 = 20
+/// `Object(1)`, `Object("a")` and so on, around the value that follows.
+const C_BOXED: u8 = 21
+const C_BLOB: u8 = 22
+
+/// Work that is left to do while packing.
+priv enum Packing {
+    Value(js.Value)
+    /// The properties of an object from the key at `at` on.
+    Props { o: js.Object, keys: Vec<js.Key>, at: u64 }
+    /// The elements of an array.
+    Items { o: js.Object, at: u64 }
+    Values { all: Vec<js.Value>, at: u64 }
+}
+
+/// Copies `v` into bytes. `transfer` has what goes along instead of being copied: buffers lose their
+/// bytes, and anything else ends up in `Packed.objects`.
+pub fn pack(mut p: page.Page, v: js.Value, transfer: [js.Value]) -> Packed fails { js.Throw } {
+    let out = Packed {}
+    let seen: Map<u32, u32> = Map.new()
+    let given: Map<u32, u32> = Map.new()
+    for x in transfer {
+        if p.vm.objs[x.obj_or_none().id].kind is .Buffer(_) { continue }
+        given.insert(x.index(), out.objects.len().to_u32())
+        out.objects.push(x)
+    }
+    let work: Vec<Packing> = [.Value(v)]
+    while work.try_pop() is .Some(next) {
+        match move next {
+            .Value(v) => pack_value(mut p, v, mut out, mut seen, given, mut work)?
+            .Values { all, at } => {
+                if at == all.len() { continue }
+                let v = all[at]
+                work.push(.Values { all: move all, at: at + 1 })
+                work.push(.Value(v))
+            }
+            .Items { o, at } => {
+                if at < p.vm.objs[o.id].items.len() {
+                    let v = p.vm.objs[o.id].items[at]
+                    work.push(.Items { o, at: at + 1 })
+                    if v == js.EMPTY { out.bytes.push(C_HOLE) } else { work.push(.Value(v)) }
+                } else {
+                    let keys = [k for k in clone_keys(mut p, o)? if !k.is_index()]
+                    work.push(.Props { o, keys: move keys, at: 0 })
+                }
+            }
+            .Props { o, keys, at } => {
+                if at == keys.len() {
+                    out.bytes.push(C_END)
+                    continue
+                }
+                let k = keys[at]
+                work.push(.Props { o, keys: move keys, at: at + 1 })
+                // A getter that ran before may have deleted it.
+                if js.get_own(mut p, o, k)?.is_none() { continue }
+                let v = js.get(mut p, o, k)?
+                if k.is_index() {
+                    out.bytes.push(C_NUMBER)
+                    out.bytes.push_u32_le(k.index())
+                } else {
+                    let name = p.vm.key_str(k)
+                    pack_text(mut p, name, mut out.bytes)
+                }
+                work.push(.Value(v))
+            }
+        }
+    }
+    for x in transfer {
+        detach(mut p, x)
+    }
+    out
+}
+
+/// The own properties that a copy gets: those that a `for` loop would list.
+priv fn clone_keys(mut p: page.Page, o: js.Object) -> Vec<js.Key> fails { js.Throw } {
+    let out: Vec<js.Key> = []
+    for k in js.own_keys(mut p, o)? {
+        if p.vm.is_symbol_key(k) { continue }
+        if js.get_own(mut p, o, k)? is .Some(d) && d.flags & js.ENUMERABLE != 0 { out.push(k) }
+    }
+    out
+}
+
+priv fn pack_text(mut p: page.Page, s: js.Str, mut out: Vec<u8>) {
+    p.vm.flatten(s)
+    if p.vm.strs[s.id].chars is .Ascii(text) {
+        out.push(C_ASCII)
+        out.push_u32_le(text.len().to_u32())
+        out.push_str(text)
+        return
+    }
+    let units = p.vm.units(s)
+    out.push(C_WIDE)
+    out.push_u32_le(units.len().to_u32())
+    for u in units { out.push_u16_le(u) }
+}
+
+priv fn pack_number(x: f64, mut out: Vec<u8>) {
+    out.push(C_NUMBER)
+    out.push_u64_le(x.to_bits())
+}
+
+priv fn pack_value(
+    mut p: page.Page, v: js.Value, mut out: Packed, mut seen: Map<u32, u32>, given: Map<u32, u32>, mut work: Vec<Packing>,
+) fails { js.Throw } {
+    match v.type() {
+        .Undefined => out.bytes.push(C_UNDEFINED)
+        .Null => out.bytes.push(C_NULL)
+        .Boolean => out.bytes.push(if v == js.TRUE { C_TRUE } else { C_FALSE })
+        .Number => pack_number(v.as_num(), mut out.bytes)
+        .String => pack_text(mut p, v.as_str(), mut out.bytes)
+        .Symbol => { fail not_cloneable(mut p, v) }
+        .BigInt => {
+            let digits = p.vm.bigint(v).to_str()
+            out.bytes.push(C_BIGINT)
+            out.bytes.push_u32_le(digits.len().to_u32())
+            out.bytes.push_str(digits)
+        }
+        .Object => pack_object(mut p, v.as_obj(), mut out, mut seen, given, mut work)?
+    }
+}
+
+priv fn pack_object(
+    mut p: page.Page, o: js.Object, mut out: Packed, mut seen: Map<u32, u32>, given: Map<u32, u32>, mut work: Vec<Packing>,
+) fails { js.Throw } {
+    if seen.get_cloned(o.id) is .Some(i) {
+        out.bytes.push(C_AGAIN)
+        out.bytes.push_u32_le(i)
+        return
+    }
+    seen.insert(o.id, seen.len().to_u32())
+    if given.get_cloned(o.id) is .Some(i) {
+        out.bytes.push(C_GIVEN)
+        out.bytes.push_u32_le(i)
+        return
+    }
+    let whole = o.value()
+    match p.vm.objs[o.id].kind {
+        .Plain | .Arguments => {
+            if is_ours(p, o) { fail not_cloneable(mut p, whole) }
+            out.bytes.push(C_OBJECT)
+            work.push(.Props { o, keys: clone_keys(mut p, o)?, at: 0 })
+        }
+        .Array => {
+            out.bytes.push(C_ARRAY)
+            out.bytes.push_u32_le(p.vm.objs[o.id].items.len().to_u32())
+            work.push(.Items { o, at: 0 })
+        }
+        .Date(t) => {
+            out.bytes.push(C_DATE)
+            pack_number(t, mut out.bytes)
+        }
+        .RegExp(id) => {
+            let (source, flags) = regexp_parts(mut p, id)
+            out.bytes.push(C_REGEXP)
+            pack_text(mut p, source, mut out.bytes)
+            pack_text(mut p, p.vm.new_str(move flags), mut out.bytes)
+        }
+        .Map(_) | .Set(_) => {
+            let is_map = p.vm.objs[o.id].kind is .Map(_)
+            let all: Vec<js.Value> = []
+            for (k, v) in table_entries(p, o) {
+                all.push(k)
+                if is_map { all.push(v) }
+            }
+            out.bytes.push(if is_map { C_MAP } else { C_SET })
+            out.bytes.push_u32_le(all.len().to_u32())
+            work.push(.Values { all: move all, at: 0 })
+        }
+        .Buffer(_) => {
+            let bytes = bytes_in(p, whole) ?? []
+            out.bytes.push(C_BUFFER)
+            out.bytes.push_u32_le(bytes.len().to_u32())
+            out.bytes.push_bytes(bytes)
+        }
+        .View(w) => {
+            out.bytes.push(C_VIEW)
+            out.bytes.push(view_number(w.kind))
+            out.bytes.push_u32_le(w.offset)
+            // A view that follows its buffer stops following it.
+            out.bytes.push_u32_le((p.vm.view_room(w) ?? 0).to_u32())
+            work.push(.Value(w.buffer.value()))
+        }
+        .Error => {
+            out.bytes.push(C_ERROR)
+            out.bytes.push(error_class(mut p, o))
+            // Only what is data: the rest could run a script while the error is half copied.
+            let all: Vec<js.Value> = []
+            for k in [js.Name.Message.key(), js.Name.Stack.key(), js.Name.Cause.key()] {
+                let own = p.vm.own_slot(o, k)
+                all.push(if own is .Some(d) && d.flags & js.ACCESSOR == 0 { d.value } else { js.UNDEFINED })
+            }
+            if all[1].is_undefined() { all[1] = text_value(mut p, error_stack(mut p, o)) }
+            work.push(.Values { all: move all, at: 0 })
+        }
+        .Boolean(b) => pack_boxed(js.Value.bool(b), mut out.bytes, mut work)
+        .Number(x) => pack_boxed(js.Value.num(x), mut out.bytes, mut work)
+        .String(s) => pack_boxed(s.value(), mut out.bytes, mut work)
+        .BigIntObject(big) => pack_boxed(js.Value.bigint(big), mut out.bytes, mut work)
+        .Host { class: BLOB, .. } => {
+            let items = p.vm.objs[o.id].items.clone()
+            let bytes = bytes_in(p, items[0]) ?? []
+            out.bytes.push(C_BLOB)
+            out.bytes.push_u32_le(bytes.len().to_u32())
+            out.bytes.push_bytes(bytes)
+            work.push(.Values { all: [items[1], items.get_cloned(2) ?? js.UNDEFINED, items.get_cloned(3) ?? js.UNDEFINED], at: 0 })
+        }
+        _ => { fail not_cloneable(mut p, whole) }
+    }
+}
+
+priv fn pack_boxed(v: js.Value, mut out: Vec<u8>, mut work: Vec<Packing>) {
+    out.push(C_BOXED)
+    work.push(.Value(v))
+}
+
+priv fn not_cloneable(mut p: page.Page, v: js.Value) -> js.Throw {
+    let what = shown(mut p, v)
+    dom_error(mut p, "DataCloneError", "$what could not be cloned.")
+}
+
+/// A value for the message of an exception.
+priv fn shown(mut p: page.Page, v: js.Value) -> str {
+    if v.is_symbol() { return p.vm.key_text(v.as_key()) }
+    if p.vm.is_callable(v) { return "function" }
+    let own: Option<js.Desc> = if v.is_obj() { p.vm.own_slot(p.vm.proto_of(v.as_obj()), js.Name.Constructor.key()) } else { .None }
+    let name: Option<js.Desc> = if own is .Some(d) && d.value.is_obj() { p.vm.own_slot(d.value.as_obj(), js.Name.Name.key()) } else { .None }
+    if name is .Some(d) && d.value.is_str() { "#<${p.vm.text(d.value.as_str())}>" } else { "#<Object>" }
+}
+
+const ERROR_CLASSES: [js.Proto; 7] = [
+    .Error, .EvalError, .RangeError, .ReferenceError, .SyntaxError, .TypeError, .UriError,
+]
+
+/// The class whose name an error has, by its place in `ERROR_CLASSES`.
+priv fn error_class(mut p: page.Page, o: js.Object) -> u8 {
+    let at = o
+    while at.is_some() {
+        for i in 1..ERROR_CLASSES.len() { if at == p.vm.proto(ERROR_CLASSES[i]) { return i.to_u8() } }
+        at = p.vm.proto_of(at)
+    }
+    0
+}
+
+const VIEW_KINDS: [js.ViewKind; 13] = [
+    .Data, .I8, .U8, .U8Clamped, .I16, .U16, .I32, .U32, .F16, .F32, .F64, .I64, .U64,
+]
+
+priv fn view_number(kind: js.ViewKind) -> u8 { (VIEW_KINDS.find_index({ k => k == kind }) ?? 0).to_u8() }
+
+// --- Back ---------------------------------------------------------------------------------------
+
+/// An object that still misses something.
+@derive(Copy)
+priv struct Open {
+    o: js.Object
+    what: Opening
+    /// How many values are still to come.
+    left: u32
+    /// Where the next one goes: a property, or the key of a Map's entry.
+    key: js.Key
+    held: js.Value
+}
+
+@derive(Copy, Eq)
+priv enum Opening { Props, Items, Map, Set, View, Error, Boxed, Blob }
+
+/// The value that `pack` made these bytes from. Bytes that it didn't make give `None`: some come from
+/// other processes.
+pub fn unpack(mut p: page.Page, packed: Packed) -> Option<js.Value> {
+    let r = std.bytes.Reader.new(packed.bytes)
+    let made: Vec<js.Object> = []
+    let open: Vec<Open> = []
+    loop {
+        let v = unpack_one(mut p, mut r, packed.objects, mut made, mut open)? ?? continue
+        // Hand it to whoever waits for it. That may be all that one waited for, and so on.
+        loop {
+            if open.is_empty() { return .Some(v) }
+            let top = open.len() - 1
+            if deliver(mut p, mut r, mut open[top], v)? { break }
+            v = open[top].o.value()
+            open.truncate(top)
+        }
+    }
+}
+
+/// The next value, or `None` inside when it is an object whose parts come next. `None` outside when
+/// the bytes are broken.
+priv fn unpack_one(
+    mut p: page.Page, mut r: std.bytes.Reader, objects: [js.Value], mut made: Vec<js.Object>, mut open: Vec<Open>,
+) -> Option<Option<js.Value>> {
+    let tag = r.u8()?
+    let plain: js.Value = match tag {
+        C_UNDEFINED => js.UNDEFINED
+        C_NULL => js.NULL
+        C_FALSE => js.FALSE
+        C_TRUE => js.TRUE
+        C_HOLE => js.EMPTY
+        C_NUMBER => js.Value.num(std.f64.from_bits(r.u64_le()?))
+        C_ASCII | C_WIDE => unpack_text(mut p, mut r, tag)?.value()
+        C_BIGINT => {
+            let n = r.u32_le()?
+            let digits = std.bytes.to_str(r.take(n.to_u64())?) ?? return .None
+            p.vm.new_bigint(std.bigint.BigInt.parse(digits) ?? return .None)
+        }
+        C_AGAIN => {
+            let i = r.u32_le()?
+            if i >= made.len() { return .None }
+            made[i].value()
+        }
+        C_GIVEN => {
+            let i = r.u32_le()?
+            if i >= objects.len() { return .None }
+            made.push(objects[i].obj_or_none())
+            objects[i]
+        }
+        _ => {
+            let (o, what, left) = unpack_object(mut p, mut r, tag)?
+            made.push(o)
+            if left == 0 { return .Some(.Some(o.value())) }
+            let next = Open { o, what, left, key: js.NO_KEY, held: js.UNDEFINED }
+            if what == .Props && !next_key(mut p, mut r, mut next)? { return .Some(.Some(o.value())) }
+            open.push(next)
+            return .Some(.None)
+        }
+    }
+    .Some(.Some(plain))
+}
+
+priv fn unpack_text(mut p: page.Page, mut r: std.bytes.Reader, tag: u8) -> Option<js.Str> {
+    let n = r.u32_le()?.to_u64()
+    if tag == C_ASCII {
+        let text = std.bytes.to_str(r.take(n)?) ?? return .None
+        return .Some(p.vm.new_str(move text))
+    }
+    let bytes = r.take(n * 2)?
+    .Some(p.vm.new_wide([std.bytes.load_u16_le(bytes, i * 2) for i in 0..n]))
+}
+
+/// Makes the object that `tag` begins, and says how many values it waits for.
+priv fn unpack_object(mut p: page.Page, mut r: std.bytes.Reader, tag: u8) -> Option<(js.Object, Opening, u32)> {
+    .Some(match tag {
+        C_OBJECT => (p.vm.new_object(), .Props, 1)
+        C_ARRAY => {
+            let n = r.u32_le()?
+            if n > r.remaining() { return .None }
+            let o = p.vm.new_array([])
+            (o, if n == 0 { Opening.Props } else { .Items }, std.num.max(n, 1))
+        }
+        C_DATE => {
+            if r.u8()? != C_NUMBER { return .None }
+            let t = std.f64.from_bits(r.u64_le()?)
+            (p.vm.new_kind(.Date, .Date(t)), .Props, 0)
+        }
+        C_REGEXP => {
+            let tag = r.u8()?
+            let source = unpack_text(mut p, mut r, tag)?
+            let tag = r.u8()?
+            let flags = unpack_text(mut p, mut r, tag)?
+            let made = try js.new_regexp(mut p, source, flags)
+            match made { .Ok(o) => (o, .Props, 0), .Err(_) => { return .None } }
+        }
+        C_MAP => (new_table(mut p, true), .Map, r.u32_le()?)
+        C_SET => (new_table(mut p, false), .Set, r.u32_le()?)
+        C_BUFFER => {
+            let n = r.u32_le()?
+            let bytes = r.take(n.to_u64())?.to_vec()
+            (p.vm.new_buffer(move bytes), .Props, 0)
+        }
+        C_VIEW => {
+            let kind = r.u8()?
+            if kind >= VIEW_KINDS.len() { return .None }
+            let offset = r.u32_le()?
+            let len = r.u32_le()?
+            (new_view(mut p, VIEW_KINDS[kind], offset, len), .View, 1)
+        }
+        C_ERROR => {
+            let class = r.u8()?
+            if class >= ERROR_CLASSES.len() { return .None }
+            (js.new_error(mut p, ERROR_CLASSES[class], "").value.as_obj(), .Error, 3)
+        }
+        // What it is follows from the value.
+        C_BOXED => (p.vm.new_object(), .Boxed, 1)
+        C_BLOB => {
+            let n = r.u32_le()?
+            let bytes = r.take(n.to_u64())?.to_vec()
+            let o = p.vm.new_object()
+            p.vm.objs[o.id].items = [new_bytes(mut p, move bytes)]
+            (o, .Blob, 3)
+        }
+        _ => { return .None }
+    })
+}
+
+/// Reads the key of the next property. Answers `false` at the end of the object.
+priv fn next_key(mut p: page.Page, mut r: std.bytes.Reader, mut x: Open) -> Option<bool> {
+    let tag = r.u8()?
+    if tag == C_END { return .Some(false) }
+    x.key = if tag == C_NUMBER {
+        js.Key.from_index(r.u32_le()? & 0x7FFF_FFFF)
+    } else if tag == C_ASCII || tag == C_WIDE {
+        p.vm.key_of(unpack_text(mut p, mut r, tag)?)
+    } else {
+        return .None
+    }
+    .Some(true)
+}
+
+/// Gives `x` the value it waits for. Answers whether it waits for another one.
+priv fn deliver(mut p: page.Page, mut r: std.bytes.Reader, mut x: Open, v: js.Value) -> Option<bool> {
+    let o = x.o
+    x.left -= 1
+    match x.what {
+        .Props => {
+            x.left = 1
+            let _ = try js.create_data(mut p, o, x.key, v)
+            return next_key(mut p, mut r, mut x)
+        }
+        .Items => {
+            p.vm.push_element(o, v)
+            if x.left == 0 {
+                x.what = .Props
+                x.left = 1
+                return next_key(mut p, mut r, mut x)
+            }
+        }
+        .Map => {
+            if x.left % 2 == 1 { x.held = v } else { table_put(mut p, o, x.held, v) }
+        }
+        .Set => table_put(mut p, o, v, v)
+        .View => { if !fit_view(mut p, o, v) { return .None } }
+        .Error => {
+            let k = if x.left == 2 { js.Name.Message.key() } else if x.left == 1 { js.Name.Stack.key() } else { js.Name.Cause.key() }
+            if !v.is_undefined() { p.vm.define(o, k, v, js.HIDDEN) }
+        }
+        .Boxed => {
+            let made = try js.to_object(mut p, v)
+            let .Ok(boxed) = made else { return .None }
+            // `o` has its number already, so it becomes what `boxed` is.
+            p.vm.objs[o.id].kind = p.vm.objs[boxed.id].kind
+            p.vm.objs[o.id].flags = p.vm.objs[boxed.id].flags
+            p.vm.replace_proto(o, p.vm.proto_of(boxed))
+        }
+        .Blob => {
+            if !v.is_undefined() { p.vm.objs[o.id].items.push(v) }
+            if x.left == 0 {
+                let is_file = p.vm.objs[o.id].items.len() > 2
+                p.vm.objs[o.id].kind = .Host { class: BLOB, id: 0 }
+                let proto = part_proto(mut p, "blob", if is_file { "File" } else { "Blob" })
+                p.vm.replace_proto(o, proto)
+            }
+        }
+    }
+    .Some(x.left > 0)
+}
+
+/// `structuredClone(v)`, without a transfer list.
+pub fn clone_value(mut p: page.Page, v: js.Value) -> js.Value fails { js.Throw } {
+    if !v.is_obj() && !v.is_symbol() { return v }
+    let packed = pack(mut p, v, [])?
+    unpack(mut p, packed) ?? fail dom_error(mut p, "DataCloneError", "The value could not be cloned.")
+}

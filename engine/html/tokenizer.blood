@@ -1,0 +1,636 @@
+/// Splits HTML into tags, text and comments. The input can end anywhere: whatever isn't complete
+/// goes on when more is there. Parse errors are of no interest here.
+namespace html
+
+/// Characters that wait to be read, with line ends as the standard wants them.
+pub struct Source {
+    pub text: str
+    /// How far `text` is read.
+    pub at: u64
+    /// The last piece ended in a carriage return, so a line feed at the start of the next one belongs
+    /// to it.
+    priv after_return: bool
+}
+
+pub fn Source.new() -> Source { Source { text: "", at: 0, after_return: false } }
+
+pub fn Source.add(mut s: Source, text: str) {
+    // What is read can go, but not so often that moving the rest takes longer than reading it.
+    if s.at == s.text.len() {
+        s.text.clear()
+        s.at = 0
+    } else if s.at > s.text.len() / 2 {
+        s.text = s.text[s.at..].clone()
+        s.at = 0
+    }
+    let b: [u8] = text
+    if b.len() == 0 { return }
+    let from: u64 = if s.after_return && b[0] == '\n' { 1 } else { 0 }
+    s.after_return = b[b.len() - 1] == '\r'
+    loop {
+        let end = std.bytes.find_byte(b, from, b.len(), '\r')
+        s.text.push(text[from..end])
+        if end == b.len() { return }
+        s.text.push("\n")
+        from = if peek(b, end + 1) == '\n' { end + 2 } else { end + 1 }
+    }
+}
+
+/// What comes next in the input. What is in it lies in the fields of `Tokens`.
+@derive(Copy, Eq)
+pub enum Token {
+    /// Not clear before there is more input.
+    More
+    /// Characters, `input.text[from..to]`. A zero byte comes alone.
+    Text { from: u64, to: u64 }
+    /// Characters that the input spells differently, in `data`.
+    Spelled
+    /// `name`, `tag`, `attrs` and `self_closing`.
+    Start
+    /// `name` and `tag`.
+    End
+    /// `data`.
+    Comment
+    /// `<?name data?>`
+    Instruction
+    /// `doctype`.
+    Doctype
+    /// The input is over.
+    Last
+}
+
+pub struct Doctype {
+    pub name: str
+    pub public: Option<str>
+    pub system: Option<str>
+    /// It is broken in a way that asks for quirks.
+    pub broken: bool
+}
+
+/// Where the tokenizer is. These are the states of the standard, without those that only look ahead.
+@derive(Copy, Eq)
+pub enum State {
+    Data, Rcdata, Rawtext, Script, ScriptEscaped, ScriptDoubleEscaped, Plaintext, Cdata, TagName, BeforeAttr, AttrName,
+    AfterAttrName, BeforeValue, DoubleQuoted, SingleQuoted, Unquoted, AfterSlash, CommentStart, Comment, BogusComment,
+    Doctype, Instruction,
+}
+
+pub struct Tokens {
+    pub input: Source
+    /// No more input comes after this.
+    pub last: bool
+    pub state: State
+    /// The only end tag that ends the raw text we are in, such as `</title`. Empty when none does.
+    pub raw_end: str
+    /// The name of a tag, in lower case.
+    pub name: str
+    pub tag: dom.Tag
+    pub attrs: Vec<dom.Attr>
+    pub self_closing: bool
+    pub data: str
+    pub doctype: Doctype
+    priv closing: bool
+    /// The attribute that is being read.
+    priv attr_name: str
+    priv attr_value: str
+}
+
+pub fn Tokens.new() -> Tokens {
+    Tokens {
+        input: Source.new(), last: false, state: .Data, raw_end: "", name: "", tag: .Other, attrs: [], self_closing: false,
+        data: "", doctype: Doctype { name: "", public: .None, system: .None, broken: false }, closing: false,
+        attr_name: "", attr_value: "",
+    }
+}
+
+// shortcut: a tag keeps its first 1024 attributes, look them up in a set if a page has more
+priv const MAX_ATTRS: u64 = 1024
+
+/// The next token. `foreign` is whether the parser is in SVG or MathML, where `<![CDATA[` works.
+pub fn Tokens.next(mut t: Tokens, foreign: bool) -> Token {
+    loop {
+        let found = match t.state {
+            .Data => t.read_data(foreign)
+            .Rcdata | .Rawtext => t.read_raw()
+            .Script | .ScriptEscaped | .ScriptDoubleEscaped => t.read_script()
+            .Plaintext | .Cdata => t.read_plain()
+            .CommentStart | .Comment => t.read_comment()
+            .BogusComment => t.read_bogus()
+            .Doctype | .Instruction => t.read_declaration()
+            _ => t.read_tag()
+        }
+        if found is .Some(token) { return token }
+    }
+}
+
+// --- Text ---------------------------------------------------------------------------------------
+
+// Each of these answers `None` when it read something that is no token yet.
+
+priv fn Tokens.read_data(mut t: Tokens, foreign: bool) -> Option<Token> {
+    let b: [u8] = t.input.text
+    let from = t.input.at
+    let to = std.bytes.find_byte3(b, from, b.len(), '<', '&', 0)
+    if to > from { return .Some(t.text_until(to)) }
+    if to == b.len() { return .Some(t.at_end()) }
+    match b[from] {
+        '<' => t.read_markup(foreign)
+        '&' => .Some(t.read_character())
+        _ => .Some(t.text_until(from + 1))
+    }
+}
+
+/// The text of `<title>` and `<textarea>`, with references, or of `<style>` and its like, without.
+priv fn Tokens.read_raw(mut t: Tokens) -> Option<Token> {
+    let b: [u8] = t.input.text
+    let from = t.input.at
+    let and: u8 = if t.state == .Rcdata { '&' } else { '<' }
+    let i = from
+    loop {
+        i = std.bytes.find_byte3(b, i, b.len(), '<', and, 0)
+        if i == b.len() || b[i] != '<' || t.at_raw_end(i) != .No { break }
+        i += 1
+    }
+    if i > from { return .Some(t.text_until(i)) }
+    if i == b.len() { return .Some(t.at_end()) }
+    match b[i] {
+        0 => .Some(t.replaced())
+        '<' => t.read_raw_end()
+        _ => .Some(t.read_character())
+    }
+}
+
+/// Script text. Inside of `<!--`, a `<script>` hides the next `</script>`.
+priv fn Tokens.read_script(mut t: Tokens) -> Option<Token> {
+    let b: [u8] = t.input.text
+    let from = t.input.at
+    let i = from
+    loop {
+        i = std.bytes.find_byte3(b, i, b.len(), '<', if t.state == .Script { '<' } else { '-' }, 0)
+        if i == b.len() || b[i] == 0 { break }
+        if b[i] == '-' {
+            let end = t.fits(i, "-->")
+            if end == .Short { break }
+            if end == .Yes { t.state = .Script }
+            i += 1
+            continue
+        }
+        if t.state == .ScriptDoubleEscaped {
+            let end = t.fits_name(i, "</script")
+            if end == .Short { break }
+            if end == .Yes { t.state = .ScriptEscaped }
+            i += 1
+            continue
+        }
+        if t.at_raw_end(i) != .No { break }
+        let start = if t.state == .Script { t.fits(i, "<!--") } else { t.fits_name(i, "<script") }
+        if start == .Short { break }
+        i += 1
+        if start == .Yes && t.state == .Script {
+            t.state = .ScriptEscaped
+            // Go on at the dashes: they can be those of `-->` too.
+            i += 1
+        } else if start == .Yes {
+            t.state = .ScriptDoubleEscaped
+        }
+    }
+    if i > from { return .Some(t.text_until(i)) }
+    if i == b.len() { return .Some(t.at_end()) }
+    if b[i] == 0 { return .Some(t.replaced()) }
+    t.read_raw_end()
+}
+
+/// Text that no tag ends.
+priv fn Tokens.read_plain(mut t: Tokens) -> Option<Token> {
+    let b: [u8] = t.input.text
+    let from = t.input.at
+    let i = from
+    let bracket: u8 = if t.state == .Cdata { ']' } else { 0 }
+    loop {
+        i = std.bytes.find_byte2(b, i, b.len(), bracket, 0)
+        if i == b.len() || b[i] == 0 || t.fits(i, "]]>") != .No { break }
+        i += 1
+    }
+    if i > from { return .Some(t.text_until(i)) }
+    if i == b.len() { return .Some(t.at_end()) }
+    if b[i] == 0 { return .Some(if t.state == .Cdata { t.text_until(i + 1) } else { t.replaced() }) }
+    if t.fits(i, "]]>") == .Short { return .Some(.More) }
+    t.input.at = i + 3
+    t.state = .Data
+    .None
+}
+
+priv fn Tokens.text_until(mut t: Tokens, to: u64) -> Token {
+    let from = t.input.at
+    t.input.at = to
+    .Text { from, to }
+}
+
+/// The token when all input is read.
+priv fn Tokens.at_end(t: Tokens) -> Token { if t.last { .Last } else { .More } }
+
+/// The character that stands for a zero byte.
+priv fn Tokens.replaced(mut t: Tokens) -> Token {
+    t.input.at += 1
+    t.data = "\u{FFFD}"
+    .Spelled
+}
+
+priv fn Tokens.read_character(mut t: Tokens) -> Token {
+    t.data = ""
+    let n = read_reference(t.input.text, t.input.at, false, t.last, mut t.data)
+    if n == 0 { return .More }
+    t.input.at += n
+    .Spelled
+}
+
+/// Starts the end tag of raw text, if all of its name is there.
+priv fn Tokens.read_raw_end(mut t: Tokens) -> Option<Token> {
+    if t.at_raw_end(t.input.at) != .Yes { return .Some(.More) }
+    t.open_tag(t.input.at + 2, true)
+    .None
+}
+
+/// Whether the raw text ends at `at`.
+priv fn Tokens.at_raw_end(t: Tokens, at: u64) -> Fit { if t.raw_end.is_empty() { .No } else { t.fits_name(at, t.raw_end) } }
+
+@derive(Copy, Eq)
+priv enum Fit {
+    Yes
+    No
+    /// The input ends too early to tell.
+    Short
+}
+
+/// Whether the input at `at` starts with `what`, which is in lower case. Case doesn't matter.
+priv fn Tokens.fits(t: Tokens, at: u64, what: str) -> Fit {
+    let b: [u8] = t.input.text
+    let w: [u8] = what
+    let i = at
+    for c in w {
+        if i >= b.len() { return if t.last { .No } else { .Short } }
+        if std.text.ascii_lower(b[i]) != c { return .No }
+        i += 1
+    }
+    .Yes
+}
+
+/// Like `fits`, for a tag name: something that ends it has to follow.
+priv fn Tokens.fits_name(t: Tokens, at: u64, what: str) -> Fit {
+    let fit = t.fits(at, what)
+    let b: [u8] = t.input.text
+    let end = at + what.len()
+    if fit != .Yes { return fit }
+    if end == b.len() { return if t.last { .No } else { .Short } }
+    if is_space(b[end]) || b[end] == '/' || b[end] == '>' { .Yes } else { .No }
+}
+
+// --- Tags ---------------------------------------------------------------------------------------
+
+/// Reads what starts with the `<` that comes next.
+priv fn Tokens.read_markup(mut t: Tokens, foreign: bool) -> Option<Token> {
+    let b: [u8] = t.input.text
+    let at = t.input.at
+    let next = peek(b, at + 1)
+    let after = peek(b, at + 2)
+    if std.text.is_ascii_alpha(next) {
+        t.open_tag(at + 1, false)
+        return .None
+    }
+    if next == '/' && std.text.is_ascii_alpha(after) {
+        t.open_tag(at + 2, true)
+        return .None
+    }
+    if next == '/' && at + 2 < b.len() {
+        t.data = ""
+        t.input.at = at + 2
+        // `</>` is nothing at all.
+        if after == '>' { t.input.at += 1 } else { t.state = .BogusComment }
+        return .None
+    }
+    if next == '?' {
+        t.data = ""
+        t.input.at = at + 2
+        t.state = .Instruction
+        return .None
+    }
+    if next == '!' {
+        let comment = t.fits(at + 2, "--")
+        let doctype = t.fits(at + 2, "doctype")
+        let cdata: Fit = if foreign { t.fits(at + 2, "[cdata[") } else { .No }
+        if comment == .Short || doctype == .Short || cdata == .Short { return .Some(.More) }
+        t.data = ""
+        if comment == .Yes {
+            t.input.at = at + 4
+            t.state = .CommentStart
+        } else if doctype == .Yes {
+            t.input.at = at + 9
+            t.state = .Doctype
+        } else if cdata == .Yes && t.input.text.matches_at(at + 2, "[CDATA[") {
+            t.input.at = at + 9
+            t.state = .Cdata
+        } else {
+            t.input.at = at + 2
+            t.state = .BogusComment
+        }
+        return .None
+    }
+    let cut = at + 1 == b.len() || next == '/'
+    .Some(if cut && !t.last { .More } else { t.text_until(at + 1) })
+}
+
+priv fn Tokens.open_tag(mut t: Tokens, name_at: u64, closing: bool) {
+    t.input.at = name_at
+    t.closing = closing
+    t.name = ""
+    t.attrs.clear()
+    t.self_closing = false
+    t.state = .TagName
+}
+
+/// Reads on in a tag.
+priv fn Tokens.read_tag(mut t: Tokens) -> Option<Token> {
+    loop {
+        let b: [u8] = t.input.text
+        let at = t.input.at
+        if at == b.len() {
+            if !t.last { return .Some(.More) }
+            // A tag that never ends is nothing.
+            t.attr_name = ""
+            t.attr_value = ""
+            t.state = .Data
+            return .Some(.Last)
+        }
+        match t.state {
+            .TagName => {
+                let end = name_end(b, at, '>')
+                push_name(mut t.name, t.input.text[at..end])
+                t.input.at = end
+                if end < b.len() { t.state = .BeforeAttr }
+            }
+            .BeforeAttr => {
+                let i = skip_spaces(b, at)
+                t.input.at = i
+                if i == b.len() { continue }
+                match b[i] {
+                    '>' => {
+                        t.input.at = i + 1
+                        t.state = .Data
+                        return .Some(if t.closing { .End } else { .Start })
+                    }
+                    '/' => {
+                        t.input.at = i + 1
+                        t.state = .AfterSlash
+                    }
+                    '=' => {
+                        // Here it is the start of a name.
+                        t.input.at = i + 1
+                        t.attr_name.push("=")
+                        t.state = .AttrName
+                    }
+                    _ => t.state = .AttrName
+                }
+            }
+            .AttrName => {
+                let end = name_end(b, at, '=')
+                push_name(mut t.attr_name, t.input.text[at..end])
+                t.input.at = end
+                if end < b.len() { t.state = .AfterAttrName }
+            }
+            .AfterAttrName => {
+                let i = skip_spaces(b, at)
+                t.input.at = i
+                if i == b.len() { continue }
+                if b[i] == '=' {
+                    t.input.at = i + 1
+                    t.state = .BeforeValue
+                } else {
+                    t.add_attr()
+                }
+            }
+            .BeforeValue => {
+                let i = skip_spaces(b, at)
+                t.input.at = i
+                if i == b.len() { continue }
+                t.state = match b[i] {
+                    '"' => .DoubleQuoted
+                    '\'' => .SingleQuoted
+                    _ => .Unquoted
+                }
+                if t.state != .Unquoted { t.input.at = i + 1 }
+            }
+            .AfterSlash => {
+                t.self_closing = b[at] == '>'
+                t.state = .BeforeAttr
+            }
+            _ => {
+                let quote: u8 = if t.state == .DoubleQuoted { '"' } else { '\'' }
+                let end = if t.state == .Unquoted { unquoted_end(b, at) } else { std.bytes.find_byte3(b, at, b.len(), quote, '&', 0) }
+                t.attr_value.push(t.input.text[at..end])
+                t.input.at = end
+                if end == b.len() { continue }
+                if b[end] == '&' {
+                    let n = read_reference(t.input.text, end, true, t.last, mut t.attr_value)
+                    if n == 0 { return .Some(.More) }
+                    t.input.at = end + n
+                } else if b[end] == 0 {
+                    t.attr_value.push("\u{FFFD}")
+                    t.input.at = end + 1
+                } else {
+                    if t.state != .Unquoted { t.input.at = end + 1 }
+                    t.add_attr()
+                }
+            }
+        }
+    }
+}
+
+/// The attribute is complete. The first of two with the same name counts.
+priv fn Tokens.add_attr(mut t: Tokens) {
+    let name = std.mem.take(mut t.attr_name)
+    let value = std.mem.take(mut t.attr_value)
+    t.state = .BeforeAttr
+    if t.attrs.len() < MAX_ATTRS && !(t.attrs.any { a => a.name == name }) {
+        t.attrs.push(dom.Attr { name: move name, value: move value })
+    }
+}
+
+// --- Comments and declarations ------------------------------------------------------------------
+
+priv fn Tokens.read_comment(mut t: Tokens) -> Option<Token> {
+    if t.state == .CommentStart {
+        // `<!-->` and `<!--->` are complete.
+        let at = t.input.at
+        let short = t.fits(at, ">")
+        let long = t.fits(at, "->")
+        if short == .Short || long == .Short { return .Some(.More) }
+        t.state = .Comment
+        if short == .Yes { return .Some(t.end_comment(at + 1)) }
+        if long == .Yes { return .Some(t.end_comment(at + 2)) }
+    }
+    loop {
+        let b: [u8] = t.input.text
+        let i = std.bytes.find_byte2(b, t.input.at, b.len(), '-', 0)
+        t.data.push(t.input.text[t.input.at..i])
+        t.input.at = i
+        if i == b.len() { return .Some(if t.last { t.end_comment(i) } else { .More }) }
+        if b[i] == 0 {
+            t.data.push("\u{FFFD}")
+            t.input.at = i + 1
+            continue
+        }
+        let end = t.fits(i, "-->")
+        let odd_end = t.fits(i, "--!>")
+        if end == .Yes { return .Some(t.end_comment(i + 3)) }
+        if odd_end == .Yes { return .Some(t.end_comment(i + 4)) }
+        if end == .Short || odd_end == .Short { return .Some(.More) }
+        // At the very end, a part of the end mark is enough.
+        if t.last && "--!".starts_with(t.input.text[i..]) { return .Some(t.end_comment(b.len())) }
+        t.data.push("-")
+        t.input.at = i + 1
+    }
+}
+
+/// Reads what isn't a proper comment but becomes one, up to the next `>`.
+priv fn Tokens.read_bogus(mut t: Tokens) -> Option<Token> {
+    let b: [u8] = t.input.text
+    let i = std.bytes.find_byte(b, t.input.at, b.len(), '>')
+    t.data.push(t.input.text[t.input.at..i])
+    t.input.at = i
+    if i == b.len() && !t.last { return .Some(.More) }
+    t.data = visible(t.data)
+    .Some(t.end_comment(std.num.min(i + 1, b.len())))
+}
+
+priv fn Tokens.end_comment(mut t: Tokens, at: u64) -> Token {
+    t.input.at = at
+    t.state = .Data
+    .Comment
+}
+
+/// Reads a doctype or a processing instruction. Both go up to the next `>`, even in quotes.
+priv fn Tokens.read_declaration(mut t: Tokens) -> Option<Token> {
+    let b: [u8] = t.input.text
+    let i = std.bytes.find_byte(b, t.input.at, b.len(), '>')
+    t.data.push(t.input.text[t.input.at..i])
+    t.input.at = i
+    let cut = i == b.len()
+    if cut && !t.last { return .Some(.More) }
+    if !cut { t.input.at = i + 1 }
+    let is_doctype = t.state == .Doctype
+    t.state = .Data
+    if is_doctype {
+        t.doctype = read_doctype(t.data, cut)
+        return .Some(.Doctype)
+    }
+    t.finish_instruction(cut)
+}
+
+/// Splits `data` into the name of a processing instruction and its text.
+priv fn Tokens.finish_instruction(mut t: Tokens, cut: bool) -> Option<Token> {
+    let b: [u8] = t.data
+    let end: u64 = 0
+    while end < b.len() && (std.text.is_ascii_alnum(b[end]) || b[end] == '-' || b[end] == '_') { end += 1 }
+    let name = t.data[..end].clone()
+    let good = (std.text.is_ascii_alpha(peek(b, 0)) || peek(b, 0) == '_') && (end == b.len() || is_space(b[end]) || b[end] == '?')
+    let xml = std.text.eq_ignore_ascii_case(name, "xml") || std.text.eq_ignore_ascii_case(name, "xml-stylesheet")
+    // Without its end it is nothing, unless it had turned into a comment by then.
+    if cut && end == b.len() && (good || end == 0) { return .None }
+    if !good || xml {
+        t.data = "?${visible(t.data)}"
+        return .Some(.Comment)
+    }
+    if cut { return .None }
+    let from = skip_spaces(b, end)
+    let to = if b.len() > from && b[b.len() - 1] == '?' { b.len() - 1 } else { b.len() }
+    t.data = t.data[from..to].clone()
+    t.name = move name
+    .Some(.Instruction)
+}
+
+/// Reads what is between `<!doctype` and `>`. `cut`: the input ended before the `>`.
+priv fn read_doctype(text: str, cut: bool) -> Doctype {
+    let b: [u8] = text
+    let out = Doctype { name: "", public: .None, system: .None, broken: true }
+    let from = skip_spaces(b, 0)
+    let i = from
+    while i < b.len() && !is_space(b[i]) { i += 1 }
+    push_name(mut out.name, text[from..i])
+    let named = i > from
+    i = skip_spaces(b, i)
+    if i == b.len() {
+        out.broken = cut || !named
+        return out
+    }
+    let word = std.num.min(i + 6, b.len())
+    let is_public = std.bytes.eq_ignore_ascii_case(b, i, word, "public")
+    if !is_public && !std.bytes.eq_ignore_ascii_case(b, i, word, "system") { return out }
+    i = word
+    let closed = true
+    if is_public {
+        out.public = read_quoted(text, mut i, mut closed)
+        if !closed { return out }
+        if i == b.len() {
+            out.broken = cut
+            return out
+        }
+    }
+    out.system = read_quoted(text, mut i, mut closed)
+    // Whatever else comes doesn't matter.
+    out.broken = !closed || cut && i == b.len()
+    out
+}
+
+/// Reads a quoted text and the spaces around it. `closed` turns false when the end or all of it is
+/// missing.
+priv fn read_quoted(text: str, mut i: u64, mut closed: bool) -> Option<str> {
+    let b: [u8] = text
+    i = skip_spaces(b, i)
+    let quote = peek(b, i)
+    closed = false
+    if quote != '"' && quote != '\'' { return .None }
+    let from = i + 1
+    let to = std.bytes.find_byte(b, from, b.len(), quote)
+    closed = to < b.len()
+    i = skip_spaces(b, std.num.min(to + 1, b.len()))
+    let id = text[from..to].clone()
+    .Some(visible(id))
+}
+
+// --- Small helpers ------------------------------------------------------------------------------
+
+/// The byte at `i`, or 0 past the end.
+@inline(always)
+priv fn peek(b: [u8], i: u64) -> u8 { if i < b.len() { b[i] } else { 0 } }
+
+/// Carriage returns only get this far by reference, `&#13;`.
+@inline(always)
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == 12 }
+
+priv fn skip_spaces(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() && is_space(b[i]) { i += 1 }
+    i
+}
+
+/// Where the name of a tag or attribute ends that starts at `from`.
+priv fn name_end(b: [u8], from: u64, stop: u8) -> u64 {
+    let i = from
+    while i < b.len() && !is_space(b[i]) && b[i] != '/' && b[i] != '>' && b[i] != stop { i += 1 }
+    i
+}
+
+priv fn unquoted_end(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() && !is_space(b[i]) && b[i] != '>' && b[i] != '&' && b[i] != 0 { i += 1 }
+    i
+}
+
+/// Adds a part of a name in lower case.
+priv fn push_name(mut out: str, part: str) {
+    let b: [u8] = part
+    if b.any({ c => c == 0 || std.text.is_ascii_upper(c) }) { out.push(visible(part.ascii_lower_str())) } else { out.push(part) }
+}
+
+/// `text` with a visible character for each zero byte.
+priv fn visible(text: str) -> str { if text.contains("\u{0}") { text.replace("\u{0}", "\u{FFFD}") } else { text.clone() } }

@@ -1,0 +1,589 @@
+namespace css
+
+/// The key of the slots for elements of a tree that have a name.
+@inline
+priv fn bucket(tree: u32, kind: u32, word: dom.Word) -> u64 { tree.to_u64() << 35 | kind.to_u64() << 32 | word.id.to_u64() }
+
+priv const ANY_ELEMENT: u32 = 0
+priv const WITH_NAME: u32 = 1
+priv const WITH_ID: u32 = 2
+priv const WITH_CLASS: u32 = 3
+priv const WITH_ATTR: u32 = 4
+/// Rules for elements outside of the tree: `:host`, `::slotted()` and `::part()`.
+priv const HOSTS: u32 = 5
+priv const SLOTTED: u32 = 6
+priv const PARTS: u32 = 7
+
+/// What `build` collects.
+priv struct Gathered {
+    /// The tree whose sheets these are.
+    tree: u32
+    slots: Vec<Pending>
+    /// The first one is for rules outside of all layers.
+    layers: Vec<LayerNode>
+    faces: Vec<Face>
+    registered: Map<dom.Word, Registered>
+    /// The marks there are already, by tree and hash.
+    marked: Set<(u32, u64)>
+}
+
+/// A slot before all are sorted. Its rank has the number of the layer instead of the place.
+@derive(Copy)
+priv struct Pending {
+    key: u64
+    around: u64
+    slot: Slot
+}
+
+@derive(Copy)
+priv struct LayerNode {
+    parent: u32
+    name: dom.Word
+    /// Among all layers, from the weakest to the strongest.
+    place: u64
+}
+
+/// A font that `@font-face` declares, as `font.Fonts.declare` takes it.
+@derive(Eq)
+priv struct Face {
+    family: str
+    weights: (u16, u16)
+    italic: bool
+    urls: Vec<str>
+    ranges: Vec<(u32, u32)>
+}
+
+/// Sorts the rules of all sheets into buckets.
+pub fn Cascade.build(mut k: Cascade, c: Css, d: dom.Dom, mut fonts: font.Fonts) {
+    k.states = 0
+    k.looks_out = false
+    k.uses_has = false
+    k.beside_has = []
+    k.blocks = []
+    k.frames = Map.new()
+    k.trees = Map.new()
+    let g = Gathered { tree: 0, slots: [], layers: [], faces: [], registered: Map.new(), marked: Set.new() }
+    g.layers = [LayerNode { parent: NOTHING, name: dom.NO_WORD, place: LAYER_MASK }]
+    k.gather(c, 0, BROWSER, 0, mut g)
+    if d.quirks { k.gather(c, 1, BROWSER, 0, mut g) }
+    let browser = std.mem.replace(mut g.slots, [])
+    for x in mut browser { if x.slot.about == .Rule { x.slot.rank |= LAYER_MASK << LAYER } }
+
+    // The sheets of each tree, in the order that they apply. Trees with the same ones share the result:
+    // often there are many copies of a custom element.
+    let roots: Map<dom.NodeId, Vec<Owned>> = Map.new()
+    for o in k.owned { if o.on && !k.sheets[o.sheet].off { roots.push_entry(d.root(o.node), o.clone()) } }
+    let known: Map<Vec<u32>, u32> = Map.new()
+    known.insert([], 1)
+    let trees: Vec<Vec<u32>> = [[], []]
+    for (root, some) in roots.into_entries() {
+        // Sheets that a script gave to the tree itself come last.
+        let owned = some.clone()
+        owned.sort_by { a, b => if a.node == b.node { .Equal } else if b.node == root || a.node != root && d.is_before(a.node, b.node) { .Less } else { .Greater } }
+        let sheets = [o.sheet for o in owned]
+        if root == dom.DOCUMENT {
+            trees[0] = move sheets
+            continue
+        }
+        let i = known.get_cloned(sheets) ?? trees.len().to_u32()
+        if i == trees.len() {
+            known.insert(sheets.clone(), i)
+            trees.push(move sheets)
+        }
+        k.trees.insert(root.i, i)
+    }
+    for i in 0..trees.len() {
+        g.tree = i.to_u32()
+        g.layers = [LayerNode { parent: NOTHING, name: dom.NO_WORD, place: 0 }]
+        for x in browser { g.slots.push(Pending { key: x.key | bucket(g.tree, 0, dom.NO_WORD), ..x }) }
+        let first = g.slots.len()
+        for sheet in trees[i] { k.gather(c, sheet, PAGE, 0, mut g) }
+        let next: u64 = 0
+        place_layers(mut g.layers, 0, mut next)
+        g.layers[0].place = LAYER_MASK
+        for j in first..g.slots.len() {
+            if g.slots[j].slot.about != .Rule { continue }
+            let rank = g.slots[j].slot.rank
+            g.slots[j].slot.rank = rank & ~(LAYER_MASK << LAYER) | g.layers[rank >> LAYER & LAYER_MASK].place << LAYER
+        }
+    }
+
+    g.slots.sort_by { a, b => a.key.cmp(b.key) }
+    k.buckets = Map.new()
+    k.slots = Vec.with_capacity(g.slots.len())
+    k.around = Vec.with_capacity(g.slots.len())
+    let i: u64 = 0
+    while i < g.slots.len() {
+        let from = i
+        while i < g.slots.len() && g.slots[i].key == g.slots[from].key {
+            k.slots.push(g.slots[i].slot)
+            k.around.push(g.slots[i].around)
+            i += 1
+        }
+        k.buckets.insert(g.slots[from].key, span(from, i))
+    }
+
+    for f in g.faces {
+        if k.faces.contains(f) { continue }
+        fonts.declare(f.family, f.weights, f.italic, f.urls, f.ranges)
+        k.faces.push(f.clone())
+    }
+    if g.registered != k.vars.registered {
+        // Which properties go on to children is part of every set.
+        k.vars.sets = [VarSet { items: [], inherited: 0 }]
+        k.vars.known_sets = Map.new()
+        k.vars.registered = move g.registered
+        k.seen = []
+    }
+}
+
+/// Numbers the layers inside of `of`, and then `of` itself, which is stronger than those.
+priv fn place_layers(mut layers: Vec<LayerNode>, of: u64, mut next: u64) {
+    for i in of + 1..layers.len() { if layers[i].parent == of { place_layers(mut layers, i, mut next) } }
+    layers[of].place = std.num.min(next, LAYER_MASK - 1)
+    next += 1
+}
+
+/// The layer with a name inside of another, made if it is new. Without a name it always is.
+priv fn Gathered.layer(mut g: Gathered, parent: u32, name: dom.Word) -> u32 {
+    if name != dom.NO_WORD {
+        for i in 0..g.layers.len() { if g.layers[i].parent == parent && g.layers[i].name == name { return i.to_u32() } }
+    }
+    if g.layers.len() >= LAYER_MASK { return parent }
+    g.layers.push(LayerNode { parent, name, place: 0 })
+    (g.layers.len() - 1).to_u32()
+}
+
+priv fn Gathered.layer_path(mut g: Gathered, parent: u32, names: Vec<dom.Word>) -> u32 {
+    let at = parent
+    if names.is_empty() { return g.layer(parent, dom.NO_WORD) }
+    for name in names { at = g.layer(at, name) }
+    at
+}
+
+/// Collects the rules of a sheet that apply.
+priv fn Cascade.gather(mut k: Cascade, c: Css, sheet: u32, level: u64, layer: u32, mut g: Gathered) {
+    for i in 0..k.sheets[sheet].top.len() {
+        let r = k.sheets[sheet].top[i]
+        k.gather_rule(c, sheet, r, level, layer, mut g)
+    }
+}
+
+priv fn Cascade.gather_rule(mut k: Cascade, c: Css, sheet: u32, r: u32, level: u64, outer: u32, mut g: Gathered) {
+    let rule: view Rule = k.sheets[sheet].rules[r]
+    let head = rule.head
+    let layer = outer
+    match rule.kind {
+        .Style | .Nested => {
+            let list = rule.list
+            let text = rule.text
+            let decls = rule.decls
+            if list != NO_LIST && decls.from < decls.to { k.gather_style(c, sheet, text, decls, list, level, layer, mut g) }
+        }
+        .Media | .Supports | .Container => if !rule.on { return }
+        .Layer => {
+            let names = k.sheets[sheet].layer_names(c, head.from.to_u64(), head.to.to_u64())
+            layer = if names.is_empty() { g.layer(outer, dom.NO_WORD) } else { g.layer_path(outer, names[0]) }
+        }
+        .LayerNames => {
+            for names in k.sheets[sheet].layer_names(c, head.from.to_u64(), head.to.to_u64()) { let _ = g.layer_path(outer, names) }
+            return
+        }
+        .Import => {
+            let import: view Imported = k.imports[rule.import]
+            if import.in_layer { layer = g.layer_path(outer, import.layer) }
+            let inner = import.sheet
+            if rule.on && import.on && inner != NOTHING { k.gather(c, inner, level, layer, mut g) }
+            return
+        }
+        .FontFace => {
+            if k.sheets[sheet].face(c, rule) is .Some(face) { g.faces.push(face) }
+            return
+        }
+        .Property => {
+            let block = rule.block
+            let name = k.sheets[sheet].tokens[head.from].word
+            let text = rule.text
+            if k.register(c, sheet, text, block) is .Some(it) { g.registered.insert(name, it) }
+            return
+        }
+        .Keyframes => {
+            let name = k.sheets[sheet].tokens[head.from].word
+            let ends: Vec<u32> = []
+            for frame in rule.rules {
+                let f: view Rule = k.sheets[sheet].rules[frame]
+                if f.decls.from == f.decls.to || !k.sheets[sheet].is_last_frame(c, f.head) || k.blocks.len() >= ORDER_MASK { continue }
+                ends.push(k.blocks.len().to_u32())
+                k.blocks.push(Block { sheet, text: f.text, decls: f.decls, flags: k.sheets[sheet].flags(c, f.decls) })
+            }
+            k.frames.insert(name, move ends)
+            return
+        }
+        .Keyframe => return
+    }
+    for i in 0..k.sheets[sheet].rules[r].rules.len() {
+        let child = k.sheets[sheet].rules[r].rules[i]
+        k.gather_rule(c, sheet, child, level, layer, mut g)
+    }
+}
+
+/// Collects a block of declarations for the selectors of a list.
+priv fn Cascade.gather_style(mut k: Cascade, c: Css, sheet: u32, text: u32, decls: Span, list: u32, level: u64, layer: u32, mut g: Gathered) {
+    if k.blocks.len() >= ORDER_MASK { return }
+    let order = k.blocks.len()
+    let chains = k.sel.lists[list]
+    for i in chains.from..chains.to {
+        let chain = k.sel.chains[i]
+        let names = [0u64, 0]
+        k.sel.around(chain.parts, false, mut names, 0)
+        // Ids and classes tell more than the names of elements.
+        while names[1] != 0 && names[0] >> 48 == 0 {
+            names[0] = names[0] << 16 | names[1] & 0xFFFF
+            names[1] >>= 16
+        }
+        let kind = k.sel.outside(chain.parts)
+        let keys: Vec<u64> = []
+        if kind != ANY_ELEMENT || !k.sel.keys(chain.parts, mut keys) { keys = [bucket(0, kind, dom.NO_WORD)] }
+        k.note_parts(chain.parts, 0)
+        k.gather_marks(chain.parts, false, mut g, 0)
+        let slot = Slot {
+            parts: chain.parts, pseudo: chain.pseudo, sure: k.sel.is_key(chain.parts), about: .Rule,
+            rank: level << LEVEL | layer.to_u64() << LAYER | chain.weight.to_u64() << WEIGHT | order,
+        }
+        for key in keys { g.slots.push(Pending { key: key | bucket(g.tree, 0, dom.NO_WORD), around: names[0], slot }) }
+    }
+    k.blocks.push(Block { sheet, text, decls, flags: k.sheets[sheet].flags(c, decls) })
+}
+
+/// Whether a frame of `@keyframes`, with these selectors, is for the end.
+priv fn Sheet.is_last_frame(s: Sheet, c: Css, head: Span) -> bool {
+    for i in head.from..head.to {
+        let t = s.tokens[i]
+        if t.kind == .Percent && t.num == 100.0 || t.kind == .Name && lower(c, t.word) == "to" { return true }
+    }
+    false
+}
+
+/// What an `@property` rule says, unless it isn't valid.
+priv fn Cascade.register(mut k: Cascade, c: Css, sheet: u32, text: u32, block: Span) -> Option<Registered> {
+    let s: view Sheet = k.sheets[sheet]
+    let out = Registered { inherits: false, initial: 0 }
+    let syntax = ""
+    let inherits = ""
+    for (name, value) in s.descriptors(c, block) {
+        if value.from == value.to { continue }
+        let word = c.words.text(s.tokens[value.from].word).to_owned()
+        match name {
+            "syntax" => { syntax = move word }
+            "inherits" => { inherits = move word }
+            "initial-value" => { out.initial = k.vars.value(s.text_of(text, value), s.tokens.view_of()[value.from..value.to]) }
+            _ => {}
+        }
+    }
+    // Only a property that takes anything may do without a first value.
+    if syntax == "" || !(inherits is "true" | "false") || syntax != "*" && out.initial == 0 { return .None }
+    out.inherits = inherits == "true"
+    .Some(out)
+}
+
+/// Reads an `@font-face` rule.
+priv fn Sheet.face(s: Sheet, c: Css, rule: Rule) -> Option<Face> {
+    let f = Face { family: "", weights: (400, 400), italic: false, urls: [], ranges: [] }
+    for (name, value) in s.descriptors(c, rule.block) {
+        let v = s.tokens.view_of()[value.from..value.to]
+        if v.is_empty() { continue }
+        match name {
+            "font-family" => {
+                f.family = c.words.text(v[0].word).to_owned()
+                for t in v[1..] { if t.kind == .Name { f.family = "${f.family} ${c.words.text(t.word).to_owned()}" } }
+            }
+            "font-weight" => {
+                let found: Vec<u16> = []
+                for t in v {
+                    if t.kind == .Number { found.push(t.num.to_u16()) }
+                    if t.kind == .Name { found.push(if lower(c, t.word) == "bold" { 700 } else { 400 }) }
+                }
+                if found.len() > 0 { f.weights = (found[0], found[found.len() - 1]) }
+            }
+            "font-style" => { f.italic = lower(c, v[0].word) is "italic" | "oblique" }
+            "src" => {
+                let i: u64 = 0
+                while i < v.len() {
+                    let end = find_kind(v, i, v.len(), .Comma)
+                    let (a, b) = trim(v, i, end)
+                    // The format comes behind the address.
+                    let usable = a < b && v[a].kind == .Url
+                    for t in v[a..b] { if t.kind is .Name | .String && lower(c, t.word) is "embedded-opentype" | "svg" { usable = false } }
+                    if usable { f.urls.push(c.words.text(v[a].word).to_owned()) }
+                    i = end + 1
+                }
+            }
+            "unicode-range" => { f.ranges = unicode_ranges(s.text_of(rule.text, value)) }
+            _ => {}
+        }
+    }
+    // shortcut: fonts that only name an installed one with `local()` are left out
+    if f.family == "" || f.urls.is_empty() { .None } else { .Some(move f) }
+}
+
+/// `U+26, U+0-7F, U+4??`
+priv fn unicode_ranges(text: str) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    for piece in text.split(",") {
+        let range = piece.trim().ascii_lower_str()
+        if !range.starts_with("u+") { continue }
+        let ends = range[2..].clone().split("-")
+        let low = std.num.parse_u64_radix(ends[0].replace("?", "0"), 16) ?? continue
+        let high = std.num.parse_u64_radix(ends[ends.len() - 1].replace("?", "f"), 16) ?? continue
+        out.push((low.to_u32(), std.num.min(high, 0x10FFFF).to_u32()))
+    }
+    out
+}
+
+/// What a block of declarations has in it.
+pub fn Sheet.flags(s: Sheet, c: Css, decls: Span) -> u8 {
+    let flags: u8 = 0
+    for i in decls.from..decls.to {
+        let decl = s.decls[i]
+        flags |= if decl.important { IMPORTANT } else { NORMAL }
+        if decl.prop is .Content | .All { flags |= CONTENT }
+        if decl.prop == .Custom { flags |= CUSTOM }
+        if decl.prop is .Animation | .AnimationName | .AnimationFillMode | .AnimationIterationCount { flags |= ANIMATES }
+        if decl.value is .Common(word) {
+            if word == .Inherit && !decl.prop.is_inherited() { flags |= PEEKS }
+        } else if decl.value is .Open {
+            // What stands behind a comma may be `inherit` too.
+            for j in decl.tokens.from..decl.tokens.to {
+                if s.tokens[j].kind == .Name && c.words.text(s.tokens[j].word).eq_ignore_ascii_case("inherit") { flags |= PEEKS }
+            }
+        }
+    }
+    flags
+}
+
+/// The kind of bucket for a selector that is about elements outside of its tree, or `ANY_ELEMENT`.
+priv fn Selectors.outside(s: Selectors, p: Span) -> u32 {
+    for i in p.from..p.to {
+        match s.parts[i] {
+            .Host(_) | .HostContext(_) => return HOSTS
+            .Join(j) => return if j == .Slot { SLOTTED } else if j == .Shadow { PARTS } else { ANY_ELEMENT }
+            _ => {}
+        }
+    }
+    ANY_ELEMENT
+}
+
+/// Whether everything in the bucket for `p` fits it.
+priv fn Selectors.is_key(s: Selectors, p: Span) -> bool {
+    p.to == p.from || p.to == p.from + 1 && s.parts[p.from] is .Id(_) | .Class(_) | .Type { .. }
+}
+
+/// Whether `n` could fit the compound `p`, as far as its name, id, classes and attributes say.
+pub fn Selectors.could_fit(s: Selectors, d: dom.Dom, p: Span, n: dom.NodeId) -> bool {
+    let e: view dom.Node = d.nodes[n.i]
+    for i in p.from..p.to {
+        let fits = match s.parts[i] {
+            .Join(_) => return true
+            .Class(w) => s.has_class(e, w)
+            .Id(w) => s.folded(e.id) == w
+            .Type { name, lower } => s.name_of(e) == (if e.space == .Html { lower } else { name })
+            .Attr(a) => s.attrs[a].holds(e)
+            _ => true
+        }
+        if !fits { return false }
+    }
+    true
+}
+
+/// The buckets where an element that matches `p` would look: those of its id, a class, its name or
+/// an attribute. Answers `false` when `p` asks for none of these.
+priv fn Selectors.keys(s: Selectors, p: Span, mut out: Vec<u64>) -> bool {
+    let best: Option<Part> = .None
+    let strength: u32 = 0
+    let end = p.from
+    while end < p.to && !(s.parts[end] is .Join(_)) {
+        let now: u32 = match s.parts[end] {
+            .Id(_) => 4
+            .Class(_) => 3
+            .Type { .. } => 2
+            .Attr(_) => 1
+            .Never => return true
+            _ => 0
+        }
+        if now > strength {
+            strength = now
+            best = .Some(s.parts[end])
+        }
+        end += 1
+    }
+    if strength < 3 {
+        // `:is(.a, .b)` and `&` ask for one of several.
+        for i in p.from..end {
+            let .Is(list) = s.parts[i] else { continue }
+            let before = out.len()
+            let l = s.lists[list]
+            let all = true
+            for j in l.from..l.to { all = all && (s.chains[j].pseudo != .None || s.keys(s.chains[j].parts, mut out)) }
+            if all { return true }
+            out.truncate(before)
+        }
+    }
+    match best {
+        .Some(.Id(w)) => out.push(bucket(0, WITH_ID, w))
+        .Some(.Class(w)) => out.push(bucket(0, WITH_CLASS, w))
+        .Some(.Type { name, lower }) => {
+            out.push(bucket(0, WITH_NAME, lower))
+            if name != lower { out.push(bucket(0, WITH_NAME, name)) }
+        }
+        .Some(.Attr(i)) => {
+            out.push(bucket(0, WITH_ATTR, s.attrs[i].words[0]))
+            if s.attrs[i].words[0] != s.attrs[i].words[1] { out.push(bucket(0, WITH_ATTR, s.attrs[i].words[1])) }
+        }
+        _ => return false
+    }
+    true
+}
+
+/// Collects the names that have to be on elements around one that matches `p`, up to four bits of an
+/// `Around` each: ids and classes in `out[0]`, names of elements in `out[1]`.
+priv fn Selectors.around(s: Selectors, p: Span, outside: bool, mut out: [u64; 2], depth: u32) {
+    let is_around = outside
+    for i in p.from..p.to {
+        let bit: u64 = match s.parts[i] {
+            .Join(j) => {
+                if j is .Slot | .Shadow { return }
+                // An element beside one that is around isn't around itself, but has the same parents.
+                is_around = j is .Inside | .Child
+                0
+            }
+            .Id(w) => name_bit(WITH_ID, w)
+            .Class(w) => name_bit(WITH_CLASS, w)
+            .Type { name, lower } => if name == lower { name_bit(WITH_NAME, name) } else { 0 }
+            .Is(list) => {
+                // `&` mostly stands for one selector.
+                let l = s.lists[list]
+                if l.to == l.from + 1 && depth < NESTING { s.around(s.chains[l.from].parts, is_around, mut out, depth + 1) }
+                0
+            }
+            .Host(_) | .HostContext(_) => return
+            _ => 0
+        }
+        let kind: u64 = if s.parts[i] is .Type { .. } { 1 } else { 0 }
+        if is_around && bit != 0 && out[kind] >> 48 == 0 { out[kind] = out[kind] << 16 | bit }
+    }
+}
+
+/// Which names are on the elements around some place. It may say yes when the answer is no.
+@derive(Copy)
+pub struct Around {
+    bits: [u64; 8]
+}
+
+/// The bit for a name in an `Around`, from 1 to 511.
+@overflow(wrap)
+@inline
+priv fn name_bit(kind: u32, w: dom.Word) -> u64 { (((w.id * 4 + kind) * 0x9E37_79B1 >> 16) % 511 + 1).to_u64() }
+
+@inline
+pub fn Around.add(mut f: Around, bit: u64) { f.bits[bit >> 6 & 7] |= 1 << (bit & 63) }
+
+@inline
+pub fn Around.has_all(f: Around, around: u64) -> bool {
+    let left = around
+    while left != 0 {
+        if f.bits[left >> 6 & 7] >> (left & 63) & 1 == 0 { return false }
+        left >>= 16
+    }
+    true
+}
+
+// --- What an element decides for others ---------------------------------------------------------
+
+/// Takes note of what a selector has in it, down to the lists inside.
+priv fn Cascade.note_parts(mut k: Cascade, p: Span, depth: u32) {
+    if depth > NESTING { return }
+    let from = p.from
+    for i in p.from..p.to {
+        match k.sel.parts[i] {
+            .Join(_) => { from = i + 1 }
+            .State(state) => { k.states |= 1u64 << State.index(state) }
+            .Is(list) | .Not(list) => k.note_list(list, depth)
+            .Host(list) => if list != NO_LIST { k.note_list(list, depth) }
+            .HostContext(list) => {
+                k.looks_out = true
+                k.note_list(list, depth)
+            }
+            .Nth(n) => if k.sel.nths[n].list != NO_LIST { k.note_list(k.sel.nths[n].list, depth) }
+            .Has(list) => {
+                k.uses_has = true
+                let l = k.sel.lists[list]
+                for j in l.from..l.to {
+                    let chain = k.sel.chains[j].parts
+                    if chain.to > chain.from + 1 && k.sel.parts[chain.to - 2] is .Join(.Next) | .Join(.Later) { k.beside_has.push(Span { from, to: p.to }) }
+                }
+                k.note_list(list, depth)
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn Cascade.note_list(mut k: Cascade, list: u32, depth: u32) {
+    let l = k.sel.lists[list]
+    for i in l.from..l.to {
+        let parts = k.sel.chains[i].parts
+        k.note_parts(parts, depth + 1)
+    }
+}
+
+/// Adds slots for the compounds of a selector that decide about other elements: `.a` in `.a .b` about
+/// those inside, and in `.a + .b` about siblings. An element that is matched again and fits other ones
+/// than before has others matched again too. `counts` is for selectors that `:nth-child()` counts.
+priv fn Cascade.gather_marks(mut k: Cascade, p: Span, counts: bool, mut g: Gathered, depth: u32) {
+    if depth > NESTING { return }
+    let i = p.from
+    let about: Use = if counts { .Beside } else { .Rule }
+    while i < p.to {
+        let end = i
+        while end < p.to && !(k.sel.parts[end] is .Join(_)) {
+            match k.sel.parts[end] {
+                .Is(list) | .Not(list) | .Host(list) => if list != NO_LIST { k.gather_list_marks(list, false, mut g, depth) }
+                .Nth(n) => if k.sel.nths[n].list != NO_LIST { k.gather_list_marks(k.sel.nths[n].list, true, mut g, depth) }
+                _ => {}
+            }
+            end += 1
+        }
+        if about == .Beside { k.add_mark(Span { from: i, to: end }, about, mut g) }
+        if about == .Inside {
+            // The siblings it asks for are part of it.
+            let to = end
+            while to < p.to && k.sel.parts[to] is .Join(.Next) | .Join(.Later) {
+                to += 1
+                while to < p.to && !(k.sel.parts[to] is .Join(_)) { to += 1 }
+            }
+            k.add_mark(Span { from: i, to }, about, mut g)
+        }
+        if end < p.to { about = if k.sel.parts[end] is .Join(.Next) | .Join(.Later) { .Beside } else { .Inside } }
+        i = end + 1
+    }
+}
+
+priv fn Cascade.gather_list_marks(mut k: Cascade, list: u32, counts: bool, mut g: Gathered, depth: u32) {
+    let l = k.sel.lists[list]
+    for i in l.from..l.to {
+        let parts = k.sel.chains[i].parts
+        k.gather_marks(parts, counts, mut g, depth + 1)
+    }
+}
+
+@overflow(wrap)
+priv fn Cascade.add_mark(mut k: Cascade, p: Span, about: Use, mut g: Gathered) {
+    let hash: u64 = if about == .Inside { 1 } else { 2 }
+    for i in p.from..p.to { hash = (hash ^ k.sel.parts[i].hash()).rotate_left(23) * 0x9E37_79B9_7F4A_7C15 }
+    if !g.marked.insert((g.tree, hash)) { return }
+    let kind = k.sel.outside(p)
+    let keys: Vec<u64> = []
+    if kind != ANY_ELEMENT || !k.sel.keys(p, mut keys) { keys = [bucket(0, kind, dom.NO_WORD)] }
+    let slot = Slot { parts: p, rank: hash, pseudo: .None, sure: k.sel.is_key(p), about }
+    for key in keys { g.slots.push(Pending { key: key | bucket(g.tree, 0, dom.NO_WORD), around: 0, slot }) }
+}

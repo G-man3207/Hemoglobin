@@ -1,0 +1,274 @@
+/// Custom elements: `customElements`, and telling elements what happens to them. The document notes
+/// what happened (`Dom.lives`); `react` hands it on before the script that caused it goes on.
+namespace web
+
+pub struct Custom {
+    pub defs: Vec<Definition>
+    /// Elements whose constructor runs now, the innermost last.
+    building: Vec<Building>
+    /// Promises of `whenDefined`, by name.
+    waiting: Map<str, js.Object>
+}
+
+pub struct Definition {
+    pub name: str
+    pub constructor: js.Value
+    /// By `Callback`; `undefined` for those it doesn't have.
+    callbacks: Vec<js.Value>
+    observed: Vec<str>
+}
+
+@derive(Copy)
+priv struct Building {
+    /// In `Custom.defs`.
+    def: u64
+    /// What `super()` gives, or `NONE` once it has.
+    node: dom.NodeId
+}
+
+@derive(Copy, js.Builtins)
+priv enum Callback { ConnectedCallback, DisconnectedCallback, AdoptedCallback, AttributeChangedCallback }
+
+@derive(Copy, js.Builtins)
+@js.Builtins(length: 1)
+pub enum CustomDo { @js.Builtins(length: 2) Define, Get, GetName, WhenDefined, Upgrade }
+
+pub fn Custom.new() -> Custom { Custom { defs: [], building: [], waiting: Map.new() } }
+
+pub fn Custom.trace(c: Custom, mut m: js.Marker) {
+    for d in c.defs {
+        m.value(d.constructor)
+        m.values(d.callbacks)
+    }
+    c.waiting.for_each { _, o => m.object(o) }
+}
+
+/// The definition for an element, by its place in `Custom.defs`.
+priv fn definition_of(p: page.Page, n: dom.NodeId) -> Option<u64> {
+    if p.dom.customs.is_empty() || !p.dom.is_custom(n) { return .None }
+    let name = p.dom.tag_name(n)
+    p.web.custom.defs.find_index { d => d.name == name }
+}
+
+/// Whether a name can be that of a custom element.
+priv fn is_custom_name(name: str) -> bool {
+    let b: [u8] = name
+    if b.len() == 0 || !std.text.is_ascii_lower(b[0]) || !name.contains("-") || !is_name(name, false) { return false }
+    for c in b { if std.text.is_ascii_upper(c) { return false } }
+    !(name is "annotation-xml" | "color-profile" | "font-face" | "font-face-src" | "font-face-uri" | "font-face-format" | "font-face-name" | "missing-glyph")
+}
+
+priv fn custom_do(mut p: page.Page, x: CustomDo, a: js.Args) -> js.Value fails { js.Throw } {
+    need(mut p, a, CustomDo.length(CustomDo.index(x)))?
+    let first = p.vm.arg(a, 0)
+    match x {
+        .Define => {
+            define_custom(mut p, js.to_text(mut p, first)?, p.vm.arg(a, 1), p.vm.arg(a, 2))?
+            js.UNDEFINED
+        }
+        .Get => {
+            let name = js.to_text(mut p, first)?
+            for d in p.web.custom.defs { if d.name == name { return d.constructor } }
+            js.UNDEFINED
+        }
+        .GetName => {
+            for d in p.web.custom.defs { if d.constructor == first { return text_value(mut p, d.name.clone()) } }
+            js.NULL
+        }
+        .WhenDefined => {
+            let name = js.to_text(mut p, first)?
+            if p.web.custom.waiting.get_cloned_str(name) is .Some(known) { return known.value() }
+            let promise = js.new_promise(mut p.vm)
+            if !is_custom_name(name) {
+                let e = dom_error(mut p, "SyntaxError", "'$name' is not a valid custom element name.")
+                js.reject_promise(mut p, promise, e.value)
+                return promise.value()
+            }
+            if p.web.custom.defs.find_index({ d => d.name == name }) is .Some(i) {
+                js.resolve_promise(mut p, promise, p.web.custom.defs[i].constructor)
+                return promise.value()
+            }
+            p.web.custom.waiting.insert(name, promise)
+            promise.value()
+        }
+        .Upgrade => {
+            let root = node_arg(mut p, a, 0)?
+            upgrade_inside(mut p, root)
+            js.UNDEFINED
+        }
+    }
+}
+
+/// `customElements.define(name, constructor)`
+// shortcut: `extends`, for elements such as `<button is="...">`, is refused, as Safari does
+priv fn define_custom(mut p: page.Page, name: str, constructor: js.Value, options: js.Value) fails { js.Throw } {
+    if !p.vm.is_constructor(constructor) { fail js.type_error(mut p, "parameter 2 is not of type 'Function'.") }
+    if !is_custom_name(name) { fail dom_error(mut p, "SyntaxError", "'$name' is not a valid custom element name.") }
+    if p.web.custom.defs.any({ d => d.name == name }) {
+        fail dom_error(mut p, "NotSupportedError", "The name '$name' has already been used with this registry.")
+    }
+    if p.web.custom.defs.any({ d => d.constructor == constructor }) {
+        fail dom_error(mut p, "NotSupportedError", "This constructor has already been used with this registry.")
+    }
+    if !option(mut p, options, "extends")?.is_undefined() {
+        fail dom_error(mut p, "NotSupportedError", "Customized built-in elements are not supported.")
+    }
+    let proto = js.get_name(mut p, constructor.as_obj(), .Prototype)?
+    if !proto.is_obj() { fail js.type_error(mut p, "The constructor's prototype is not an object.") }
+    let callbacks: Vec<js.Value> = []
+    for i in 0..Callback.count() {
+        let k = p.vm.key(Callback.name(i))
+        let f = js.get(mut p, proto.as_obj(), k)?
+        if !f.is_undefined() && !p.vm.is_callable(f) { fail js.type_error(mut p, "${Callback.name(i)} is not a function.") }
+        callbacks.push(f)
+    }
+    let observed: Vec<str> = []
+    if !callbacks[Callback.index(.AttributeChangedCallback)].is_undefined() {
+        let list = option(mut p, constructor, "observedAttributes")?
+        if !list.is_undefined() { for v in js.list_from(mut p, list)? { observed.push(js.to_text(mut p, v)?) } }
+    }
+    let word = p.dom.words.word(name)
+    p.dom.customs.insert(word.id, observed.clone())
+    // For `:defined`.
+    p.dom.touch(dom.DOCUMENT, .All)
+    p.web.custom.defs.push(Definition { name: name.clone(), constructor, callbacks: move callbacks, observed: move observed })
+    // Those that are in the document already wait for this.
+    upgrade_inside(mut p, dom.DOCUMENT)
+    if p.web.custom.waiting.remove(name) is .Some(promise) { js.resolve_promise(mut p, promise, constructor) }
+}
+
+/// Upgrades every custom element inside `root`, shadow trees included, that can be.
+priv fn upgrade_inside(mut p: page.Page, root: dom.NodeId) {
+    if p.dom.customs.is_empty() { return }
+    let found: Vec<dom.NodeId> = []
+    let work: Vec<dom.NodeId> = [root]
+    while work.try_pop() is .Some(top) {
+        let n = top
+        while n.is_some() {
+            if p.dom.is_custom(n) { found.push(n) }
+            if p.dom.nodes[n.i].shadow.is_some() { work.push(p.dom.nodes[n.i].shadow) }
+            n = p.dom.following(n, top)
+        }
+    }
+    for n in found { upgrade(mut p, n) }
+}
+
+/// Runs the constructor for an element that was there before it, or came from the parser.
+priv fn upgrade(mut p: page.Page, n: dom.NodeId) {
+    if p.dom.nodes[n.i].flags & (dom.UPGRADED | dom.FAILED) != 0 { return }
+    let def = definition_of(p, n) ?? return
+    let attrs: Vec<(str, str)> = [(a.name.clone(), a.value.clone()) for a in p.dom.nodes[n.i].attrs]
+    let constructor = p.web.custom.defs[def].constructor
+    // Whatever goes wrong, it isn't tried again.
+    p.dom.nodes[n.i].flags |= dom.FAILED
+    p.web.custom.building.push(Building { def, node: n })
+    let made = try js.construct(mut p, constructor, [], constructor)
+    let _ = p.web.custom.building.try_pop()
+    match made {
+        .Err(e) => {
+            report_soon(mut p, e.value)
+            return
+        }
+        .Ok(o) => {
+            if node_of(p, o.value()) != n {
+                let e = js.type_error(mut p, "The custom element constructor did not produce the element being upgraded.")
+                report_soon(mut p, e.value)
+                return
+            }
+        }
+    }
+    p.dom.nodes[n.i].flags = p.dom.nodes[n.i].flags & ~dom.FAILED | dom.UPGRADED
+    // For `:defined`.
+    p.dom.touch(n, .Own)
+    for (name, value) in attrs {
+        if !p.web.custom.defs[def].observed.contains(name) { continue }
+        let args = [text_value(mut p, name.clone()), js.NULL, text_value(mut p, value.clone()), js.NULL]
+        call_back(mut p, n, def, .AttributeChangedCallback, args)
+    }
+    if p.dom.is_connected(n) { call_back(mut p, n, def, .ConnectedCallback, []) }
+}
+
+/// Calls one of the functions that a custom element is told things by. What it throws is reported.
+priv fn call_back(mut p: page.Page, n: dom.NodeId, def: u64, which: Callback, args: [js.Value]) {
+    let f = p.web.custom.defs[def].callbacks[Callback.index(which)]
+    if f.is_undefined() { return }
+    let this = wrap(mut p, n)
+    let r = try js.call(mut p, f, this, args)
+    if r is .Err(e) { report_soon(mut p, e.value) }
+}
+
+/// `new HTMLElement()`, which is what `super()` calls in a custom element: the element that is being
+/// upgraded, or a new one.
+priv fn construct_custom(mut p: page.Page, a: js.Args, proto: js.Object) -> js.Value fails { js.Throw } {
+    let def = p.web.custom.defs.find_index({ d => d.constructor == a.new_target }) ?? fail js.type_error(mut p, "Illegal constructor")
+    for i in 0..p.web.custom.building.len() {
+        let at = p.web.custom.building.len() - 1 - i
+        let b = p.web.custom.building[at]
+        if b.def != def { continue }
+        if b.node.is_none() { fail js.type_error(mut p, "This instance is already constructed") }
+        p.web.custom.building[at].node = dom.NONE
+        let v = wrap(mut p, b.node)
+        p.vm.replace_proto(v.as_obj(), proto)
+        return v
+    }
+    let n = p.dom.new_element(p.web.custom.defs[def].name)
+    p.dom.nodes[n.i].flags |= dom.UPGRADED
+    let v = wrap(mut p, n)
+    p.vm.replace_proto(v.as_obj(), proto)
+    v
+}
+
+/// `document.createElement(name)` for a custom element. When its constructor fails, the page gets an
+/// element that does nothing.
+priv fn create_custom(mut p: page.Page, def: u64, name: str) -> js.Value {
+    let constructor = p.web.custom.defs[def].constructor
+    let made = try js.construct(mut p, constructor, [], constructor)
+    let problem = match made {
+        .Err(e) => e.value
+        .Ok(o) => {
+            let n = node_of(p, o.value())
+            if n.is_some() && p.dom.is_element(n) && p.dom.tag_name(n) == name && p.dom.nodes[n.i].attrs.is_empty()
+                && p.dom.nodes[n.i].first.is_none() && p.dom.nodes[n.i].parent.is_none() { return o.value() }
+            dom_error(mut p, "NotSupportedError", "The result must be a new element without attributes, children or parent.").value
+        }
+    }
+    report_soon(mut p, problem)
+    let n = p.dom.new_element(name)
+    p.dom.nodes[n.i].flags |= dom.FAILED
+    let v = wrap(mut p, n)
+    p.vm.replace_proto(v.as_obj(), p.web.proto(.HTMLUnknownElement))
+    v
+}
+
+/// Hands on what happened since the last time: scripts and the like to the page, the rest to custom
+/// elements and observers. Whoever changes the document for a script calls it, through `changed`.
+pub fn react(mut p: page.Page) fails { js.Throw } {
+    while !p.dom.flips.is_empty() { for (n, was_open) in std.mem.take(mut p.dom.flips) { flipped(mut p, n, was_open) } }
+    note_changes(mut p)
+    if !p.dom.news.is_empty() {
+        read_styles(mut p)
+        p.react()?
+    }
+    let lives = std.mem.take(mut p.dom.lives)
+    for x in lives {
+        let n = x.node
+        if x.what is .Connected && p.dom.nodes[n.i].flags & dom.UPGRADED == 0 {
+            upgrade(mut p, n)
+            continue
+        }
+        let def = definition_of(p, n) ?? continue
+        if p.dom.nodes[n.i].flags & dom.UPGRADED == 0 { continue }
+        match x.what {
+            .Connected => call_back(mut p, n, def, .ConnectedCallback, [])
+            .Disconnected => call_back(mut p, n, def, .DisconnectedCallback, [])
+            .Adopted { from } => {
+                let args = [wrap(mut p, from), wrap(mut p, p.dom.nodes[n.i].doc)]
+                call_back(mut p, n, def, .AdoptedCallback, args)
+            }
+            .Attribute { name, space, old, new } => {
+                let args = [text_value(mut p, name.clone()), value_or_null(mut p, old.clone()), value_or_null(mut p, new.clone()), space_value(mut p, space)]
+                call_back(mut p, n, def, .AttributeChangedCallback, args)
+            }
+        }
+    }
+}

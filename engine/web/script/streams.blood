@@ -1,0 +1,1446 @@
+namespace web
+
+/// Streams, as the Streams standard has them. What it calls a stream and its controller is one
+/// object here: a `Readable`, a `Bytes`, a `Writable` or a `Transform`. The classes that pages see
+/// are thin and hold one of those.
+pub const SOURCE_STREAMS: str = r##"
+const {
+  List, Array, ArrayBuffer, DataView, Uint8Array, TypeError, RangeError, Symbol, define, isObject, word, options, need,
+  whole, KEY, illegal, resolved, rejected, then, transfer, isDetached, Number, Infinity, Math, Object,
+} = $.use('base')
+
+// Calls a function that a page gave us, for a promise.
+const attempt = (f, self, ...args) => {
+  if (!f) return resolved()
+  try { return resolved($.call(f, self, ...args)) } catch (e) { return rejected(e) }
+}
+
+const methodOf = (object, name) => {
+  const f = object[name]
+  if (f !== undefined && typeof f !== 'function') throw new TypeError(`member ${name} is not of type 'Function'.`)
+  return f
+}
+
+// Settles once all of them did, or with the first failure.
+const all = promises => {
+  const out = $.promise()
+  let left = promises.length
+  if (!left) $.resolve(out)
+  for (const p of promises) $.when(p, () => { if (!--left) $.resolve(out) }, e => $.reject(out, e))
+  return out
+}
+
+// Chunks in line, each with a size. Together they may reach `high` before whoever makes them
+// should wait.
+class Line {
+  queue = new List
+  total = 0
+  constructor(high, sizeOf) {
+    this.high = high
+    this.sizeOf = sizeOf
+  }
+  add(value, size) {
+    size = Number(size)
+    if (!(size >= 0) || size === Infinity) throw new RangeError('The return value of a queuing strategy\'s size function must be a finite, non-NaN, non-negative number')
+    this.queue.push({ value, size })
+    this.total += size
+  }
+  take() {
+    const { value, size } = this.queue.shift()
+    this.total = Math.max(0, this.total - size)
+    return value
+  }
+  clear() {
+    this.queue = new List
+    this.total = 0
+  }
+}
+
+const strategyOf = strategy => {
+  strategy = options(strategy)
+  const { highWaterMark } = strategy
+  return { high: highWaterMark === undefined ? undefined : Number(highWaterMark), size: methodOf(strategy, 'size') }
+}
+
+const highOr = ({ high }, fallback) => {
+  if (high === undefined) return fallback
+  if (!(high >= 0)) throw new RangeError(`Invalid value for highWaterMark: ${high}`)
+  return high
+}
+
+// --- Reading ------------------------------------------------------------------------------------
+
+const NOTHING = { pull: () => resolved(), cancel: () => resolved() }
+
+// `source` has `pull()` and `cancel(reason)`, which give promises. Whoever has the lock is its
+// `reader`: `{ stream, requests, closed, byob }`. A request to read is
+// `{ chunk(value), close(value), error(e) }`, of which one gets called.
+class Readable extends Line {
+  state = 'readable'
+  error = undefined
+  reader = null
+  disturbed = false
+  started = false
+  closing = false
+  pulling = false
+  again = false
+
+  constructor(source, high, sizeOf) {
+    super(high, sizeOf)
+    this.source = source
+  }
+
+  start(f) {
+    $.when(resolved(f?.()), () => {
+      this.started = true
+      this.pull()
+    }, e => this.fail(e))
+  }
+
+  get wants() { return this.state === 'errored' ? null : this.state === 'closed' ? 0 : this.high - this.total }
+  get open() { return !this.closing && this.state === 'readable' }
+  get waiting() { return !!this.reader && this.reader.requests.length > 0 }
+  get hungry() { return this.open && this.started && (this.waiting || this.wants > 0) }
+
+  pull() {
+    if (!this.hungry) return
+    if (this.pulling) {
+      this.again = true
+      return
+    }
+    this.pulling = true
+    $.when(this.source.pull(), () => {
+      this.pulling = false
+      if (!this.again) return
+      this.again = false
+      this.pull()
+    }, e => this.fail(e))
+  }
+
+  enqueue(chunk) {
+    if (this.waiting) this.reader.requests.shift().chunk(chunk)
+    else {
+      try {
+        this.add(chunk, this.sizeOf ? $.call(this.sizeOf, undefined, chunk) : 1)
+      } catch (e) {
+        this.fail(e)
+        throw e
+      }
+    }
+    this.pull()
+  }
+
+  // No more chunks come.
+  close() {
+    this.closing = true
+    if (!this.queue.length) this.finish()
+  }
+
+  finish() {
+    this.source = NOTHING
+    this.state = 'closed'
+    if (!this.reader) return
+    $.resolve(this.reader.closed)
+    if (!this.reader.byob) for (const request of drain(this.reader)) request.close()
+  }
+
+  fail(e) {
+    if (this.state !== 'readable') return
+    this.clear()
+    this.source = NOTHING
+    this.state = 'errored'
+    this.error = e
+    if (!this.reader) return
+    $.reject(this.reader.closed, e)
+    $.handled(this.reader.closed)
+    for (const request of drain(this.reader)) request.error(e)
+  }
+
+  read(request) {
+    this.disturbed = true
+    if (this.state === 'closed') request.close()
+    else if (this.state === 'errored') request.error(this.error)
+    else this.next(request)
+  }
+
+  next(request) {
+    if (!this.queue.length) {
+      this.reader.requests.push(request)
+      this.pull()
+      return
+    }
+    const chunk = this.take()
+    if (this.closing && !this.queue.length) this.finish()
+    else this.pull()
+    request.chunk(chunk)
+  }
+
+  cancel(reason) {
+    this.disturbed = true
+    if (this.state === 'closed') return resolved()
+    if (this.state === 'errored') return rejected(this.error)
+    const { source, reader } = this
+    this.finish()
+    if (reader?.byob) for (const request of drain(reader)) request.close()
+    this.clear()
+    return then(source.cancel(reason), () => {})
+  }
+
+  // The reader goes, and what it asked for won't be answered.
+  release() {}
+}
+
+const drain = reader => {
+  const requests = reader.requests
+  reader.requests = new List
+  return requests
+}
+
+const lock = (stream, byob = false) => {
+  if (stream.reader) throw new TypeError('ReadableStream is already locked to a reader')
+  const reader = { stream, requests: new List, closed: $.promise(), byob }
+  stream.reader = reader
+  if (stream.state === 'closed') $.resolve(reader.closed)
+  if (stream.state === 'errored') {
+    $.reject(reader.closed, stream.error)
+    $.handled(reader.closed)
+  }
+  return reader
+}
+
+const unlock = reader => {
+  const { stream } = reader
+  if (!stream) return
+  const e = new TypeError('Releasing reader')
+  if (stream.state === 'readable') $.reject(reader.closed, e)
+  else reader.closed = rejected(e)
+  $.handled(reader.closed)
+  stream.release()
+  stream.reader = null
+  reader.stream = null
+  for (const request of drain(reader)) request.error(e)
+}
+
+// A request that settles a promise as `read()` does.
+const asked = p => ({
+  chunk: value => $.resolve(p, { value, done: false }),
+  close: value => $.resolve(p, { value, done: true }),
+  error: e => $.reject(p, e),
+})
+
+let isReadable, readableOf, wrapReadable
+
+class ReadableStream {
+  #s
+
+  constructor(source = undefined, strategy = undefined) {
+    if (source === KEY) {
+      this.#s = strategy
+      return
+    }
+    strategy = strategyOf(strategy)
+    if (source !== undefined && !isObject(source)) throw new TypeError('Failed to construct \'ReadableStream\': parameter 1 is not of type \'object\'.')
+    const from = source ?? {}
+    let auto = from.autoAllocateChunkSize
+    if (auto !== undefined) auto = whole(auto)
+    const cancel = methodOf(from, 'cancel'), pull = methodOf(from, 'pull'), start = methodOf(from, 'start')
+    let { type } = from
+    if (type !== undefined) type = word(type, ['bytes'], 'ReadableStreamType')
+    let controller
+    const inner = { pull: () => attempt(pull, source, controller), cancel: reason => attempt(cancel, source, reason) }
+    if (type) {
+      if (strategy.size) throw new RangeError('The strategy for a byte stream cannot have a size function')
+      const high = highOr(strategy, 0)
+      if (auto === 0) throw new TypeError('autoAllocateChunkSize must be greater than 0')
+      this.#s = new Bytes(inner, high, auto)
+      controller = new ReadableByteStreamController(KEY, this.#s)
+    } else {
+      this.#s = new Readable(inner, highOr(strategy, 1), strategy.size)
+      controller = new ReadableStreamDefaultController(KEY, this.#s)
+    }
+    this.#s.start(start && (() => $.call(start, source, controller)))
+  }
+
+  static from(iterable) {
+    need(arguments, 1, 'execute \'from\' on \'ReadableStream\'')
+    if (!isObject(iterable)) throw new TypeError(`${$.text(iterable)} is not an async iterable object`)
+    let make = iterable[Symbol.asyncIterator]
+    const isAsync = make !== undefined && make !== null
+    if (!isAsync) make = iterable[Symbol.iterator]
+    if (typeof make !== 'function') throw new TypeError(`${$.text(iterable)} is not iterable`)
+    const iterator = $.call(make, iterable)
+    if (!isObject(iterator)) throw new TypeError('The iterator method must return an object')
+    const { next } = iterator
+    const check = result => {
+      if (!isObject(result)) throw new TypeError(`Iterator result ${$.text(result)} is not an object`)
+      return result
+    }
+    return makeReadable({
+      pull: s => then(attempt(next, iterator), result => {
+        if (check(result).done) return s.close()
+        // The values of a plain iterator may be promises.
+        return isAsync ? s.enqueue(result.value) : then(resolved(result.value), value => s.enqueue(value))
+      }),
+      cancel(reason) {
+        try {
+          const end = iterator.return
+          if (end === undefined || end === null) return
+          if (typeof end !== 'function') throw new TypeError('The iterator\'s return is not a function')
+          return then(attempt(end, iterator, reason), result => { check(result) })
+        } catch (e) { return rejected(e) }
+      },
+    }, 0)
+  }
+
+  get locked() { return !!this.#s.reader }
+
+  cancel(reason = undefined) {
+    try {
+      if (this.#s.reader) throw new TypeError('Cannot cancel a locked stream')
+      return this.#s.cancel(reason)
+    } catch (e) { return rejected(e) }
+  }
+
+  getReader(init = undefined) {
+    this.#s
+    const { mode } = options(init)
+    if (mode === undefined) return new ReadableStreamDefaultReader(this)
+    word(mode, ['byob'], 'ReadableStreamReaderMode')
+    return new ReadableStreamBYOBReader(this)
+  }
+
+  pipeThrough(pair, init = undefined) {
+    need(arguments, 1, 'execute \'pipeThrough\' on \'ReadableStream\'')
+    const { readable } = options(pair)
+    readableOf(readable)
+    const to = writableOf(pair.writable)
+    const how = pipeOptions(init)
+    if (this.#s.reader) throw new TypeError('Failed to execute \'pipeThrough\' on \'ReadableStream\': Cannot pipe a locked stream')
+    if (to.writer) throw new TypeError('Failed to execute \'pipeThrough\' on \'ReadableStream\': parameter 1\'s \'writable\' is locked')
+    $.handled(pipe(this.#s, to, how))
+    return readable
+  }
+
+  pipeTo(destination, init = undefined) {
+    try {
+      need(arguments, 1, 'execute \'pipeTo\' on \'ReadableStream\'')
+      const from = this.#s, to = writableOf(destination)
+      const how = pipeOptions(init)
+      if (from.reader) throw new TypeError('Failed to execute \'pipeTo\' on \'ReadableStream\': Cannot pipe a locked stream')
+      if (to.writer) throw new TypeError('Failed to execute \'pipeTo\' on \'ReadableStream\': Cannot pipe to a locked stream')
+      return pipe(from, to, how)
+    } catch (e) { return rejected(e) }
+  }
+
+  tee() { return tee(this.#s) }
+
+  values(init = undefined) {
+    this.#s
+    return new Steps(this.#s, !!options(init).preventCancel)
+  }
+
+  static {
+    isReadable = object => isObject(object) && #s in object
+    readableOf = object => {
+      if (!isReadable(object)) throw new TypeError('The value is not of type \'ReadableStream\'.')
+      return object.#s
+    }
+    wrapReadable = s => new ReadableStream(KEY, s)
+    define(this.prototype, Symbol.asyncIterator, { value: this.prototype.values, writable: true, configurable: true })
+  }
+}
+
+// A stream for our own use. `source` may have `start(s)`, `pull(s)` and `cancel(reason)`, which give
+// promises or nothing; `s` has `enqueue(chunk)`, `close()` and `fail(e)`.
+const makeReadable = (source, high = 1, sizeOf = undefined, bytes = false) => {
+  const inner = { pull: () => attempt(source.pull, source, s), cancel: reason => attempt(source.cancel, source, reason) }
+  const s = bytes ? new Bytes(inner, high) : new Readable(inner, high, sizeOf)
+  s.start(source.start && (() => source.start(s)))
+  return wrapReadable(s)
+}
+
+const pipeOptions = init => {
+  const { preventAbort, preventCancel, preventClose, signal } = options(init)
+  return {
+    preventAbort: !!preventAbort, preventCancel: !!preventCancel, preventClose: !!preventClose,
+    signal: signal === undefined ? null : $.use('abort').signalIn(signal),
+  }
+}
+
+class ReadableStreamDefaultController {
+  #s
+  constructor(key, s) {
+    illegal(key)
+    this.#s = s
+  }
+  get desiredSize() { return this.#s.wants }
+  close() {
+    if (!this.#s.open) throw new TypeError('Failed to execute \'close\' on \'ReadableStreamDefaultController\': Cannot close a stream that is closed, closing or errored')
+    this.#s.close()
+  }
+  enqueue(chunk = undefined) {
+    if (!this.#s.open) throw new TypeError('Failed to execute \'enqueue\' on \'ReadableStreamDefaultController\': Cannot enqueue a chunk into a stream that is closed, closing or errored')
+    this.#s.enqueue(chunk)
+  }
+  error(e = undefined) { this.#s.fail(e) }
+}
+
+const released = () => rejected(new TypeError('This reader has been released and has no stream any more'))
+
+class ReadableStreamDefaultReader {
+  #r
+  constructor(stream) {
+    need(arguments, 1, 'construct \'ReadableStreamDefaultReader\'')
+    this.#r = lock(readableOf(stream))
+  }
+  get closed() { try { return this.#r.closed } catch (e) { return rejected(e) } }
+  cancel(reason = undefined) {
+    try { return this.#r.stream ? this.#r.stream.cancel(reason) : released() } catch (e) { return rejected(e) }
+  }
+  read() {
+    try {
+      if (!this.#r.stream) return released()
+      const p = $.promise()
+      this.#r.stream.read(asked(p))
+      return p
+    } catch (e) { return rejected(e) }
+  }
+  releaseLock() { unlock(this.#r) }
+}
+
+// What `for await` goes through.
+class Steps {
+  #s
+  #reader
+  #keep
+  #last = null
+  #over = false
+  constructor(s, keep) {
+    this.#reader = lock(s)
+    this.#s = s
+    this.#keep = keep
+  }
+  // One call after the other.
+  #after(f) {
+    const last = this.#last
+    return this.#last = last ? then(last, f, f) : f()
+  }
+  next() {
+    try {
+      return this.#after(() => {
+        if (this.#over) return resolved({ value: undefined, done: true })
+        const p = $.promise()
+        let done = false
+        const end = settle => value => {
+          unlock(this.#reader)
+          this.#over = done = true
+          settle(p, value)
+        }
+        this.#s.read({ chunk: value => $.resolve(p, value), close: end((p, v) => $.resolve(p, v)), error: end((p, e) => $.reject(p, e)) })
+        return then(p, value => ({ value, done }))
+      })
+    } catch (e) { return rejected(e) }
+  }
+  return(value) {
+    try {
+      return this.#after(() => {
+        if (this.#over) return resolved({ value, done: true })
+        this.#over = true
+        const p = this.#keep ? resolved() : this.#s.cancel(value)
+        unlock(this.#reader)
+        return then(p, () => ({ value, done: true }))
+      })
+    } catch (e) { return rejected(e) }
+  }
+  static {
+    delete this.prototype.constructor
+    Object.setPrototypeOf(this.prototype, $.proto('AsyncIterator'))
+    for (const name of ['next', 'return']) define(this.prototype, name, { enumerable: true })
+  }
+}
+
+// With `clone`, the second branch gets copies of what isn't bytes too.
+const tee = (s, clone = false) => {
+  const bytes = s instanceof Bytes
+  const canceled = $.promise()
+  const gone = [false, false], again = [false, false], reasons = [undefined, undefined], branches = []
+  let reading = false, reader = null
+  const live = f => { for (let i = 0; i < 2; i++) if (!gone[i]) f(branches[i], i) }
+  const use = byob => {
+    if (reader?.byob === byob) return
+    if (reader) unlock(reader)
+    const mine = reader = lock(s, byob)
+    $.when(mine.closed, undefined, e => {
+      if (mine !== reader) return
+      for (const b of branches) b.fail(e)
+      if (!gone[0] || !gone[1]) $.resolve(canceled)
+    })
+  }
+  const pull = i => {
+    if (reading) {
+      again[i] = true
+      return
+    }
+    reading = true
+    // A branch that reads into memory of its own passes that memory on.
+    const into = bytes && branches[i].byobRequest?.view
+    use(!!into)
+    const request = {
+      // In a job of its own, so that both branches see an error that comes at the same time.
+      chunk: chunk => $.when(resolved(), () => {
+        again[0] = again[1] = false
+        // The branches of a byte stream don't share memory.
+        let copy = chunk
+        if (bytes && !gone[0] && !gone[1]) copy = new Uint8Array(chunk)
+        if (clone && !bytes && !gone[1]) {
+          try { copy = $.clone(chunk) } catch (e) {
+            for (const b of branches) b.fail(e)
+            return $.resolve(canceled, s.cancel(e))
+          }
+        }
+        if (into) {
+          if (!gone[i]) branches[i].respond(chunk.byteLength, chunk)
+          if (!gone[1 - i]) branches[1 - i].enqueue(copy)
+        } else live((branch, k) => branch.enqueue(k ? copy : chunk))
+        reading = false
+        if (again[0]) pull(0)
+        else if (again[1]) pull(1)
+      }),
+      close(chunk) {
+        reading = false
+        live(branch => { if (branch.open) branch.close() })
+        if (bytes) live((branch, k) => { if (branch.places.length) branch.respond(0, k === i && chunk || null) })
+        if (!gone[0] || !gone[1]) $.resolve(canceled)
+      },
+      error() { reading = false },
+    }
+    into ? s.readInto(into, 1, request) : s.read(request)
+  }
+  use(false)
+  const branch = i => makeReadable({
+    start(b) { branches[i] = b },
+    pull: () => pull(i),
+    cancel(reason) {
+      gone[i] = true
+      reasons[i] = reason
+      if (gone[1 - i]) $.resolve(canceled, s.cancel(reasons))
+      return canceled
+    },
+  }, bytes ? 0 : 1, undefined, bytes)
+  return [branch(0), branch(1)]
+}
+
+const pipe = (s, w, { preventAbort, preventCancel, preventClose, signal }) => {
+  const reader = lock(s), writer = lockWriter(w)
+  const result = $.promise()
+  s.disturbed = true
+  let ending = false, last = resolved(), forget = () => {}
+  // Once everything that was read is written, does `action` and settles the result.
+  const end = (action, failed = false, error = undefined) => {
+    if (ending) return
+    ending = true
+    const finish = (failed, error) => {
+      unlockWriter(writer)
+      unlock(reader)
+      forget()
+      failed ? $.reject(result, error) : $.resolve(result)
+    }
+    const act = () => {
+      if (!action) return finish(failed, error)
+      $.when(action(), () => finish(failed, error), e => finish(true, e))
+    }
+    const written = () => {
+      const seen = last
+      const next = () => seen === last ? act() : written()
+      $.when(seen, next, next)
+    }
+    w.state === 'writable' && !w.ending ? written() : act()
+  }
+  if (signal) {
+    forget = $.use('abort').whenAborted(signal, e => end(() => {
+      const both = new List
+      if (!preventAbort) both.push(w.state === 'writable' ? w.abort(e) : resolved())
+      if (!preventCancel) both.push(s.state === 'readable' ? s.cancel(e) : resolved())
+      return all(both)
+    }, true, e))
+    if (ending) return result
+  }
+  const sourceFailed = () => end(preventAbort ? null : () => w.abort(s.error), true, s.error)
+  const sinkFailed = () => end(preventCancel ? null : () => s.cancel(w.error), true, w.error)
+  const sourceClosed = () => end(preventClose ? null : () => {
+    if (w.ending || w.state === 'closed') return resolved()
+    return w.state === 'errored' ? rejected(w.error) : w.close()
+  })
+  // What holds already comes first, in this order.
+  s.state === 'errored' ? sourceFailed() : $.when(reader.closed, undefined, sourceFailed)
+  w.state === 'errored' ? sinkFailed() : $.when(writer.closed, undefined, sinkFailed)
+  s.state === 'closed' ? sourceClosed() : $.when(reader.closed, sourceClosed, () => {})
+  if (w.ending || w.state === 'closed') {
+    const e = new TypeError('The destination stream closed before all the data could be piped to it')
+    end(preventCancel ? null : () => s.cancel(e), true, e)
+  }
+  const step = () => $.when(writer.ready, () => {
+    if (ending) return
+    s.read({
+      // In a job of its own: whoever enqueues a chunk must not find itself in the sink's `write`.
+      chunk(chunk) {
+        last = then(resolved(), () => {
+          const written = write(writer, chunk)
+          step()
+          return written
+        })
+        $.handled(last)
+      },
+      close() {},
+      error() {},
+    })
+  }, () => {})
+  step()
+  return result
+}
+
+// --- Reading bytes ------------------------------------------------------------------------------
+
+// A stream of bytes. Whoever reads can bring the memory to read into. `places` are those that wait
+// to be filled: `{ buffer, whole, offset, length, filled, least, size, View, kind }`. `kind` is
+// 'byob' for memory that a reader brought, 'default' for memory that the stream made itself because
+// of `autoAllocateChunkSize`, and 'none' once the reader has gone.
+class Bytes extends Readable {
+  places = new List
+  request = null
+
+  constructor(source, high, auto = undefined) {
+    super(source, high)
+    this.auto = auto
+  }
+
+  store(chunk) { this.add(chunk, chunk.byteLength) }
+
+  enqueue({ buffer, byteOffset, byteLength }) {
+    const chunk = new Uint8Array(transfer(buffer), byteOffset, byteLength)
+    if (this.places.length) {
+      const place = this.places[0]
+      if (isDetached(place.buffer)) throw new TypeError('The memory to read into has been detached')
+      this.dropRequest()
+      place.buffer = transfer(place.buffer)
+      if (place.kind === 'none') this.keep()
+    }
+    if (!this.reader) this.store(chunk)
+    else if (this.reader.byob) {
+      this.store(chunk)
+      this.serve()
+    } else {
+      while (this.reader.requests.length && this.total) this.answer(this.reader.requests.shift())
+      if (this.reader.requests.length) {
+        if (this.places.length) this.places.shift()
+        this.reader.requests.shift().chunk(chunk)
+      } else this.store(chunk)
+    }
+    this.pull()
+  }
+
+  // What the first place holds, whose reader has gone, goes back into the line.
+  keep() {
+    const { buffer, offset, filled } = this.places.shift()
+    if (filled) this.store(new Uint8Array(buffer, offset, filled).slice())
+  }
+
+  // Gives the places that wait what is in line.
+  serve() {
+    for (const place of this.fillPlaces()) this.commit(place)
+  }
+
+  fillPlaces() {
+    const full = new List
+    while (this.places.length && this.total && this.fill(this.places[0])) full.push(this.places.shift())
+    return full
+  }
+
+  // Copies from the line into a place, and answers whether that is enough for it.
+  fill(place) {
+    const most = place.filled + Math.min(this.total, place.length - place.filled)
+    const even = most - most % place.size
+    const enough = even >= place.least
+    let left = (enough ? even : most) - place.filled
+    const to = new Uint8Array(place.buffer, place.offset, place.length)
+    while (left > 0) {
+      const first = this.queue[0]
+      const part = first.value.subarray(0, left)
+      to.set(part, place.filled)
+      place.filled += part.length
+      left -= part.length
+      this.total -= part.length
+      if (part.length === first.size) this.queue.shift()
+      else {
+        first.value = first.value.subarray(part.length)
+        first.size -= part.length
+      }
+    }
+    return enough
+  }
+
+  // Answers the oldest read with what a place holds.
+  commit(place) {
+    const view = new place.View(transfer(place.buffer), place.offset, place.filled / place.size)
+    const request = this.reader.requests.shift()
+    this.state === 'closed' ? request.close(view) : request.chunk(view)
+  }
+
+  answer(request) {
+    const chunk = this.take()
+    this.drained()
+    request.chunk(chunk)
+  }
+
+  drained() { !this.total && this.closing ? this.finish() : this.pull() }
+
+  next(request) {
+    if (this.total) return this.answer(request)
+    if (this.auto) {
+      let buffer
+      try { buffer = new ArrayBuffer(this.auto) } catch (e) { return request.error(e) }
+      this.places.push({ buffer, whole: this.auto, offset: 0, length: this.auto, filled: 0, least: 1, size: 1, View: Uint8Array, kind: 'default' })
+    }
+    this.reader.requests.push(request)
+    this.pull()
+  }
+
+  readInto(view, least, request) {
+    this.disturbed = true
+    if (this.state === 'errored') return request.error(this.error)
+    const size = view.BYTES_PER_ELEMENT ?? 1
+    const View = $.viewClass(view)
+    const { byteOffset: offset, byteLength: length } = view
+    let buffer
+    try { buffer = transfer(view.buffer) } catch (e) { return request.error(e) }
+    const place = { buffer, whole: buffer.byteLength, offset, length, filled: 0, least: least * size, size, View, kind: 'byob' }
+    if (!this.places.length) {
+      if (this.state === 'closed') return request.close(new View(buffer, offset, 0))
+      if (this.total) {
+        if (this.fill(place)) {
+          const got = new View(transfer(place.buffer), offset, place.filled / size)
+          this.drained()
+          return request.chunk(got)
+        }
+        if (this.closing) {
+          const e = new TypeError('Insufficient bytes to fill elements in the given buffer')
+          this.fail(e)
+          return request.error(e)
+        }
+      }
+    }
+    this.places.push(place)
+    this.reader.requests.push(request)
+    this.pull()
+  }
+
+  get byobRequest() {
+    if (!this.request && this.places.length) {
+      const { buffer, offset, length, filled } = this.places[0]
+      this.request = new ReadableStreamBYOBRequest(KEY, this, new Uint8Array(buffer, offset + filled, length - filled))
+    }
+    return this.request
+  }
+
+  dropRequest() {
+    if (this.request) dropRequest(this.request)
+    this.request = null
+  }
+
+  // The source wrote `count` bytes into the place that `byobRequest` offered.
+  respond(count, view = null) {
+    const place = this.places[0]
+    if (this.state === 'closed') {
+      if (count) throw new TypeError('A closed stream takes no more bytes')
+    } else {
+      if (!count) throw new TypeError('bytesWritten must be greater than 0 while the stream is readable')
+      if (place.filled + count > place.length) throw new RangeError('bytesWritten is more than there is room for')
+    }
+    if (view) {
+      if (place.offset + place.filled !== view.byteOffset) throw new RangeError('The view starts at another place than byobRequest.view')
+      if (place.whole !== view.buffer.byteLength) throw new RangeError('The buffer has another length than that of byobRequest.view')
+    }
+    place.buffer = transfer(view ? view.buffer : place.buffer)
+    this.dropRequest()
+    if (this.state === 'closed') {
+      if (place.kind === 'none') this.places.shift()
+      if (this.reader?.byob) {
+        const done = new List
+        while (done.length < this.reader.requests.length) done.push(this.places.shift())
+        for (const p of done) this.commit(p)
+      }
+    } else {
+      place.filled += count
+      if (place.kind === 'none') {
+        this.keep()
+        this.serve()
+      } else if (place.filled >= place.least) {
+        this.places.shift()
+        const over = place.filled % place.size
+        const end = place.offset + place.filled
+        if (over) this.store(new Uint8Array(place.buffer, end - over, over).slice())
+        place.filled -= over
+        const full = this.fillPlaces()
+        this.commit(place)
+        for (const p of full) this.commit(p)
+      }
+    }
+    this.pull()
+  }
+
+  close() {
+    if (this.total) {
+      this.closing = true
+      return
+    }
+    if (this.places.length && this.places[0].filled % this.places[0].size) {
+      const e = new TypeError('Insufficient bytes to fill elements in the given buffer')
+      this.fail(e)
+      throw e
+    }
+    this.finish()
+  }
+
+  fail(e) {
+    if (this.state === 'readable') this.forget()
+    super.fail(e)
+  }
+
+  cancel(reason) {
+    if (this.state === 'readable') this.forget()
+    return super.cancel(reason)
+  }
+
+  forget() {
+    this.dropRequest()
+    this.places = new List
+  }
+
+  release() {
+    if (!this.places.length) return
+    this.places.length = 1
+    this.places[0].kind = 'none'
+  }
+}
+
+const viewOf = view => {
+  if (!ArrayBuffer.isView(view)) throw new TypeError('The value is not of type \'ArrayBufferView\'.')
+  return view
+}
+
+class ReadableByteStreamController {
+  #s
+  constructor(key, s) {
+    illegal(key)
+    this.#s = s
+  }
+  get byobRequest() { return this.#s.byobRequest }
+  get desiredSize() { return this.#s.wants }
+  close() {
+    if (!this.#s.open) throw new TypeError('Failed to execute \'close\' on \'ReadableByteStreamController\': The stream is closed, closing or errored')
+    this.#s.close()
+  }
+  enqueue(chunk) {
+    need(arguments, 1, 'execute \'enqueue\' on \'ReadableByteStreamController\'')
+    viewOf(chunk)
+    if (!chunk.byteLength || !chunk.buffer.byteLength) throw new TypeError('chunk must have a non-zero byteLength')
+    if (!this.#s.open) throw new TypeError('Failed to execute \'enqueue\' on \'ReadableByteStreamController\': The stream is closed, closing or errored')
+    this.#s.enqueue(chunk)
+  }
+  error(e = undefined) { this.#s.fail(e) }
+}
+
+let dropRequest
+
+class ReadableStreamBYOBRequest {
+  #s
+  #view
+  constructor(key, s, view) {
+    illegal(key)
+    this.#s = s
+    this.#view = view
+  }
+  get view() { return this.#view }
+  respond(count) {
+    need(arguments, 1, 'execute \'respond\' on \'ReadableStreamBYOBRequest\'')
+    count = whole(count)
+    if (!this.#s) throw new TypeError('This BYOB request has been invalidated')
+    if (isDetached(this.#view.buffer)) throw new TypeError('The BYOB request\'s buffer has been detached')
+    this.#s.respond(count)
+  }
+  respondWithNewView(view) {
+    need(arguments, 1, 'execute \'respondWithNewView\' on \'ReadableStreamBYOBRequest\'')
+    viewOf(view)
+    if (!this.#s) throw new TypeError('This BYOB request has been invalidated')
+    if (isDetached(view.buffer)) throw new TypeError('The given view\'s buffer has been detached')
+    this.#s.respond(view.byteLength, view)
+  }
+  static {
+    dropRequest = request => {
+      request.#s = null
+      request.#view = null
+    }
+  }
+}
+
+class ReadableStreamBYOBReader {
+  #r
+  constructor(stream) {
+    need(arguments, 1, 'construct \'ReadableStreamBYOBReader\'')
+    const s = readableOf(stream)
+    if (s.reader) throw new TypeError('ReadableStream is already locked to a reader')
+    if (!(s instanceof Bytes)) throw new TypeError('Cannot use a BYOB reader with a stream that isn\'t of bytes')
+    this.#r = lock(s, true)
+  }
+  get closed() { try { return this.#r.closed } catch (e) { return rejected(e) } }
+  cancel(reason = undefined) {
+    try { return this.#r.stream ? this.#r.stream.cancel(reason) : released() } catch (e) { return rejected(e) }
+  }
+  read(view, init = undefined) {
+    try {
+      this.#r
+      need(arguments, 1, 'execute \'read\' on \'ReadableStreamBYOBReader\'')
+      viewOf(view)
+      const { min } = options(init)
+      const least = min === undefined ? 1 : whole(min)
+      if (!view.byteLength || !view.buffer.byteLength) throw new TypeError('view must have a non-zero byteLength')
+      if (isDetached(view.buffer)) throw new TypeError('view\'s buffer has been detached')
+      if (!least) throw new TypeError('options.min must be greater than 0')
+      if (least > (view.length ?? view.byteLength)) throw new RangeError('options.min must not be more than view\'s length')
+      if (!this.#r.stream) return released()
+      const p = $.promise()
+      this.#r.stream.readInto(view, least, asked(p))
+      return p
+    } catch (e) { return rejected(e) }
+  }
+  releaseLock() { unlock(this.#r) }
+}
+
+// --- Writing ------------------------------------------------------------------------------------
+
+const DONE = { write: () => resolved(), close: () => resolved(), abort: () => resolved() }
+const END = {}
+
+// `sink` has `write(chunk)`, `close()` and `abort(reason)`, which give promises. Whoever has the lock
+// is its `writer`: `{ stream, ready, closed }`.
+class Writable extends Line {
+  state = 'writable'
+  error = undefined
+  writer = null
+  started = false
+  // Whether whoever writes should wait.
+  full = false
+  // The promises for writes in line, for the one the sink works on, and for closing, in the same way.
+  writes = new List
+  writing = null
+  closeAsked = null
+  closing = null
+  // `{ promise, reason, late }`
+  aborting = null
+  signal = null
+  abortedWith = null
+
+  constructor(sink, high, sizeOf) {
+    super(high, sizeOf)
+    this.sink = sink
+    this.full = this.wants <= 0
+  }
+
+  start(f) {
+    $.when(resolved(f?.()), () => {
+      this.started = true
+      this.advance()
+    }, e => {
+      this.started = true
+      this.reject(e)
+    })
+  }
+
+  get wants() {
+    return this.state === 'errored' || this.state === 'erroring' ? null : this.state === 'closed' ? 0 : this.high - this.total
+  }
+  // It closes, or will once everything is written.
+  get ending() { return !!(this.closeAsked || this.closing) }
+
+  setFull(full) {
+    if (this.writer && full !== this.full) {
+      if (full) this.writer.ready = $.promise()
+      else $.resolve(this.writer.ready)
+    }
+    this.full = full
+  }
+
+  write(chunk, size) {
+    try { this.add(chunk, size) } catch (e) { return this.failIfOpen(e) }
+    if (!this.ending && this.state === 'writable') this.setFull(this.wants <= 0)
+    this.advance()
+  }
+
+  // Hands the sink what comes next.
+  advance() {
+    if (!this.started || this.writing) return
+    if (this.state === 'erroring') return this.finishFailing()
+    if (!this.queue.length) return
+    if (this.queue[0].value === END) {
+      this.closing = this.closeAsked
+      this.closeAsked = null
+      this.take()
+      const p = this.sink.close()
+      this.sink = DONE
+      $.when(p, () => {
+        $.resolve(this.closing)
+        this.closing = null
+        if (this.state === 'erroring') {
+          this.error = undefined
+          if (this.aborting) $.resolve(this.aborting.promise)
+          this.aborting = null
+        }
+        this.state = 'closed'
+        if (this.writer) $.resolve(this.writer.closed)
+      }, e => {
+        $.reject(this.closing, e)
+        this.closing = null
+        if (this.aborting) $.reject(this.aborting.promise, e)
+        this.aborting = null
+        this.reject(e)
+      })
+      return
+    }
+    this.writing = this.writes.shift()
+    $.when(this.sink.write(this.queue[0].value), () => {
+      $.resolve(this.writing)
+      this.writing = null
+      this.take()
+      if (!this.ending && this.state === 'writable') this.setFull(this.wants <= 0)
+      this.advance()
+    }, e => {
+      if (this.state === 'writable') this.sink = DONE
+      $.reject(this.writing, e)
+      this.writing = null
+      this.reject(e)
+    })
+  }
+
+  close() {
+    if (this.state === 'closed' || this.state === 'errored') return rejected(new TypeError(`Cannot close a ${this.state} writable stream`))
+    const p = this.closeAsked = $.promise()
+    if (this.writer && this.full && this.state === 'writable') $.resolve(this.writer.ready)
+    this.add(END, 0)
+    this.advance()
+    return p
+  }
+
+  abort(reason) {
+    if (this.state === 'closed' || this.state === 'errored') return resolved()
+    this.abortedWith ??= { reason }
+    if (this.signal) $.use('abort').abort(this.signal, reason)
+    if (this.state === 'closed' || this.state === 'errored') return resolved()
+    if (this.aborting) return this.aborting.promise
+    const late = this.state === 'erroring'
+    this.aborting = { promise: $.promise(), reason: late ? undefined : reason, late }
+    const { promise } = this.aborting
+    if (!late) this.startFailing(reason)
+    return promise
+  }
+
+  // Something of the sink failed.
+  reject(e) { this.state === 'writable' ? this.startFailing(e) : this.finishFailing() }
+
+  failIfOpen(e) {
+    if (this.state !== 'writable') return
+    this.sink = DONE
+    this.startFailing(e)
+  }
+
+  startFailing(e) {
+    this.state = 'erroring'
+    this.error = e
+    if (this.writer) this.writer.ready = breakOff(this.writer.ready, e)
+    if (!this.writing && !this.closing && this.started) this.finishFailing()
+  }
+
+  finishFailing() {
+    this.state = 'errored'
+    this.clear()
+    for (const p of this.writes) $.reject(p, this.error)
+    this.writes = new List
+    const { aborting } = this
+    this.aborting = null
+    if (!aborting) return this.rejectClosed()
+    if (aborting.late) {
+      $.reject(aborting.promise, this.error)
+      return this.rejectClosed()
+    }
+    const p = this.sink.abort(aborting.reason)
+    this.sink = DONE
+    $.when(p, () => {
+      $.resolve(aborting.promise)
+      this.rejectClosed()
+    }, e => {
+      $.reject(aborting.promise, e)
+      this.rejectClosed()
+    })
+  }
+
+  rejectClosed() {
+    if (this.closeAsked) $.reject(this.closeAsked, this.error)
+    this.closeAsked = null
+    if (!this.writer) return
+    $.reject(this.writer.closed, this.error)
+    $.handled(this.writer.closed)
+  }
+}
+
+// Rejects a promise, or gives a rejected one in its place if it is settled already.
+const breakOff = (p, e) => {
+  if ($.isPending(p)) $.reject(p, e)
+  else p = rejected(e)
+  $.handled(p)
+  return p
+}
+
+const lockWriter = stream => {
+  if (stream.writer) throw new TypeError('Cannot create a writer when the stream is already locked to one')
+  const { state, error } = stream
+  const writer = { stream, ready: resolved(), closed: $.promise() }
+  if (state === 'writable' && !stream.ending && stream.full) writer.ready = $.promise()
+  if (state === 'erroring' || state === 'errored') {
+    writer.ready = rejected(error)
+    $.handled(writer.ready)
+  }
+  if (state === 'closed') $.resolve(writer.closed)
+  if (state === 'errored') {
+    $.reject(writer.closed, error)
+    $.handled(writer.closed)
+  }
+  stream.writer = writer
+  return writer
+}
+
+const unlockWriter = writer => {
+  if (!writer.stream) return
+  const e = new TypeError('Writer was released and can no longer be used to monitor the stream\'s closedness')
+  writer.ready = breakOff(writer.ready, e)
+  writer.closed = breakOff(writer.closed, e)
+  writer.stream.writer = null
+  writer.stream = null
+}
+
+const write = (writer, chunk) => {
+  const s = writer.stream
+  let size = 1
+  if (s.sizeOf) try { size = $.call(s.sizeOf, undefined, chunk) } catch (e) { s.failIfOpen(e) }
+  if (s !== writer.stream) return noWriter()
+  if (s.state === 'errored') return rejected(s.error)
+  if (s.ending || s.state === 'closed') return rejected(new TypeError('Cannot write to a closing or closed writable stream'))
+  if (s.state === 'erroring') return rejected(s.error)
+  const p = $.promise()
+  s.writes.push(p)
+  s.write(chunk, size)
+  return p
+}
+
+let writableOf, wrapWritable
+
+class WritableStream {
+  #s
+
+  constructor(sink = undefined, strategy = undefined) {
+    if (sink === KEY) {
+      this.#s = strategy
+      return
+    }
+    strategy = strategyOf(strategy)
+    if (sink !== undefined && !isObject(sink)) throw new TypeError('Failed to construct \'WritableStream\': parameter 1 is not of type \'object\'.')
+    const to = sink ?? {}
+    const abort = methodOf(to, 'abort'), close = methodOf(to, 'close'), start = methodOf(to, 'start')
+    if (to.type !== undefined) throw new RangeError('Invalid type is specified')
+    const write = methodOf(to, 'write')
+    this.#s = new Writable({
+      write: chunk => attempt(write, sink, chunk, controller), close: () => attempt(close, sink), abort: reason => attempt(abort, sink, reason),
+    }, highOr(strategy, 1), strategy.size)
+    const controller = new WritableStreamDefaultController(KEY, this.#s)
+    this.#s.start(start && (() => $.call(start, sink, controller)))
+  }
+
+  get locked() { return !!this.#s.writer }
+  abort(reason = undefined) {
+    try { return this.#s.writer ? rejected(new TypeError('Cannot abort a locked stream')) : this.#s.abort(reason) } catch (e) { return rejected(e) }
+  }
+  close() {
+    try {
+      if (this.#s.writer) throw new TypeError('Cannot close a locked stream')
+      if (this.#s.ending) throw new TypeError('Cannot close an already-closing stream')
+      return this.#s.close()
+    } catch (e) { return rejected(e) }
+  }
+  getWriter() { return new WritableStreamDefaultWriter(this) }
+
+  static {
+    writableOf = object => {
+      if (!isObject(object) || !(#s in object)) throw new TypeError('The value is not of type \'WritableStream\'.')
+      return object.#s
+    }
+    wrapWritable = s => new WritableStream(KEY, s)
+  }
+}
+
+// A stream for our own use. `sink` may have `start()`, `write(chunk)`, `close()` and `abort(reason)`,
+// which give promises or nothing.
+const makeWritable = (sink, high = 1, sizeOf = undefined) => {
+  const s = new Writable({
+    write: chunk => attempt(sink.write, sink, chunk), close: () => attempt(sink.close, sink), abort: reason => attempt(sink.abort, sink, reason),
+  }, high, sizeOf)
+  s.start(sink.start && (() => sink.start()))
+  return wrapWritable(s)
+}
+
+class WritableStreamDefaultController {
+  #s
+  constructor(key, s) {
+    illegal(key)
+    this.#s = s
+  }
+  get signal() {
+    const { makeSignal, abort } = $.use('abort')
+    const s = this.#s
+    if (!s.signal) {
+      s.signal = makeSignal()
+      if (s.abortedWith) abort(s.signal, s.abortedWith.reason)
+    }
+    return s.signal
+  }
+  error(e = undefined) { this.#s.failIfOpen(e) }
+}
+
+const noWriter = () => rejected(new TypeError('This writer has been released and has no stream any more'))
+
+class WritableStreamDefaultWriter {
+  #w
+  constructor(stream) {
+    need(arguments, 1, 'construct \'WritableStreamDefaultWriter\'')
+    this.#w = lockWriter(writableOf(stream))
+  }
+  get closed() { try { return this.#w.closed } catch (e) { return rejected(e) } }
+  get ready() { try { return this.#w.ready } catch (e) { return rejected(e) } }
+  get desiredSize() {
+    if (!this.#w.stream) throw new TypeError('This writer has been released and has no stream any more')
+    return this.#w.stream.wants
+  }
+  abort(reason = undefined) {
+    try { return this.#w.stream ? this.#w.stream.abort(reason) : noWriter() } catch (e) { return rejected(e) }
+  }
+  close() {
+    try {
+      if (!this.#w.stream) return noWriter()
+      if (this.#w.stream.ending) throw new TypeError('Cannot close an already-closing stream')
+      return this.#w.stream.close()
+    } catch (e) { return rejected(e) }
+  }
+  releaseLock() { unlockWriter(this.#w) }
+  write(chunk = undefined) {
+    try { return this.#w.stream ? write(this.#w, chunk) : noWriter() } catch (e) { return rejected(e) }
+  }
+}
+
+// --- Transforming -------------------------------------------------------------------------------
+
+// `to` has `start()`, `transform(chunk)`, `flush()` and `cancel(reason)`, which give promises.
+class Transform {
+  // The readable side has enough for now, and the promise that settles when that changes.
+  full = true
+  change = $.promise()
+  finishing = null
+
+  constructor(to, writableHigh, writableSize, readableHigh, readableSize) {
+    this.to = to
+    this.started = $.promise()
+    this.w = new Writable({
+      write: chunk => this.write(chunk),
+      close: () => this.finish(() => this.to.flush(), () => {
+        if (this.r.state === 'errored') throw this.r.error
+        if (this.r.open) this.r.close()
+      }, e => this.r.fail(e)),
+      abort: reason => this.finish(() => this.to.cancel(reason), () => {
+        if (this.r.state === 'errored') throw this.r.error
+        this.r.fail(reason)
+      }, e => this.r.fail(e)),
+    }, writableHigh, writableSize)
+    this.w.start(() => this.started)
+    this.r = new Readable({
+      pull: () => {
+        this.setFull(false)
+        return this.change
+      },
+      cancel: reason => this.finish(() => this.to.cancel(reason), () => {
+        if (this.w.state === 'errored') throw this.w.error
+        this.failWritable(reason)
+      }, e => this.failWritable(e)),
+    }, readableHigh, readableSize)
+    this.r.start(() => this.started)
+  }
+
+  setFull(full) {
+    $.resolve(this.change)
+    this.change = $.promise()
+    this.full = full
+  }
+
+  write(chunk) {
+    if (!this.full) return this.transform(chunk)
+    return then(this.change, () => {
+      if (this.w.state === 'erroring') throw this.w.error
+      return this.transform(chunk)
+    })
+  }
+
+  transform(chunk) {
+    return then(this.to.transform(chunk), undefined, e => {
+      this.fail(e)
+      throw e
+    })
+  }
+
+  // Ends both sides, once. `f` is the last thing that `to` does.
+  finish(f, ok, no) {
+    if (this.finishing) return this.finishing
+    const p = this.finishing = $.promise()
+    const last = f()
+    this.to = IDLE
+    $.when(last, () => {
+      try {
+        ok()
+        $.resolve(p)
+      } catch (e) { $.reject(p, e) }
+    }, e => {
+      no(e)
+      $.reject(p, e)
+    })
+    return p
+  }
+
+  enqueue(chunk) {
+    const { r } = this
+    if (!r.open) throw new TypeError('Cannot enqueue a chunk into a readable stream that is closed, closing or errored')
+    try { r.enqueue(chunk) } catch (e) {
+      this.failWritable(e)
+      throw r.error
+    }
+    const full = !r.hungry
+    if (full !== this.full) this.setFull(true)
+  }
+
+  fail(e) {
+    this.r.fail(e)
+    this.failWritable(e)
+  }
+
+  failWritable(e) {
+    this.to = IDLE
+    this.w.failIfOpen(e)
+    if (this.full) this.setFull(false)
+  }
+
+  terminate() {
+    if (this.r.open) this.r.close()
+    this.failWritable(new TypeError('The transform stream has been terminated'))
+  }
+}
+const IDLE = { transform: () => resolved(), flush: () => resolved(), cancel: () => resolved() }
+
+class TransformStream {
+  #readable
+  #writable
+
+  constructor(transformer = undefined, writableStrategy = undefined, readableStrategy = undefined) {
+    writableStrategy = strategyOf(writableStrategy)
+    readableStrategy = strategyOf(readableStrategy)
+    if (transformer !== undefined && !isObject(transformer)) throw new TypeError('Failed to construct \'TransformStream\': parameter 1 is not of type \'object\'.')
+    const from = transformer ?? {}
+    const cancel = methodOf(from, 'cancel'), flush = methodOf(from, 'flush')
+    if (from.readableType !== undefined) throw new RangeError('Invalid readableType was specified')
+    const start = methodOf(from, 'start'), transform = methodOf(from, 'transform')
+    if (from.writableType !== undefined) throw new RangeError('Invalid writableType was specified')
+    const readableHigh = highOr(readableStrategy, 0)
+    const t = new Transform({
+      transform: transform ? chunk => attempt(transform, transformer, chunk, controller) : chunk => attempt(chunk => t.enqueue(chunk), undefined, chunk),
+      flush: () => attempt(flush, transformer, controller), cancel: reason => attempt(cancel, transformer, reason),
+    }, highOr(writableStrategy, 1), writableStrategy.size, readableHigh, readableStrategy.size)
+    this.#readable = wrapReadable(t.r)
+    this.#writable = wrapWritable(t.w)
+    wrapReadable(t.r)
+    const controller = new TransformStreamDefaultController(KEY, t)
+    $.resolve(t.started, start ? $.call(start, transformer, controller) : undefined)
+  }
+
+  get readable() { return this.#readable }
+  get writable() { return this.#writable }
+}
+
+class TransformStreamDefaultController {
+  #t
+  constructor(key, t) {
+    illegal(key)
+    this.#t = t
+  }
+  get desiredSize() { return this.#t.r.wants }
+  enqueue(chunk = undefined) { this.#t.enqueue(chunk) }
+  error(e = undefined) { this.#t.fail(e) }
+  terminate() { this.#t.terminate() }
+}
+
+// A pair of streams for our own use: `transform(chunk, enqueue)` and `flush(enqueue)`.
+const makeTransform = (transform, flush) => {
+  const enqueue = chunk => t.enqueue(chunk)
+  const t = new Transform({
+    transform: chunk => attempt(transform, undefined, chunk, enqueue), flush: () => attempt(flush, undefined, enqueue),
+    cancel: () => resolved(),
+  }, 1, undefined, 0, undefined)
+  $.resolve(t.started)
+  return { readable: wrapReadable(t.r), writable: wrapWritable(t.w) }
+}
+
+// --- How much to hold ---------------------------------------------------------------------------
+
+const highIn = init => {
+  const { highWaterMark } = options(init)
+  if (highWaterMark === undefined) throw new TypeError('required member highWaterMark is undefined.')
+  return Number(highWaterMark)
+}
+const { size: count } = { size() { return 1 } }
+const { size: lengthOf } = { size(chunk) { return chunk.byteLength } }
+
+class CountQueuingStrategy {
+  #high
+  constructor(init) {
+    need(arguments, 1, 'construct \'CountQueuingStrategy\'')
+    this.#high = highIn(init)
+  }
+  get highWaterMark() { return this.#high }
+  get size() {
+    this.#high
+    return count
+  }
+}
+
+class ByteLengthQueuingStrategy {
+  #high
+  constructor(init) {
+    need(arguments, 1, 'construct \'ByteLengthQueuingStrategy\'')
+    this.#high = highIn(init)
+  }
+  get highWaterMark() { return this.#high }
+  get size() {
+    this.#high
+    return lengthOf
+  }
+}
+
+$.part({
+  ReadableStream, ReadableStreamDefaultReader, ReadableStreamBYOBReader, ReadableStreamDefaultController,
+  ReadableByteStreamController, ReadableStreamBYOBRequest, WritableStream, WritableStreamDefaultWriter,
+  WritableStreamDefaultController, TransformStream, TransformStreamDefaultController, CountQueuingStrategy,
+  ByteLengthQueuingStrategy, makeReadable, makeWritable, makeTransform, isReadable, readableOf, writableOf, lock,
+  unlock, tee, pipe,
+})
+"##

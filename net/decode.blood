@@ -1,0 +1,152 @@
+namespace hemo.net
+
+/// Undoes a `Content-Encoding` as the bytes arrive.
+struct Decoder {
+    coding: Coding
+    gzip: std.compress.gzip.Decoder
+    zstd: std.compress.zstd.Decoder
+    /// What waits for more: the first bytes of `deflate`, the rest of a piece of `zstd`, all of `br`.
+    held: Vec<u8> = []
+    /// How much is decoded, and how much of it the caller has. `peek` can be ahead.
+    made: u64 = 0
+    given: u64 = 0
+    /// The compressed data has ended. Whatever follows is ignored, as all browsers do.
+    over: bool = false
+}
+
+@derive(Copy, Eq, Show)
+enum Coding { Plain, Gzip, Deflate, Brotli, Zstd }
+
+/// What we can decode, for `Accept-Encoding`.
+const CODINGS: str = "gzip, deflate, br, zstd"
+
+/// A tiny file can decode to an endless one, so there is an end.
+const MAX_DECODED: u64 = 1024 * 1024 * 1024
+const MAX_BROTLI: u64 = 256 * 1024 * 1024
+/// The most that one call adds.
+const STEP: u64 = 256 * 1024
+
+/// A decoder for the value of `Content-Encoding`. An encoding we don't know is left as it is.
+fn Decoder.new(encoding: str) -> Decoder {
+    let coding: Coding = match std.text.lower(encoding.trim_view()) {
+        "gzip" | "x-gzip" => .Gzip
+        "deflate" => .Deflate
+        "br" => .Brotli
+        "zstd" => .Zstd
+        _ => .Plain
+    }
+    Decoder {
+        coding,
+        gzip: std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: MAX_DECODED }),
+        zstd: std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions.strict_window(MAX_DECODED, 8 * 1024 * 1024)),
+    }
+}
+
+/// Takes the next bytes and adds what they decode to, at most about `STEP`. Call it again with
+/// nothing until it adds nothing.
+fn Decoder.push(mut d: Decoder, piece: [u8], mut out: Vec<u8>) fails { Error } {
+    if d.over { return }
+    match d.coding {
+        .Plain => out.push_bytes(piece)
+        .Gzip => d.unzip(piece, mut out)?
+        .Deflate => {
+            d.held.push_bytes(piece)
+            if d.held.len() < 2 { return }
+            // Two header bytes belong in front, but some servers leave them out.
+            let wrapped = d.held[0] & 15 == 8 && (d.held[0].to_u64() * 256 + d.held[1].to_u64()) % 31 == 0
+            let first = std.mem.take(mut d.held)
+            // The rest is what a gzip file has inside, so it gets the start of one.
+            d.coding = .Gzip
+            d.unzip(b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff", mut out)?
+            let from: u64 = if wrapped { 2 } else { 0 }
+            d.unzip(first[from..], mut out)?
+        }
+        .Brotli => {
+            d.held.push_bytes(piece)
+            if d.held.len() > MAX_BROTLI { fail broken(.Brotli) }
+        }
+        .Zstd => {
+            let input = std.mem.take(mut d.held)
+            input.push_bytes(piece)
+            let (taken, _) = d.zstd.push_bounded(input, STEP, mut out) catch { _ => fail broken(.Zstd) }
+            if taken < input.len() { d.held.push_bytes(input[taken..]) }
+        }
+    }
+}
+
+/// Adds what is decodable already, although the decoder would rather wait for more. For when the
+/// server makes a pause: what it has sent until then may be a whole event.
+fn Decoder.peek(mut d: Decoder, mut out: Vec<u8>) {
+    if d.over { return }
+    let found: Vec<u8> = []
+    match d.coding {
+        .Gzip => {
+            let ahead = d.gzip.clone()
+            // It fails because the end is missing, after giving what is there.
+            let _ = ahead.finish_bounded(0, mut found) ?? return
+        }
+        .Brotli => {
+            // Servers pause after a full block. With the mark for the end it is a stream of its own.
+            // shortcut: decodes all from the start every time, so only small data; when `brotli` decodes in steps, use that.
+            if d.held.len() > 128 * 1024 { return }
+            let input = d.held.clone()
+            input.push(3)
+            let all = brotli.decompress(input, 4 * 1024 * 1024) ?? return
+            if d.made < all.len() { found.push_bytes(all[d.made..]) }
+        }
+        .Plain | .Deflate | .Zstd => return
+    }
+    let known = d.given - d.made
+    if known < found.len() {
+        out.push_bytes(found[known..])
+        d.given = d.made + found.len()
+    }
+}
+
+/// Adds the rest once the server is done.
+fn Decoder.finish(mut d: Decoder, mut out: Vec<u8>) fails { Error } {
+    if d.over { return }
+    d.over = true
+    match d.coding {
+        .Plain | .Deflate => {}
+        .Gzip => {
+            let found: Vec<u8> = []
+            // The data is there, so a missing end doesn't matter.
+            let _ = d.gzip.finish_bounded(0, mut found) ?? 0
+            d.give(found, mut out)
+        }
+        .Brotli => {
+            if d.held.is_empty() { return }
+            let all = brotli.decompress(d.held, MAX_BROTLI) catch { _ => fail broken(.Brotli) }
+            d.give(all, mut out)
+        }
+        .Zstd => {
+            let input = std.mem.take(mut d.held)
+            let _ = d.zstd.push_bounded(input, 0, mut out) catch { _ => fail broken(.Zstd) }
+        }
+    }
+}
+
+priv fn Decoder.unzip(mut d: Decoder, piece: [u8], mut out: Vec<u8>) fails { Error } {
+    let found: Vec<u8> = []
+    try {
+        let _ = d.gzip.push_bounded(piece, STEP, mut found)?
+    } catch {
+        // Both come after the data: `deflate` ends in another checksum than gzip, and some servers
+        // add bytes behind the end.
+        std.compress.gzip.Error.ChecksumMismatch => d.over = true
+        std.compress.gzip.Error.BadMagic if d.gzip.members() > 0 => d.over = true
+        _ => fail broken(.Gzip)
+    }
+    d.give(found, mut out)
+}
+
+/// Passes on what the caller doesn't have yet.
+priv fn Decoder.give(mut d: Decoder, found: Vec<u8>, mut out: Vec<u8>) {
+    let known = std.num.min(d.given - d.made, found.len())
+    out.push_bytes(found[known..])
+    d.made += found.len()
+    d.given = std.num.max(d.given, d.made)
+}
+
+priv fn broken(c: Coding) -> Error { .Failed("The server sent broken data (${std.text.lower("$c")})") }

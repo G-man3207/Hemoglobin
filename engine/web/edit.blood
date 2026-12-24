@@ -1,0 +1,631 @@
+/// Typing, the caret and selecting: in fields, where the text is one string, and in what
+/// `contenteditable` opens, where it is spread over nodes (`flat.blood`). The events around all this
+/// are in `script/edit.blood`.
+namespace web
+
+/// Text that is being selected with the mouse.
+@derive(Copy)
+pub struct Picking {
+    /// What the first click selected.
+    priv from: dom.Point = dom.Point { node: dom.NONE, at: 0 }
+    priv to: dom.Point = dom.Point { node: dom.NONE, at: 0 }
+    priv by: Unit = .Character
+}
+
+@derive(Copy, Eq)
+priv enum Unit { Character, Word, Paragraph }
+
+/// Earlier states of a field or of an editing host, and which one it is in.
+priv struct History {
+    steps: Vec<Step>
+    at: u64
+    /// The last change was typing, so the next letter belongs to the same step.
+    typing: bool
+}
+
+priv struct Step {
+    text: str
+    from: u32
+    to: u32
+    /// For an editing host, a fragment with copies of what is inside; `text` is only for comparing.
+    copy: dom.NodeId
+}
+
+/// How many states back someone can go, and how much text all of them may have.
+const UNDO_STEPS: u64 = 100
+const UNDO_BYTES: u64 = 4_000_000
+
+@derive(Copy, js.Builtins)
+pub enum EditHelper {
+    /// `(element, inputType, data)`: does what `beforeinput` announced. Answers whether that changed
+    /// anything.
+    Edit
+    /// `(element, by, back, extend)`
+    MoveCaret
+    /// `(element, onlyFields)`: selects all text in it or, for null, on the page.
+    SelectAll
+    /// `(element)`: whether the user can type into it now.
+    CanType
+    /// `(element)`: whether it takes text without any formatting.
+    IsPlainOnly
+    /// `(element, x, y)`: the node in which selecting would begin, or null where there is no text to
+    /// select.
+    TextAt
+    /// `(x, y, clicks, extend)`: puts the caret there, or selects a word or a paragraph.
+    Pick
+    /// `(x, y)`: selects from where `Pick` was up to here.
+    PickTo
+    /// `(element)`: scrolls so that the caret in it shows.
+    RevealCaret
+    /// Whom `copy` and `paste` are about: the field with the focus, or the element where the selection
+    /// begins.
+    SelectionTarget
+    SelectedText
+    /// `(text)`: hands it to the clipboard.
+    Copy
+    /// The text copied last on this page.
+    Copied
+    /// `(element)`: the address that dragging it carries.
+    DragUrl
+    /// `(text)`: the first address in a list of them.
+    FirstUrl
+}
+
+priv fn edit_help(mut p: page.Page, f: EditHelper, a: js.Args) -> js.Value fails { js.Throw } {
+    let n = node_of(p, p.vm.arg(a, 0))
+    match f {
+        .Edit => {
+            let type = text_arg(mut p, a, 1)?
+            let data = if p.vm.arg(a, 2).is_nullish() { "" } else { text_arg(mut p, a, 2)? }
+            js.Value.bool(if p.dom.is_text_field(n) || is_date_field(p.dom, n) { edit_field(mut p, n, type, data) } else { edit_host(mut p, n, type, data) })
+        }
+        .MoveCaret => {
+            let by = text_arg(mut p, a, 1)?
+            let (back, extend) = (p.vm.to_bool(p.vm.arg(a, 2)), p.vm.to_bool(p.vm.arg(a, 3)))
+            if takes_text(p.dom, n) { move_in_field(mut p, n, by, back, extend) } else { move_in_host(mut p, n, by, back, extend) }
+            js.UNDEFINED
+        }
+        .SelectAll => {
+            let only_fields = p.vm.to_bool(p.vm.arg(a, 1))
+            if n.is_some() && takes_text(p.dom, n) {
+                select_field(mut p, n, 0, std.u32.MAX, false)
+            } else if !only_fields {
+                let root = if n.is_some() && is_editable(p, n) { n } else { p.dom.body() }
+                if root.is_some() { select_span(mut p, dom.Point { node: root, at: 0 }, dom.Point { node: root, at: p.dom.length(root) }) }
+            }
+            js.UNDEFINED
+        }
+        .CanType => js.Value.bool(can_type(p, n))
+        .IsPlainOnly => js.Value.bool(is_plain_only(p.dom, n))
+        .TextAt => {
+            if takes_text(p.dom, n) { return p.vm.arg(a, 0) }
+            let from = place_at(mut p, dom.NONE, number_arg(p, a, 1), number_arg(p, a, 2)) ?? return js.NULL
+            let around = chain(p.dom, n)
+            // The text has to belong to what was clicked, which has to let itself be selected.
+            let is_near = around.contains(p.dom.parent_element(from.node)) || holds_shown(p.dom, n, from.node)
+            let is_control = around.any { x => p.dom.nodes[x.i].tag is .Button | .Select }
+            if !is_near || is_control || !p.css.style(n).user_select { js.NULL } else { wrap(mut p, from.node) }
+        }
+        .Pick => {
+            let clicks = js.to_uint32(mut p, p.vm.arg(a, 2))?
+            pick(mut p, number_arg(p, a, 0), number_arg(p, a, 1), if clicks > 2 { .Paragraph } else if clicks == 2 { .Word } else { .Character }, p.vm.to_bool(p.vm.arg(a, 3)))
+            js.UNDEFINED
+        }
+        .PickTo => {
+            pick_to(mut p, number_arg(p, a, 0), number_arg(p, a, 1))
+            js.UNDEFINED
+        }
+        .RevealCaret => {
+            reveal_caret(mut p, n)
+            js.UNDEFINED
+        }
+        .SelectionTarget => {
+            let focus = p.dom.focus
+            if focus.is_some() && (takes_text(p.dom, focus) || is_editable(p, focus)) { return wrap(mut p, focus) }
+            let at = if selected(p) is .Some(s) { s.from.node } else { dom.NONE }
+            if at.is_some() && !p.dom.is_element(at) { at = p.dom.parent_element(at) }
+            if at.is_none() { at = if focus.is_some() { focus } else { p.dom.body() } }
+            wrap(mut p, if at.is_some() { at } else { p.dom.html() })
+        }
+        .SelectedText => text_value(mut p, selected_text(mut p))
+        .Copy => {
+            let text = text_arg(mut p, a, 0)?
+            p.web.input.copied = text.clone()
+            p.out.push(.Copy(text))
+            js.UNDEFINED
+        }
+        .Copied => text_value(mut p, p.web.input.copied.clone())
+        .DragUrl => {
+            let (attr, is_there) = if p.dom.is_tag(n, .Img) { ("src", p.dom.has_attr(n, "src")) } else { ("href", is_link(p.dom, n)) }
+            text_value(mut p, if is_there { full_url(p, p.dom.attr_or_empty(n, attr)) } else { "" })
+        }
+        .FirstUrl => {
+            let first = text_arg(mut p, a, 0)?.lines().find({ x => !x.starts_with("#") && x.trim() != "" }) ?? ""
+            text_value(mut p, first.trim())
+        }
+    }
+}
+
+// --- Fields -------------------------------------------------------------------------------------
+
+/// Whether the text the user types into `n` is in its control.
+priv fn takes_text(d: dom.Dom, n: dom.NodeId) -> bool { d.is_text_field(n) || is_date_field(d, n) }
+
+/// Whether `n` is a date or a time, which the user types as text.
+priv fn is_date_field(d: dom.Dom, n: dom.NodeId) -> bool {
+    d.is_tag(n, .Input) && d.input_type(n) is .Date | .Month | .Week | .Time | .DatetimeLocal
+}
+
+priv fn can_type(p: page.Page, n: dom.NodeId) -> bool {
+    if n.is_none() || !p.dom.is_element(n) { return false }
+    if takes_text(p.dom, n) { return !p.dom.is_read_only(n) }
+    is_editable(p, n) && field_kind(p, n) == "editable"
+}
+
+/// The bytes of the text in a field that are selected.
+priv fn field_range(p: page.Page, n: dom.NodeId, text: str) -> (u64, u64) {
+    let c: view dom.Control = p.dom.controls[p.dom.nodes[n.i].control]
+    (dom.byte_of(text, c.from), dom.byte_of(text, c.to))
+}
+
+/// Selects text in a field, in UTF-16 units, and tells listeners.
+priv fn select_field(mut p: page.Page, n: dom.NodeId, from: u32, to: u32, backward: bool) {
+    let c = p.dom.control(n)
+    let was = (p.dom.controls[c].from, p.dom.controls[c].to)
+    select_text(mut p.dom, n, from, to, backward)
+    p.dom.touch(n, .Own)
+    if was != (p.dom.controls[c].from, p.dom.controls[c].to) { send_soon(mut p, n, "selectionchange") }
+}
+
+/// Does one step of editing in a field.
+priv fn edit_field(mut p: page.Page, n: dom.NodeId, type: str, data: str) -> bool {
+    if p.dom.is_read_only(n) { return false }
+    if type == "historyUndo" || type == "historyRedo" { return go_back(mut p, n, type == "historyRedo") }
+    let text = p.dom.typed_value(n)
+    let (from, to) = field_range(p, n, text)
+    let with = ""
+    if type.starts_with("delete") {
+        if from == to {
+            let end = reach(text, from, type)
+            from = std.num.min(from, end)
+            to = std.num.max(to, end)
+        }
+    } else if type == "insertLineBreak" || type == "insertParagraph" {
+        if !p.dom.is_tag(n, .Textarea) { return false }
+        with = "\n"
+    } else if type.starts_with("insert") {
+        with = fitting(p.dom, n, data, dom.units(text) - dom.units(text[from..to]))
+    }
+    if from == to && with == "" { return false }
+    remember(mut p, n, type == "insertText" && with.len() < 9 && from == to)
+    let made = text[..from].clone()
+    made.push(with)
+    let caret = dom.units(made)
+    made.push(text[to..])
+    p.dom.set_value(n, made, true)
+    select_field(mut p, n, caret, caret, false)
+    p.web.input.goal = .None
+    keep(mut p, n)
+    true
+}
+
+/// As much of `data` as a field takes, next to `used` units of text that stay.
+priv fn fitting(d: dom.Dom, n: dom.NodeId, data: str, used: u32) -> str {
+    let out = data.replace("\r\n", "\n").replace("\r", "\n")
+    if !d.is_tag(n, .Textarea) { out = out.replace("\n", " ") }
+    if d.is_tag(n, .Input) && d.input_type(n) == .Number {
+        let some = ""
+        for c in out.chars() { if c < 128 && "0123456789+-.eE".contains(std.text.from_scalar(c)) { some.push(std.text.from_scalar(c)) } }
+        out = some
+    }
+    let most = parse_int(d.attr_or_empty(n, "maxlength")) ?? return out
+    if most < 0 { return out }
+    let room = if most > used.to_i64() { most - used.to_i64() } else { 0 }
+    let at: u64 = 0
+    while at < out.len() {
+        let next = out.next_grapheme(at)
+        if dom.units(out[..next]).to_i64() > room { break }
+        at = next
+    }
+    out[..at].clone()
+}
+
+// --- Going through text -------------------------------------------------------------------------
+
+/// Where a deletion that starts at byte `at` ends.
+priv fn reach(text: str, at: u64, type: str) -> u64 {
+    match type {
+        "deleteContentBackward" => if at == 0 { 0 } else { text.prev_grapheme(at) }
+        "deleteContentForward" => if at == text.len() { at } else { text.next_grapheme(at) }
+        "deleteWordBackward" => word_edge(text, at, true)
+        "deleteWordForward" => word_edge(text, at, false)
+        "deleteSoftLineBackward" | "deleteHardLineBackward" => line_edge(text, at, true)
+        "deleteSoftLineForward" | "deleteHardLineForward" => line_edge(text, at, false)
+        _ => at
+    }
+}
+
+/// What kind of character is at a byte: 0 for white space, 1 for letters and digits, 2 for the rest.
+priv fn char_class(text: str, at: u64) -> u8 {
+    let c = std.text.scalar_at(text, at)
+    if js.is_space(c) { return 0 }
+    if c == '_' || std.text.is_alphanumeric(std.text.Char(c)) { 1 } else { 2 }
+}
+
+/// Where the word before or after byte `at` begins or ends, passing whatever lies between.
+priv fn word_edge(text: str, at: u64, back: bool) -> u64 {
+    let i = at
+    let seen = false
+    while if back { i > 0 } else { i < text.len() } {
+        let next = if back { text.prev_grapheme(i) } else { text.next_grapheme(i) }
+        let is_word = char_class(text, if back { next } else { i }) == 1
+        if seen && !is_word { break }
+        seen = is_word
+        i = next
+    }
+    i
+}
+
+/// The line around byte `at`: where it begins, or where it ends.
+priv fn line_edge(text: str, at: u64, back: bool) -> u64 {
+    let b: [u8] = text
+    let i = at
+    if back {
+        while i > 0 && b[i - 1] != '\n' { i -= 1 }
+    } else {
+        while i < b.len() && b[i] != '\n' { i += 1 }
+    }
+    i
+}
+
+/// The word around byte `at`, or the white space, or the one character that is neither.
+priv fn word_around(text: str, at: u64) -> (u64, u64) {
+    if text == "" { return (0, 0) }
+    // At the end of the text or of a line, what comes before counts.
+    let b: [u8] = text
+    let from = if at >= text.len() || b[at] == '\n' { if at == 0 || b[at - 1] == '\n' { return (at, at) } else { text.prev_grapheme(at) } } else { at }
+    let class = char_class(text, from)
+    let to = text.next_grapheme(from)
+    if class == 2 { return (from, to) }
+    while from > 0 && b[from - 1] != '\n' && char_class(text, text.prev_grapheme(from)) == class { from = text.prev_grapheme(from) }
+    while to < text.len() && b[to] != '\n' && char_class(text, to) == class { to = text.next_grapheme(to) }
+    (from, to)
+}
+
+/// Where the caret goes from byte `at` of a text. `None` when that depends on how lines are laid out.
+priv fn step_in_text(text: str, at: u64, by: str, back: bool) -> Option<u64> {
+    .Some(match by {
+        "character" => reach(text, at, if back { "deleteContentBackward" } else { "deleteContentForward" })
+        "word" => word_edge(text, at, back)
+        "paragraph" => {
+            let edge = line_edge(text, at, back)
+            if edge != at { edge } else if back { line_edge(text, if at == 0 { 0 } else { at - 1 }, true) } else { line_edge(text, std.num.min(at + 1, text.len()), false) }
+        }
+        "documentboundary" => if back { 0 } else { text.len() }
+        _ => { return .None }
+    })
+}
+
+priv fn move_in_field(mut p: page.Page, n: dom.NodeId, by: str, back: bool, extend: bool) {
+    let text = p.dom.typed_value(n)
+    let c = p.dom.control(n)
+    let (from, to) = field_range(p, n, text)
+    let backward = p.dom.controls[c].backward
+    let at = if backward { from } else { to }
+    if !extend && from != to {
+        // The first key only gives up the selection, on the side it points to.
+        at = if back { from } else { to }
+        if by == "character" {
+            let units = dom.unit_of(text, at)
+            select_field(mut p, n, units, units, false)
+            return
+        }
+    }
+    let next = step_in_text(text, at, by, back) ?? field_line(mut p, n, text, at, by, back)
+    if !(by == "line" || by == "page") { p.web.input.goal = .None }
+    let units = dom.unit_of(text, next)
+    if !extend {
+        select_field(mut p, n, units, units, false)
+    } else {
+        let anchor = dom.unit_of(text, if backward { to } else { from })
+        select_field(mut p, n, std.num.min(anchor, units), std.num.max(anchor, units), units < anchor)
+    }
+    reveal_caret(mut p, n)
+}
+
+/// Where the caret goes in a field when that depends on its lines.
+priv fn field_line(mut p: page.Page, n: dom.NodeId, text: str, at: u64, by: str, back: bool) -> u64 {
+    if by == "lineboundary" {
+        if line_end(mut p, n, dom.Point { node: n, at: dom.unit_of(text, at) }, back) is .Some(q) { return dom.byte_of(text, q.at) }
+        return line_edge(text, at, back)
+    }
+    if p.dom.is_tag(n, .Textarea) {
+        if line_beside(mut p, n, dom.Point { node: n, at: dom.unit_of(text, at) }, by == "page", back) is .Some(q) { return dom.byte_of(text, q.at) }
+        // Without a layout, lines are what is between line ends.
+        let start = line_edge(text, at, true)
+        let column = text[start..at].grapheme_count()
+        let next = if back { if start == 0 { return 0 } else { line_edge(text, start - 1, true) } } else { line_edge(text, at, false) + 1 }
+        if next > text.len() { return text.len() }
+        let end = line_edge(text, next, false)
+        for _ in 0..column { if next < end { next = text.next_grapheme(next) } }
+        return next
+    }
+    // In a single line, up is the start and down is the end.
+    if back { 0 } else { text.len() }
+}
+
+// --- Undo ---------------------------------------------------------------------------------------
+
+/// The state of a field or an editing host as it is now.
+priv fn state_now(mut p: page.Page, n: dom.NodeId) -> Step {
+    if takes_text(p.dom, n) {
+        let c = p.dom.control(n)
+        return Step { text: p.dom.typed_value(n), from: p.dom.controls[c].from, to: p.dom.controls[c].to, copy: dom.NONE }
+    }
+    let flat = flatten(p, n)
+    let (from, to) = host_range(p, n, flat)
+    let copy = p.dom.add(.Fragment)
+    for c in p.dom.children(n) { p.dom.append(copy, p.dom.clone_node(c, true, dom.DOCUMENT)) }
+    p.held.push(copy)
+    Step { text: flat.text, from: from.to_u32(), to: to.to_u32(), copy }
+}
+
+priv fn forget_step(mut p: page.Page, s: Step) { if s.copy.is_some() { p.held.retain { n => n != s.copy } } }
+
+/// Called before a change: the state now is one to come back to, unless `more` of the same typing
+/// follows.
+priv fn remember(mut p: page.Page, n: dom.NodeId, more: bool) {
+    let now = state_now(mut p, n)
+    let h = p.web.input.undo.remove(n.i) ?? History { steps: [], at: 0, typing: false }
+    let is_same = h.at < h.steps.len() && h.steps[h.at].text == now.text
+    if is_same {
+        while h.steps.len() > h.at + 1 { if h.steps.try_pop() is .Some(s) { forget_step(mut p, s) } }
+        let goes_on = more && h.typing && h.steps[h.at].from == now.from && now.from == now.to
+        if goes_on && h.steps.len() > 1 {
+            // The state after the last letter gives way to the one after this letter.
+            if h.steps.try_pop() is .Some(s) { forget_step(mut p, s) }
+            h.at -= 1
+            forget_step(mut p, now)
+        } else {
+            h.steps[h.at].from = now.from
+            h.steps[h.at].to = now.to
+            forget_step(mut p, now)
+        }
+    } else {
+        // Someone else changed the text in between.
+        for s in h.steps { forget_step(mut p, s) }
+        h.steps = [now]
+        h.at = 0
+    }
+    h.typing = more
+    p.web.input.undo.insert(n.i, move h)
+}
+
+/// Called after a change: adds the new state.
+priv fn keep(mut p: page.Page, n: dom.NodeId) {
+    let now = state_now(mut p, n)
+    let h = p.web.input.undo.remove(n.i) ?? return
+    h.steps.push(now)
+    let size: u64 = 0
+    for s in h.steps { size += s.text.len() }
+    while h.steps.len() > UNDO_STEPS || size > UNDO_BYTES && h.steps.len() > 1 {
+        let old = h.steps.try_remove(0) ?? break
+        size -= old.text.len()
+        forget_step(mut p, old)
+    }
+    h.at = h.steps.len() - 1
+    p.web.input.undo.insert(n.i, move h)
+}
+
+/// Undoes a step, or does it again.
+priv fn go_back(mut p: page.Page, n: dom.NodeId, again: bool) -> bool {
+    let h = p.web.input.undo.remove(n.i) ?? return false
+    let can = if again { h.at + 1 < h.steps.len() } else { h.at > 0 && h.at < h.steps.len() }
+    let done = false
+    if can {
+        h.at = if again { h.at + 1 } else { h.at - 1 }
+        h.typing = false
+        let s = h.steps[h.at].clone()
+        if s.copy.is_none() {
+            p.dom.set_value(n, s.text, true)
+            select_field(mut p, n, s.from, s.to, false)
+        } else {
+            p.dom.replace(n, dom.NONE, p.dom.clone_node(s.copy, true, dom.DOCUMENT))
+            let flat = flatten(p, n)
+            select_span(mut p, point_in(flat, p.dom, s.from.to_u64()), point_in(flat, p.dom, s.to.to_u64()))
+        }
+        done = true
+    }
+    p.web.input.undo.insert(n.i, move h)
+    done
+}
+
+// --- Selecting with the mouse -------------------------------------------------------------------
+
+/// The place in text nearest to a point of the view: in the field `field` or, for `NONE`, on the page.
+priv fn place_at(mut p: page.Page, field: dom.NodeId, x: f32, y: f32) -> Option<dom.Point> {
+    p.update_layout()
+    let (left, top) = scroll_of(p.dom, p.dom.html())
+    let at = nearest_place(p, if field.is_some() { field } else { p.dom.html() }, x + left, y + top)?
+    let text = if field.is_some() { p.dom.typed_value(field) } else { p.dom.nodes[at.node.i].text.clone() }
+    .Some(dom.Point { node: at.node, at: dom.unit_of(text, at.at.to_u64()) })
+}
+
+/// The field that has the focus and its text, if that is where the selection is.
+priv fn focused_field(p: page.Page) -> dom.NodeId { if p.dom.focus.is_some() && takes_text(p.dom, p.dom.focus) { p.dom.focus } else { dom.NONE } }
+
+priv fn pick(mut p: page.Page, x: f32, y: f32, by: Unit, extend: bool) {
+    let field = focused_field(p)
+    p.web.input.goal = .None
+    let empty = field.is_some() && p.dom.typed_value(field) == ""
+    let at = if empty { dom.Point { node: field, at: 0 } } else { place_at(mut p, field, x, y) ?? return }
+    let (from, to) = unit_around(p, at, by)
+    if extend {
+        // From where the selection began, which stays.
+        if field.is_some() {
+            let c = p.dom.control(field)
+            let anchor = if p.dom.controls[c].backward { p.dom.controls[c].to } else { p.dom.controls[c].from }
+            from = dom.Point { node: field, at: anchor }
+        } else if ends(p) is .Some(s) {
+            from = s.0
+        }
+        to = from
+        p.web.input.picking = Picking { from, to, by }
+        pick_to(mut p, x, y)
+        return
+    }
+    p.web.input.picking = Picking { from, to, by }
+    select_places(mut p, from, to)
+}
+
+priv fn pick_to(mut p: page.Page, x: f32, y: f32) {
+    let first = p.web.input.picking
+    let field = if takes_text(p.dom, first.from.node) { first.from.node } else { dom.NONE }
+    if first.from.node.is_none() || !p.dom.is_connected(first.from.node) { return }
+    let at = place_at(mut p, field, x, y) ?? return
+    let (from, to) = unit_around(p, at, first.by)
+    if p.dom.cmp_points(from, first.from) == .Less { select_places(mut p, first.to, from) } else { select_places(mut p, first.from, to) }
+}
+
+/// Selects from `anchor` to `focus`, both in the same field or both on the page.
+priv fn select_places(mut p: page.Page, anchor: dom.Point, focus: dom.Point) {
+    if takes_text(p.dom, anchor.node) {
+        select_field(mut p, anchor.node, std.num.min(anchor.at, focus.at), std.num.max(anchor.at, focus.at), focus.at < anchor.at)
+    } else {
+        select_span(mut p, anchor, focus)
+    }
+}
+
+/// The letter, word or paragraph around a place in text.
+priv fn unit_around(p: page.Page, at: dom.Point, by: Unit) -> (dom.Point, dom.Point) {
+    if by == .Character { return (at, at) }
+    let is_field = takes_text(p.dom, at.node)
+    if by == .Paragraph && !is_field {
+        let block = p.dom.parent_element(at.node)
+        while block.is_some() && p.css.style(block).display is .Inline | .Contents && p.dom.parent_element(block).is_some() { block = p.dom.parent_element(block) }
+        let first = dom.NONE
+        let last = dom.NONE
+        let n = p.dom.following(block, block)
+        while n.is_some() {
+            if p.dom.kind(n) == .Text && p.dom.nodes[n.i].text.trim() != "" {
+                if first.is_none() { first = n }
+                last = n
+            }
+            n = p.dom.following(n, block)
+        }
+        if first.is_some() { return (dom.Point { node: first, at: 0 }, dom.Point { node: last, at: p.dom.length(last) }) }
+        return (at, at)
+    }
+    let text = if is_field { p.dom.typed_value(at.node) } else { p.dom.nodes[at.node.i].text.clone() }
+    let b = dom.byte_of(text, at.at)
+    let (from, to) = if by == .Word { word_around(text, b) } else { (line_edge(text, b, true), line_edge(text, b, false)) }
+    (dom.Point { node: at.node, at: dom.unit_of(text, from) }, dom.Point { node: at.node, at: dom.unit_of(text, to) })
+}
+
+/// The text that `copy` is about.
+priv fn selected_text(mut p: page.Page) -> str {
+    let field = focused_field(p)
+    if field.is_some() {
+        if p.dom.input_type(field) == .Password { return "" }
+        let text = p.dom.typed_value(field)
+        let (from, to) = field_range(p, field, text)
+        return text[from..to].clone()
+    }
+    let s = selected(p) ?? return ""
+    p.update_styles()
+    range_text(p, s)
+}
+
+// --- Lines as they are laid out -----------------------------------------------------------------
+
+/// The place in text drawn nearest to a point of the page, among what is inside `root`. `at` counts
+/// bytes here.
+priv fn nearest_place(p: page.Page, root: dom.NodeId, x: f32, y: f32) -> Option<dom.Point> {
+    let best: Option<(f32, f32, paint.Rect, dom.NodeId, u32, u32)> = .None
+    for i in 1..p.tree.boxes.len() {
+        let b: view layout.Box = p.tree.boxes[i]
+        if b.lines.len == 0 { continue }
+        let r = p.tree.rect_of(p.dom, p.css, layout.BoxId { i: i.to_u32() })
+        let (left, top): (f32, f32) = if b.node.is_some() && p.dom.nodes[b.node.i].control != 0 && !is_page_scroller(p.dom, b.node) { scroll_of(p.dom, b.node) } else { (0.0, 0.0) }
+        for k in b.lines.from..b.lines.from + b.lines.len {
+            let line = p.tree.lines[k]
+            for q in line.runs.from..line.runs.from + line.runs.len {
+                let run: view layout.Run = p.tree.runs[q]
+                if run.node.is_none() || !holds_shown(p.dom, root, run.node) { continue }
+                if p.dom.is_element(run.node) && run.node != root { continue }
+                let shape = paint.Rect { x: r.x + line.x + run.x - left, y: r.y + line.y - top, w: run.width, h: line.height }
+                let dy = (shape.y - y).max(y - shape.y - shape.h).max(0.0)
+                let dx = (shape.x - x).max(x - shape.x - shape.w).max(0.0)
+                let is_better = if best is .Some(s) { dy < s.0 || dy == s.0 && dx < s.1 } else { true }
+                if is_better { best = .Some((dy, dx, shape, run.node, run.from, run.to)) }
+            }
+        }
+    }
+    let (_, _, r, node, from, to) = best?
+    // Ask the layout about the point inside of that piece of text, which knows its letters.
+    if x <= r.x { return .Some(dom.Point { node, at: from }) }
+    if x >= r.x + r.w { return .Some(dom.Point { node, at: to }) }
+    let found = p.tree.hit(p.dom, p.css, x, r.y + r.h / 2.0)
+    if found.text == node { return .Some(dom.Point { node, at: found.offset }) }
+    .Some(dom.Point { node, at: if x < r.x + r.w / 2.0 { from } else { to } })
+}
+
+/// Where the caret stands, on the page: a rectangle without width.
+priv fn caret_rect(p: page.Page, at: dom.Point) -> Option<paint.Rect> {
+    let is_text = p.dom.kind(at.node) == .Text
+    let text = if is_text { p.dom.nodes[at.node.i].text.clone() } else if takes_text(p.dom, at.node) { p.dom.typed_value(at.node) } else { return .None }
+    let b = dom.byte_of(text, at.at)
+    if b < text.len() {
+        let all = p.tree.text_rects(p.dom, p.css, at.node, b.to_u32(), text.next_grapheme(b).to_u32())
+        if !all.is_empty() { return .Some(paint.Rect { w: 0.0, ..all[0] }) }
+    }
+    if b > 0 {
+        let all = p.tree.text_rects(p.dom, p.css, at.node, text.prev_grapheme(b).to_u32(), b.to_u32())
+        if !all.is_empty() {
+            let r = all[all.len() - 1]
+            return .Some(paint.Rect { x: r.x + r.w, w: 0.0, ..r })
+        }
+    }
+    .None
+}
+
+/// Scrolls so that the caret in a field or an editing host shows.
+priv fn reveal_caret(mut p: page.Page, n: dom.NodeId) {
+    p.update_layout()
+    let at = if takes_text(p.dom, n) {
+        let c: view dom.Control = p.dom.controls[p.dom.nodes[n.i].control]
+        dom.Point { node: n, at: if c.backward { c.from } else { c.to } }
+    } else if ends(p) is .Some(s) { s.1 } else { return }
+    let around = if p.dom.is_element(at.node) { at.node } else { p.dom.parent_element(at.node) }
+    // An empty line has no letters to stand at.
+    let r = caret_rect(p, at) ?? bounds(p, around)
+    show_rect(mut p, around, r, "nearest", "nearest")
+}
+
+/// The start or the end of the line, as laid out, that a place is on.
+priv fn line_end(mut p: page.Page, root: dom.NodeId, at: dom.Point, back: bool) -> Option<dom.Point> {
+    p.update_layout()
+    let r = caret_rect(p, at)?
+    let found = nearest_place(p, root, if back { -1.0e6 } else { 1.0e6 }, r.y + r.h / 2.0)?
+    .Some(in_units(p, found))
+}
+
+/// The place above or below another one, a line or a screen away.
+priv fn line_beside(mut p: page.Page, root: dom.NodeId, at: dom.Point, far: bool, back: bool) -> Option<dom.Point> {
+    p.update_layout()
+    let r = caret_rect(p, at)?
+    let x = p.web.input.goal ?? r.x
+    p.web.input.goal = .Some(x)
+    let by = if far { (bounds(p, root).h.min(p.view.height) - r.h).max(r.h) } else { r.h }
+    let y = r.y + r.h / 2.0 + (if back { -by } else { by })
+    let found = in_units(p, nearest_place(p, root, x, y)?)
+    // Past the first or the last line, the caret goes to the end of the text.
+    let there = caret_rect(p, found)?
+    if (there.y - r.y).abs() >= r.h / 2.0 { return .Some(found) }
+    nearest_place(p, root, if back { -1.0e6 } else { 1.0e6 }, y).map { move q => in_units(p, q) }
+}
+
+priv fn in_units(p: page.Page, at: dom.Point) -> dom.Point {
+    let text = if p.dom.kind(at.node) == .Text { p.dom.nodes[at.node.i].text.clone() } else { p.dom.typed_value(at.node) }
+    dom.Point { node: at.node, at: dom.unit_of(text, at.at.to_u64()) }
+}

@@ -1,0 +1,461 @@
+/// Windows on the screen. This is an X11 client of our own, straight over the server's socket;
+/// Wayland desktops run it through XWayland.
+namespace hemo.window
+
+/// The connection to the X server and what we know about it. One thread owns it.
+///
+/// Every turn of the main loop: wait for `fd`, `read` what happened, `draw` what changed unless
+/// `busy`, and `flush`.
+pub struct Display {
+    /// For `std.sys.Poll`: watch it for reading, and for writing as long as `flush` answers true.
+    pub fd: i32
+    /// Device pixels per CSS pixel.
+    pub scale: f32
+
+    priv inbox: std.bytes.Bytes
+    priv outbox: std.bytes.Bytes
+    /// How much of `outbox` is already sent.
+    priv sent: u64
+    /// Requests made so far. The server counts along: its answers carry the number.
+    priv sequence: u64
+    priv asked: std.VecDeque<Asked>
+
+    priv screen: Screen
+    /// The next number for something we make on the server.
+    priv next_id: u32
+    /// The longest request, in bytes.
+    priv max_request: u64
+    priv atoms: Map<str, u32>
+    priv extensions: Map<str, Extension>
+    /// A graphics context, which every picture needs one of.
+    priv gc: u32
+    priv cursor_font: u32
+    priv cursors: Vec<(u16, u32)>
+
+    priv windows: Vec<Shown>
+    /// A window that never shows. Copied text belongs to it, so that it outlives the others.
+    priv hidden: u32
+    /// The server's time in the last event, in milliseconds. It wraps around.
+    priv time: u32
+    priv clicks: Clicks
+    /// Set when XInput2 reports the mouse, and with it smooth scrolling.
+    priv smooth: bool
+    priv axes: Vec<Axis>
+    priv keyboard: Keyboard
+    priv shared: Shared
+    priv clipboard: str
+    priv primary: str
+    priv pasting: Option<Pasting>
+}
+
+/// One of our windows.
+@derive(Copy, Eq)
+pub struct Window {
+    pub id: u32
+}
+
+/// What we remember of a window.
+@derive(Copy)
+priv struct Shown {
+    id: u32
+    width: u32
+    height: u32
+    focused: bool
+    cursor: Option<css.Cursor>
+}
+
+/// Why there is no display.
+@derive(Show)
+pub struct NoDisplay {
+    pub why: str
+}
+
+@derive(Copy)
+priv struct Asked {
+    sequence: u16
+    question: Question
+}
+
+/// What an answer from the server is about.
+@derive(Copy)
+priv enum Question {
+    /// A place in `ATOMS` or `EXTENSIONS`.
+    Atom(u64)
+    Extension(u64)
+    Resources
+    MaxRequest
+    InputVersion
+    Axes
+    Keymap
+    /// The first pixel in the shared memory with this number, as the server sees it.
+    Attached(u32)
+    Paste
+}
+
+@derive(Copy)
+priv struct Extension {
+    opcode: u8
+    first_event: u8
+}
+
+/// Names that the server gives numbers to.
+const ATOMS: [str; 21] = [
+    "ATOM", "CARDINAL", "STRING", "PRIMARY", "CLIPBOARD", "TARGETS", "UTF8_STRING", "text/plain;charset=utf-8", "INCR",
+    "HEMO_PASTE", "RESOURCE_MANAGER", "WM_NAME", "WM_CLASS", "WM_NORMAL_HINTS", "WM_SIZE_HINTS", "WM_PROTOCOLS",
+    "WM_DELETE_WINDOW", "_NET_WM_NAME", "_NET_WM_ICON", "_NET_WM_STATE", "_NET_WM_STATE_FULLSCREEN",
+]
+
+const EXTENSIONS: [str; 4] = ["BIG-REQUESTS", "MIT-SHM", "XInputExtension", "XKEYBOARD"]
+
+/// The longest message we take from the server. Longer ones make no sense.
+const MAX_MESSAGE: u64 = 64 * 1024 * 1024
+
+/// How long the server may take to answer while we connect, in milliseconds.
+const PATIENCE: i32 = 10_000
+
+/// Connects to the display that $DISPLAY names.
+pub fn Display.open() -> Display needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { NoDisplay } {
+    let name = std.sys.Env.var("DISPLAY") ?? ""
+    if name.is_empty() { fail NoDisplay { why: "No display: set DISPLAY, or use hemo's headless commands." } }
+    let (number, screen) = parse_name(name)?
+    let path = "/tmp/.X11-unix/X$number"
+    let fd = try {
+        std.os.into_raw(std.os.unix_connect_nonblocking(path)?)
+    } catch {
+        std.os.Errno { code } =>
+            fail NoDisplay { why: "No display at $name: $path: ${std.sys.io_of(code, path).kind.message()}." }
+    }
+    errdefer std.sys.close_raw(fd)
+    let d = Display.new(fd)
+    d.outbox.push_bytes(greeting(find_cookie(number)))
+    let setup = d.hear_setup(name)?
+    d.screen = parse_setup(setup, screen)?
+    d.max_request = d.screen.max_request
+
+    for i in 0..EXTENSIONS.len() {
+        ask(mut d, .Extension(i), QUERY_EXTENSION, 0, [EXTENSIONS[i].len().to_u32()], EXTENSIONS[i])
+    }
+    for i in 0..ATOMS.len() { ask(mut d, .Atom(i), INTERN_ATOM, 0, [ATOMS[i].len().to_u32()], ATOMS[i]) }
+    d.settle()?
+
+    let big = extension(d, "BIG-REQUESTS").opcode
+    if big != 0 { ask(mut d, .MaxRequest, big, 0, [], []) }
+    let xkb = extension(d, "XKEYBOARD").opcode
+    if xkb == 0 { fail NoDisplay { why: "The display $name has no XKEYBOARD extension, which hemo needs." } }
+    // Version 1.0. Without this the server hides which keyboard layout is on.
+    request(mut d, xkb, KEYBOARD_USE_EXTENSION, [1], [])
+    // Holding a key down then sends presses only, and one release at the end.
+    let detectable_repeat: u32 = 1
+    let flags = [CORE_KEYBOARD, detectable_repeat, detectable_repeat, 0, 0, 0]
+    request(mut d, xkb, KEYBOARD_CLIENT_FLAGS, flags, [])
+    // Tell us about another keyboard, and about new types, symbols or modifiers.
+    let news = [pair(CORE_KEYBOARD.to_u16(), 1 | 2), pair(0, 1), pair(KEYMAP_PARTS, KEYMAP_PARTS)]
+    request(mut d, xkb, KEYBOARD_SELECT_EVENTS, news, [])
+    ask_keymap(mut d)
+    let input = extension(d, "XInputExtension").opcode
+    if input != 0 { ask(mut d, .InputVersion, input, INPUT_QUERY_VERSION, [pair(2, 2)], []) }
+    let resources = atom(d, "RESOURCE_MANAGER")
+    ask(mut d, .Resources, GET_PROPERTY, 0, [d.screen.root, resources, 0, 0, 65536], [])
+    d.settle()?
+    if d.keyboard.map.syms.is_empty() { fail NoDisplay { why: "The display $name has no keyboard we understand." } }
+
+    if d.screen.colormap == 0 {
+        d.screen.colormap = new_id(mut d)
+        request(mut d, CREATE_COLORMAP, 0, [d.screen.colormap, d.screen.root, d.screen.visual], [])
+    }
+    // The context has to be made for something of the same depth as our windows.
+    let pixmap = new_id(mut d)
+    d.gc = new_id(mut d)
+    request(mut d, CREATE_PIXMAP, d.screen.depth, [pixmap, d.screen.root, pair(1, 1)], [])
+    request(mut d, CREATE_GC, 0, [d.gc, pixmap, 0], [])
+    request(mut d, FREE_PIXMAP, 0, [pixmap], [])
+    d.hidden = new_id(mut d)
+    let input_only = pair(0, 2)
+    let property_events: u32 = 0x40_0000
+    let hidden = [d.hidden, d.screen.root, 0, pair(1, 1), input_only, 0, 0x800, property_events]
+    request(mut d, CREATE_WINDOW, 0, hidden, [])
+    d.cursor_font = new_id(mut d)
+    request(mut d, OPEN_FONT, 0, [d.cursor_font, 6], "cursor")
+    d
+}
+
+/// A connection that knows nothing yet.
+fn Display.new(fd: i32) -> Display {
+    Display {
+        fd, scale: 1.0, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), sent: 0, sequence: 0,
+        asked: std.VecDeque.new(), screen: Screen.blank(), next_id: 0, max_request: 262_140, atoms: Map.new(),
+        extensions: Map.new(), gc: 0, cursor_font: 0, cursors: [], windows: [], hidden: 0, time: 0, clicks: Clicks.new(),
+        smooth: false, axes: [], keyboard: Keyboard.new(), shared: Shared.new(), clipboard: "", primary: "",
+        pasting: .None,
+    }
+}
+
+/// Splits `:0.1` into the number of the display and of its screen.
+priv fn parse_name(name: str) -> (u64, u64) fails { NoDisplay } {
+    let .Some(colon) = std.bytes.rfind_byte(name, ':') else {
+        fail NoDisplay { why: "DISPLAY is \"$name\", which should look like \":0\"." }
+    }
+    let host: view str = name[..colon]
+    if !(host.is_empty() || host == "unix") {
+        fail NoDisplay { why: "DISPLAY is \"$name\", but hemo can only use a display on this machine, like \":0\"." }
+    }
+    let numbers = name[colon + 1..].clone().split(".")
+    try {
+        (std.num.parse_u64(numbers[0])?, if numbers.len() > 1 { std.num.parse_u64(numbers[1])? } else { 0 })
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } =>
+            fail NoDisplay { why: "DISPLAY is \"$name\", which should look like \":0\"." }
+    }
+}
+
+/// The secret for this display, or nothing. Not every server wants one.
+priv fn find_cookie(number: u64) -> Vec<u8> needs { std.sys.Env, std.sys.Fs } {
+    let file = std.sys.Env.var("XAUTHORITY") ?? "${std.sys.Env.var("HOME") ?? ""}/.Xauthority"
+    let data = std.sys.Fs.read(file) ?? []
+    let host = std.sys.Fs.read_text("/proc/sys/kernel/hostname") ?? ""
+    parse_cookie(data, host.trim(), number)
+}
+
+/// Finds the secret in an .Xauthority file, preferring an entry for this very host.
+priv fn parse_cookie(file: [u8], host: str, number: u64) -> Vec<u8> {
+    let any_host: u16 = 65535
+    let best: Vec<u8> = []
+    let best_rank: u8 = 0
+    let at: u64 = 0
+    while at + 2 <= file.len() {
+        let family = std.bytes.load_u16_be(file, at)
+        at += 2
+        // The host's address, the display, the kind of secret and the secret, each after its length.
+        let parts: [(u64, u64); 4] = [(0, 0); 4]
+        for i in 0..4 {
+            if at + 2 > file.len() { return best }
+            let end = at + 2 + std.bytes.load_u16_be(file, at).to_u64()
+            if end > file.len() { return best }
+            parts[i] = (at + 2, end)
+            at = end
+        }
+        let address = file[parts[0].0..parts[0].1]
+        let display = file[parts[1].0..parts[1].1]
+        let ours = display.len() == 0 || std.bytes.eq(display, "$number")
+        if !ours || !std.bytes.eq(file[parts[2].0..parts[2].1], "MIT-MAGIC-COOKIE-1") { continue }
+        // The host may have been renamed since. Trying a wrong secret does no harm.
+        let rank: u8 = if std.bytes.eq(address, host) { 3 } else if family == any_host { 2 } else { 1 }
+        if rank > best_rank {
+            best = file[parts[3].0..parts[3].1].to_vec()
+            best_rank = rank
+        }
+    }
+    best
+}
+
+/// The first message, which opens the connection: byte order, version, secret.
+priv fn greeting(cookie: [u8]) -> std.bytes.Bytes {
+    let name: str = if cookie.len() > 0 { "MIT-MAGIC-COOKIE-1" } else { "" }
+    let out = std.bytes.Bytes.new()
+    let little_endian: u8 = 'l'
+    out.push_u16_le(little_endian.to_u16())
+    out.push_u32_le(pair(11, 0))
+    out.push_u32_le(pair(name.len().to_u16(), cookie.len().to_u16()))
+    out.push_u16_le(0)
+    out.push_str(name)
+    pad(mut out)
+    out.push_bytes(cookie)
+    pad(mut out)
+    out
+}
+
+/// Waits for the server to accept us. Answers its whole first message.
+priv fn Display.hear_setup(mut d: Display, name: str) -> Vec<u8> needs { std.os.Libc } fails { NoDisplay } {
+    loop {
+        d.exchange()?
+        let m = d.inbox.view_of()
+        let size = 8 + half_at(m, 6).to_u64() * 4
+        if m.len() < 8 || m.len() < size { continue }
+        if m[0] != 1 {
+            let reason = std.text.from_utf8_lossy(m[8..std.num.min(8 + m[1].to_u64(), size)]).trim()
+            fail NoDisplay { why: "The display $name turned us away: $reason (is XAUTHORITY right?)" }
+        }
+        let setup = m[..size].to_vec()
+        d.inbox.consume(size)
+        return setup
+    }
+}
+
+/// Waits until the server has answered everything.
+priv fn Display.settle(mut d: Display) needs { std.os.Libc } fails { NoDisplay } {
+    let events: Vec<Event> = []
+    loop {
+        digest(mut d, mut events)
+        if d.asked.is_empty() { return }
+        d.exchange()?
+    }
+}
+
+/// Sends what is queued and waits for something to come in.
+priv fn Display.exchange(mut d: Display) needs { std.os.Libc } fails { NoDisplay } {
+    loop {
+        let more = d.flush()
+        let wanted = if more { std.os.POLLIN | std.os.POLLOUT } else { std.os.POLLIN }
+        let batch = std.os.poll_batch(d.fd, wanted)
+        let ready = try {
+            std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), PATIENCE)?
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                0
+            }
+        }
+        if ready == 0 { fail NoDisplay { why: "The display does not answer." } }
+        if batch.items[0].revents == std.os.POLLOUT { continue }
+        if d.receive() is .Some(why) { fail NoDisplay { why } }
+        return
+    }
+}
+
+/// Everything that happened since the last time. Never waits.
+pub fn Display.read(mut d: Display) -> Vec<Event> needs { std.os.Libc } {
+    let events: Vec<Event> = []
+    let end = d.receive()
+    digest(mut d, mut events)
+    // Some answers can't wait for the rest of the main loop: a new keymap, a paste.
+    if d.sent < d.outbox.len() { let _ = d.flush() }
+    if end is .Some(why) { events.push(Event { window: Window { id: 0 }, kind: .Gone(why.clone()) }) }
+    events
+}
+
+/// Takes in what the server sent so far. Answers why the connection ended, if it did.
+priv fn Display.receive(mut d: Display) -> Option<str> needs { std.os.Libc } {
+    let chunk: Vec<u8> = Vec.zeroed_u8(64 * 1024)
+    // Enough for one turn of the main loop. What is left wakes it again.
+    for _ in 0..64 {
+        let n = try {
+            std.sys.read_raw(d.fd, mut chunk)?
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EAGAIN { return .None }
+                return .Some("The display went away: ${std.sys.io_of(code, "").kind.message()}.")
+            }
+        }
+        if n == 0 { return .Some("The display went away.") }
+        d.inbox.push_bytes(chunk[..n])
+        if n < chunk.len() { return .None }
+    }
+    .None
+}
+
+/// Sends what the server takes right now. Answers whether something is left: then call it again
+/// once `fd` can be written.
+pub fn Display.flush(mut d: Display) -> bool needs { std.os.Libc } {
+    // `send` and not `write`: a server that is gone must not end us with a signal.
+    let fd = std.os.from_raw(d.fd)
+    let left = false
+    while d.sent < d.outbox.len() {
+        let result: Result<u64, std.os.Errno> = try std.os.send(fd, d.outbox.view_range(d.sent, d.outbox.len()))
+        match result {
+            .Ok(n) => d.sent += n
+            .Err(e) => {
+                // A server that is gone shows up when reading.
+                left = e.code == std.os.EAGAIN
+                break
+            }
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    if left {
+        // Keep the queue from growing by what is already sent.
+        if d.sent > 1024 * 1024 {
+            d.outbox.consume(d.sent)
+            d.sent = 0
+        }
+    } else {
+        d.outbox.clear()
+        d.sent = 0
+    }
+    left
+}
+
+/// The part of the server's first message that we need.
+@derive(Copy)
+struct Screen {
+    id_base: u32
+    id_mask: u32
+    max_request: u64
+    root: u32
+    width: u32
+    /// In millimeters.
+    width_mm: u32
+    visual: u32
+    depth: u8
+    /// 0 when the visual needs one of its own.
+    colormap: u32
+}
+
+fn Screen.blank() -> Screen {
+    Screen {
+        id_base: 0, id_mask: 0, max_request: 0, root: 0, width: 0, width_mm: 0, visual: 0, depth: 0, colormap: 0,
+    }
+}
+
+/// Reads the server's first message and picks how our windows store colours: always 32 bits a
+/// pixel, as `0xRRGGBB`, whatever the top byte means.
+priv fn parse_setup(m: [u8], screen: u64) -> Screen fails { NoDisplay } {
+    let formats = byte_at(m, 29).to_u64()
+    let formats_at = 40 + padded(half_at(m, 24).to_u64())
+    let big_endian = byte_at(m, 30) != 0
+    // The protocol promises at least 4096 words.
+    let max_request = std.num.max(half_at(m, 26).to_u64(), 4096) * 4
+    let s = Screen { id_base: word_at(m, 12), id_mask: word_at(m, 16), max_request, ..Screen.blank() }
+    let best: u8 = 0
+    let at = formats_at + formats * 8
+    for i in 0..byte_at(m, 28).to_u64() {
+        let start = at
+        let root_visual = word_at(m, start + 32)
+        at += 40
+        for _ in 0..byte_at(m, start + 39) {
+            let depth = byte_at(m, at)
+            let visuals = half_at(m, at + 2).to_u64()
+            at += 8
+            for v in 0..visuals {
+                let visual = at + v * 24
+                if visual >= m.len() { break }
+                let true_color = byte_at(m, visual + 4) == 4 && word_at(m, visual + 8) == 0xFF_0000
+                    && word_at(m, visual + 12) == 0xFF00 && word_at(m, visual + 16) == 0xFF
+                if i != screen || !true_color || bits_per_pixel(m, formats_at, formats, depth) != 32 { continue }
+                let id = word_at(m, visual)
+                let rank: u8 = if id == root_visual { 3 } else if depth == 24 { 2 } else { 1 }
+                if rank > best {
+                    best = rank
+                    s.visual = id
+                    s.depth = depth
+                    s.colormap = if id == root_visual { word_at(m, start + 4) } else { 0 }
+                    s.root = word_at(m, start)
+                    s.width = half_at(m, start + 20).to_u32()
+                    s.width_mm = half_at(m, start + 24).to_u32()
+                }
+            }
+            at += visuals * 24
+        }
+    }
+    if best == 0 || big_endian || s.id_mask == 0 {
+        fail NoDisplay { why: "The display has no screen $screen with 24-bit colour." }
+    }
+    s
+}
+
+priv fn bits_per_pixel(m: [u8], formats_at: u64, formats: u64, depth: u8) -> u8 {
+    for i in 0..formats {
+        if byte_at(m, formats_at + i * 8) == depth { return byte_at(m, formats_at + i * 8 + 1) }
+    }
+    0
+}
+
+/// Device pixels per CSS pixel, in quarters: what the desktop set, or else what the size of the
+/// screen suggests.
+priv fn choose_scale(resources: str, width: u32, width_mm: u32) -> f32 {
+    let dpi: f64 = if width_mm > 0 { width.to_f64() * 25.4 / width_mm.to_f64() } else { 96.0 }
+    for line in resources.lines() {
+        if line.starts_with("Xft.dpi:") { dpi = std.num.parse_f64(line[8..].trim()) ?? dpi }
+    }
+    let quarters = (dpi / 24.0 + 0.5).to_u32()
+    std.num.clamp(quarters, 4, 20).to_f32() / 4.0
+}

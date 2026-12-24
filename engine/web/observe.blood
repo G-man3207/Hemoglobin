@@ -1,0 +1,211 @@
+/// MutationObserver, and `slotchange`: telling scripts what changed once they are done.
+namespace web
+
+/// A MutationObserver that watches something.
+pub struct Watcher {
+    object: js.Object
+    targets: Vec<Watched>
+    /// Its MutationRecords that nobody has seen yet.
+    records: Vec<js.Value>
+}
+
+priv struct Watched {
+    node: dom.NodeId
+    /// Bits such as `CHILD_LIST`.
+    wants: u8
+    /// The attributes it is about. Empty for all.
+    only: Vec<str>
+    /// It was inside of something watched and left the tree. That counts until the observer is told.
+    leaving: bool = false
+}
+
+priv const CHILD_LIST: u8 = 1
+priv const ATTRIBUTE: u8 = 2
+priv const CHARACTERS: u8 = 4
+priv const SUBTREE: u8 = 8
+priv const OLD_ATTRIBUTE: u8 = 16
+priv const OLD_CHARACTERS: u8 = 32
+
+@derive(Copy, js.Builtins)
+pub enum ObserverDo { @js.Builtins(length: 1) Observe, Disconnect, TakeRecords }
+
+pub fn Watcher.trace(w: Watcher, mut m: js.Marker) {
+    m.object(w.object)
+    m.values(w.records)
+}
+
+/// `new MutationObserver(callback)`
+priv fn new_observer(mut p: page.Page, a: js.Args, proto: js.Object) -> js.Value fails { js.Throw } {
+    need(mut p, a, 1)?
+    if !p.vm.is_callable(p.vm.arg(a, 0)) { fail js.type_error(mut p, "parameter 1 is not of type 'Function'.") }
+    let o = p.vm.add_obj(proto, .Host { class: OBSERVER, id: 0 }, js.EXTENSIBLE)
+    p.vm.objs[o.id].items = [p.vm.arg(a, 0)]
+    o.value()
+}
+
+priv fn observer_do(mut p: page.Page, x: ObserverDo, this: js.Value, a: js.Args) -> js.Value fails { js.Throw } {
+    let _ = this_owner(mut p, this, OBSERVER)?
+    let o = this.as_obj()
+    let known = p.web.watchers.find_index { w => w.object == o }
+    match x {
+        .Observe => {
+            let node = node_arg(mut p, a, 0)?
+            let options = p.vm.arg(a, 1)
+            let wants: u8 = 0
+            // Which are given at all, even as `false`.
+            let given: u8 = 0
+            for (name, bit) in [
+                ("attributeOldValue", OLD_ATTRIBUTE), ("attributes", ATTRIBUTE), ("characterData", CHARACTERS), ("characterDataOldValue", OLD_CHARACTERS),
+                ("childList", CHILD_LIST), ("subtree", SUBTREE),
+            ] {
+                let v = option(mut p, options, name)?
+                if !v.is_undefined() { given |= bit }
+                if p.vm.to_bool(v) { wants |= bit }
+            }
+            let list = option(mut p, options, "attributeFilter")?
+            let only: Vec<str> = []
+            if !list.is_undefined() { for v in js.list_from(mut p, list)? { only.push(js.to_text(mut p, v)?) } }
+            if given & ATTRIBUTE == 0 && (given & OLD_ATTRIBUTE != 0 || !list.is_undefined()) { wants |= ATTRIBUTE }
+            if given & CHARACTERS == 0 && given & OLD_CHARACTERS != 0 { wants |= CHARACTERS }
+            if wants & ATTRIBUTE == 0 && (wants & OLD_ATTRIBUTE != 0 || !list.is_undefined()) || wants & CHARACTERS == 0 && wants & OLD_CHARACTERS != 0 {
+                fail js.type_error(mut p, "The options object asks for more about attributes or character data, but not for these.")
+            }
+            if wants & (CHILD_LIST | ATTRIBUTE | CHARACTERS) == 0 {
+                fail js.type_error(mut p, "The options object must set at least one of 'attributes', 'characterData', or 'childList' to true.")
+            }
+            let i = known ?? p.web.watchers.len()
+            if i == p.web.watchers.len() { p.web.watchers.push(Watcher { object: o, targets: [], records: [] }) }
+            // What is watched already is watched in the new way.
+            p.web.watchers[i].targets.retain { t => t.node != node || t.leaving }
+            p.web.watchers[i].targets.push(Watched { node, wants, only: move only })
+            p.dom.watching = true
+            js.UNDEFINED
+        }
+        .Disconnect => {
+            if known is .Some(i) { let _ = p.web.watchers.try_remove(i) }
+            p.dom.watching = !p.web.watchers.is_empty()
+            js.UNDEFINED
+        }
+        .TakeRecords => {
+            let records = if known is .Some(i) { std.mem.take(mut p.web.watchers[i].records) } else { [] }
+            p.vm.new_array(move records).value()
+        }
+    }
+}
+
+/// Drops what observers watched from nodes that are gone.
+priv fn forget_watched(mut p: page.Page) {
+    let all = std.mem.take(mut p.web.watchers)
+    for w in mut all { w.targets.retain { t => p.dom.kind(t.node) != .Free } }
+    all.retain { w => !w.targets.is_empty() || !w.records.is_empty() }
+    p.dom.watching = !all.is_empty()
+    p.web.watchers = move all
+}
+
+/// Turns the changes since the last time into records for those who watch.
+priv fn note_changes(mut p: page.Page) {
+    for slot in std.mem.take(mut p.dom.slots) {
+        if !p.web.slots.contains(slot) { p.web.slots.push(slot) }
+        notify_soon(mut p)
+    }
+    if p.dom.changes.is_empty() { return }
+    for c in std.mem.take(mut p.dom.changes) {
+        let (node, kind, old_kind) = match c {
+            .Attribute { node, .. } => (node, ATTRIBUTE, OLD_ATTRIBUTE)
+            .Text { node, .. } => (node, CHARACTERS, OLD_CHARACTERS)
+            .Children { parent, .. } => (parent, CHILD_LIST, 0u8)
+        }
+        // With and without the old value: observers of one kind share a record.
+        let made = [js.UNDEFINED, js.UNDEFINED]
+        for i in 0..p.web.watchers.len() {
+            let bits: u8 = 0
+            for t in p.web.watchers[i].targets {
+                let fits = t.wants & kind != 0 && (t.node == node || t.wants & SUBTREE != 0 && p.dom.is_inside(node, t.node))
+                    && (t.only.is_empty() || c is .Attribute { name, space, .. } && space == dom.NO_WORD && t.only.contains(name))
+                if fits { bits |= t.wants }
+            }
+            if bits == 0 { continue }
+            let which: u64 = if bits & old_kind != 0 { 1 } else { 0 }
+            if made[which].is_undefined() { made[which] = new_record(mut p, c, which == 1) }
+            p.web.watchers[i].records.push(made[which])
+            notify_soon(mut p)
+        }
+        if c is .Children { parent, removed, .. } { follow_removed(mut p, parent, removed) }
+    }
+}
+
+/// Goes on watching what left a tree that is watched, until the observers are told.
+priv fn follow_removed(mut p: page.Page, parent: dom.NodeId, removed: Vec<dom.NodeId>) {
+    for i in 0..p.web.watchers.len() {
+        let more: Vec<Watched> = []
+        for t in p.web.watchers[i].targets {
+            if t.wants & SUBTREE == 0 || !p.dom.is_inside(parent, t.node) { continue }
+            for n in removed { more.push(Watched { node: n, wants: t.wants, only: t.only.clone(), leaving: true }) }
+        }
+        if more.is_empty() { continue }
+        p.web.watchers[i].targets.append_move(move more)
+        notify_soon(mut p)
+    }
+}
+
+/// A MutationRecord.
+priv fn new_record(mut p: page.Page, c: dom.Change, with_old: bool) -> js.Value {
+    let o = p.vm.add_obj(p.web.proto(.MutationRecord), .Plain, js.EXTENSIBLE)
+    let kind = match c { .Attribute { .. } => "attributes", .Text { .. } => "characterData", .Children { .. } => "childList" }
+    let node = match c { .Attribute { node, .. } => node, .Text { node, .. } => node, .Children { parent, .. } => parent }
+    let (added, removed, prev, next): (Vec<dom.NodeId>, Vec<dom.NodeId>, dom.NodeId, dom.NodeId) = match c {
+        .Children { added, removed, prev, next, .. } => (added.clone(), removed.clone(), prev, next)
+        _ => ([], [], dom.NONE, dom.NONE)
+    }
+    let name: Option<str> = if c is .Attribute { name, .. } { .Some(name.clone()) } else { .None }
+    let space = if c is .Attribute { space, .. } { space } else { dom.NO_WORD }
+    let old: Option<str> = match c {
+        .Attribute { old, .. } if with_old => old.clone()
+        .Text { old, .. } if with_old => .Some(old.clone())
+        _ => .None
+    }
+    p.vm.put(o, "type", text_value(mut p, kind))
+    p.vm.put(o, "target", wrap(mut p, node))
+    p.vm.put(o, "addedNodes", static_list(mut p, move added))
+    p.vm.put(o, "removedNodes", static_list(mut p, move removed))
+    p.vm.put(o, "previousSibling", wrap(mut p, prev))
+    p.vm.put(o, "nextSibling", wrap(mut p, next))
+    p.vm.put(o, "attributeName", value_or_null(mut p, move name))
+    p.vm.put(o, "attributeNamespace", space_value(mut p, space))
+    p.vm.put(o, "oldValue", value_or_null(mut p, move old))
+    o.value()
+}
+
+/// Queues the job that calls observers, unless it is waiting already.
+priv fn notify_soon(mut p: page.Page) {
+    if p.web.notifying { return }
+    p.web.notifying = true
+    let f = p.vm.new_native("", 0, .Web(.Node(.Notify)))
+    js.queue_job(mut p.vm, f.value(), [])
+}
+
+/// The job itself. Each callback becomes a job of its own right behind this one, so that it runs like
+/// any other script.
+priv fn notify(mut p: page.Page) {
+    p.web.notifying = false
+    let jobs: Vec<(js.Value, Vec<js.Value>)> = []
+    for i in 0..p.web.watchers.len() {
+        p.web.watchers[i].targets.retain { t => !t.leaving }
+        let records = std.mem.take(mut p.web.watchers[i].records)
+        if records.is_empty() { continue }
+        let o = p.web.watchers[i].object
+        let list = p.vm.new_array(move records)
+        jobs.push((bound(mut p, p.vm.element(o, 0), o.value()), [list.value(), o.value()]))
+    }
+    for slot in std.mem.take(mut p.web.slots) {
+        let f = p.vm.new_native_with("", 0, .Web(.Node(.SlotChange)), wrap(mut p, slot))
+        jobs.push((f.value(), []))
+    }
+    jobs.reverse()
+    for (f, args) in jobs { p.vm.jobs.push_front(.Call { f, args: args.clone() }) }
+}
+
+/// `f.bind(this)`
+priv fn bound(mut p: page.Page, f: js.Value, this: js.Value) -> js.Value {
+    p.vm.add_obj(p.vm.proto(.Function), .Bound { target: f.as_obj(), this }, js.EXTENSIBLE).value()
+}

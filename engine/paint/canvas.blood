@@ -1,7 +1,8 @@
 /// Drawing into memory: shapes, gradients, images, shadows and text, with smooth edges.
+///
+/// This file has the canvas itself: its transforms and clips, and filling shapes. A shape becomes
+/// spans of coverage, row by row; `put` sends them through the clip to the pixels.
 namespace paint
-
-// Stub: everything below keeps its signature and gets its real body here.
 
 @derive(Copy, Eq)
 pub enum Cap { Butt, Round, Square }
@@ -47,58 +48,442 @@ pub struct Bitmap {
 
 /// A bitmap to draw on, with a stack of transforms, clips and layers.
 pub struct Canvas {
+    /// Where drawing goes: the layer's own bitmap while one is open.
     pub bitmap: Bitmap
+    priv now: State
+    priv saved: Vec<State>
+    /// Every clip that needs one adds a mask, so the last is the one that counts.
+    priv masks: Vec<Mask>
+    priv raster: Raster
+    /// Room for shapes on their way to the raster.
+    priv path: Path
+    priv room: Room
 }
 
+@derive(Copy)
+priv struct State {
+    pub matrix: Matrix
+    /// The pixels that can change.
+    pub clip: Area
+    /// Whether the last mask says how much each of them can.
+    pub masked: bool
+    /// How many masks there were when the state was saved.
+    pub masks: u64
+}
+
+/// How much of each pixel in `area` a clip lets through, row by row.
+priv struct Mask {
+    pub area: Area
+    pub cover: Vec<u8>
+    /// For each row, a stretch of columns that are open entirely, so that most spans needn't look.
+    pub open: Vec<(i32, i32)>
+}
+
+/// Memory that one row after the other uses again.
+priv struct Room {
+    /// The colours of a gradient. See `Gradient`.
+    pub ramp: Vec<u32>
+    pub colors: Vec<u32>
+    pub cover: Vec<u8>
+}
+
+/// Whole pixels, up to but not including `x1` and `y1`.
+@derive(Copy)
+priv struct Area {
+    pub x0: i32
+    pub y0: i32
+    pub x1: i32
+    pub y1: i32
+}
+
+/// More pixels than any screen or page has. A canvas that asks for more gets none.
+const MAX_PIXELS: u64 = 1 << 28
+
 pub fn Canvas.new(width: u32, height: u32) -> Canvas {
+    let bitmap = new_bitmap(width, height)
+    let clip = Area { x0: 0, y0: 0, x1: bitmap.width.to_i32(), y1: bitmap.height.to_i32() }
+    Canvas {
+        bitmap: move bitmap, now: State { matrix: IDENTITY, clip, masked: false, masks: 0 }, saved: [], masks: [],
+        raster: Raster.new(), path: Path.new(), room: Room { ramp: [], colors: [], cover: [] },
+    }
+}
+
+/// Transparent, and empty when it would be too large.
+priv fn new_bitmap(width: u32, height: u32) -> Bitmap {
     let n = width.to_u64() * height.to_u64()
-    Canvas { bitmap: Bitmap { width, height, pixels: Vec.filled<u32>(n, 0), opaque: false } }
+    if n > MAX_PIXELS { return Bitmap { width: 0, height: 0, pixels: [], opaque: false } }
+    Bitmap { width, height, pixels: Vec.filled<u32>(n, 0), opaque: false }
 }
 
 /// Everything becomes this colour, whatever the clip.
-pub fn Canvas.clear(mut c: Canvas, color: css.Color) {}
+pub fn Canvas.clear(mut c: Canvas, color: css.Color) {
+    fill(mut c.bitmap.pixels.view_of_mut(), premultiply(color))
+    c.bitmap.opaque = color.rgba & 255 == 255
+}
+
+// --- Transforms and clips -----------------------------------------------------------------------
 
 /// Remembers the transform and the clip; `restore` brings them back.
-pub fn Canvas.save(mut c: Canvas) {}
+pub fn Canvas.save(mut c: Canvas) { c.saved.push(State { masks: c.masks.len(), ..c.now }) }
 
-pub fn Canvas.restore(mut c: Canvas) {}
+pub fn Canvas.restore(mut c: Canvas) {
+    if c.saved.try_pop() is .Some(s) {
+        c.now = s
+        c.masks.truncate(s.masks)
+    }
+}
 
 /// Applies `m` before the current transform.
-pub fn Canvas.transform(mut c: Canvas, m: Matrix) {}
+pub fn Canvas.transform(mut c: Canvas, m: Matrix) { c.now.matrix = c.now.matrix.after(m) }
 
-pub fn Canvas.translate(mut c: Canvas, x: f32, y: f32) {}
-
-pub fn Canvas.clip_rect(mut c: Canvas, r: Rect) {}
-
-pub fn Canvas.clip_rounded(mut c: Canvas, r: Rect, radii: Radii) {}
-
-pub fn Canvas.clip_path(mut c: Canvas, path: Path, rule: FillRule) {}
+pub fn Canvas.translate(mut c: Canvas, x: f32, y: f32) {
+    let (e, f) = c.now.matrix.apply(x, y)
+    c.now.matrix.e = e
+    c.now.matrix.f = f
+}
 
 /// What can still be drawn on, in the current coordinates. Callers skip what lies outside.
-pub fn Canvas.clip_bounds(c: Canvas) -> Rect { Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+pub fn Canvas.clip_bounds(c: Canvas) -> Rect {
+    let a = c.now.clip
+    let .Some(back) = c.now.matrix.inverse() else { return Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+    if a.is_empty() { return Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+    back.bounds(a.rect())
+}
 
-/// Starts a layer: what follows is drawn aside, and `pop_layer` puts it down as one, with this
-/// opacity and these filters.
-pub fn Canvas.push_layer(mut c: Canvas, opacity: f32, filters: [css.Filter]) {}
+pub fn Canvas.clip_rect(mut c: Canvas, r: Rect) {
+    let b = c.now.matrix.bounds(r)
+    let area = touched(b, c.now.clip)
+    if r.is_empty() || area.is_empty() {
+        c.now.clip = NO_AREA
+        return
+    }
+    if c.now.matrix.is_upright() {
+        // Beyond the clip an edge can be anywhere. Inside, it has to be between two pixels.
+        let whole = b.intersect(c.now.clip.rect())
+        if is_whole(whole.x) && is_whole(whole.y) && is_whole(whole.x + whole.w) && is_whole(whole.y + whole.h) {
+            c.now.clip = Area {
+                x0: whole.x.round().to_i32(), y0: whole.y.round().to_i32(), x1: (whole.x + whole.w).round().to_i32(),
+                y1: (whole.y + whole.h).round().to_i32(),
+            }
+            return
+        }
+    }
+    c.path.clear()
+    c.path.add_rect(r)
+    c.clip_shape(area, .NonZero, false)
+}
 
-pub fn Canvas.pop_layer(mut c: Canvas) {}
+pub fn Canvas.clip_rounded(mut c: Canvas, r: Rect, radii: Radii) {
+    let fitted = fit(r, radii)
+    if fitted.is_square() {
+        c.clip_rect(r)
+        return
+    }
+    let area = touched(c.now.matrix.bounds(r), c.now.clip)
+    c.path.clear()
+    c.path.add_rounded(r, fitted)
+    c.clip_shape(area, .NonZero, false)
+}
 
-pub fn Canvas.fill_rect(mut c: Canvas, r: Rect, brush: Brush) {}
+/// Takes a rounded box out of the clip. It costs time for the whole clip, so make that small first.
+pub fn Canvas.clip_out(mut c: Canvas, r: Rect, radii: Radii) {
+    if r.is_empty() { return }
+    c.path.clear()
+    c.path.add_rounded(r, fit(r, radii))
+    let area = c.now.clip
+    c.clip_shape(area, .NonZero, true)
+}
 
-pub fn Canvas.fill_rounded(mut c: Canvas, r: Rect, radii: Radii, brush: Brush) {}
+pub fn Canvas.clip_path(mut c: Canvas, path: Path, rule: FillRule) {
+    let area = touched(c.now.matrix.bounds(path.bounds()), c.now.clip)
+    c.path.clear()
+    c.path.commands.append_copy(path.commands)
+    c.path.points.append_copy(path.points)
+    c.clip_shape(area, rule, false)
+}
+
+/// More memory for masks than a page needs. Clips after that only get smaller, not another shape.
+const MAX_MASKS: u64 = 1 << 28
+
+/// Clips to the shape in `c.path`, or to what is outside of it. `area` is all that can remain.
+priv fn Canvas.clip_shape(mut c: Canvas, area: Area, rule: FillRule, outside: bool) {
+    c.now.clip = if area.is_empty() { NO_AREA } else { area }
+    let (width, height) = (c.now.clip.width(), c.now.clip.height())
+    let held: u64 = 0
+    for m in c.masks { held += m.cover.len() }
+    if width == 0 || held + width * height > MAX_MASKS { return }
+    let blank: u8 = if outside { 255 } else { 0 }
+    let whole_row = if outside { (area.x0, area.x1) } else { (area.x0, area.x0) }
+    let new = Mask { area, cover: Vec.filled<u8>(width * height, blank), open: Vec.filled<(i32, i32)>(height, whole_row) }
+    begin(mut c.raster, area)
+    c.raster.add(c.path, c.now.matrix)
+    while c.raster.next_row(rule) {
+        let y = (c.raster.row - area.y0).to_u64()
+        let row = y * width
+        // The longest open stretch, between the shape's spans or in one of them.
+        let best = (area.x0, area.x0)
+        let at = area.x0
+        for s in c.raster.spans {
+            let end = s.x + s.len.to_i32()
+            if outside {
+                if s.x - at > best.1 - best.0 { best = (at, s.x) }
+                at = end
+            } else if s.cover == 255 && s.len.to_i32() > best.1 - best.0 {
+                best = (s.x, end)
+            }
+            let k = if outside { 255 - s.cover } else { s.cover }
+            for i in (s.x - area.x0).to_u64()..(end - area.x0).to_u64() { new.cover[row + i] = k }
+        }
+        if outside && area.x1 - at > best.1 - best.0 { best = (at, area.x1) }
+        new.open[y] = best
+    }
+    if c.now.masked {
+        let old = c.masks[c.masks.len() - 1]
+        for y in 0..height {
+            let from = ((area.y0 - old.area.y0).to_u64() + y) * old.area.width() + (area.x0 - old.area.x0).to_u64()
+            mul_cover(mut new.cover.slice_mut(y * width, (y + 1) * width), old.cover.view_of()[from..from + width])
+            let (a, b) = (new.open[y], old.open[(area.y0 - old.area.y0).to_u64() + y])
+            let x0 = std.num.max(a.0, b.0)
+            new.open[y] = (x0, std.num.max(x0, std.num.min(a.1, b.1)))
+        }
+        // A mask that no saved state needs makes place for the new one.
+        let shared = if c.saved.is_empty() { 0 } else { c.saved[c.saved.len() - 1].masks }
+        if c.masks.len() > shared { c.masks.truncate(c.masks.len() - 1) }
+    }
+    c.masks.push(move new)
+    c.now.masked = true
+}
+
+// --- Shapes -------------------------------------------------------------------------------------
+
+pub fn Canvas.fill_rect(mut c: Canvas, r: Rect, brush: Brush) {
+    if r.is_empty() { return }
+    if !c.now.matrix.is_upright() {
+        c.path.clear()
+        c.path.add_rect(r)
+        c.fill_shape(c.now.matrix.bounds(r), .NonZero, brush)
+        return
+    }
+    let b = c.now.matrix.bounds(r)
+    let area = touched(b, c.now.clip)
+    if area.is_empty() { return }
+    let paint = c.paint(brush)
+    let spans: Vec<Span> = []
+    for y in area.y0..area.y1 {
+        // Only the first and the last row can be partly covered.
+        if y <= area.y0 + 1 || y == area.y1 - 1 { box_row(b, area, y, 1.0, mut spans) }
+        paint_row(mut c.bitmap, mut c.room, c.masks.get_view(c.now.mask(c.masks.len())), y, spans, paint)
+    }
+}
+
+pub fn Canvas.fill_rounded(mut c: Canvas, r: Rect, radii: Radii, brush: Brush) {
+    let fitted = fit(r, radii)
+    if fitted.is_square() {
+        c.fill_rect(r, brush)
+        return
+    }
+    c.path.clear()
+    c.path.add_rounded(r, fitted)
+    c.fill_shape(c.now.matrix.bounds(r), .NonZero, brush)
+}
 
 /// The area between two rounded rectangles: a border.
-pub fn Canvas.fill_ring(mut c: Canvas, outer: Rect, outer_radii: Radii, inner: Rect, inner_radii: Radii, brush: Brush) {}
+pub fn Canvas.fill_ring(mut c: Canvas, outer: Rect, outer_radii: Radii, inner: Rect, inner_radii: Radii, brush: Brush) {
+    if outer.is_empty() { return }
+    let area = touched(c.now.matrix.bounds(outer), c.now.clip)
+    if area.is_empty() { return }
+    begin(mut c.raster, area)
+    c.path.clear()
+    c.path.add_rounded(outer, fit(outer, outer_radii))
+    c.raster.add(c.path, c.now.matrix)
+    let hole = inner.intersect(outer)
+    if !hole.is_empty() {
+        c.path.clear()
+        c.path.add_rounded(hole, fit(hole, inner_radii))
+        c.raster.cut(c.path, c.now.matrix)
+    }
+    c.fill_raster(.NonZero, brush)
+}
 
-pub fn Canvas.fill_path(mut c: Canvas, path: Path, rule: FillRule, brush: Brush) {}
+pub fn Canvas.fill_path(mut c: Canvas, path: Path, rule: FillRule, brush: Brush) {
+    let area = touched(c.now.matrix.bounds(path.bounds()), c.now.clip)
+    if area.is_empty() { return }
+    begin(mut c.raster, area)
+    c.raster.add(path, c.now.matrix)
+    c.fill_raster(rule, brush)
+}
 
-pub fn Canvas.stroke_path(mut c: Canvas, path: Path, stroke: Stroke, brush: Brush) {}
+/// Fills the shape in `c.path`, which lies within `bounds` on the canvas.
+priv fn Canvas.fill_shape(mut c: Canvas, bounds: Rect, rule: FillRule, brush: Brush) {
+    let area = touched(bounds, c.now.clip)
+    if area.is_empty() { return }
+    begin(mut c.raster, area)
+    c.raster.add(c.path, c.now.matrix)
+    c.fill_raster(rule, brush)
+}
 
-/// Draws the part `from` of an image into `to`, smoothly unless `crisp`.
-pub fn Canvas.draw_bitmap(mut c: Canvas, image: Bitmap, from: Rect, to: Rect, opacity: f32, crisp: bool) {}
+/// Fills the shape in `c.raster`.
+priv fn Canvas.fill_raster(mut c: Canvas, rule: FillRule, brush: Brush) {
+    let paint = c.paint(brush)
+    while c.raster.next_row(rule) {
+        paint_row(mut c.bitmap, mut c.room, c.masks.get_view(c.now.mask(c.masks.len())), c.raster.row, c.raster.spans, paint)
+    }
+}
 
-/// A blurred box, outside of `r` or, when `inset`, inside. `blur` is the CSS blur radius.
-pub fn Canvas.draw_shadow(mut c: Canvas, r: Rect, radii: Radii, blur: f32, color: css.Color, inset: bool) {}
+/// A brush under the current transform.
+@derive(Copy)
+priv enum Paint {
+    Color(u32)
+    Gradient(Gradient)
+}
 
-/// Draws glyphs with the pen starting at `(x, y)` on the baseline.
-pub fn Canvas.draw_glyphs(mut c: Canvas, mut fonts: font.Fonts, glyphs: [font.Glyph], size: f32, x: f32, y: f32, color: css.Color) {}
+priv fn Canvas.paint(mut c: Canvas, brush: Brush) -> Paint {
+    if brush is .Color(k) { return .Color(premultiply(k)) }
+    if prepare(brush, c.now.matrix, mut c.room.ramp) is .Some(g) { .Gradient(g) } else { .Color(0) }
+}
+
+/// Paints the spans of row `y`.
+priv fn paint_row(mut to: Bitmap, mut room: Room, mask: Option<view Mask>, y: i32, spans: [Span], paint: Paint) {
+    match paint {
+        .Color(k) => if k != 0 { put(mut to, mut room, mask, y, spans, .Color(k)) }
+        .Gradient(g) => {
+            // Colours for spans that are close to each other are worked out in one go.
+            let i: u64 = 0
+            while i < spans.len {
+                let x = spans[i].x
+                let end = x
+                let j = i
+                while j < spans.len && spans[j].x - end < 16 {
+                    end = spans[j].x + spans[j].len.to_i32()
+                    j += 1
+                }
+                let n = ((end - x).to_u64() + 7) / 8 * 8
+                make_room(mut room.colors, n)
+                // From top to bottom, a row has one colour.
+                let one = g.kind is .Linear && (g.m.a * n.to_f32() * g.n).abs() < 0.1
+                shade(g, room.ramp, mut room.colors.slice_mut(0, if one { 8 } else { n }), x, y)
+                let ink: Ink = if one { .Color(room.colors[0]) } else { .Row(x) }
+                put(mut to, mut room, mask, y, spans[i..j], ink)
+                i = j
+            }
+        }
+    }
+}
+
+/// The colours of a span: one, or those in `Room.colors`, which start at this column.
+@derive(Copy)
+priv enum Ink {
+    Color(u32)
+    Row(i32)
+}
+
+/// Puts spans of row `y` on the bitmap, through the clip.
+priv fn put(mut to: Bitmap, mut room: Room, mask: Option<view Mask>, y: i32, spans: [Span], ink: Ink) {
+    let row = y.to_u64() * to.width.to_u64()
+    for s in spans {
+        let n = s.len.to_u64()
+        let at = row + s.x.to_u64()
+        let pixels = to.pixels.slice_mut(at, at + n)
+        if mask is .Some(m) {
+            let line = (y - m.area.y0).to_u64()
+            let open = m.open[line]
+            if s.x < open.0 || s.x + s.len.to_i32() > open.1 {
+                let from = line * m.area.width() + (s.x - m.area.x0).to_u64()
+                let cover = m.cover.view_of()[from..from + n]
+                if s.cover != 255 {
+                    room.cover.clear()
+                    room.cover.resize_u8(n, s.cover)
+                    mul_cover(mut room.cover.slice_mut(0, n), cover)
+                    cover = room.cover.view_of()
+                }
+                match ink {
+                    .Color(k) => put_color_masked(mut pixels, k, cover)
+                    .Row(x) => {
+                        let first = (s.x - x).to_u64()
+                        put_pixels_masked(mut pixels, room.colors.view_of()[first..first + n], cover)
+                    }
+                }
+                continue
+            }
+        }
+        match ink {
+            .Color(k) => put_color(mut pixels, times(k, s.cover.to_u32()))
+            .Row(x) => {
+                let first = (s.x - x).to_u64()
+                put_pixels(mut pixels, room.colors.view_of()[first..first + n], s.cover.to_u32())
+            }
+        }
+    }
+}
+
+// --- Areas and coverage -------------------------------------------------------------------------
+
+const NO_AREA: Area = Area { x0: 0, y0: 0, x1: 0, y1: 0 }
+
+priv fn Area.is_empty(a: Area) -> bool { a.x0 >= a.x1 || a.y0 >= a.y1 }
+
+priv fn Area.width(a: Area) -> u64 { std.num.max(a.x1 - a.x0, 0).to_u64() }
+
+priv fn Area.height(a: Area) -> u64 { std.num.max(a.y1 - a.y0, 0).to_u64() }
+
+priv fn Area.rect(a: Area) -> Rect {
+    Rect { x: a.x0.to_f32(), y: a.y0.to_f32(), w: (a.x1 - a.x0).to_f32(), h: (a.y1 - a.y0).to_f32() }
+}
+
+/// The pixels of `within` that `r` touches. Empty when `r` isn't made of numbers.
+priv fn touched(r: Rect, within: Area) -> Area {
+    if !(r.x <= r.x + r.w && r.y <= r.y + r.h) { return NO_AREA }
+    Area {
+        x0: std.num.max(r.x.floor().to_i32(), within.x0), y0: std.num.max(r.y.floor().to_i32(), within.y0),
+        x1: std.num.min((r.x + r.w).ceil().to_i32(), within.x1), y1: std.num.min((r.y + r.h).ceil().to_i32(), within.y1),
+    }
+}
+
+/// Whether a coordinate is between two pixels, as far as 8 bits of coverage can tell.
+priv fn is_whole(x: f32) -> bool { (x - x.round()).abs() < 0.002 }
+
+priv fn begin(mut r: Raster, a: Area) { r.begin(a.x0, a.y0, (a.x1 - a.x0).to_u32(), (a.y1 - a.y0).to_u32()) }
+
+/// The coverage of row `y` by an upright box, times `most`. `area` is what counts of the box.
+priv fn box_row(b: Rect, area: Area, y: i32, most: f32, mut spans: Vec<Span>) {
+    spans.clear()
+    let k = most * 255.0 * ((b.y + b.h).min((y + 1).to_f32()) - b.y.max(y.to_f32()))
+    let (left, right) = (b.x.max(area.x0.to_f32()), (b.x + b.w).min(area.x1.to_f32()))
+    let last = area.x1 - 1
+    if area.x0 == last {
+        push_span(mut spans, last, 1, ((right - left) * k + 0.5).to_u8())
+        return
+    }
+    push_span(mut spans, area.x0, 1, (((area.x0 + 1).to_f32() - left) * k + 0.5).to_u8())
+    push_span(mut spans, area.x0 + 1, (last - area.x0 - 1).to_u64(), (k + 0.5).to_u8())
+    push_span(mut spans, last, 1, ((right - last.to_f32()) * k + 0.5).to_u8())
+}
+
+/// Radii that fit into the box: those that don't shrink, all by one factor.
+priv fn fit(r: Rect, radii: Radii) -> Radii {
+    let out = SQUARE
+    for i in 0..4u64 {
+        // Neither numbers below zero nor those without end.
+        out.x[i] = radii.x[i].max(0.0).min(FAR)
+        out.y[i] = radii.y[i].max(0.0).min(FAR)
+    }
+    let k = (r.w / (out.x[0] + out.x[1])).min(r.w / (out.x[3] + out.x[2]))
+    k = k.min(r.h / (out.y[0] + out.y[3])).min(r.h / (out.y[1] + out.y[2]))
+    if k < 1.0 {
+        for i in 0..4u64 {
+            out.x[i] *= k
+            out.y[i] *= k
+        }
+    }
+    out
+}
+
+priv fn Radii.is_square(r: Radii) -> bool {
+    for i in 0..4u64 { if r.x[i] > 0.0 && r.y[i] > 0.0 { return false } }
+    true
+}
+
+priv fn make_room(mut v: Vec<u32>, n: u64) { if v.len() < n { v = Vec.filled<u32>(n, 0) } }
+
+/// Which mask counts, when there are `n`.
+priv fn State.mask(s: State, n: u64) -> u64 { if s.masked { n - 1 } else { std.u64.MAX } }

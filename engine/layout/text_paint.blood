@@ -1,0 +1,356 @@
+/// Painting text: glyphs and their shadows, the lines under and through it, the selection and the caret.
+namespace layout
+
+/// A page's text and what is selected of it, for a light and a dark page.
+const HIGHLIGHT: [css.Color; 2] = [css.Color { rgba: 0xB4D5_FEFF }, css.Color { rgba: 0x2A5A_9AFF }]
+const HIGHLIGHT_TEXT: [css.Color; 2] = [css.BLACK, css.WHITE]
+
+priv fn font_query(s: css.Style) -> font.Query {
+    font.Query { families: s.font_family, weight: s.font_weight, italic: s.font_style != .Normal }
+}
+
+/// By node: whether some of its text is selected. Empty without a selection.
+priv fn selected_nodes(d: dom.Dom, state: PaintState) -> Vec<bool> {
+    if state.from == state.to || state.from.node.is_none() || state.to.node.is_none() { return [] }
+    let out = Vec.filled<bool>(d.nodes.len(), false)
+    let at = state.from.node
+    while at.is_some() {
+        out[at.i] = true
+        if at == state.to.node { break }
+        at = d.following(at, dom.DOCUMENT)
+    }
+    out
+}
+
+/// The part of a run's text that is selected, as bytes of it.
+priv fn selected_part(w: Scene, r: u32) -> (u64, u64) {
+    let d = w.s.d
+    let run = w.s.t.runs[r]
+    let n = run.node
+    let (from, to) = if d.is_element(n) {
+        if n != d.focus { return (0, 0) }
+        w.field
+    } else {
+        if n.i >= w.selected.len() || !w.selected[n.i] || !w.s.c.styles[run.style].user_select { return (0, 0) }
+        (if n == w.state.from.node { w.state.from.at } else { 0 }, if n == w.state.to.node { w.state.to.at } else { std.u32.MAX })
+    }
+    if from >= run.to || to <= run.from { return (0, 0) }
+    (shown_at(d, run, from), shown_at(d, run, to))
+}
+
+/// Where byte `at` of the node's text is in the text of a run.
+priv fn shown_at(d: dom.Dom, run: Run, at: u32) -> u64 { side_by_side(d, run, at, std.u64.MAX).1 }
+
+/// Goes through a run's part of the node's text and the text it shows side by side, up to byte `at`
+/// of the first or byte `shown_to` of the second, and answers both places. A run shows spaces that
+/// follow each other as one, and letters in another case can take more bytes.
+priv fn side_by_side(d: dom.Dom, run: Run, at: u32, shown_to: u64) -> (u32, u64) {
+    let shown: [u8] = run.text
+    let most = std.num.min(shown.len, shown_to)
+    if at <= run.from { return (run.from, 0) }
+    if (run.to - run.from).to_u64() == shown.len || d.is_element(run.node) {
+        let k = std.num.min((at - run.from).to_u64(), most)
+        return (run.from + k.to_u32(), k)
+    }
+    let text: [u8] = d.nodes[run.node.i].text
+    let end = std.num.min(std.num.min(at, run.to).to_u64(), text.len)
+    let i = run.from.to_u64()
+    let j: u64 = 0
+    while i < end && j < most {
+        let space = is_blank(text[i])
+        if space {
+            while i < end && is_blank(text[i]) { i += 1 }
+            if is_blank(shown[j]) { j += 1 }
+        } else {
+            i = next_char(text, i)
+            j = next_char(shown, j)
+        }
+    }
+    // Spaces at the end of a line aren't shown.
+    (std.num.min(i, end).to_u32(), if i >= end { j } else { most })
+}
+
+priv fn is_blank(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' || b == '\r' || b == 12 }
+
+priv fn next_char(text: [u8], i: u64) -> u64 {
+    let out = i + 1
+    while out < text.len && text[out] & 0xC0 == 0x80 { out += 1 }
+    out
+}
+
+/// How far from the start of a run byte `at` of its text is.
+priv fn x_in_run(t: Tree, run: Run, at: u64) -> f32 {
+    let glyphs = t.glyphs.view_of()[run.glyphs.from.to_u64()..(run.glyphs.from + run.glyphs.len).to_u64()]
+    // Glyphs run from left to right, so in right-to-left text the last characters come first.
+    let backwards = glyphs.len > 1 && glyphs[0].at > glyphs[glyphs.len - 1].at
+    let x = 0.0f32
+    for i in 0..glyphs.len {
+        let g = glyphs[i]
+        if backwards {
+            if g.at >= at { x += g.advance }
+            continue
+        }
+        if g.at >= at { break }
+        // A ligature is as wide as its characters together.
+        let j = i + 1
+        while j < glyphs.len && glyphs[j].at == g.at { j += 1 }
+        let end: u64 = if j < glyphs.len { glyphs[j].at.to_u64() } else { run.text.len() }
+        let start = g.at.to_u64()
+        x += g.advance * if at >= end { 1.0 } else { (at - start).to_f32() / (end - start).to_f32() }
+    }
+    x
+}
+
+/// The byte of a run's text whose edge is nearest to `x`, counted from the start of the run.
+priv fn byte_at(t: Tree, run: Run, x: f32) -> u64 {
+    let best: u64 = 0
+    let near = std.f32.INFINITY
+    let text: [u8] = run.text
+    let i: u64 = 0
+    loop {
+        let off = (x_in_run(t, run, i) - x).abs()
+        if off < near {
+            near = off
+            best = i
+        }
+        if i >= text.len { return best }
+        i = next_char(text, i)
+    }
+}
+
+/// One run of text with everything that belongs to it.
+pub fn Painter.text(mut p: Painter, w: Scene, mut fonts: font.Fonts, step: Step) {
+    let t = w.s.t
+    let run = t.runs[step.run]
+    let s = w.s.c.styles[run.style]
+    if s.visibility != .Visible { return }
+    let spot = w.s.spots[step.b.i]
+    p.enter(w, spot.inner)
+    let m = p.m
+    let line = t.lines[step.line]
+    let x = spot.left + line.x + run.x
+    let top = spot.top + line.y
+    let base = upright_y(top + run.y, m)
+    let glyphs = t.glyphs.view_of()[run.glyphs.from.to_u64()..(run.glyphs.from + run.glyphs.len).to_u64()]
+    let (from, to) = selected_part(w, step.run)
+    let dark: u64 = if s.dark { 1 } else { 0 }
+    if from < to {
+        let (a, b) = (x_in_run(t, run, from), x_in_run(t, run, to))
+        let area = Area { left: x + a.min(b), top, right: x + a.max(b), bottom: top + line.height }
+        p.canvas.fill_rect(snapped(area, m).rect(), .Color(HIGHLIGHT[dark]))
+    }
+    let shadows = w.s.c.shadows[s.text_shadow]
+    for i in 0..shadows.len() {
+        let shadow = shadows[shadows.len() - 1 - i]
+        if is_clear(shadow.color) { continue }
+        if shadow.blur > 0.0 {
+            let reach = cast(Area { left: x, top: base - run.ascent, right: x + run.width, bottom: base + run.descent }, shadow)
+            p.canvas.save()
+            p.canvas.clip_rect(snapped(reach.grow(2.0), m).rect())
+            // A blur in CSS counts twice the deviation that a filter does.
+            p.canvas.push_layer(1.0, [css.Filter.Blur(shadow.blur * 0.5)])
+        }
+        p.canvas.draw_glyphs(mut fonts, glyphs, s.font_size, x + shadow.x, base + shadow.y, shadow.color)
+        if shadow.blur > 0.0 {
+            p.canvas.pop_layer()
+            p.canvas.restore()
+        }
+    }
+    p.text_lines(w, mut fonts, step, x, base, false)
+    if from < to {
+        // What is selected has its own colour, whatever the page chose.
+        let i: u64 = 0
+        let pen = x
+        while i < glyphs.len {
+            let inside = glyphs[i].at >= from && glyphs[i].at < to
+            let start = i
+            let after = pen
+            while i < glyphs.len && (glyphs[i].at >= from && glyphs[i].at < to) == inside {
+                after += glyphs[i].advance
+                i += 1
+            }
+            p.canvas.draw_glyphs(mut fonts, glyphs[start..i], s.font_size, pen, base, if inside { HIGHLIGHT_TEXT[dark] } else { s.color })
+            pen = after
+        }
+    } else if !is_clear(s.color) {
+        p.canvas.draw_glyphs(mut fonts, glyphs, s.font_size, x, base, s.color)
+    }
+    p.text_lines(w, mut fonts, step, x, base, true)
+    if caret_in(w, step.run) is .Some(at) { p.caret(s, x + x_in_run(t, run, at), base - run.ascent, base + run.descent) }
+}
+
+priv fn upright_y(y: f32, m: paint.Matrix) -> f32 { if m.is_upright() && m.d != 0.0 { snap(y, m.d, m.f) } else { y } }
+
+// --- Lines --------------------------------------------------------------------------------------
+
+/// The lines that elements around a run draw under and over it, or `through` it.
+priv fn Painter.text_lines(mut p: Painter, w: Scene, mut fonts: font.Fonts, step: Step, x: f32, base: f32, through: bool) {
+    let t = w.s.t
+    let run = t.runs[step.run]
+    let line = t.lines[step.line]
+    let at = w.s.marks[run.parent.i].lined
+    while at.is_some() {
+        let e = t.boxes[at.i]
+        let s = w.s.c.styles[e.style]
+        let kinds = s.text_decoration & if through { css.LINE_THROUGH } else { css.UNDERLINE | css.OVERLINE }
+        if kinds != 0 && !is_clear(s.decoration_color) {
+            let metrics = fonts.metrics(font_query(s), s.font_size)
+            let m = p.m
+            // The line belongs to the element, and doesn't jump for the smaller text inside.
+            let own = if at == run.parent { base } else if e.kind == .Inline {
+                w.s.spots[at.i].y + e.border.top + e.padding.top + metrics.ascent
+            } else {
+                w.s.spots[step.b.i].top + line.y + line.baseline
+            }
+            own = if (own - base).abs() < 1.5 { base } else { upright_y(own, m) }
+            let scale = m.scale().max(1.0e-6)
+            let thick = if s.decoration_thickness is .Some(l) { w.s.c.px(l, s.font_size) } else { metrics.underline_thickness }
+            thick = (thick * scale).round().max(1.0) / scale
+            for kind in [css.UNDERLINE, css.OVERLINE, css.LINE_THROUGH] {
+                if kinds & kind == 0 { continue }
+                let y = if kind == css.UNDERLINE { own + metrics.underline_position + s.underline_offset } else if kind == css.OVERLINE {
+                    own - metrics.ascent
+                } else {
+                    own - metrics.x_height * 0.5 - thick * 0.5
+                }
+                p.text_line(x, x + run.width, upright_y(y, m), thick, s.decoration_style, s.decoration_color)
+            }
+        }
+        at = if stands_alone(s, e.kind) { NO_BOX } else { w.s.marks[e.parent.i].lined }
+    }
+}
+
+/// One line, `thick` high from `y` down. Patterns are in step across runs that follow each other.
+priv fn Painter.text_line(
+    mut p: Painter, from: f32, to: f32, y: f32, thick: f32, style: css.DecorationStyle, color: css.Color,
+) {
+    let m = p.m
+    let seen = p.seen
+    let whole = snapped(Area { left: from, top: y, right: to, bottom: y + thick }, m)
+    whole.top = y
+    whole.bottom = y + thick
+    let brush: paint.Brush = .Color(color)
+    if style is .Solid | .Double {
+        p.canvas.fill_rect(whole.rect(), brush)
+        if style == .Double { p.canvas.fill_rect(whole.moved(0.0, 2.0 * thick).rect(), brush) }
+        return
+    }
+    let (left, right) = (whole.left.max(seen.left), whole.right.min(seen.right))
+    if left >= right { return }
+    let (dash, step) = match style {
+        .Dotted => (thick, thick * 2.0)
+        .Dashed => (thick * 3.0, thick * 5.0)
+        _ => (0.0f32, thick * 6.0)
+    }
+    let path = paint.Path.new()
+    let k = (left / step).floor()
+    if style != .Wavy {
+        while k * step < right {
+            let one = Area { left: (k * step).max(left), top: y, right: (k * step + dash).min(right), bottom: y + thick }
+            if one.left < one.right { path.add_rect(snapped(one, m).rect()) }
+            k += 1.0
+        }
+        p.canvas.fill_path(path, .NonZero, brush)
+        return
+    }
+    let middle = y + thick * 1.5
+    path.move_to(k * step, middle)
+    while k * step < right {
+        let start = k * step
+        path.quad_to(start + step * 0.25, middle - thick * 2.0, start + step * 0.5, middle)
+        path.quad_to(start + step * 0.75, middle + thick * 2.0, start + step, middle)
+        k += 1.0
+    }
+    p.canvas.save()
+    p.canvas.clip_rect(snapped(Area { left, top: middle - thick * 3.0, right, bottom: middle + thick * 3.0 }, m).rect())
+    p.canvas.stroke_path(path, paint.Stroke {
+        width: thick, cap: .Butt, join: .Round, miter_limit: 4.0, dashes: [], dash_offset: 0.0,
+    }, brush)
+    p.canvas.restore()
+}
+
+// --- The caret ----------------------------------------------------------------------------------
+
+/// Where in a run's text the caret is, if it is there and shows.
+priv fn caret_in(w: Scene, r: u32) -> Option<u64> {
+    if !w.state.caret || w.state.from != w.state.to { return .None }
+    let d = w.s.d
+    let runs = w.s.t.runs
+    let run = runs[r]
+    let (node, at) = if d.is_element(run.node) {
+        if run.node != d.focus || !takes_caret(d, run.node) { return .None }
+        let (from, to) = w.field
+        if from != to { return .None }
+        (run.node, from)
+    } else {
+        (w.state.from.node, w.state.from.at)
+    }
+    if run.node != node || at < run.from || at > run.to { return .None }
+    // Where a line breaks, the caret belongs to the start of the next one.
+    if at == run.to && r + 1 < runs.len() && runs[r + 1].node == node && runs[r + 1].from == at { return .None }
+    if d.is_element(node) || is_editable(d, node) { .Some(shown_at(d, run, at)) } else { .None }
+}
+
+/// Whether the user can type at `n`, because of `contenteditable`.
+priv fn is_editable(d: dom.Dom, n: dom.NodeId) -> bool {
+    let at = n
+    while at.is_some() {
+        if d.is_element(at) && d.attr(at, "contenteditable") is .Some(v) { return !std.text.eq_ignore_ascii_case(v, "false") }
+        at = d.nodes[at.i].parent
+    }
+    false
+}
+
+pub fn Painter.caret(mut p: Painter, s: css.Style, x: f32, top: f32, bottom: f32) {
+    let m = p.m
+    let area = snapped(Area { left: x, top, right: x, bottom }, m)
+    area.right = area.left + line_width(1.0, m.scale())
+    p.canvas.fill_rect(area.rect(), .Color(s.caret_color ?? s.color))
+}
+
+// --- Text as a shape ----------------------------------------------------------------------------
+
+/// The outlines of all text in a box that is in view, for a background that only shows there.
+pub fn Painter.text_outline(mut p: Painter, w: Scene, mut fonts: font.Fonts, b: BoxId) -> paint.Path {
+    let t = w.s.t
+    let out = paint.Path.new()
+    let holds = line_holder(t, b)
+    if holds != b {
+        let runs = t.boxes[b.i].runs
+        for r in runs.from..runs.from + runs.len {
+            if line_of(t, holds, r) is .Some(line) { p.run_outline(w, mut fonts, holds, line, r, mut out) }
+        }
+        return out
+    }
+    let at = b
+    loop {
+        let lines = t.boxes[at.i].lines
+        for i in lines.from..lines.from + lines.len {
+            let runs = t.lines[i].runs
+            for r in runs.from..runs.from + runs.len { p.run_outline(w, mut fonts, at, i, r, mut out) }
+        }
+        let next = t.boxes[at.i].first
+        while next.is_none() && at != b {
+            next = t.boxes[at.i].next
+            at = t.boxes[at.i].parent
+        }
+        if next.is_none() { return out }
+        at = next
+    }
+}
+
+priv fn Painter.run_outline(p: Painter, w: Scene, mut fonts: font.Fonts, b: BoxId, line: u32, r: u32, mut out: paint.Path) {
+    let t = w.s.t
+    let spot = w.s.spots[b.i]
+    if !run_area(t, spot, line, r).touches(w.s.panes[spot.inner].seen) { return }
+    let run = t.runs[r]
+    let pen = spot.left + t.lines[line].x + run.x
+    let base = upright_y(spot.top + t.lines[line].y + run.y, p.m)
+    for i in run.glyphs.from..run.glyphs.from + run.glyphs.len {
+        let g = t.glyphs[i]
+        let shape = fonts.outline(g.face, g.id, w.s.c.styles[run.style].font_size)
+        out.commands.append_copy(shape.commands)
+        for k in 0..shape.points.len() { out.points.push(shape.points[k] + if k % 2 == 0 { pen + g.x } else { base + g.y }) }
+        pen += g.advance
+    }
+}

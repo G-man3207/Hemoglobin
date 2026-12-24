@@ -1,34 +1,60 @@
-/// A browser in the background that answers one command line after the other, over a Unix socket that
-/// only the user can open.
+/// Commands from outside: command lines connect to a Unix socket that only the user can open. A browser in
+/// the background lives for them. One with a window takes addresses that way, and with `--session` commands.
 namespace hemo
 
 const IDLE: u64 = 30 * 60 * SECOND
 
-/// What a command line asks: the steps, or the end of the browser.
+/// What a command line asks.
 @derive(bind.Pack)
 priv struct Order {
     steps: Vec<Step>
+    /// The browser should end.
     ends: bool
+    /// The profile it has to have, if that matters.
+    profile: str
+}
+
+struct Host {
+    /// Where guests come in; -1 without a socket.
+    listener: i32 = -1
+    guests: Vec<Guest> = []
+    /// When one was heard last.
+    last: u64 = 0
+    /// One said that it's over.
+    is_over: bool = false
 }
 
 /// A command line that waits for its answers.
-priv struct Client {
+struct Guest {
     fd: i32
     inbox: std.bytes.Bytes = std.bytes.Bytes.new()
     script: Option<Script> = .None
 }
 
-/// The folder for sockets, made if needed.
-priv fn socket_folder() -> str needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
-    let base = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp/hemo-${std.sys.Env.var("USER") ?? "user"}"
+/// Where the socket of a session is. Its folder is made if needed.
+fn socket_path(session: str) -> str needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let base = std.sys.Env.var("XDG_RUNTIME_DIR") ?? cache_folder()
     make_private(base)
     make_private("$base/hemo")
-    "$base/hemo"
+    "$base/hemo/${file_name(session)}"
+}
+
+/// Makes the socket of a session. Nothing when another browser answers there.
+fn claim(path: str) -> Option<i32> needs { std.sys.Unix, std.sys.Fs, std.os.Libc } {
+    let there = try std.sys.Unix.connect(path)
+    if move there is .Ok(fd) {
+        std.os.close_quiet(move fd)
+        return .None
+    }
+    std.sys.Fs.remove(path) ?? ()
+    let only_mine: u32 = 384
+    let made = try std.sys.Unix.listen_with_mode(path, 16, only_mine)
+    if move made is .Ok(fd) { .Some(std.os.into_raw(move fd)) } else { .None }
 }
 
 /// Gives the steps to the background browser, and starts it if needed.
 fn run_in_session(way: Way, steps: Vec<Step>, ends: bool, tell: (u64, Told) -> ()) needs { Machine, std.sys.Unix } fails { Wrong } {
-    let path = "${socket_folder()}/${file_name(way.session)}"
+    let path = socket_path(way.session_name())
     let fd = std.sys.Unix.connect(path) catch {
         std.sys.IoError { .. } => {
             if ends { return }
@@ -38,7 +64,7 @@ fn run_in_session(way: Way, steps: Vec<Step>, ends: bool, tell: (u64, Told) -> (
     }
     let raw = std.os.into_raw(move fd)
     defer std.sys.close_raw(raw)
-    write_block(raw, pack(Order { steps: steps.clone(), ends })) catch { std.os.Errno { .. } => fail Wrong { why: "The browser in the background went away" } }
+    write_block(raw, pack(Order { steps: steps.clone(), ends, profile: way.profile.clone() })) catch { std.os.Errno { .. } => fail Wrong { why: "The browser in the background went away" } }
     let inbox = std.bytes.Bytes.new()
     // It hangs up when it is gone.
     if ends { let _ = read_block(raw, mut inbox) }
@@ -50,6 +76,16 @@ fn run_in_session(way: Way, steps: Vec<Step>, ends: bool, tell: (u64, Told) -> (
         if t.failed { return }
         i += 1
     }
+}
+
+/// Opens addresses in the browser that has the socket. Answers false if none has.
+fn open_there(path: str, addresses: [str]) -> bool needs { std.sys.Unix, std.os.Libc } {
+    let there = try std.sys.Unix.connect(path)
+    let raw = if move there is .Ok(fd) { std.os.into_raw(move fd) } else { return false }
+    let steps = [Step { name: "new", params: "{\"url\":${quoted(a)}}" } for a in addresses]
+    let sent = try write_block(raw, pack(Order { steps, ends: false, profile: "" }))
+    std.sys.close_raw(raw)
+    sent.is_ok()
 }
 
 /// Waits until the new browser listens.
@@ -71,7 +107,7 @@ priv fn start_session(way: Way) needs { Machine } fails { Wrong } {
     let pid = std.sys.SpawnPid { value: 0 }
     let new_session: i16 = 128
     let v = way.view
-    let argv: Vec<str> = ["hemo", "--serve", way.session.clone(), way.profile.clone(), "${v.width.to_u32()}x${v.height.to_u32()}", if v.dark { "dark" } else { "" }, if v.touch { "touch" } else { "" }]
+    let argv: Vec<str> = ["hemo", "--serve", way.session_name(), way.profile.clone(), "${v.width.to_u32()}x${v.height.to_u32()}", if v.dark { "dark" } else { "" }, if v.touch { "touch" } else { "" }]
     for x in way.plugins { argv.push(x.clone()) }
     let envp = [("${x.0}=${x.1}") for x in std.sys.Env.vars()]
     let r = try {
@@ -94,79 +130,93 @@ fn serve_session(args: [str]) -> u8 needs { Machine, std.sys.Unix, std.tasks.Tas
     way.view.dark = args[3] != ""
     way.view.touch = args[4] != ""
     way.plugins = args[5..].to_vec()
-    let path = "${socket_folder()}/${file_name(way.session)}"
+    let path = socket_path(way.session)
     // Whoever still answers there was quicker.
-    match try std.sys.Unix.connect(path) {
-        .Ok(fd) => {
-            std.os.close_quiet(fd)
-            return 0
+    let options = Options { listener: claim(path) ?? return 0, ..way.options() }
+    let r = try with_browser(move options, { mut b =>
+        b.host.last = std.sys.Clock.now()
+        loop {
+            let busy = b.host.guests.any({ g => g.script.is_some() })
+            let _ = b.wait([], if busy { .None } else { .Some(b.host.last + IDLE) })
+            if b.host.is_over || !busy && std.sys.Clock.now() >= b.host.last + IDLE { return }
+            // The last tab was closed: nobody will miss this browser.
+            if b.tabs.is_empty() && b.host.guests.is_empty() && b.has_opened { return }
         }
-        .Err(_) => std.sys.Fs.remove(path) ?? ()
-    }
-    let only_mine: u32 = 384
-    let listener = std.os.into_raw(std.sys.Unix.listen_with_mode(path, 16, only_mine) catch { std.sys.IoError { .. } => return 1 })
-    let options = way.options()
-    let r = try with_browser(move options, { mut b => serve(mut b, listener) })
-    std.sys.close_raw(listener)
+    })
     std.sys.Fs.remove(path) ?? ()
     if r.is_ok() { 0 } else { 1 }
 }
 
-priv fn serve(mut b: Browser, listener: i32) needs { Machine } {
-    let clients: Vec<Client> = []
-    let last = std.sys.Clock.now()
-    loop {
-        let also: Vec<Watch> = [Watch { fd: listener }]
-        for c in clients { also.push(Watch { fd: c.fd }) }
-        let busy = clients.any({ c => c.script.is_some() })
-        for n in b.wait(also, if busy { .None } else { .Some(last + IDLE) }) {
-            match n {
-                .Ready(fd) => {
-                    last = std.sys.Clock.now()
-                    if fd == listener {
-                        let guest = std.os.from_raw(listener)
-                        let got = try std.sys.Net.accept(guest)
-                        let _ = std.os.into_raw(move guest)
-                        if move got is .Ok(c) { clients.push(Client { fd: std.os.into_raw(move c) }) }
-                        continue
-                    }
-                    let i = clients.find_index({ c => c.fd == fd }) ?? continue
-                    if !clients[i].hear() {
-                        b.unwatch(fd)
-                        std.sys.close_raw(fd)
-                        let _ = try clients.remove(i)
-                        continue
-                    }
-                    if clients[i].script.is_some() { continue }
-                    let block = take_block(mut clients[i].inbox) ?? continue
-                    let order: Order = unpack(block) ?? continue
-                    if order.ends { return }
-                    let s = Script { steps: order.steps.clone() }
-                    if s.begin(mut b) { clients[i].script = .Some(s) }
-                }
-                .Answer(a) => {
-                    last = std.sys.Clock.now()
-                    let i = clients.find_index({ c => c.script is .Some(s) && s.run == a.id }) ?? continue
-                    let .Some(s) = std.mem.replace(mut clients[i].script, .None) else { continue }
-                    write_block(clients[i].fd, pack(Told { text: a.text.clone(), data: a.data.clone(), failed: a.failed })) ?? ()
-                    s.at += 1
-                    if !a.failed && s.begin(mut b) { clients[i].script = .Some(s) }
-                }
-                _ => {}
-            }
+// --- In the browser -----------------------------------------------------------------------------
+
+fn Browser.hears_guest(b: Browser, fd: i32) -> bool { fd == b.host.listener || b.host.guests.any({ g => g.fd == fd }) }
+
+/// Something came from a guest, or a new one did.
+fn Browser.hear_guest(mut b: Browser, fd: i32) needs { Machine } {
+    b.host.last = std.sys.Clock.now()
+    if fd == b.host.listener {
+        let door = std.os.from_raw(fd)
+        let got = try std.sys.Net.accept(door)
+        let _ = std.os.into_raw(move door)
+        if move got is .Ok(c) { b.host.guests.push(Guest { fd: std.os.into_raw(move c) }) }
+        return
+    }
+    let i = b.host.guests.find_index({ g => g.fd == fd }) ?? return
+    if !b.host.guests[i].hear() { return b.lose_guest(i) }
+    if b.host.guests[i].script.is_some() { return }
+    let block = take_block(mut b.host.guests[i].inbox) ?? return
+    let order: Order = unpack(block) ?? return b.lose_guest(i)
+    if b.options.only_opens && (order.ends || order.steps.any({ s => s.name != "new" })) {
+        return b.refuse_guest(i, "This window only takes addresses. A window started with \"--session NAME\" takes commands.")
+    }
+    if order.ends {
+        b.host.is_over = true
+        return b.news.push(.Quit)
+    }
+    if order.profile != "" && order.profile != b.options.profile {
+        return b.refuse_guest(i, "This session runs ${if b.options.profile == "" { "without a profile" } else { "with the profile \"${b.options.profile}\"" }}. End it with \"hemo quit\", or use another one with --session.")
+    }
+    if b.options.only_opens {
+        // Whoever sent these doesn't wait.
+        for s in order.steps {
+            let p = Params { all: std.json.Value.parse(s.params) ?? std.json.Value.Null }
+            let _ = b.open_tab(p.text("url") ?? "about:blank", true)
         }
-        if !busy && std.sys.Clock.now() >= last + IDLE { return }
-        // The last tab was closed: nobody will miss this browser.
-        if b.tabs.is_empty() && clients.is_empty() && b.has_opened { return }
+        return b.news.push(.Raise)
+    }
+    let s = Script { steps: order.steps.clone() }
+    if s.begin(mut b) && b.host.guests.find_index({ g => g.fd == fd }) is .Some(i) { b.host.guests[i].script = .Some(s) }
+}
+
+priv fn Browser.refuse_guest(mut b: Browser, i: u64, why: str) needs { Machine } { write_block(b.host.guests[i].fd, pack(Told { text: why.clone(), data: [], failed: true })) ?? () }
+
+priv fn Browser.lose_guest(mut b: Browser, i: u64) needs { Machine } {
+    let fd = b.host.guests[i].fd
+    b.unwatch(fd)
+    std.sys.close_raw(fd)
+    let _ = b.host.guests.try_remove(i)
+}
+
+/// Hands the answers for guests to them, and goes on with their next steps.
+fn Browser.answer_guests(mut b: Browser) needs { Machine } {
+    loop {
+        let k = b.news.find_index({ n => n is .Answer(a) && b.host.guests.any({ g => g.script is .Some(s) && s.run == a.id }) }) ?? return
+        let .Some(.Answer(a)) = b.news.try_remove(k) else { return }
+        b.host.last = std.sys.Clock.now()
+        let i = b.host.guests.find_index({ g => g.script is .Some(s) && s.run == a.id }) ?? continue
+        let .Some(s) = std.mem.replace(mut b.host.guests[i].script, .None) else { continue }
+        write_block(b.host.guests[i].fd, pack(Told { text: a.text.clone(), data: a.data.clone(), failed: a.failed })) ?? ()
+        s.at += 1
+        if !a.failed && s.begin(mut b) { b.host.guests[i].script = .Some(s) }
     }
 }
 
 /// Reads what a command line sent. Answers false when it's gone.
-priv fn Client.hear(mut c: Client) -> bool needs { std.os.Libc } {
+priv fn Guest.hear(mut g: Guest) -> bool needs { std.os.Libc } {
     let chunk: Vec<u8> = Vec.zeroed_u8(65536)
-    let n = std.sys.read_raw(c.fd, mut chunk) ?? return false
-    c.inbox.push_bytes(chunk[..n])
-    n > 0 && c.inbox.len() < MAX_MESSAGE
+    let n = std.sys.read_raw(g.fd, mut chunk) ?? return false
+    g.inbox.push_bytes(chunk[..n])
+    n > 0 && g.inbox.len() < MAX_MESSAGE
 }
 
 // Blocks: a length of four bytes, and as many bytes.

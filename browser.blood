@@ -28,6 +28,8 @@ pub struct Browser {
     pub tabs: Vec<Tab>
     /// The number of the tab that shows; 0 without any.
     pub active: u32 = 0
+    /// Oldest first.
+    pub downloads: Vec<Download> = []
     options: Options
     poll: std.sys.Poller
     net: view net.Net
@@ -38,7 +40,13 @@ pub struct Browser {
     /// The descriptors of the caller that `poll` watches.
     watched: Vec<Watch>
     profile: Profile
+    /// When to save it, on the clock of `wait`.
+    save_at: u64 = std.u64.MAX
     fonts: SystemFonts = SystemFonts {}
+    /// Where the list of fonts comes from.
+    installed: view std.sync.Channel<Vec<FontFile>>
+    /// The folder for downloads, once there was one.
+    files_at: str = ""
     languages: Vec<str>
     zone_name: str
     runs: Vec<Run>
@@ -46,6 +54,8 @@ pub struct Browser {
     answers: Vec<Option<str>>
     /// There was a tab once.
     has_opened: bool = false
+    /// A page process ended while it waited for something to do. Another one would, too.
+    spares_fail: bool = false
     /// Runs that a page asked for with `hemo.run`: the run, the page, and its number for it.
     asks: Vec<(u32, u32, u32)> = []
 }
@@ -110,6 +120,12 @@ struct Page {
     is_ahead: bool = false
     /// What `poll` thinks of that.
     was_ahead: bool = false
+    /// It sent more than we dealt with so far.
+    is_behind: bool = false
+    /// Its last words, if it ended meanwhile.
+    ended: Option<str> = .None
+    /// How many bytes of fonts it got.
+    fonts: u64 = 0
 }
 
 @derive(Copy, Eq)
@@ -126,6 +142,12 @@ priv const PAGES: u64 = 1 << 32
 priv const WATCHED: u64 = 2 << 32
 
 const SECOND: u64 = 1_000_000_000
+/// How long one page may keep us busy before the others get their turn.
+const TURN: u64 = 4_000_000
+/// A page that takes nothing any more is stopped when this much waits for it.
+const MAX_WAITING: u64 = 512 * 1024 * 1024
+/// The profile is written to the disk this long after something in it changed.
+const SAVE_AFTER: u64 = 10 * SECOND
 /// For this long after something the user did, a page may open tabs and use the clipboard.
 const ACTIVATION: u64 = 5 * SECOND
 const MAX_TABS: u64 = 500
@@ -152,22 +174,32 @@ pub fn with_browser(move options: Options, body: (mut Browser) -> ())
             fail e.clone()
         }
         .Ok(waker) => {
+            let bell = waker.share()
             let network = net.Net.new(move waker, USER_AGENT, languages)
             let profile = Profile.open(options.profile)
             network.load_cookies(profile.cookies) ?? ()
+            let installed: std.sync.Channel<Vec<FontFile>> = std.sync.Channel.new(1)
+            let (folders, list) = (font_folders(), "${cache_folder()}/fonts")
             let b = Browser {
-                tabs: [], options: move options, poll: move poll, net: network, pages: [], news: [], watched: [],
+                tabs: [], options: move options, poll: move poll, net: network, installed: installed, pages: [], news: [], watched: [],
                 profile: move profile, languages: move languages, zone_name: system_zone(), runs: [], answers: [],
             }
             scope {
                 let hands: std.tasks.Task<(), std.tasks.NoError> = fork { network.run() }
+                let finder: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    let _ = installed.try_send(installed_fonts(folders, list))
+                    bell.wake()
+                }
                 body(mut b)
                 b.net.stop()
                 std.tasks.scope_token().cancel()
                 std.tasks.Task.join_ok(move hands)
+                std.tasks.Task.join_ok(move finder)
             }
             b.close()
             network.close()
+            installed.release()
+            bell.release()
         }
     }
 }
@@ -180,10 +212,13 @@ priv fn Browser.close(move b: Browser) needs { Machine } {
 
 /// Writes down what the profile keeps.
 pub fn Browser.save(mut b: Browser) needs { Machine } {
+    b.save_at = std.u64.MAX
     if b.options.profile == "" { return }
     b.profile.cookies = b.net.save_cookies()
     b.profile.save()
 }
+
+fn Browser.save_soon(mut b: Browser) needs { std.sys.Clock } { b.save_at = std.num.min(b.save_at, std.sys.Clock.now() + SAVE_AFTER) }
 
 // --- The loop -----------------------------------------------------------------------------------
 
@@ -194,7 +229,8 @@ pub fn Browser.wait(mut b: Browser, also: [Watch], until: Option<u64>) -> Vec<Ne
     b.flush()
     let now = std.sys.Clock.now()
     let due = std.num.min(until ?? std.u64.MAX, b.next_due())
-    let timeout: Option<u64> = if !b.news.is_empty() { .Some(0) } else if due == std.u64.MAX { .None } else { .Some(due.saturating_sub(now)) }
+    let busy = !b.news.is_empty() || b.pages.any({ p => p.is_behind && !p.is_ahead })
+    let timeout: Option<u64> = if busy { .Some(0) } else if due == std.u64.MAX { .None } else { .Some(due.saturating_sub(now)) }
     let events: Vec<std.sys.PollEvent> = []
     std.sys.Poll.wait(mut b.poll, mut events, timeout) ?? 0
     for e in events {
@@ -206,6 +242,8 @@ pub fn Browser.wait(mut b: Browser, also: [Watch], until: Option<u64>) -> Vec<Ne
             b.hear_page((e.token.raw - PAGES).to_u32(), e)
         }
     }
+    let behind = [p.number for p in b.pages if p.is_behind && !p.is_ahead]
+    for number in behind { b.obey_all(number) }
     b.tick()
     b.flush()
     std.mem.take(mut b.news)
@@ -229,9 +267,11 @@ priv fn Browser.watch(mut b: Browser, also: [Watch]) needs { Machine } {
 /// Sends what is waiting. A page that takes no more gets no more from the network either, until it
 /// does again.
 priv fn Browser.flush(mut b: Browser) needs { Machine } {
+    let deaf: Vec<u32> = []
     for p in mut b.pages {
         if p.process.is_none() { continue }
         let full = p.flush()
+        if full && p.waiting() > MAX_WAITING { deaf.push(p.number) }
         if full != p.is_full { b.net.hold(p.number, full) }
         if (full, p.is_ahead) == (p.is_full, p.was_ahead) { continue }
         p.is_full = full
@@ -241,11 +281,15 @@ priv fn Browser.flush(mut b: Browser) needs { Machine } {
         if full { interest = interest.with(.Writable) }
         std.sys.Poll.modify(mut b.poll, p.fd(), std.sys.Token { raw: PAGES + p.number.to_u64() }, interest) ?? ()
     }
+    for number in deaf { b.lose_page(number, "it stopped listening") }
 }
 
 // --- Page processes -----------------------------------------------------------------------------
 
 priv fn Page.fd(p: Page) -> i32 { if p.process is .Some(c) { c.fd } else { -1 } }
+
+/// How many bytes it hasn't taken yet.
+priv fn Page.waiting(p: Page) -> u64 { if p.process is .Some(c) { c.outbox.len() - c.sent } else { 0 } }
 
 priv fn Page.flush(mut p: Page) -> bool needs { std.os.Libc } {
     let c = std.mem.replace(mut p.process, .None)
@@ -297,6 +341,12 @@ priv fn Browser.start_page(mut b: Browser, role: Role, view: page.View, picture:
     c.send(.Start { view, seed, picture })
     b.pages.push(Page { number, role, process: .Some(c), view, picture: blank_picture() })
     .Some(number)
+}
+
+/// Keeps one process waiting for the next page, once there is nothing else to do.
+fn Browser.keep_spare(mut b: Browser) needs { Machine } {
+    if !b.options.window || !b.has_opened || b.spares_fail || b.tabs.any({ t => t.loading }) || b.pages.any({ p => p.role is .Spare }) { return }
+    let _ = b.start_page(.Spare, b.options.view, .Frames)
 }
 
 fn blank_picture() -> paint.Bitmap { paint.Bitmap { width: 0, height: 0, pixels: [], opaque: true } }
@@ -353,7 +403,7 @@ pub fn Browser.tell(mut b: Browser, text: str) { for p in mut b.pages { if p.rol
 pub fn Browser.told(mut b: Browser, id: u32, text: str) {
     let k = b.asks.find_index({ a => a.0 == id }) ?? return
     let (_, number, ask) = b.asks[k]
-    let _ = try b.asks.remove(k)
+    let _ = b.asks.try_remove(k)
     if b.page(number) is .Some(i) { b.pages[i].send(.Told { id: ask, text: text.clone() }) }
 }
 
@@ -364,7 +414,7 @@ pub fn Browser.painted(mut b: Browser, number: u32) { if b.page(number) is .Some
 fn Browser.drop_page(mut b: Browser, number: u32) needs { Machine } {
     let i = b.page(number) ?? return
     b.end_process(i)
-    let _ = try b.pages.remove(i)
+    let _ = b.pages.try_remove(i)
 }
 
 /// Stops the process of a page. Its picture stays.
@@ -376,29 +426,44 @@ priv fn Browser.end_process(mut b: Browser, i: u64) needs { Machine } {
     b.fail_runs(number, "The page went away before it answered.")
 }
 
-/// Reads what a page sent, and sends what it takes again.
+/// Ends the process of a page that got nothing, and leaves its number to the network.
+priv fn Browser.retire(mut b: Browser, i: u64) needs { Machine } {
+    if b.pages[i].fd() >= 0 { std.sys.Poll.deregister(mut b.poll, b.pages[i].fd()) ?? () }
+    b.pages[i].stop()
+    let _ = b.pages.try_remove(i)
+}
+
+/// Reads what a page sent.
 priv fn Browser.hear_page(mut b: Browser, number: u32, e: std.sys.PollEvent) needs { Machine } {
     if !e.readable && !e.hangup && !e.error { return }
     let i = b.page(number) ?? return
     let c = std.mem.replace(mut b.pages[i].process, .None)
     let .Some(c) = move c else { return }
-    let heard = c.read()
-    let letters: Vec<Letter> = []
-    let broken = false
-    loop {
-        match try c.next() {
-            .Ok(.Some(x)) => letters.push(x)
-            .Ok(.None) => break
-            .Err(_) => {
-                broken = true
-                break
-            }
-        }
-    }
+    if c.read() is .Ended(words) { b.pages[i].ended = .Some(words) }
     b.pages[i].process = .Some(c)
-    for x in move letters { b.obey(number, move x) }
-    if broken { b.lose_page(number, "it sent something that makes no sense") }
-    else if heard is .Ended(words) { b.lose_page(number, words) }
+    b.pages[i].is_behind = true
+}
+
+/// Deals with what a page sent, for as long as its turn lasts.
+priv fn Browser.obey_all(mut b: Browser, number: u32) needs { Machine } {
+    let until = std.sys.Clock.now() + TURN
+    loop {
+        let i = b.page(number) ?? return
+        let c = std.mem.replace(mut b.pages[i].process, .None)
+        let .Some(c) = move c else { return }
+        let next = try c.next()
+        b.pages[i].process = .Some(c)
+        match move next {
+            .Ok(.Some(x)) => b.obey(number, move x)
+            .Ok(.None) => {
+                b.pages[i].is_behind = false
+                let ended = b.pages[i].ended.clone()
+                return if ended is .Some(words) { b.lose_page(number, words) }
+            }
+            .Err(_) => return b.lose_page(number, "it sent something that makes no sense")
+        }
+        if std.sys.Clock.now() >= until { return }
+    }
 }
 
 /// A page process is gone, or has to go.
@@ -407,6 +472,7 @@ fn Browser.lose_page(mut b: Browser, number: u32, why: str) needs { Machine } {
     let why = first_words(why)
     let role = b.pages[i].role
     b.asks.retain({ a => a.1 != number })
+    if role is .Spare { b.spares_fail = true }
     if role is .Interface { b.news.push(.Notice("The interface crashed: $why")) }
     b.fail_runs(number, "The page crashed: $why")
     let .Tab(id) = role else {
@@ -419,6 +485,7 @@ fn Browser.lose_page(mut b: Browser, number: u32, why: str) needs { Machine } {
         b.tabs[t].going = .None
         b.tabs[t].loading = false
         b.drop_page(number)
+        b.stay(id, "The page crashed: $why", true)
     } else {
         b.end_process(i)
     }
@@ -558,9 +625,9 @@ pub fn Browser.answer(mut b: Browser, id: u32, text: Option<str>) {
 /// Loads a document into a tab. `from`: the page that leads there.
 fn Browser.load(mut b: Browser, id: u32, from: Option<u32>, move n: page.Navigation, how: Arrival) needs { Machine } {
     let t = b.tab(id) ?? return
-    b.stop(id)
+    b.give_up(id)
     let view = b.view_of(id)
-    let .Some(number) = b.take_page(.Tab(id), view) else { return }
+    let .Some(number) = b.take_page(.Tab(id), view) else { return b.stay(id, "A new page could not start", true) }
     let url = n.url.clone()
     b.tabs[t].going = .Some(Going { page: number, url, how, since: std.sys.Clock.now() })
     b.tabs[t].loading = true
@@ -569,15 +636,30 @@ fn Browser.load(mut b: Browser, id: u32, from: Option<u32>, move n: page.Navigat
     b.news.push(.Tabs)
 }
 
-/// Gives up on a document that is on its way, and on everything the page still loads.
+/// Stops loading.
 pub fn Browser.stop(mut b: Browser, id: u32) needs { Machine } {
-    let t = b.tab(id) ?? return
+    if b.give_up(id) { b.stay(id, "Stopped loading", false) }
+}
+
+/// Gives up on the document that is on its way, if there is one.
+priv fn Browser.give_up(mut b: Browser, id: u32) -> bool needs { Machine } {
+    let t = b.tab(id) ?? return false
+    let found = b.tabs[t].going is .Some(_)
     if b.tabs[t].going is .Some(g) {
         let number = g.page
         b.tabs[t].going = .None
         b.drop_page(number)
     }
     b.tabs[t].loading = false
+    b.news.push(.Tabs)
+    found
+}
+
+/// The document that a tab waited for doesn't come, so its page stays. `why` is for whoever waits.
+fn Browser.stay(mut b: Browser, id: u32, why: str, failed: bool) needs { Machine } {
+    let t = b.tab(id) ?? return
+    b.tabs[t].loading = false
+    b.runs_stay(id, why, failed)
     b.news.push(.Tabs)
 }
 
@@ -605,10 +687,16 @@ pub fn Browser.go(mut b: Browser, id: u32, n: i32) needs { Machine } {
 }
 
 priv fn Browser.hear_network(mut b: Browser) needs { Machine } {
+    b.take_fonts()
     let all = b.net.take()
     for (number, m) in move all {
-        let i = b.page(number) ?? continue
-        if b.pages[i].is_open { b.pages[i].send(m) } else { b.arrive(number, move m) }
+        let i = b.page(number) ?? {
+            b.hear_download(number, move m)
+            continue
+        }
+        if !b.pages[i].is_open { b.arrive(number, move m) }
+        else if is_icon(m) { b.hear_icon(number, move m) }
+        else { b.pages[i].send(m) }
     }
 }
 
@@ -618,10 +706,18 @@ priv fn Browser.arrive(mut b: Browser, number: u32, move m: page.In) needs { Mac
     let .Tab(id) = b.pages[at].role else { return }
     match move m {
         .Head(h) => {
-            if h.status == 204 || h.status == 205 { return b.stop(id) }
+            if h.status == 204 || h.status == 205 {
+                b.give_up(id)
+                return b.stay(id, "${h.url} answered without a new page (${h.status})", false)
+            }
             if is_download(h) {
-                b.news.push(.Notice("${h.url} is a file to download, which isn't supported yet"))
-                return b.stop(id)
+                // The page never saw a thing of it. What comes for its number is for the file now.
+                if b.tab(id) is .Some(t) {
+                    b.tabs[t].going = .None
+                    b.tabs[t].loading = false
+                }
+                b.retire(at)
+                return b.begin_download(id, number, h, "")
             }
             b.commit(id, number, h.url, h.status)
             if b.page(number) is .Some(i) { b.pages[i].send(.Head(h)) }
@@ -701,10 +797,11 @@ priv fn Browser.commit(mut b: Browser, id: u32, number: u32, address: str, statu
     if b.active == id { b.pages[i].send(.Shown(true)) } else { b.pages[i].send(.Shown(false)) }
     if b.page(old) is .Some(o) {
         b.end_process(o)
-        if b.tabs[t].page != old || b.pages[o].picture.width == 0 { let _ = try b.pages.remove(o) }
+        if b.tabs[t].page != old || b.pages[o].picture.width == 0 { let _ = b.pages.try_remove(o) }
     }
     if b.page(b.tabs[t].page).is_none() { b.tabs[t].page = number }
     b.profile.visited(address, "")
+    b.save_soon()
     b.runs_arrived(id)
     b.news.push(.Tabs)
 }

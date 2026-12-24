@@ -72,6 +72,8 @@ pub enum Kind {
     Promise(u32)
     /// `NO_OBJECT` for both once revoked.
     Proxy { target: Object, handler: Object }
+    /// What `JSON.rawJSON` gives. Its text is its only property.
+    RawJson
     /// The bytes of an ArrayBuffer, in `vm.buffers`.
     Buffer(u32)
     /// A typed array or a DataView.
@@ -120,8 +122,21 @@ pub fn Desc.data(value: Value, flags: u8) -> Desc {
 // --- Making objects -----------------------------------------------------------------------------
 
 pub fn Vm.add_obj(mut vm: Vm, proto: Object, kind: Kind, flags: u8) -> Object {
-    vm.debt += 64
     let shape = vm.root_shape(proto)
+    vm.add_cell(shape, kind, flags)
+}
+
+/// An object with the shape `step` gave, and a value for each of its properties.
+pub fn Vm.new_shaped(mut vm: Vm, shape: u32, values: [Value]) -> Object {
+    let o = vm.add_cell(shape, .Plain, EXTENSIBLE)
+    vm.reserve_slots(o, values.len())
+    let base = vm.objs[o.id].base.to_u64()
+    for i in 0..values.len() { vm.slots[base + i] = values[i] }
+    o
+}
+
+priv fn Vm.add_cell(mut vm: Vm, shape: u32, kind: Kind, flags: u8) -> Object {
+    vm.debt += 64
     let cell = ObjCell { shape, base: 0, class: 0, flags, marked: false, kind, items: [] }
     if vm.free_objs.try_pop() is .Some(id) {
         vm.objs[id] = move cell
@@ -247,6 +262,7 @@ pub fn get_with(mut p: page.Page, o: Object, k: Key, this: Value) -> Value fails
         if p.vm.is_exotic(at) {
             if p.vm.objs[at.id].kind is .Proxy { .. } { return proxy_get(mut p, at, k, this)? }
             if virtual_prop(mut p, at, k) is .Some(d) { return desc_get(mut p, d, this)? }
+            if p.vm.is_element_key(at, k) { return UNDEFINED }
         }
         let shape = p.vm.objs[at.id].shape
         let slot = p.vm.find_slot(shape, k)
@@ -268,6 +284,17 @@ pub fn Vm.peek(mut vm: Vm, o: Object, k: Key) -> Value {
         at = vm.proto_of(at)
     }
     UNDEFINED
+}
+
+/// The value of the property `k` of `o` itself when it is plain data, and `EMPTY` for any other or
+/// none.
+@inline(always)
+pub fn Vm.plain_value(mut vm: Vm, o: Object, k: Key) -> Value {
+    if vm.is_exotic(o) { return EMPTY }
+    let shape = vm.objs[o.id].shape
+    let slot = vm.find_slot(shape, k)
+    if slot == NO_SLOT || vm.shapes[shape].props[slot].flags & ACCESSOR != 0 { return EMPTY }
+    vm.slots[vm.objs[o.id].base.to_u64() + slot.to_u64()]
 }
 
 /// `v[k]` for any value. Fails on `undefined` and `null`.
@@ -373,6 +400,7 @@ pub fn has(mut p: page.Page, o: Object, k: Key) -> bool fails { Throw } {
     while at.is_some() {
         if p.vm.objs[at.id].kind is .Proxy { .. } { return proxy_has(mut p, at, k)? }
         if get_own(mut p, at, k)?.is_some() { return true }
+        if p.vm.is_element_key(at, k) { return false }
         at = p.vm.proto_of(at)
     }
     false
@@ -419,6 +447,7 @@ pub fn set_with(mut p: page.Page, o: Object, k: Key, v: Value, this: Value) -> b
                 if d.flags & WRITABLE == 0 { return false }
                 break
             }
+            if p.vm.is_element_key(at, k) { return true }
         }
         let shape = p.vm.objs[at.id].shape
         let slot = p.vm.find_slot(shape, k)
@@ -461,8 +490,8 @@ priv fn desc_set(mut p: page.Page, d: Desc, v: Value, this: Value) -> bool fails
 /// Writes a property that isn't in the shape. `None` when `k` is an ordinary one.
 priv fn set_virtual(mut p: page.Page, o: Object, k: Key, v: Value) -> Option<bool> fails { Throw } {
     if p.vm.objs[o.id].kind is .Array | .SlowArray(_) | .Arguments { return set_array_prop(mut p, o, k, v)? }
-    if k.is_index() && p.vm.objs[o.id].kind is .View(_) {
-        view_set(mut p, o, k.index().to_u64(), v)?
+    if p.vm.is_element_key(o, k) {
+        view_set(mut p, o, if k.is_index() { k.index().to_u64() } else { std.u64.MAX }, v)?
         return .Some(true)
     }
     if p.vm.objs[o.id].kind is .Host { .. } { return web.host_set(mut p, o, k, v)? }
@@ -473,13 +502,13 @@ priv fn set_virtual(mut p: page.Page, o: Object, k: Key, v: Value) -> Option<boo
 /// answers `false` when an existing property or a sealed object forbids it.
 pub fn define_own(mut p: page.Page, o: Object, k: Key, d: Desc) -> bool fails { Throw } {
     if p.vm.objs[o.id].kind is .Proxy { .. } { return proxy_define(mut p, o, k, d)? }
+    if p.vm.is_element_key(o, k) { return define_view_element(mut p, o, k, d)? }
     if k == Name.Length.key() && p.vm.objs[o.id].kind.is_array() { return define_length(mut p, o, d)? }
     let old = get_own(mut p, o, k)?
     let .Some(was) = old else {
         if p.vm.objs[o.id].flags & EXTENSIBLE == 0 { return false }
         match p.vm.objs[o.id].kind {
             .Array | .SlowArray(_) | .Arguments => { if add_element(mut p, o, k, d)? is .Some(done) { return done } }
-            .View(_) => { if k.is_index() { return true } }
             _ => {}
         }
         if p.vm.objs[o.id].kind is .Host { .. } && d.has & HAS_VALUE != 0 {
@@ -646,6 +675,8 @@ pub fn is_extensible(mut p: page.Page, o: Object) -> bool fails { Throw } {
 
 pub fn prevent_extensions(mut p: page.Page, o: Object) -> bool fails { Throw } {
     if p.vm.objs[o.id].kind is .Proxy { .. } { return proxy_prevent_extensions(mut p, o)? }
+    // A typed array whose buffer can grow may get more elements.
+    if p.vm.is_exotic(o) && p.vm.objs[o.id].kind is .View(v) && p.vm.buffers.cells[v.data].max != FIXED_LENGTH { return false }
     p.vm.objs[o.id].flags &= ~EXTENSIBLE
     true
 }

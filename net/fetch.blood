@@ -1,0 +1,403 @@
+namespace hemo.net
+
+/// An answer, and where the rest of it comes from.
+struct Reply {
+    answer: Answer
+    /// For answers from memory a closed one, whose `rx` holds the body.
+    conn: Conn
+    body: Body
+    decoder: Decoder
+    space: Space
+    /// To be kept in the cache when the body is complete.
+    keep: Option<Stored> = .None
+    /// How long the server may be silent.
+    patience: u64 = SILENCE
+    /// The decoder has given what it holds back.
+    peeked: bool = false
+}
+
+/// An answer that is here already.
+fn Reply.made(kind: str, move bytes: Vec<u8>, space: Space) -> Reply {
+    let headers: Vec<(str, str)> = [("content-type", kind.clone()), ("content-length", "${bytes.len()}")]
+    Reply.memory(Answer { status: 200, reason: "OK", headers: move headers, keeps: false }, move bytes, space)
+}
+
+fn Reply.memory(move answer: Answer, move bytes: Vec<u8>, space: Space) -> Reply {
+    Reply {
+        answer: move answer,
+        conn: Conn { line: .Closed, to: "", space, rx: std.bytes.Bytes.from_vec(move bytes) },
+        body: Body { ends: .WithConnection }, decoder: Decoder.new(""), space,
+    }
+}
+
+/// Does what `q` wants and tells the page.
+fn Net.load(n: Net, mut h: Hand, move q: Quest) needs { Outside } {
+    loop {
+        let e = Entry { method: q.method.clone(), url: short(q.to.text()), key: std.sync.next_unique_id(), begun: std.sys.Clock.now() }
+        n.note(h.tab, e)
+        let again = try n.hop(mut h, mut q, mut e)
+        e.time = .Some(((std.sys.Clock.now() - e.begun) / 1_000_000).to_u32())
+        if again is .Err(why) { e.error = if why is .Failed(text) { text.clone() } else { "aborted" } }
+        n.note(h.tab, e)
+        match again {
+            .Ok(true) => {}
+            .Ok(false) | .Err(.Aborted) => return
+            .Err(.Failed(message)) => {
+                let _ = try n.tell(mut h, .Failed { id: h.id, message: message.clone() })
+                return
+            }
+        }
+    }
+}
+
+/// One request and its answer. Answers whether it leads to another one.
+priv fn Net.hop(n: Net, mut h: Hand, mut q: Quest, mut e: Entry) -> bool needs { Outside } fails { Error } {
+    n.route(mut q)?
+    e.url = short(q.to.text())
+    let r = match q.to.scheme { "http" | "https" => n.ask(mut h, q)?, _ => read_local(q)? }
+    defer n.put_away(move r)
+    e.status = r.answer.status
+    e.kind = kind_of(r.answer)
+    if q.seen_as is .Cors { check_cors(q, r.answer)? }
+    let next = header(r.answer.headers, "location")
+    if next is .Some(address) && http.is_redirect(r.answer.status) {
+        match q.redirect {
+            .Error => fail .Failed("The server sends us elsewhere, which this request doesn't allow")
+            .Manual => {
+                n.tell(mut h, .Head(page.Head { id: h.id, url: q.first.clone(), redirected: false, status: 0, status_text: "", headers: [], visibility: .OpaqueRedirect }))?
+                n.tell(mut h, .Body { id: h.id, data: [], done: true })?
+                return false
+            }
+            .Follow => {
+                q.follow(address, r.answer)?
+                // A short rest is quicker to read than a new connection is to make.
+                if r.body.left < 65536 && r.answer.keeps && !(r.body.ends is .WithConnection) {
+                    r.patience = SECOND
+                    let size: u64 = 0
+                    while size < 65536 {
+                        let piece = r.next(n, mut h) ?? break
+                        if piece.is_empty() { break }
+                        size += piece.len()
+                    }
+                }
+                return true
+            }
+        }
+    }
+    n.deliver(mut h, q, mut r, mut e)?
+    false
+}
+
+const MAX_REDIRECTS: u32 = 20
+
+/// Turns `q` to where the server sends it.
+fn Quest.follow(mut q: Quest, address: str, a: Answer) fails { Error } {
+    if q.hops == MAX_REDIRECTS { fail .Failed("Too many redirects") }
+    let to = url.parse(address, .Some(q.to)) catch { url.BadUrl { .. } => fail .Failed("The server sends us to something that is no address: ${short(address)}") }
+    if to.fragment.is_none() { to.fragment = q.to.fragment.clone() }
+    let same = to.origin() == q.to.origin()
+    if q.from is .Some(from) && !(q.mode is .Navigate) {
+        let named = !to.username.is_empty() || !to.password.is_empty()
+        if named && (q.seen_as is .Cors || q.mode is .Cors && !from.owns(to)) { fail .Failed("CORS: a redirect to an address with a password in it") }
+        if !same && !from.owns(q.to) { q.lost_origin = true }
+    }
+    if a.status == 303 && q.method != "GET" && q.method != "HEAD" || (a.status == 301 || a.status == 302) && q.method == "POST" {
+        q.method = "GET"
+        q.body = []
+        q.headers.retain({ x => !std.text.lower(x.0).starts_with("content-") })
+    }
+    if !same { q.headers.retain({ x => !std.text.eq_ignore_ascii_case(x.0, "authorization") }) }
+    for policy in list(std.text.lower(header(a.headers, "referrer-policy") ?? "")) {
+        match policy {
+            "no-referrer" | "no-referrer-when-downgrade" | "same-origin" | "origin" | "strict-origin" | "origin-when-cross-origin"
+                | "strict-origin-when-cross-origin" | "unsafe-url" => q.policy = policy.clone()
+            _ => {}
+        }
+    }
+    q.to = move to
+    q.hops += 1
+}
+
+/// Decides whether `q` may go where it wants, and what scripts will see of the answer.
+fn Net.route(n: Net, mut q: Quest) needs { std.sys.Clock } fails { Error } {
+    if q.to.scheme != "http" && q.to.scheme != "https" {
+        if q.hops > 0 { fail .Failed("A redirect can't lead to a ${q.to.scheme}: address") }
+        return
+    }
+    let host = q.to.host ?? ""
+    if q.to.scheme == "http" {
+        let secure = n.is_strict(host)
+        if !(q.mode is .Navigate) && !is_here(host) && q.from is .Some(d) && d.url.scheme == "https" {
+            match q.purpose {
+                .Image | .Media => secure = true
+                _ => fail .Failed("A page from https: can't load this over http:")
+            }
+        }
+        if secure {
+            q.to.scheme = "https"
+            if q.to.port == .Some(443) { q.to.port = .None }
+        }
+    }
+    check_port(q.to)?
+    let from = q.from ?? return
+    let relation: Relation = if from.owns(q.to) { .SameOrigin } else if site(q.to) == from.site { .SameSite } else { .CrossSite }
+    if relation > q.relation { q.relation = relation }
+    if q.mode is .Navigate || from.owns(q.to) && q.seen_as is .Basic { return }
+    match q.mode {
+        .SameOrigin => fail .Failed("${q.to.origin()} is another origin, which this request doesn't allow")
+        .NoCors => q.seen_as = .Opaque
+        _ => q.seen_as = .Cors
+    }
+}
+
+/// Gets the answer from memory or from the server.
+priv fn Net.ask(n: Net, mut h: Hand, q: Quest) -> Reply from {} needs { Outside } fails { Error } {
+    if q.seen_as is .Cors && (!is_simple_method(q.method) || !q.special_headers().is_empty()) { n.get_consent(mut h, q)? }
+    let now = wall_seconds()
+    let reach = q.cookie_reach()
+    let sent = q.all_headers(n.agent, n.languages, if reach is .Some(r) { n.cookie_header(q.to, r, now) } else { "" })
+    let address = q.to.without_fragment()
+    let from = if q.from is .Some(d) && !(q.mode is .Navigate) { d.clone() } else { Document.of(q.to, .Local) }
+    let owner = "${from.site} ${from.space}"
+    let known: Option<Stored> = match q.cache {
+        .NoStore | .Reload => .None
+        _ => if q.method == "GET" { n.stored(owner, address, sent) } else { .None }
+    }
+    if known is .Some(s) {
+        let good = match q.cache { .ForceCache | .OnlyIfCached => true, .Default => now < s.stale, _ => false }
+        if good { return Reply.memory(s.answer.clone(), s.body.clone(), s.space) }
+        if header(s.answer.headers, "etag") is .Some(tag) { sent.push(("If-None-Match", move tag)) }
+        if header(s.answer.headers, "last-modified") is .Some(date) { sent.push(("If-Modified-Since", move date)) }
+    } else if q.cache is .OnlyIfCached {
+        fail .Failed("This is not in the cache")
+    }
+    if !q.body.is_empty() || q.method == "POST" || q.method == "PUT" || q.method == "PATCH" { sent.push(("Content-Length", "${q.body.len()}")) }
+
+    let (conn, a) = n.exchange(mut h, q, from.space, sent)?
+    if reach.is_some() { n.take_cookies(q.to, a, now) }
+    if q.to.scheme == "https" { n.take_strictness(q.to.host ?? "", a, now) }
+    let space = conn.space
+    let begun = try Body.of(a, q.method)
+    let body = match begun {
+        .Ok(b) => b
+        .Err(why) => {
+            conn.close()
+            fail why.clone()
+        }
+    }
+    let r = Reply { decoder: Decoder.new(header(a.headers, "content-encoding") ?? ""), answer: move a, conn: move conn, body, space }
+    if known is .Some(s) && r.answer.status == 304 {
+        let fresh = s.clone()
+        fresh.renew(r.answer, now)
+        n.put_away(move r)
+        let again = Reply.memory(fresh.answer.clone(), fresh.body.clone(), fresh.space)
+        n.store(move fresh)
+        return again
+    }
+    if q.method == "GET" && !(q.cache is .NoStore) {
+        r.keep = Stored.of(owner, address, r.answer, sent, space, now)
+    } else if q.method != "HEAD" && q.method != "OPTIONS" && r.answer.status < 400 {
+        n.forget_stored(owner, address)
+    }
+    r
+}
+
+/// Asks the server whether it takes a request that no form could send.
+priv fn Net.get_consent(n: Net, mut h: Hand, q: Quest) needs { Outside } fails { Error } {
+    let now = wall_seconds()
+    if n.known_consent(q, now) is .Some(c) && (try c.check(q)).is_ok() { return }
+    let from = q.from ?? return
+    let e = Entry { method: "OPTIONS", url: short(q.to.text()), key: std.sync.next_unique_id(), begun: std.sys.Clock.now() }
+    let result: Result<(), Error> = try {
+        let headers: Vec<(str, str)> = [("Access-Control-Request-Method", q.method.clone())]
+        let special = q.special_headers()
+        if !special.is_empty() { headers.push(("Access-Control-Request-Headers", std.text.join(special, ","))) }
+        let p = Quest { method: "OPTIONS", headers: move headers, body: [], cache: .Default, ..q.clone() }
+        let (conn, a) = n.exchange(mut h, p, from.space, p.all_headers(n.agent, n.languages, ""))?
+        e.status = a.status
+        let body = Body.of(a, "OPTIONS") ?? Body { ends: .WithConnection }
+        n.put_away(Reply { answer: a.clone(), space: conn.space, conn: move conn, body, decoder: Decoder.new("") })
+        let c = Consent.of(q, a, now)?
+        c.check(q)?
+        n.store_consent(move c, now)
+    }
+    e.time = .Some(((std.sys.Clock.now() - e.begun) / 1_000_000).to_u32())
+    if result is .Err(why) { e.error = if why is .Failed(text) { text.clone() } else { "aborted" } }
+    n.note(h.tab, e)
+    result?
+}
+
+/// Sends a request and reads the start of the answer.
+priv fn Net.exchange(n: Net, mut h: Hand, q: Quest, from: Space, sent: [(str, str)]) -> (Conn, Answer) from {}
+    needs { Outside } fails { Error } {
+    let head = write_request(q.method, q.to, sent)
+    let repeatable = match q.method { "GET" | "HEAD" | "OPTIONS" | "PUT" | "DELETE" => true, _ => false }
+    let fresh = false
+    loop {
+        // Servers close idle connections after a few seconds. What must not arrive twice only goes
+        // over one that was in use just now.
+        let age: u64 = if fresh { 0 } else if repeatable { 60 * SECOND } else { 2 * SECOND }
+        let c = match move n.idle_conn(q.to, from, age) {
+            .Some(c) => c
+            .None => n.connect(mut h, q.to, from)?
+        }
+        let sending: Result<(), Error> = try {
+            c.send(n, mut h, head.view_of())?
+            c.send(n, mut h, q.body)?
+        }
+        // A server may refuse a long body before it has all of it, so listen even then.
+        let answer = if sending is .Err(.Aborted) { Result<Answer, Error>.Err(.Aborted) } else { try c.answer(n, mut h) }
+        match answer {
+            .Ok(a) => return (c, a)
+            .Err(why) => {
+                let silent = c.rx.is_empty()
+                let again = c.used && silent && !(why is .Aborted)
+                c.close()
+                if !again {
+                    if sending is .Err(first) { fail first.clone() }
+                    fail why.clone()
+                }
+                fresh = true
+            }
+        }
+    }
+}
+
+/// Reads the start of the answer.
+fn Conn.answer(mut c: Conn, n: Net, mut h: Hand) -> Answer needs { Outside } fails { Error } {
+    let until = std.sys.Clock.now() + SILENCE
+    let seen: u64 = 0
+    loop {
+        if !c.rx.is_empty() && read_answer(mut c.rx, mut seen)? is .Some(a) {
+            // `1xx` only announces the answer.
+            if a.status >= 200 || a.status == 101 { return a }
+            continue
+        }
+        match c.receive(n, mut h, until)? {
+            .Bytes | .Called => {}
+            .End => fail .Failed("The server closed the connection without an answer")
+            .Late => fail .Failed("The server doesn't answer")
+        }
+    }
+}
+
+/// The next bytes of the body, decoded. Nothing means that this was all.
+fn Reply.next(mut r: Reply, n: Net, mut h: Hand) -> Vec<u8> needs { Outside } fails { Error } {
+    let out: Vec<u8> = []
+    loop {
+        // First what the decoder still has.
+        r.decoder.push([], mut out)?
+        if !out.is_empty() { return out }
+        if r.body.done {
+            r.decoder.finish(mut out)?
+            return out
+        }
+        let raw = std.bytes.Bytes.new()
+        r.body.take(mut r.conn.rx, mut raw)?
+        if !raw.is_empty() {
+            r.peeked = false
+            r.decoder.push(raw, mut out)?
+            if !out.is_empty() { return out }
+            continue
+        }
+        if r.body.done { continue }
+        // After a short pause the decoder has to give what it holds back.
+        let short_wait = !(r.decoder.coding is .Plain) && !r.peeked
+        let wait = if short_wait { SECOND / 50 } else { r.patience }
+        let until = if wait == FOREVER { FOREVER } else { std.sys.Clock.now() + wait }
+        match r.conn.receive(n, mut h, until)? {
+            .Bytes | .Called => {}
+            .End => r.body.end()?
+            .Late => {
+                if !short_wait { fail .Failed("The server stopped in the middle of the answer") }
+                r.peeked = true
+                r.decoder.peek(mut out)
+                if !out.is_empty() { return out }
+            }
+        }
+    }
+}
+
+const MAX_CHECKED: u64 = 128 * 1024 * 1024
+
+/// Hands the answer to the page, as far as it may have it.
+priv fn Net.deliver(n: Net, mut h: Hand, q: Quest, mut r: Reply, mut e: Entry) needs { Outside } fails { Error } {
+    let a = r.answer.clone()
+    check_kind(q, a)?
+    let start: Vec<u8> = []
+    let head = page.Head {
+        id: h.id, url: if q.mode is .Navigate { q.to.text() } else { q.to.without_fragment() }, redirected: q.hops > 0, status: a.status,
+        status_text: a.reason.clone(), headers: visible_headers(q, a), visibility: q.seen_as,
+    }
+    let ended = false
+    if q.seen_as is .Opaque {
+        check_resource_policy(q, a)?
+        // Where the redirects led to and what the server said is none of the page's business.
+        let good = a.status >= 200 && a.status < 300
+        head = page.Head { url: q.first.clone(), redirected: false, status: if good { 200 } else { 404 }, status_text: "", ..head }
+        if q.purpose is .Fetch | .Other {
+            // Scripts can't read a byte of it.
+            n.tell(mut h, .Head(page.Head { status: 0, ..head }))?
+            n.tell(mut h, .Body { id: h.id, data: [], done: true })?
+            return
+        }
+        while start.len() < 1024 && !ended {
+            let piece = r.next(n, mut h)?
+            ended = piece.is_empty()
+            start.push_bytes(piece)
+        }
+        if is_data(a, start) { fail .Failed("This is data of ${q.to.origin()}, not ${article(q.purpose)}") }
+    }
+    if !q.integrity.is_empty() {
+        if q.seen_as is .Opaque { fail .Failed("Only a CORS request can check the integrity of something from another origin") }
+        while !ended {
+            let piece = r.next(n, mut h)?
+            ended = piece.is_empty()
+            start.push_bytes(piece)
+            if start.len() > MAX_CHECKED { fail .Failed("This is too large for an integrity check") }
+        }
+        if !matches_integrity(start, q.integrity) { fail .Failed("This is not what the page expects (integrity)") }
+    }
+    if e.kind == "text/event-stream" {
+        r.patience = FOREVER
+        n.is_lasting(h.key)
+    }
+    if q.mode is .Navigate { n.set_document(h.tab, Document.of(q.to, if q.from is .Some(d) && !is_network(q.to) { d.space } else { r.space })) }
+    n.tell(mut h, .Head(move head))?
+    let kept: Vec<u8> = []
+    loop {
+        let piece = if !start.is_empty() { std.mem.take(mut start) } else if ended { [] } else { r.next(n, mut h)? }
+        if piece.is_empty() { break }
+        e.size += piece.len()
+        if r.keep.is_some() {
+            if kept.len() + piece.len() <= MAX_STORED { kept.push_bytes(piece) } else { r.keep = .None }
+        }
+        let at: u64 = 0
+        while at < piece.len() {
+            let end = std.num.min(at + STEP, piece.len())
+            n.tell(mut h, .Body { id: h.id, data: piece[at..end].to_vec(), done: false })?
+            at = end
+        }
+    }
+    let keep = std.mem.replace(mut r.keep, .None)
+    if keep is .Some(k) {
+        let s = k.clone()
+        s.body = move kept
+        n.store(move s)
+    }
+    n.tell(mut h, .Body { id: h.id, data: [], done: true })?
+}
+
+priv fn is_network(u: url.Url) -> bool { u.scheme == "http" || u.scheme == "https" }
+
+priv fn article(p: page.Purpose) -> str {
+    match p { .Script => "a script", .Style => "a stylesheet", .Image => "an image", .Font => "a font", .Media => "a video", _ => "for this" }
+}
+
+/// Keeps the connection for the next request if that is possible.
+fn Net.put_away(n: Net, move r: Reply) needs { Outside } {
+    let Reply { conn, body, answer, .. } = move r
+    if body.done && answer.keeps && !(conn.line is .Closed) { n.keep_conn(move conn) } else { conn.close() }
+}
+
+fn wall_seconds() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }

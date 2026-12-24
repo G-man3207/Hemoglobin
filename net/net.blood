@@ -1,0 +1,730 @@
+/// The network: requests, WebSockets, cookies, cache. It trusts no page. What a page is, it knows
+/// from the documents it loaded itself, never from what the page says.
+///
+/// The browser's loop owns one `Net`, and one more thread hands the work out to others:
+///
+///     let net = Net.new(poller.waker(NETWORK)?, "Hemoglobin/0.1", ["en-US", "en"])
+///     scope {
+///         let hands: std.tasks.Task<(), std.tasks.NoError> = fork { net.run() }
+///         net.navigate(7, .None, trip)                  // the document comes as request 0 of page 7
+///         loop {
+///             std.sys.Poll.wait(mut poller, mut events, .None)?
+///             // On NETWORK, and as (page, page.In):
+///             for (tab, message) in net.take() { pages[tab].send(message) }
+///             // On what the pages send:
+///             net.fetch(tab, request)                   // Out.Fetch
+///             net.abort(tab, id)                        // Out.Abort
+///             net.hold(tab, pages[tab].flush())         // while its process takes no more
+///         }
+///         net.stop()
+///         std.tasks.Task.join_ok(move hands)
+///     }
+///     net.close()
+namespace hemo.net
+
+/// Why a request ends without an answer.
+@derive(Eq, Show)
+pub enum Error {
+    /// Nobody waits for it any more.
+    Aborted
+    Failed(str)
+}
+
+pub struct Net {
+    priv state: std.sync.Shared<std.sync.Mutex<State>>
+    priv orders: std.sync.Channel<Order>
+    /// With the key of the page.
+    priv answers: std.sync.Channel<(u64, page.In)>
+    priv waker: std.sys.Waker
+    priv agent: str
+    /// `en-US,en;q=0.9`
+    priv languages: str
+}
+
+/// What `run` hears.
+enum Order {
+    Start(u64)
+    Ended(u64)
+    Stop
+}
+
+/// What all threads share.
+struct State {
+    pages: Vec<Tab> = []
+    jobs: Vec<Job>
+    /// Messages that don't come from a thread.
+    news: Vec<(u64, page.In)> = []
+    /// Connections that wait for another request.
+    idle: Vec<Conn>
+    jar: Jar = Jar {}
+    cache: Cache = Cache {}
+    strict: Vec<Strict> = []
+    consents: Vec<Consent> = []
+    /// The certificates we trust. The first secure connection loads them.
+    roots: Option<std.sync.Shared<tls.TrustStore>> = .None
+}
+
+/// What we know of a page.
+struct Tab {
+    /// What the caller calls it. Numbers may be used again, keys never are, so nothing that is late
+    /// for an old page gets to a new one.
+    number: u32
+    key: u64
+    /// Nothing until the document's answer begins.
+    document: Option<Document> = .None
+    held: bool = false
+    log: Vec<Entry> = []
+    /// `document.cookie` as the page knows it.
+    cookies: str = ""
+}
+
+/// A request or a socket, waiting or at work.
+struct Job {
+    key: u64
+    /// The key of the page.
+    tab: u64
+    id: u32
+    /// The thread that starts takes it.
+    work: Option<Work>
+    host: str
+    /// It stays open for as long as the page likes, so it doesn't stand in the way of others.
+    lasting: bool
+    started: bool = false
+    stopped: bool = false
+    waker: Option<std.sys.Waker> = .None
+    /// What the page sends over a socket.
+    mail: Vec<Mail> = []
+    /// Bytes it holds.
+    size: u64
+}
+
+enum Work {
+    Load(Quest)
+    Talk(Plan)
+}
+
+/// A host that wants `https:` only (`Strict-Transport-Security`).
+struct Strict {
+    host: str
+    below: bool
+    until: i64
+}
+
+/// A request in the log of a page.
+@derive(Eq, Show)
+pub struct Entry {
+    pub method: str
+    pub url: str
+    /// 0 until the answer begins.
+    pub status: u16 = 0
+    /// The media type.
+    pub kind: str = ""
+    /// Bytes of the body, decoded.
+    pub size: u64 = 0
+    /// Milliseconds, once it's over.
+    pub time: Option<u32> = .None
+    pub error: str = ""
+    priv key: u64
+    priv begun: u64
+}
+
+const MAX_LOG: u64 = 300
+/// Threads at work at once. The system gives a process about 250.
+const MAX_WORKING: u64 = 80
+const MAX_LASTING: u64 = 120
+/// Of one page, so that others get their turn.
+const MAX_PAGE_WORKING: u64 = 48
+const MAX_PAGE_LASTING: u64 = 30
+/// Of one page to one host, like other browsers.
+const MAX_HOST_WORKING: u64 = 6
+/// What one page may have waiting.
+const MAX_WAITING: u64 = 4000
+const MAX_WAITING_BYTES: u64 = 512 * 1024 * 1024
+/// Messages for the loop. Threads wait when it falls behind.
+const MAX_ANSWERS: u64 = 64
+
+/// `waker` belongs to the loop's poller. It wakes the loop when `take` has something.
+pub fn Net.new(move waker: std.sys.Waker, user_agent: str, languages: [str]) -> Net {
+    let accept = ""
+    for i in 0..languages.len() {
+        if i > 0 { accept.push(",") }
+        accept.push(languages[i])
+        if i > 0 { accept.push(";q=0.${std.num.max(10 - i.to_i64(), 1)}") }
+    }
+    Net {
+        state: std.sync.Shared.new_mutex(State { jobs: Vec.new_linear(), idle: Vec.new_linear() }),
+        orders: std.sync.Channel.new(0), answers: std.sync.Channel.new(MAX_ANSWERS), waker: move waker,
+        agent: user_agent.clone(), languages: move accept,
+    }
+}
+
+/// Gives every request a thread of its own, until `stop`.
+pub fn Net.run(n: Net) needs { Outside, std.tasks.Tasks } {
+    scope {
+        let hands: Vec<Working> = Vec.new_linear()
+        loop {
+            match n.orders.recv() ?? .Stop {
+                .Start(key) => {
+                    let task: std.tasks.Task<(), std.tasks.NoError> = fork { n.work(key) }
+                    hands.push_linear(Working { key, task: move task })
+                }
+                .Ended(key) => {
+                    for i in 0..hands.len_linear() {
+                        if hands[i].key == key {
+                            hands.items.swap(i, hands.len_linear() - 1)
+                            break
+                        }
+                    }
+                    let last = (try hands.pop_linear()).ok()
+                    if move last is .Some(w) { w.join() }
+                    n.schedule()
+                }
+                .Stop => break
+            }
+        }
+        std.tasks.scope_token().cancel()
+        for w in move hands { w.join() }
+    }
+}
+
+priv struct Working {
+    key: u64
+    task: std.tasks.Task<(), std.tasks.NoError>
+}
+
+priv fn Working.join(move w: Working) needs { std.tasks.Tasks } {
+    let Working { task, .. } = move w
+    std.tasks.Task.join_ok(move task)
+}
+
+/// Ends `run` and everything that is under way.
+pub fn Net.stop(n: Net) { let _ = n.orders.try_send(.Stop) }
+
+pub fn Net.close(move n: Net) needs { Outside } {
+    let Net { state, orders, answers, waker, .. } = move n
+    std.sync.Shared.release_mutex_with(move state, { move s =>
+        let State { jobs, idle, roots, .. } = move s
+        for j in move jobs { j.release() }
+        for c in move idle { c.close() }
+        if move roots is .Some(r) { r.release() }
+    })
+    orders.release()
+    answers.release()
+    waker.release()
+}
+
+/// Loads the document of page `tab`, a number that the caller picks. The answer comes as request 0.
+/// `from` is the page that leads there; `None` when the user typed the address, or an agent asked.
+/// `t.by_user` must be what the browser saw, not what a page claims.
+pub fn Net.navigate(n: Net, tab: u32, from: Option<u32>, move t: page.Navigation) {
+    let source: Option<Document> = if from is .Some(f) && n.key(f) is .Some(k) { n.document(k) } else { .None }
+    n.forget(tab)
+    let key = std.sync.next_unique_id()
+    std.sync.Shared.with_mutex(n.state, { mut s => s.pages.push(Tab { number: tab, key }) })
+    let (method, address) = (t.method.clone(), t.url.clone())
+    let lost = from.is_some() && source.is_none()
+    let made = if lost { Result<Quest, Error>.Err(.Failed("The page that leads there is gone")) } else { try Quest.document(move t, move source) }
+    n.begin(key, 0, method, address, move made)
+}
+
+/// Starts a request of page `tab`.
+pub fn Net.fetch(n: Net, tab: u32, move r: page.Request) {
+    let key = n.key(tab) ?? return
+    let (id, method, address) = (r.id, r.method.clone(), r.url.clone())
+    let from = n.document(key)
+    let made = if from is .Some(d) { try Quest.of(move r, d) } else { Result<Quest, Error>.Err(.Failed("This page has no document yet")) }
+    n.begin(key, id, method, address, move made)
+}
+
+priv fn Net.begin(n: Net, tab: u64, id: u32, method: str, address: str, move made: Result<Quest, Error>) {
+    match move made {
+        .Ok(q) => {
+            let lasting = false
+            for i in 0..q.headers.len() { if q.headers[i].1.contains("text/event-stream") { lasting = true } }
+            let size = q.body.len()
+            n.add(tab, id, q.to.authority(), lasting, size, .Load(q))
+        }
+        .Err(.Failed(why)) => {
+            n.note(tab, Entry.refused(method, address, why))
+            n.refuse(tab, id, why)
+        }
+        .Err(.Aborted) => {}
+    }
+}
+
+/// For a request that never begins.
+fn Entry.refused(method: str, address: str, why: str) -> Entry {
+    Entry { method: short(method), url: short(address), time: .Some(0), error: why.clone(), key: std.sync.next_unique_id(), begun: 0 }
+}
+
+/// Stops a request of a page. Nothing more comes for it, except what `take` was about to give.
+pub fn Net.abort(n: Net, tab: u32, id: u32) {
+    let key = n.key(tab) ?? return
+    call(std.sync.Shared.with_mutex(n.state, { mut s => s.stop(key, .Some(id)) }))
+}
+
+/// The page is gone. Stops all it wanted; `take` gives nothing more for it.
+pub fn Net.forget(n: Net, tab: u32) {
+    let key = n.key(tab) ?? return
+    call(std.sync.Shared.with_mutex(n.state, { mut s =>
+        s.pages.retain({ p => p.key != key })
+        s.stop(key, .None)
+    }))
+}
+
+/// While `on`, the requests of a page wait before they give more. For when its process doesn't take
+/// what it has, so that nobody can fill our memory.
+pub fn Net.hold(n: Net, tab: u32, on: bool) {
+    let key = n.key(tab) ?? return
+    call(std.sync.Shared.with_mutex(n.state, { mut s => s.hold(key, on) }))
+}
+
+/// All messages for pages that are there now, with the number of the page.
+pub fn Net.take(n: Net) -> Vec<(u32, page.In)> {
+    let got: Vec<(u64, page.In)> = []
+    let _ = n.answers.drain(mut got)
+    std.sync.Shared.with_mutex(n.state, { mut s =>
+        // A new cookie is news before the answer that brought it.
+        let all = std.mem.take(mut s.news)
+        all.append_move(move got)
+        let out: Vec<(u32, page.In)> = []
+        for (key, m) in move all { if s.tab(key) is .Some(i) { out.push((s.pages[i].number, move m)) } }
+        out
+    })
+}
+
+/// The document of page `tab` got another address, by `history.pushState` or a `#fragment`. Answers
+/// false, and changes nothing, when that address isn't the page's to take.
+pub fn Net.move_page(n: Net, tab: u32, to: str) -> bool {
+    let key = n.key(tab) ?? return false
+    let to = url.parse(to, .None) catch { url.BadUrl { .. } => return false }
+    std.sync.Shared.with_mutex(n.state, { mut s => s.move_page(key, to) })
+}
+
+/// The requests of a page, oldest first.
+pub fn Net.log(n: Net, tab: u32) -> Vec<Entry> {
+    let key = n.key(tab) ?? return []
+    std.sync.Shared.with_mutex(n.state, { mut s => if s.tab(key) is .Some(i) { s.pages[i].log.clone() } else { [] } })
+}
+
+/// `document.cookie` for the document of page `tab`.
+pub fn Net.page_cookies(n: Net, tab: u32) -> str {
+    let key = n.key(tab) ?? return ""
+    std.sync.Shared.with_mutex(n.state, { mut s => if s.tab(key) is .Some(i) { s.pages[i].cookies.clone() } else { "" } })
+}
+
+/// A script of page `tab` assigned to `document.cookie`.
+pub fn Net.set_page_cookie(n: Net, tab: u32, line: str) needs { std.sys.Clock } {
+    let d = n.document(n.key(tab) ?? return) ?? return
+    let now = wall_seconds()
+    n.change_cookies(now, { mut j => j.receive(d.url, line, true, now) })
+}
+
+pub fn Net.cookies(n: Net) -> Vec<Cookie> needs { std.sys.Clock } {
+    let now = wall_seconds()
+    std.sync.Shared.with_mutex(n.state, { mut s =>
+        s.jar.expire(now)
+        s.jar.kept.map({ k => k.cookie.clone() })
+    })
+}
+
+/// Sets a cookie, whatever a server may.
+pub fn Net.set_cookie(n: Net, move c: Cookie) needs { std.sys.Clock } {
+    let now = wall_seconds()
+    n.change_cookies(now, { mut j => j.put(c.clone(), now) })
+}
+
+/// Removes the cookies of `domain` and what is below it, or all when it's empty.
+pub fn Net.clear_cookies(n: Net, domain: str) needs { std.sys.Clock } {
+    n.change_cookies(wall_seconds(), { mut j => j.clear(domain) })
+}
+
+/// The cookies that outlive the browser, to be put in a file.
+pub fn Net.save_cookies(n: Net) -> Vec<u8> { std.sync.Shared.with_mutex(n.state, { mut s => s.jar.save() }) }
+
+pub fn Net.load_cookies(n: Net, bytes: [u8]) needs { std.sys.Clock } fails { std.Malformed } {
+    let now = wall_seconds()
+    std.sync.Shared.with_mutex(n.state, { mut s => s.jar.load(bytes, now)? })
+}
+
+/// Changes cookies and tells the pages that see another `document.cookie` afterwards.
+priv fn Net.change_cookies(n: Net, now: i64, change: (mut Jar) -> ()) {
+    let heard = std.sync.Shared.with_mutex(n.state, { mut s =>
+        change(mut s.jar)
+        s.tell_cookies(now)
+    })
+    if heard { n.waker.wake() }
+}
+
+/// What we call page `tab`, if it's there.
+fn Net.key(n: Net, tab: u32) -> Option<u64> {
+    std.sync.Shared.with_mutex(n.state, { mut s => if s.pages.find_index({ p => p.number == tab }) is .Some(i) { .Some(s.pages[i].key) } else { .None } })
+}
+
+// What the threads use. For them a page is its key.
+
+/// Does one job, on a thread of its own.
+priv fn Net.work(n: Net, key: u64) needs { Outside } {
+    let job = std.sync.Shared.with_mutex(n.state, { mut s => s.start(key) })
+    if move job is .Some((tab, id, work)) { n.serve(key, tab, id, move work) }
+    std.sync.Shared.with_mutex(n.state, { mut s => s.end(key) })
+    let _ = n.orders.try_send(.Ended(key))
+}
+
+priv fn Net.serve(n: Net, key: u64, tab: u64, id: u32, move work: Work) needs { Outside } {
+    let poll = std.sys.Poll.open() catch { std.sys.IoError { .. } => return n.refuse(tab, id, "The system has no room for more connections") }
+    let h = Hand { key, tab, id, poll: move poll }
+    match try h.poll.waker(CALL) {
+        .Ok(w) => {
+            std.sync.Shared.with_mutex(n.state, { mut s => s.connect_waker(key, w.share()) })
+            w.release()
+            match move work {
+                .Load(q) => n.load(mut h, move q)
+                .Talk(p) => n.talk(mut h, move p)
+            }
+        }
+        .Err(_) => n.refuse(tab, id, "The system has no room for more connections")
+    }
+    std.sys.Poll.close(mut h.poll) ?? ()
+}
+
+/// Queues a job, or refuses it when the page has too many.
+fn Net.add(n: Net, tab: u64, id: u32, host: str, lasting: bool, size: u64, move work: Work) {
+    let job = Job { key: std.sync.next_unique_id(), tab, id, work: .Some(work), host: host.clone(), lasting, size }
+    let fits = std.sync.Shared.with_mutex(n.state, { mut s => s.add(move job) })
+    if fits { n.schedule() } else { n.refuse(tab, id, "This page wants too much at once") }
+}
+
+/// Lets jobs start for which there is room now.
+priv fn Net.schedule(n: Net) {
+    let ready = std.sync.Shared.with_mutex(n.state, { mut s => s.choose() })
+    for key in ready { let _ = n.orders.try_send(.Start(key)) }
+}
+
+/// Tells a page that its request fails before it has begun.
+fn Net.refuse(n: Net, tab: u64, id: u32, why: str) {
+    std.sync.Shared.with_mutex(n.state, { mut s => s.news.push((tab, .Failed { id, message: why.clone() })) })
+    n.waker.wake()
+}
+
+/// Gives the loop a message for the page, once the page takes more.
+fn Net.tell(n: Net, mut h: Hand, move m: page.In) needs { Outside } fails { Error } {
+    while std.sync.Shared.with_mutex(n.state, { mut s => s.is_held(h.tab) }) { let _ = h.pause(n, FOREVER)? }
+    if n.is_stopped(h.key) || !(n.answers.send((h.tab, move m)) is .Ok(_)) { fail .Aborted }
+    n.waker.wake()
+}
+
+/// Whether the loop called this job off.
+fn Net.is_stopped(n: Net, key: u64) -> bool {
+    std.sync.Shared.with_mutex(n.state, { mut s => if s.job(key) is .Some(i) { s.jobs[i].stopped } else { true } })
+}
+
+/// This request goes on for as long as the page likes.
+fn Net.is_lasting(n: Net, key: u64) {
+    std.sync.Shared.with_mutex(n.state, { mut s => if s.job(key) is .Some(i) { s.jobs[i].lasting = true } })
+    n.schedule()
+}
+
+fn Net.document(n: Net, tab: u64) -> Option<Document> {
+    std.sync.Shared.with_mutex(n.state, { mut s => if s.tab(tab) is .Some(i) { s.pages[i].document.clone() } else { Option<Document>.None } })
+}
+
+/// The document has begun to arrive, so from now on the page can ask for things.
+fn Net.set_document(n: Net, tab: u64, d: Document) needs { std.sys.Clock } {
+    let now = wall_seconds()
+    std.sync.Shared.with_mutex(n.state, { mut s =>
+        if s.tab(tab) is .Some(i) {
+            s.pages[i].cookies = s.jar.header(d.url, .Strict, true, now)
+            s.pages[i].document = .Some(d.clone())
+        }
+    })
+}
+
+/// Adds to the log of a page, or updates what is there.
+fn Net.note(n: Net, tab: u64, e: Entry) {
+    std.sync.Shared.with_mutex(n.state, { mut s => if s.tab(tab) is .Some(i) { s.pages[i].note(e) } })
+}
+
+fn Net.cookie_header(n: Net, u: url.Url, reach: SameSite, now: i64) -> str {
+    std.sync.Shared.with_mutex(n.state, { mut s => s.jar.header(u, reach, false, now) })
+}
+
+/// Takes in the cookies of an answer from `u`.
+fn Net.take_cookies(n: Net, u: url.Url, a: Answer, now: i64) {
+    let lines: Vec<str> = []
+    for i in 0..a.headers.len() { if a.headers[i].0 == "set-cookie" && lines.len() < MAX_PER_SITE { lines.push(a.headers[i].1.clone()) } }
+    if !lines.is_empty() { n.change_cookies(now, { mut j => for line in lines { j.receive(u, line, false, now) } }) }
+}
+
+/// Takes in `Strict-Transport-Security`.
+fn Net.take_strictness(n: Net, host: str, a: Answer, now: i64) {
+    let value = header(a.headers, "strict-transport-security") ?? return
+    if http.parse_ip(bare_host(host)).is_some() || is_here(host) { return }
+    let age: Option<i64> = .None
+    let below = false
+    for part in value.split(";") {
+        let (name, text) = split_pair(part)
+        match std.text.lower(name) {
+            "max-age" => age = (try std.num.parse_i64(text.replace("\"", ""))).ok()
+            "includesubdomains" => below = true
+            _ => {}
+        }
+    }
+    let seconds = std.num.clamp(age ?? return, 0, 730 * 86400)
+    std.sync.Shared.with_mutex(n.state, { mut s =>
+        s.strict.retain({ x => x.host != host && x.until > now })
+        if s.strict.len() < 2000 { s.strict.push(Strict { host: host.clone(), below, until: now + seconds }) }
+    })
+}
+
+fn Net.is_strict(n: Net, host: str) -> bool needs { std.sys.Clock } {
+    let now = wall_seconds()
+    std.sync.Shared.with_mutex(n.state, { mut s => s.strict.any({ x => x.until > now && (x.host == host || x.below && host.ends_with(".${x.host}")) }) })
+}
+
+fn Net.stored(n: Net, owner: str, address: str, sent: [(str, str)]) -> Option<Stored> {
+    std.sync.Shared.with_mutex(n.state, { mut s => s.cache.find(owner, address, sent) })
+}
+
+fn Net.store(n: Net, move x: Stored) { std.sync.Shared.with_mutex(n.state, { mut s => s.cache.put(move x) }) }
+
+fn Net.forget_stored(n: Net, owner: str, address: str) { std.sync.Shared.with_mutex(n.state, { mut s => s.cache.drop(owner, address) }) }
+
+fn Net.known_consent(n: Net, q: Quest, now: i64) -> Option<Consent> {
+    let who = q.origin()
+    let address = q.to.without_fragment()
+    let with = q.credentials is .Include
+    std.sync.Shared.with_mutex(n.state, { mut s =>
+        for c in s.consents { if c.until > now && c.credentials == with && c.url == address && c.who == who { return .Some(c.clone()) } }
+        .None
+    })
+}
+
+fn Net.store_consent(n: Net, move c: Consent, now: i64) {
+    std.sync.Shared.with_mutex(n.state, { mut s =>
+        s.consents.retain({ x => x.until > now && !(x.who == c.who && x.url == c.url && x.credentials == c.credentials) })
+        if s.consents.len() < 500 { s.consents.push(c.clone()) }
+    })
+}
+
+/// A connection that is open already, at most `age` old in its idleness.
+fn Net.idle_conn(n: Net, u: url.Url, from: Space, age: u64) -> Option<Conn> from {} needs { Outside } {
+    let to = destination(u)
+    let now = std.sys.Clock.now()
+    loop {
+        let found = std.sync.Shared.with_mutex(n.state, { mut s => s.take_idle(to, from, now - std.num.min(now, age)) })
+        let .Some(c) = move found else { return .None }
+        if c.is_quiet() { return .Some(move c) }
+        c.close()
+    }
+}
+
+/// Keeps a connection for another request.
+fn Net.keep_conn(n: Net, move c: Conn) needs { Outside } {
+    c.used = true
+    c.since = std.sys.Clock.now()
+    let old = std.sync.Shared.with_mutex(n.state, { mut s => s.put_idle(move c) })
+    for o in move old { o.close() }
+}
+
+/// The certificates we trust.
+fn Net.roots(n: Net) -> std.sync.Shared<tls.TrustStore> from {} needs { std.sys.TlsRoots } fails { Error } {
+    let known = std.sync.Shared.with_mutex(n.state, { mut s => s.trusted() })
+    if move known is .Some(r) { return r }
+    let store = tls.TrustStore.system() catch { _ => fail .Failed("this system has no list of trusted certificates (package ca-certificates)") }
+    let fresh = std.sync.Shared.new(move store)
+    let mine = fresh.share()
+    let old = std.sync.Shared.with_mutex(n.state, { mut s => std.mem.replace(mut s.roots, .Some(fresh)) })
+    if move old is .Some(r) { r.release() }
+    mine
+}
+
+/// Wakes threads.
+fn call(move wakers: Vec<std.sys.Waker>) {
+    for w in move wakers {
+        w.wake()
+        w.release()
+    }
+}
+
+// What happens under the lock. None of it may take long.
+
+fn State.tab(s: State, key: u64) -> Option<u64> { s.pages.find_index({ p => p.key == key }) }
+
+fn State.job(s: State, key: u64) -> Option<u64> {
+    let jobs = s.jobs.view_linear()
+    for i in 0..jobs.len() { if jobs[i].key == key { return .Some(i) } }
+    .None
+}
+
+priv fn State.add(mut s: State, move j: Job) -> bool {
+    let count: u64 = 0
+    let size = j.size
+    for x in s.jobs.view_linear() {
+        if x.tab == j.tab {
+            count += 1
+            size += x.size
+        }
+    }
+    let fits = count < MAX_WAITING && size <= MAX_WAITING_BYTES
+    if fits { s.jobs.push_linear(move j) } else { j.release() }
+    fits
+}
+
+/// Marks the jobs that may start now, and answers their keys.
+priv fn State.choose(mut s: State) -> Vec<u64> {
+    let ready: Vec<u64> = []
+    // Pages and hosts that have all they get. A long queue is mostly for the same few.
+    let full: Vec<(u64, str, bool)> = []
+    for i in 0..s.jobs.len_linear() {
+        if s.jobs[i].started { continue }
+        let (tab, host, lasting) = (s.jobs[i].tab, s.jobs[i].host.clone(), s.jobs[i].lasting)
+        if full.any({ f => f.0 == tab && f.2 == lasting && (f.1 == host || f.1.is_empty()) }) { continue }
+        let all: u64 = 0
+        let of_page: u64 = 0
+        let of_host: u64 = 0
+        for x in s.jobs.view_linear() {
+            if !x.started || x.lasting != lasting { continue }
+            all += 1
+            if x.tab == tab { of_page += 1 }
+            if x.tab == tab && x.host == host { of_host += 1 }
+        }
+        if all >= (if lasting { MAX_LASTING } else { MAX_WORKING }) { continue }
+        if of_page >= (if lasting { MAX_PAGE_LASTING } else { MAX_PAGE_WORKING }) {
+            full.push((tab, "", lasting))
+        } else if !lasting && !host.is_empty() && of_host >= MAX_HOST_WORKING {
+            full.push((tab, move host, lasting))
+        } else {
+            s.jobs[i].started = true
+            ready.push(s.jobs[i].key)
+        }
+    }
+    ready
+}
+
+/// Takes the work of a job out, for the thread that does it.
+priv fn State.start(mut s: State, key: u64) -> Option<(u64, u32, Work)> {
+    let i = s.job(key) ?? return .None
+    if s.jobs[i].stopped { return .None }
+    let work = std.mem.replace(mut s.jobs[i].work, .None)
+    match move work {
+        .Some(w) => .Some((s.jobs[i].tab, s.jobs[i].id, move w))
+        .None => .None
+    }
+}
+
+priv fn State.connect_waker(mut s: State, key: u64, move w: std.sys.Waker) {
+    match s.job(key) {
+        .Some(i) => if move std.mem.replace(mut s.jobs[i].waker, .Some(move w)) is .Some(old) { old.release() }
+        .None => w.release()
+    }
+}
+
+priv fn State.end(mut s: State, key: u64) {
+    let i = s.job(key) ?? return
+    s.jobs.items.swap(i, s.jobs.len_linear() - 1)
+    let last = (try s.jobs.pop_linear()).ok()
+    if move last is .Some(j) { j.release() }
+}
+
+priv fn Job.release(move j: Job) {
+    let Job { waker, .. } = move j
+    if move waker is .Some(w) { w.release() }
+}
+
+/// Stops one request of a page, or all of them. The caller wakes their threads.
+priv fn State.stop(mut s: State, tab: u64, id: Option<u32>) -> Vec<std.sys.Waker> {
+    let wakers: Vec<std.sys.Waker> = Vec.new_linear()
+    let idle: Vec<u64> = []
+    for i in 0..s.jobs.len_linear() {
+        if s.jobs[i].tab != tab || id is .Some(x) && s.jobs[i].id != x { continue }
+        s.jobs[i].stopped = true
+        if !s.jobs[i].started { idle.push(s.jobs[i].key) }
+        if s.jobs[i].waker is .Some(w) { wakers.push_linear(w.share()) }
+    }
+    for key in idle { s.end(key) }
+    wakers
+}
+
+priv fn State.hold(mut s: State, tab: u64, on: bool) -> Vec<std.sys.Waker> {
+    let wakers: Vec<std.sys.Waker> = Vec.new_linear()
+    let i = s.tab(tab) ?? return wakers
+    let was = s.pages[i].held
+    s.pages[i].held = on
+    if was && !on {
+        for j in s.jobs.view_linear() { if j.tab == tab && j.waker is .Some(w) { wakers.push_linear(w.share()) } }
+    }
+    wakers
+}
+
+fn State.is_held(s: State, tab: u64) -> bool { if s.tab(tab) is .Some(i) { s.pages[i].held } else { false } }
+
+priv fn State.move_page(mut s: State, tab: u64, to: url.Url) -> bool {
+    let i = s.tab(tab) ?? return false
+    let d = s.pages[i].document.clone() ?? return false
+    let same_file = d.origin == "null" && to.without_fragment() == d.url.without_fragment()
+    if !d.owns(to) && !same_file { return false }
+    d.url = to.clone()
+    s.pages[i].document = .Some(d)
+    true
+}
+
+/// Queues `document.cookie` for the pages where it changed. Answers whether there are any.
+priv fn State.tell_cookies(mut s: State, now: i64) -> bool {
+    let any = false
+    for i in 0..s.pages.len() {
+        let d = s.pages[i].document.clone() ?? continue
+        let text = s.jar.header(d.url, .Strict, true, now)
+        if text != s.pages[i].cookies {
+            s.news.push((s.pages[i].key, .Cookies(text.clone())))
+            s.pages[i].cookies = move text
+            any = true
+        }
+    }
+    any
+}
+
+priv fn Tab.note(mut t: Tab, e: Entry) {
+    if t.log.find_index({ x => x.key == e.key }) is .Some(i) {
+        t.log[i] = e.clone()
+        return
+    }
+    if t.log.len() >= MAX_LOG { let _ = t.log.remove(0) ?? return }
+    t.log.push(e.clone())
+}
+
+priv fn State.take_idle(mut s: State, to: str, from: Space, oldest: u64) -> Option<Conn> {
+    let found: Option<u64> = .None
+    let idle = s.idle.view_linear()
+    for i in 0..idle.len() { if idle[i].to == to && idle[i].space >= from && idle[i].since >= oldest { found = .Some(i) } }
+    let i = found ?? return .None
+    s.idle.items.swap(i, s.idle.len_linear() - 1)
+    (try s.idle.pop_linear()).ok()
+}
+
+/// Adds a connection. Answers those there is no room for, for the caller to close.
+priv fn State.put_idle(mut s: State, move c: Conn) -> Vec<Conn> {
+    let now = c.since
+    let to = c.to.clone()
+    s.idle.push_linear(move c)
+    let out: Vec<Conn> = Vec.new_linear()
+    loop {
+        let oldest: Option<u64> = .None
+        let same: u64 = 0
+        let idle = s.idle.view_linear()
+        for i in 0..idle.len() {
+            if idle[i].to == to { same += 1 }
+            if oldest is .Some(o) && idle[o].since <= idle[i].since { continue }
+            oldest = .Some(i)
+        }
+        let o = oldest ?? return out
+        let late = idle[o].since + 60 * SECOND < now
+        if !late && idle.len() <= 48 && same <= 2 * MAX_HOST_WORKING { return out }
+        s.idle.items.swap(o, idle.len() - 1)
+        if move (try s.idle.pop_linear()).ok() is .Some(old) { out.push_linear(move old) }
+    }
+}
+
+fn State.trusted(s: State) -> Option<std.sync.Shared<tls.TrustStore>> {
+    if s.roots is .Some(r) { .Some(r.share()) } else { .None }
+}

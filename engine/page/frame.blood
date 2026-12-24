@@ -8,11 +8,15 @@ pub struct Screen {
     /// The last picture, and room for the next one.
     front: paint.Canvas
     back: paint.Canvas
+    /// How far the page was scrolled in the last picture, in its pixels.
+    at: (i32, i32)
     step: Step
     calls: Vec<web.Frame>
     /// When the next frame may begin, and when the last one did, until it is done.
     next: f64
     began: Option<f64>
+    /// When a frame last did a layout.
+    laid: f64
     /// How often layout ran in this frame because observers changed something.
     rounds: u32
     /// The window has another size, or other colours.
@@ -21,6 +25,8 @@ pub struct Screen {
     pub changed: bool
     /// Boxes may have moved in this frame.
     moved: bool
+    /// The browser wants all of the next picture, not only what is different.
+    whole: bool
     seen: Seen
     /// When the caret last came on, and whether it shows.
     blinks: f64
@@ -53,8 +59,8 @@ const MAX_PIXELS: u64 = 64 * 1024 * 1024
 
 fn Screen.new() -> Screen {
     Screen {
-        picture: .None, front: paint.Canvas.new(0, 0), back: paint.Canvas.new(0, 0), step: .Rest, calls: [], next: 0.0, began: .None,
-        rounds: 0, resized: false, changed: true, moved: false,
+        picture: .None, front: paint.Canvas.new(0, 0), back: paint.Canvas.new(0, 0), at: (0, 0), step: .Rest, calls: [], next: 0.0, began: .None, laid: 0.0,
+        rounds: 0, resized: false, changed: true, moved: false, whole: false,
         seen: Seen {
             dom: std.u64.MAX, fonts: 0, focus: dom.NONE, hover: dom.NONE, active: dom.NONE, target: dom.NONE, ring: false,
             selection: 0,
@@ -72,10 +78,13 @@ priv fn Page.sees(p: Page) -> Seen {
 
 /// Whether something changed since the last frame, or a script waits for one.
 fn Page.wants_frame(p: Page) -> bool {
-    if p.hidden || p.holds_picture() { return false }
-    p.screen.changed || p.screen.resized || !p.scrolled.is_empty() || web.wants_frame(p) || p.css.cascade.changed
+    if p.hidden || p.opening.kind == .Worker || p.holds_picture() { return false }
+    p.screen.changed || p.screen.resized || !p.scrolled.is_empty() || web.wants_frame(p) || p.css.cascade.changed || p.moves_at() <= p.now
         || p.screen.seen != p.sees() || p.screen.rolled.is_some() || p.has_caret() && p.now >= p.screen.blinks + BLINK
 }
+
+/// When styles change by themselves the next time: transitions and animations.
+fn Page.moves_at(p: Page) -> f64 { p.css.next_move() ?? std.f64.INFINITY }
 
 fn Page.begin_frame(mut p: Page) -> bool {
     p.screen.step = .Size
@@ -129,7 +138,15 @@ fn Page.frame_step(mut p: Page) {
             p.ended(js.run(mut p, f.call, js.UNDEFINED, [t]))
         }
         .Layout => {
+            // Nobody looks, so observers and lazy pictures are all that a layout is for.
+            if p.screen.picture == .None && p.loader.stage == .Loaded && p.now < p.screen.laid + 100.0 {
+                p.screen.step = .Rest
+                p.screen.next = p.screen.next.max(if web.wants_frame(p) { 0.0 } else { p.screen.laid + 100.0 })
+                return
+            }
+            p.screen.laid = p.now
             p.update_layout()
+            web.send_motion(mut p)
             p.ask_fonts()
             p.screen.step = .Observe
         }
@@ -175,26 +192,41 @@ priv fn Page.finish_frame(mut p: Page) {
         p.out.push(.Scrolled(web.page_scroll(p).1.to_f32()))
     }
     p.look_around()
+    p.fit_frames()
     if !p.screen.changed { return }
     p.screen.changed = false
     if p.screen.picture != .None { p.show() }
 }
 
 /// Paints the view, and sends the part of it that is different.
-priv fn Page.show(mut p: Page) {
-    let (width, height) = p.view_pixels()
+fn Page.show(mut p: Page) {
+    let (width, height) = pixels_of(p.view)
     let canvas = std.mem.replace(mut p.screen.back, paint.Canvas.new(0, 0))
     if canvas.bitmap.width != width || canvas.bitmap.height != height { canvas = paint.Canvas.new(width, height) }
     p.draw(mut canvas, 0.0, 0.0, p.view.scale, p.screen.caret && p.has_caret())
-    let change = difference(p.screen.front.bitmap, canvas.bitmap)
+    // What only scrolled needn't be sent again.
+    let (x, y) = web.page_scroll(p)
+    let at = ((x.to_f32() * p.view.scale).round().to_i32(), (y.to_f32() * p.view.scale).round().to_i32())
+    let (right, down) = (p.screen.at.0.saturating_sub(at.0), p.screen.at.1.saturating_sub(at.1))
+    p.screen.at = at
+    let old = p.screen.front.bitmap.area()
+    let whole = std.mem.replace(mut p.screen.whole, false)
+    // shortcut: a frame sends all of it, let the page around it move pictures too once scrolling in frames matters
+    let moves = !whole && p.opening.kind != .Frame && (right, down) != (0, 0) && old == canvas.bitmap.area() && right > -old.x1 && right < old.x1 && down > -old.y1 && down < old.y1
+    if moves {
+        p.screen.front.bitmap.shift(right, down)
+        p.out.push(.Shift { x: right, y: down })
+    }
+    let changes: Vec<(u32, u32, u32, u32)> = if whole { [(0, 0, width, height)] } else { differences(p.screen.front.bitmap, canvas.bitmap) }
     p.screen.back = std.mem.replace(mut p.screen.front, move canvas)
-    if change is .Some((x, y, w, h)) { p.out.push(.Frame { x, y, width: w, height: h }) }
+    for (x, y, width, height) in changes { p.out.push(.Frame { x, y, width, height }) }
+    if moves || !changes.is_empty() { p.out.push(.Painted) }
 }
 
-/// The view in device pixels, within reason.
-priv fn Page.view_pixels(p: Page) -> (u32, u32) {
-    let width = std.num.clamp<u32>((p.view.width * p.view.scale).round().to_u32(), 1, 16384)
-    let height = std.num.clamp<u32>((p.view.height * p.view.scale).round().to_u32(), 1, 16384)
+/// A view in device pixels, within reason.
+fn pixels_of(v: View) -> (u32, u32) {
+    let width = std.num.clamp<u32>((v.width * v.scale).round().to_u32(), 1, 16384)
+    let height = std.num.clamp<u32>((v.height * v.scale).round().to_u32(), 1, 16384)
     if width.to_u64() * height.to_u64() > MAX_PIXELS { (width, (MAX_PIXELS / width.to_u64()).to_u32()) } else { (width, height) }
 }
 
@@ -247,28 +279,43 @@ priv fn Page.has_caret(p: Page) -> bool {
     p.screen.picture != .None && p.focused && p.dom.focus.is_some() && web.is_editable(p, p.dom.focus)
 }
 
-/// The smallest rectangle with all pixels that differ, as x, y, width and height.
-priv fn difference(old: paint.Bitmap, new: paint.Bitmap) -> Option<(u32, u32, u32, u32)> {
+const SQUARE: u64 = 64
+
+/// The parts with pixels that differ, as x, y, width and height. They are made of squares, so that changes in
+/// two corners don't send all that is between them.
+priv fn differences(old: paint.Bitmap, new: paint.Bitmap) -> Vec<(u32, u32, u32, u32)> {
+    if old.width != new.width || old.height != new.height { return [(0, 0, new.width, new.height)] }
     let (w, h) = (new.width.to_u64(), new.height.to_u64())
-    if old.width != new.width || old.height != new.height { return .Some((0, 0, new.width, new.height)) }
+    let out: Vec<(u32, u32, u32, u32)> = []
     let top: u64 = 0
-    while top < h && same_pixels(old.pixels[top * w..(top + 1) * w], new.pixels[top * w..(top + 1) * w]) { top += 1 }
-    if top == h { return .None }
-    let end = h
-    while same_pixels(old.pixels[(end - 1) * w..end * w], new.pixels[(end - 1) * w..end * w]) { end -= 1 }
-    let left = w
-    let right: u64 = 0
-    for y in top..end {
-        let a = old.pixels[y * w..(y + 1) * w]
-        let b = new.pixels[y * w..(y + 1) * w]
-        let i: u64 = 0
-        while i < left && a[i] == b[i] { i += 1 }
-        left = i
-        let j = w
-        while j > right && a[j - 1] == b[j - 1] { j -= 1 }
-        right = j
+    while top < h {
+        let bottom = std.num.min(top + SQUARE, h)
+        let changed = Vec.filled<bool>(w / SQUARE + 1, false)
+        for y in top..bottom {
+            let a = old.pixels[y * w..(y + 1) * w]
+            let b = new.pixels[y * w..(y + 1) * w]
+            if same_pixels(a, b) { continue }
+            for k in 0..changed.len() {
+                let (from, to) = (k * SQUARE, std.num.min((k + 1) * SQUARE, w))
+                if !changed[k] && !same_pixels(a[from..to], b[from..to]) { changed[k] = true }
+            }
+        }
+        let k: u64 = 0
+        while k < changed.len() {
+            let from = k
+            while k < changed.len() && changed[k] { k += 1 }
+            if k == from {
+                k += 1
+                continue
+            }
+            let (x, width) = ((from * SQUARE).to_u32(), (std.num.min(k * SQUARE, w) - from * SQUARE).to_u32())
+            // A part right above that is as wide grows down.
+            let above = out.find_index({ r => r.0 == x && r.2 == width && r.1 + r.3 == top })
+            if above is .Some(i) { out[i].3 += (bottom - top).to_u32() } else { out.push((x, top.to_u32(), width, (bottom - top).to_u32())) }
+        }
+        top = bottom
     }
-    .Some((left.to_u32(), top.to_u32(), (right - left).to_u32(), (end - top).to_u32()))
+    out
 }
 
 priv fn same_pixels(a: [u32], b: [u32]) -> bool {
@@ -287,11 +334,13 @@ pub fn Page.frame_pixels(p: Page, x: u32, y: u32, width: u32, height: u32, mut o
 }
 
 test "only what changed is sent" {
-    let a = paint.Canvas.new(10, 8)
-    let b = paint.Canvas.new(10, 8)
-    assert difference(a.bitmap, b.bitmap).is_none()
-    b.bitmap.pixels[23] = 1
-    b.bitmap.pixels[45] = 1
-    assert difference(a.bitmap, b.bitmap) == .Some((3, 2, 3, 3))
-    assert difference(paint.Canvas.new(1, 1).bitmap, b.bitmap) == .Some((0, 0, 10, 8))
+    let a = paint.Canvas.new(200, 150)
+    let b = paint.Canvas.new(200, 150)
+    assert differences(a.bitmap, b.bitmap).is_empty()
+    // Two squares above each other, and the last one, which is cut off at the edges.
+    b.bitmap.pixels[70 * 200 + 3] = 1
+    b.bitmap.pixels[3] = 1
+    b.bitmap.pixels[149 * 200 + 199] = 1
+    assert differences(a.bitmap, b.bitmap) == [(0, 0, 64, 128), (192, 128, 8, 22)]
+    assert differences(paint.Canvas.new(1, 1).bitmap, b.bitmap) == [(0, 0, 200, 150)]
 }

@@ -1,0 +1,233 @@
+/// Where running code comes from: stack traces, and the words of the script for messages.
+namespace js
+
+/// What an instruction belongs to in the source.
+@derive(Copy)
+priv struct Mark {
+    at: u32
+    /// For a call, where the text of what it calls starts. `NOWHERE` for others.
+    from: u32
+}
+
+/// The mark for the instruction in front of `pc`.
+priv fn Exec.mark_of(x: Exec, code: u32, pc: u32) -> Mark {
+    let c = x.codes[code]
+    let end = if code.to_u64() + 1 < x.codes.len() { x.codes[code + 1].positions.to_u64() } else { x.positions.len() }
+    let i = c.positions.to_u64()
+    let place = c.start
+    let m = Mark { at: c.from, from: NOWHERE }
+    while i < end {
+        place += read_varint(x.positions, mut i)
+        if place >= pc { break }
+        let d = read_varint(x.positions, mut i)
+        m.at = if d & 2 != 0 { m.at.wrapping_sub(d / 4) } else { m.at.wrapping_add(d / 4) }
+        m.from = if d & 1 != 0 { m.at.wrapping_sub(read_varint(x.positions, mut i)) } else { NOWHERE }
+    }
+    m
+}
+
+/// The line and column of a place in a source, both from 1.
+priv fn Exec.line_column_of(mut x: Exec, source: u32, at: u32) -> (u32, u32) {
+    if x.sources[source].lines.is_empty() {
+        let lines: Vec<u32> = [0]
+        let text: [u8] = x.sources[source].text
+        for i in 0..text.len() { if text[i] == '\n' { lines.push(i.to_u32() + 1) } }
+        x.sources[source].lines = move lines
+    }
+    let low: u64 = 0
+    let high = x.sources[source].lines.len()
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if x.sources[source].lines[middle] <= at { low = middle } else { high = middle }
+    }
+    let text: [u8] = x.sources[source].text
+    let column: u32 = 1
+    for i in x.sources[source].lines[low].to_u64()..std.num.min(at.to_u64(), text.len()) { if text[i] & 0xC0 != 0x80 { column += 1 } }
+    (x.sources[source].line + low.to_u32(), column)
+}
+
+/// `url:line:column` for the instruction in front of `pc`.
+priv fn Exec.place_text(mut x: Exec, code: u32, pc: u32) -> str {
+    let source = x.codes[code].source
+    let (line, column) = x.line_column_of(source, x.mark_of(code, pc).at)
+    "${x.sources[source].url}:$line:$column"
+}
+
+/// Traces show this many calls, unless the page changes `Error.stackTraceLimit`.
+priv const TRACE_LIMIT: u64 = 10
+
+/// `header`, then one `    at name (url:line:column)` line per running call.
+pub fn stack_trace(mut p: page.Page, header: str) -> str {
+    let out = header.clone()
+    let limit = TRACE_LIMIT
+    let ctor = p.vm.ctor(.Error)
+    if ctor.is_some() {
+        let wanted = p.vm.peek(ctor, p.vm.key("stackTraceLimit"))
+        limit = if wanted.is_num() { wanted.as_num().to_u32().to_u64() } else { 0 }
+    }
+    let shown: u64 = 0
+    let (pc, base) = (p.vm.exec.pc, p.vm.exec.base)
+    let i = p.vm.exec.frames.len()
+    let last: Option<u32> = .None
+    while i > 0 && shown < limit {
+        i -= 1
+        let f = p.vm.exec.frames[i]
+        let c = p.vm.exec.codes[f.code]
+        // Of the engine's own functions, only those a page can call show up.
+        if c.flags & CODE_BUILTIN == 0 || c.flags & (CODE_METHOD | CODE_ARROW) == CODE_METHOD {
+            let name = frame_name(mut p, c, base, f.kind)
+            let place = if c.flags & CODE_BUILTIN != 0 { "<anonymous>" } else { p.vm.exec.place_text(f.code, pc) }
+            out.push(if name == "" { "\n    at $place" } else { "\n    at $name ($place)" })
+            shown += 1
+        }
+        let cell = p.vm.exec.stack[base + c.hidden]
+        last = if c.flags & CODE_ASYNC != 0 && cell.is_obj() && p.vm.objs[cell.index()].kind is .Generator(id) { .Some(id) } else { .None }
+        pc = f.pc
+        base = f.base
+    }
+    // Who waits for the async function that was resumed.
+    while last is .Some(id) && shown < limit {
+        last = .None
+        let promise = p.vm.suspended.cells[id].promise
+        let .Promise(waited) = p.vm.objs[promise.id].kind else { break }
+        for r in p.vm.promises.cells[waited].reactions {
+            if r is .Resume(waiter) && p.vm.objs[waiter.id].kind is .Generator(next) && last.is_none() { last = .Some(next) }
+        }
+        let .Some(next) = last else { break }
+        let code = p.vm.suspended.cells[next].code
+        let c = p.vm.exec.codes[code]
+        let name = if c.name == NO_KEY { "" } else { p.vm.key_text(c.name) }
+        let place = p.vm.exec.place_text(code, p.vm.suspended.cells[next].pc)
+        out.push(if name == "" { "\n    at async $place" } else { "\n    at async $name ($place)" })
+        shown += 1
+    }
+    out
+}
+
+/// How a trace names a call: `f`, `Type.method`, `new Type`.
+priv fn frame_name(mut p: page.Page, c: Code, base: u32, kind: FrameKind) -> str {
+    if c.flags & CODE_TOP != 0 { return if p.vm.exec.sources[c.source].evaluated { "eval" } else { "" } }
+    let name = if c.name == NO_KEY { "" } else { p.vm.key_text(c.name) }
+    if kind == .Construct || c.flags & CODE_CLASS != 0 { return "new ${if name == "" { "<anonymous>" } else { name }}" }
+    if c.flags & CODE_GETTER != 0 { name = "get $name" }
+    if c.flags & CODE_SETTER != 0 { name = "set $name" }
+    if c.flags & CODE_ARROW != 0 { return name }
+    let this = p.vm.exec.stack[base + THIS_REGISTER]
+    if !this.is_obj() || this.as_obj() == p.vm.global { return name }
+    let class = if p.vm.is_callable(this) { function_name(mut p, this) } else { function_name(mut p, p.vm.peek(this.as_obj(), Name.Constructor.key())) }
+    if name == "" { name = "<anonymous>" }
+    if class == "" { name } else { "$class.$name" }
+}
+
+/// Where an error was made: URL, line and column, from 1. Empty for values without a stack.
+pub fn error_position(mut p: page.Page, v: Value) -> (str, u32, u32) {
+    let none = ("", 0u32, 0u32)
+    let o = v.obj_or_none()
+    if !(p.vm.objs[o.id].kind is .Error) || !p.vm.element(o, 0).is_str() { return none }
+    let text = p.vm.text(p.vm.element(o, 0).as_str())
+    for line in text.lines() {
+        if !line.starts_with("    at ") || line.ends_with("<anonymous>)") { continue }
+        let place = line[7..].clone()
+        if line.ends_with(")") { place = line[((line.find(" (") ?? 5) + 2)..(line.len() - 1)].clone() }
+        let parts = place.split(":")
+        let n = parts.len()
+        if n < 3 { return none }
+        let (row, column) = (std.num.parse_u64(parts[n - 2]) ?? 0, std.num.parse_u64(parts[n - 1]) ?? 0)
+        let tail = parts[n - 2].len() + parts[n - 1].len() + 2
+        return (place[..(place.len() - tail)].clone(), row.to_u32(), column.to_u32())
+    }
+    none
+}
+
+// --- The words of the script --------------------------------------------------------------------
+
+/// The mark of the instruction at hand, and its source.
+priv fn Exec.current_mark(x: Exec) -> (Mark, u32) {
+    let code = x.frames[x.frames.len() - 1].code
+    (x.mark_of(code, x.pc), x.codes[code].source)
+}
+
+/// The name at `at`, with a `#` in front if there is one.
+priv fn word_at(text: str, at: u32) -> str {
+    let b: [u8] = text
+    let end = at.to_u64()
+    while end < b.len() {
+        let c = b[end]
+        let fits = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '$' || c == '\\' || c >= 0x80
+        if !fits && !(c == '#' && end == at) { break }
+        end += 1
+    }
+    text[at.to_u64()..end]
+}
+
+/// What the running script calls, as it is written there; or else what `v` is.
+priv fn called_text(mut p: page.Page, v: Value) -> str {
+    let found = written_text(mut p)
+    if found == "" { value_text(mut p, v) } else { found }
+}
+
+/// What the instruction at hand calls or takes apart, as the script says it. Empty when it doesn't.
+priv fn written_text(mut p: page.Page) -> str {
+    let n = p.vm.exec.frames.len()
+    if n == 0 || p.vm.exec.codes[p.vm.exec.frames[n - 1].code].flags & CODE_BUILTIN != 0 { return "" }
+    let (m, source) = p.vm.exec.current_mark()
+    let text: view str = p.vm.exec.sources[source].text
+    let word = word_at(text, m.at)
+    let found = written(text, m, word)
+    if found == "" { return "" }
+    let missing = unopened(found)
+    if found.len() <= 80 && !found.contains("\n") && missing is .Some(k) { return "${"(".repeat(k)}$found" }
+    let b: [u8] = text
+    if word != "" && m.at > 0 && b[m.at - 1] == '.' { "(intermediate value).$word" } else { "(intermediate value)" }
+}
+
+/// The text of what a call calls. `word` is the name at the mark, if there is one.
+priv fn written(text: str, m: Mark, word: str) -> str {
+    let at = m.at.to_u64()
+    let b: [u8] = text
+    if m.from != NOWHERE {
+        let end = at + word.len()
+        if at < b.len() && b[at] == '[' {
+            // `x[k]`, whose mark is at the bracket.
+            let open: u64 = 0
+            while end < b.len() && end < at + 80 {
+                if b[end] == '[' { open += 1 }
+                if b[end] == ']' { open -= 1 }
+                end += 1
+                if open == 0 { break }
+            }
+            end = text.floor_char_boundary(end)
+        }
+        return text[m.from.to_u64()..end].clone()
+    }
+    if word != "new" { return "" }
+    let end = at + 3
+    while end < b.len() && b[end] != '(' && b[end] != ';' && b[end] != ',' && b[end] != ')' && b[end] != '\n' { end += 1 }
+    text[(at + 3)..end].trim()
+}
+
+/// How many parentheses close in `text` that open in front of it. `None` if a bracket stays open.
+priv fn unopened(text: str) -> Option<u64> {
+    let (open, missing) = (0u64, 0u64)
+    let b: [u8] = text
+    for c in b {
+        if c == '(' || c == '[' || c == '{' { open += 1 }
+        if c != ')' && c != ']' && c != '}' { continue }
+        if open > 0 { open -= 1 } else if c == ')' { missing += 1 } else { return .None }
+    }
+    if open == 0 { .Some(missing) } else { .None }
+}
+
+/// The complaint about a variable that is used too early.
+@inline(never)
+priv fn unset_error(mut p: page.Page) -> Throw {
+    let (m, source) = p.vm.exec.current_mark()
+    let name = word_at(p.vm.exec.sources[source].text, m.at)
+    if name == "this" || name == "super" || name == "" { return unset_this(mut p) }
+    reference_error(mut p, "Cannot access '$name' before initialization")
+}
+
+@inline(never)
+priv fn unset_this(mut p: page.Page) -> Throw {
+    reference_error(mut p, "Must call super constructor in derived class before accessing 'this' or returning from derived constructor")
+}

@@ -1,0 +1,480 @@
+/// Turns a pattern into a program for `regexp_run.blood`.
+namespace js
+
+/// A pattern, ready to run.
+@derive(Default)
+pub struct Program {
+    /// Starts at 1.
+    pub code: Vec<RegexpOp>
+    pub sets: Vec<CharSet>
+    /// The units that `.Text` compares.
+    pub text: Vec<u16>
+    pub loops: Vec<RegexpLoop>
+    /// Tables of `HINT_SIZE` bytes: by the next unit, whether it is worth going on. See `hint_place`.
+    pub hints: Vec<u8>
+    /// For each `.Switch` a table of `HINT_SIZE` places further on, where the alternatives that the next
+    /// unit allows are listed, with a 0 behind them.
+    pub ways: Vec<u32>
+    /// How many groups capture. Group `i` has the registers `2 * i - 2` and `2 * i - 1`.
+    pub groups: u32
+    pub registers: u32
+    pub names: Vec<GroupName>
+    /// Characters are code points, not units.
+    pub unicode: bool
+    /// Where a match can start: a table in `hints`, or `NO_HINT`.
+    pub begins: u32
+    /// ASCII text that every match starts with, if there is some.
+    pub prefix: Vec<u8>
+    /// A match can only start at the start of the text.
+    pub anchored: bool
+}
+
+@derive(Copy)
+pub enum RegexpOp {
+    /// Always at 0, for a choice that leads nowhere.
+    Fail
+    Done
+    Unit(u32)
+    Either(u32, u32)
+    /// One character of `sets[i]`.
+    Set(u32)
+    /// Any character but the end of a line.
+    Dot
+    Any
+    Text { from: u32, len: u32 }
+    /// One character to the left. Around an op it makes that match from right to left.
+    Back
+    Jump(u32)
+    /// Goes on at `first`, and if that leads nowhere at `second`. In the hint, 1 is for the first
+    /// and 2 for the second.
+    Split { first: u32, second: u32, hint: u32 }
+    /// Goes on at one of many alternatives, by its table in `ways`.
+    Switch(u32)
+    /// Repeats the next op, which matches one character, as often as it can. Where the hint `then`
+    /// says no, going on is hopeless. `only`: neither can it work after fewer.
+    Many { min: u32, max: u32, then: u32, only: bool }
+    /// The same, as few times as it can. `only`: neither can it work after more.
+    Few { min: u32, max: u32, then: u32, only: bool }
+    /// Keeps this place in a register.
+    Save(u32)
+    /// Forgets what the registers `from..to` hold.
+    Clear { from: u32, to: u32 }
+    Zero(u32)
+    /// Fails when nothing was taken since the register was saved.
+    Moved(u32)
+    /// The start of each turn of `loops[i]`, and the end.
+    Loop(u32)
+    Again(u32)
+    At(Anchor)
+    /// Looks around from here: what follows runs up to `LookDone`, for `(?=`, or `LookFound`, for
+    /// `(?!`. If it fails, `other` is next.
+    Look { other: u32, register: u32 }
+    LookDone(u32)
+    LookFound(u32)
+    Same { group: u32, fold: bool, back: bool }
+}
+
+/// A loop that has to count.
+@derive(Copy)
+pub struct RegexpLoop {
+    pub count: u32
+    /// The register with the place where the turn began, or `NO_REGISTER` when each turn takes something.
+    pub mark: u32
+    pub min: u32
+    pub max: u32
+    pub lazy: bool
+    pub head: u32
+    pub exit: u32
+    /// 1 is for another turn and 2 for the exit.
+    pub hint: u32
+}
+
+/// A set that answers quickly.
+pub struct CharSet {
+    pub ascii: [u64; 2]
+    /// Whether the set has all or none of the others, or `marks` has to say.
+    pub beyond: Option<bool>
+    pub marks: CodeSet
+}
+
+pub const NO_HINT: u32 = 0xFFFF_FFFF
+pub const NO_REGISTER: u32 = 0xFFFF_FFFF
+/// One for each ASCII character, one for the others, and one for the end of the text.
+pub const HINT_SIZE: u64 = 130
+/// After this many bytes of hints, the rest of a program does without.
+const MAX_HINTS: u64 = 1024 * 1024
+/// Fewer alternatives than this are tried one by one.
+const MIN_SWITCH: u64 = 4
+/// The members of all sets of a program, as ranges.
+const MAX_MARKS: u64 = 4_000_000
+
+pub fn CharSet.new(move set: CodeSet) -> CharSet {
+    let ascii: [u64; 2] = [0, 0]
+    for c in 0..128u32 {
+        // Only runs that start below 128 matter, and there are few of them.
+        if set.marks.is_empty() || set.marks[0] > c { continue }
+        if set.has(c) { ascii[c >> 6] |= 1u64 << (c & 63).to_u64() }
+    }
+    CharSet { ascii, beyond: set.beyond_ascii(), marks: move set }
+}
+
+@inline(always)
+pub fn CharSet.has(s: CharSet, c: u32) -> bool {
+    if c < 128 { return (s.ascii[c >> 6] >> (c & 63).to_u64()) & 1 != 0 }
+    match s.beyond { .Some(all) => all, .None => s.marks.has(c) }
+}
+
+priv struct ProgramBuilder {
+    pattern: Pattern
+    out: Program
+    /// Inside a lookbehind: parts come in reverse.
+    back: bool
+    marks: u64
+    /// Where the alternatives of the longer choices start. The first one's `.Split` is right before it.
+    choices: Vec<Vec<u32>>
+}
+
+pub fn compile_pattern(move pattern: Pattern) -> Program fails { PatternError } {
+    let out = Program {
+        code: [.Fail], sets: [], text: [], loops: [], hints: [], ways: [], groups: pattern.groups, registers: pattern.groups * 2,
+        names: pattern.names.clone(), unicode: pattern.unicode, begins: NO_HINT, prefix: [], anchored: false,
+    }
+    let root = pattern.root
+    let b = ProgramBuilder { pattern: move pattern, out: move out, back: false, marks: 0, choices: [] }
+    b.node(root)?
+    b.push(.Done)
+    b.add_hints()
+    b.out
+}
+
+priv fn ProgramBuilder.here(b: ProgramBuilder) -> u32 { b.out.code.len().to_u32() }
+
+priv fn ProgramBuilder.push(mut b: ProgramBuilder, op: RegexpOp) -> u32 {
+    b.out.code.push(op)
+    b.here() - 1
+}
+
+priv fn ProgramBuilder.register(mut b: ProgramBuilder) -> u32 {
+    b.out.registers += 1
+    b.out.registers - 1
+}
+
+/// The op for a node that matches one character, or `None` for other nodes.
+priv fn ProgramBuilder.single(mut b: ProgramBuilder, node: u32) -> Option<RegexpOp> fails { PatternError } {
+    let set = match b.pattern.nodes[node] {
+        .Char(c) if !b.needs_decoding(c) => { return .Some(.Unit(c)) }
+        .Char(c) => CodeSet { marks: [c, c + 1] }
+        .Pair(x, y) if !b.needs_decoding(x) && !b.needs_decoding(y) => { return .Some(.Either(x, y)) }
+        .Pair(x, y) => CodeSet.from_ranges([CodeRange { from: x, to: x }, CodeRange { from: y, to: y }])
+        .Set(i) => b.pattern.sets[i].clone()
+        .Dot => { return .Some(.Dot) }
+        .Any => { return .Some(.Any) }
+        _ => { return .None }
+    }
+    b.marks += set.marks.len()
+    if b.marks > MAX_MARKS { fail PatternError { message: "Regular expression too large" } }
+    b.out.sets.push(CharSet.new(move set))
+    .Some(.Set((b.out.sets.len() - 1).to_u32()))
+}
+
+/// Whether a unit isn't enough to tell that `c` is there.
+priv fn ProgramBuilder.needs_decoding(b: ProgramBuilder, c: u32) -> bool {
+    b.pattern.unicode && (c > 0xFFFF || c >= 0xD800 && c < 0xE000)
+}
+
+priv fn ProgramBuilder.node(mut b: ProgramBuilder, node: u32) fails { PatternError } {
+    if b.single(node)? is .Some(op) {
+        if b.back { let _ = b.push(.Back) }
+        let _ = b.push(op)
+        if b.back { let _ = b.push(.Back) }
+        return
+    }
+    match b.pattern.nodes[node] {
+        .Row { from, len } => b.row(from, len)?
+        .Choice { from, len } => {
+            let ends: Vec<u32> = []
+            let starts: Vec<u32> = []
+            for i in from..(from + len) {
+                let part = b.pattern.parts[i]
+                if i + 1 == from + len {
+                    starts.push(b.here())
+                    b.node(part)?
+                    break
+                }
+                let split = b.push(.Fail)
+                starts.push(split + 1)
+                b.node(part)?
+                ends.push(b.push(.Fail))
+                b.out.code[split] = .Split { first: split + 1, second: b.here(), hint: NO_HINT }
+            }
+            for end in ends { b.out.code[end] = .Jump(b.here()) }
+            if starts.len() >= MIN_SWITCH { b.choices.push(move starts) }
+        }
+        .Group { index, body } => {
+            let start = index * 2 - 2
+            let _ = b.push(.Save(if b.back { start + 1 } else { start }))
+            b.node(body)?
+            let _ = b.push(.Save(if b.back { start } else { start + 1 }))
+        }
+        .Repeat { body, min, max, lazy, before, last } => b.repeat(body, min, max, lazy, before, last)?
+        .Look { body, behind, negative } => {
+            let outside = b.back
+            let register = b.register()
+            let look = b.push(.Fail)
+            b.back = behind
+            b.node(body)?
+            b.back = outside
+            let _ = b.push(if negative { .LookFound(register) } else { .LookDone(register) })
+            b.out.code[look] = .Look { other: if negative { b.here() } else { 0 }, register }
+        }
+        .Backreference { group, fold } => { let _ = b.push(.Same { group, fold, back: b.back }) }
+        .NamedReference { reference, fold } => {
+            // At most one of these took part, and the others match nothing.
+            for group in b.pattern.names[b.pattern.references[reference]].groups {
+                let _ = b.push(.Same { group, fold, back: b.back })
+            }
+        }
+        .At(anchor) => { let _ = b.push(.At(anchor)) }
+        _ => {}
+    }
+}
+
+priv fn ProgramBuilder.row(mut b: ProgramBuilder, from: u32, len: u32) fails { PatternError } {
+    let i = from
+    let end = from + len
+    while i < end {
+        if b.back {
+            b.node(b.pattern.parts[end - 1 - (i - from)])?
+            i += 1
+            continue
+        }
+        // Characters in a row are compared in one go.
+        let start = b.out.text.len()
+        let first = i
+        while i < end && b.pattern.nodes[b.pattern.parts[i]] is .Char(c) {
+            if b.pattern.unicode && c >= 0xD800 && c < 0xE000 { break }
+            push_utf16(mut b.out.text, c)
+            i += 1
+        }
+        let count = b.out.text.len() - start
+        if count > 1 {
+            let _ = b.push(.Text { from: start.to_u32(), len: count.to_u32() })
+            continue
+        }
+        b.out.text.truncate(start)
+        b.node(b.pattern.parts[first])?
+        i = first + 1
+    }
+}
+
+priv fn ProgramBuilder.repeat(mut b: ProgramBuilder, body: u32, min: u32, max: u32, lazy: bool, before: u32, last: u32) fails { PatternError } {
+    let empty = b.pattern.empty[body]
+    // Once is as good as many times for what takes nothing, and a turn that isn't needed may not
+    // take nothing.
+    if max == 0 || min == 0 && empty == .Always { return }
+    if max == 1 && min == 1 || empty == .Always { return b.node(body)? }
+    let start = b.here()
+    // `Few` counts units, not characters.
+    if !b.back && !(lazy && b.pattern.unicode && max != NO_LIMIT) {
+        if b.single(body)? is .Some(op) {
+            let _ = b.push(if lazy { .Few { min, max, then: NO_HINT, only: false } } else { .Many { min, max, then: NO_HINT, only: false } })
+            let _ = b.push(op)
+            return
+        }
+    }
+    let mark = if empty == .Never { NO_REGISTER } else { b.register() }
+    if min == 1 && max == NO_LIMIT && mark == NO_REGISTER {
+        b.turn(body, mark, before, last)?
+        let next = b.here() + 1
+        let _ = b.push(if lazy { .Split { first: next, second: start, hint: NO_HINT } } else { .Split { first: start, second: next, hint: NO_HINT } })
+        return
+    }
+    if min == 0 && (max == 1 || max == NO_LIMIT) {
+        let split = b.push(.Fail)
+        b.turn(body, mark, before, if max == 1 { before } else { last })?
+        if mark != NO_REGISTER { let _ = b.push(.Moved(mark)) }
+        if max != 1 { let _ = b.push(.Jump(split)) }
+        let (inside, after) = (split + 1, b.here())
+        b.out.code[split] = if lazy { .Split { first: after, second: inside, hint: NO_HINT } } else { .Split { first: inside, second: after, hint: NO_HINT } }
+        return
+    }
+    let count = b.register()
+    let _ = b.push(.Zero(count))
+    let id = b.out.loops.len().to_u32()
+    b.out.loops.push(RegexpLoop { count, mark, min, max, lazy, head: b.here(), exit: 0, hint: NO_HINT })
+    let _ = b.push(.Loop(id))
+    b.turn(body, mark, before, last)?
+    let _ = b.push(.Again(id))
+    b.out.loops[id].exit = b.here()
+}
+
+/// One turn of a loop. The groups inside start out without a match.
+priv fn ProgramBuilder.turn(mut b: ProgramBuilder, body: u32, mark: u32, before: u32, last: u32) fails { PatternError } {
+    if mark != NO_REGISTER { let _ = b.push(.Save(mark)) }
+    if last > before { let _ = b.push(.Clear { from: before * 2, to: last * 2 }) }
+    b.node(body)?
+}
+
+// --- Hints --------------------------------------------------------------------------------------
+
+/// What can come next for a match to go on from some place in the program. It may allow too much,
+/// never too little.
+@derive(Copy, Eq)
+priv struct NextUnit {
+    ascii: [u64; 2] = [0, 0]
+    /// Some character beyond ASCII.
+    beyond: bool = false
+    /// The end of the text.
+    end: bool = false
+    /// Whatever comes, this can't fail.
+    sure: bool = false
+    /// This is only possible at the start of the text.
+    at_start: bool = false
+}
+
+const ALL_ASCII: [u64; 2] = [0xFFFF_FFFF_FFFF_FFFF, 0xFFFF_FFFF_FFFF_FFFF]
+const ANYTHING: NextUnit = NextUnit { ascii: [0xFFFF_FFFF_FFFF_FFFF, 0xFFFF_FFFF_FFFF_FFFF], beyond: true, end: true }
+
+priv fn NextUnit.of(c: u32) -> NextUnit {
+    let x = NextUnit { beyond: c >= 128 }
+    if c < 128 { x.ascii[c >> 6] = 1u64 << (c & 63).to_u64() }
+    x
+}
+
+priv fn NextUnit.or(x: NextUnit, y: NextUnit) -> NextUnit {
+    NextUnit {
+        ascii: [x.ascii[0] | y.ascii[0], x.ascii[1] | y.ascii[1]], beyond: x.beyond || y.beyond, end: x.end || y.end,
+        sure: x.sure || y.sure, at_start: x.at_start && y.at_start,
+    }
+}
+
+priv fn NextUnit.and(x: NextUnit, y: NextUnit) -> NextUnit {
+    NextUnit {
+        ascii: [x.ascii[0] & y.ascii[0], x.ascii[1] & y.ascii[1]], beyond: x.beyond && y.beyond, end: x.end && y.end,
+        sure: false, at_start: x.at_start || y.at_start,
+    }
+}
+
+/// Whether this says nothing.
+priv fn NextUnit.is_open(x: NextUnit) -> bool { x.ascii == ALL_ASCII && x.beyond && x.end }
+
+priv fn ProgramBuilder.add_hints(mut b: ProgramBuilder) {
+    let n = b.out.code.len()
+    let next: Vec<NextUnit> = Vec.filled(n, ANYTHING)
+    // Backwards, because ops lead forwards; again for those that lead back.
+    for _ in 0..2 {
+        for i in 1..(n + 1) { next[n - i] = b.next_unit(next, n - i) }
+    }
+    for i in 1..n {
+        match b.out.code[i] {
+            .Split { first, second, .. } => { b.out.code[i] = .Split { first, second, hint: b.hint(next[first], next[second]) } }
+            .Many { min, max, .. } => {
+                let after = next[i + 2]
+                let shared = after.and(b.next_unit(next, i + 1))
+                let only = after.sure || shared.ascii == [0, 0] && !shared.beyond
+                b.out.code[i] = .Many { min, max, then: if only { NO_HINT } else { b.hint(after, after) }, only }
+            }
+            .Few { min, max, .. } => {
+                let after = next[i + 2]
+                let shared = after.and(b.next_unit(next, i + 1))
+                let only = after.sure || shared.ascii == [0, 0] && !shared.beyond
+                b.out.code[i] = .Few { min, max, then: if after.sure { NO_HINT } else { b.hint(after, after) }, only }
+            }
+            .Loop(id) => {
+                let exit = b.out.loops[id].exit
+                b.out.loops[id].hint = b.hint(next[i + 1], next[exit])
+            }
+            _ => {}
+        }
+    }
+    for i in 0..b.choices.len() { b.add_switch(next, i) }
+    b.out.anchored = next[1].at_start
+    b.out.begins = b.hint(next[1], next[1])
+    // Groups may start before the text does.
+    let i: u64 = 1
+    while b.out.code[i] is .Save(_) { i += 1 }
+    let units: Vec<u16> = match b.out.code[i] {
+        .Text { from, len } => b.out.text.slice(from.to_u64(), (from + len).to_u64())
+        .Unit(c) => [c.to_u16()]
+        _ => []
+    }
+    if units.all({ u => u < 128 }) { b.out.prefix = [u.to_u8() for u in units] }
+}
+
+/// Lets the next unit pick from the alternatives of a choice, instead of trying them one by one.
+priv fn ProgramBuilder.add_switch(mut b: ProgramBuilder, next: Vec<NextUnit>, choice: u64) {
+    let lists: Vec<Vec<u32>> = Vec.from_fn<Vec<u32>>(HINT_SIZE) { _ => [] }
+    for start in b.choices[choice] {
+        let x = next[start]
+        for word in 0..2u64 {
+            let bits = x.ascii[word]
+            while bits != 0 {
+                lists[word * 64 + bits.trailing_zeros()].push(start)
+                bits &= bits - 1
+            }
+        }
+        if x.beyond { lists[128].push(start) }
+        if x.end { lists[129].push(start) }
+    }
+    let table = b.out.ways.len()
+    for _ in 0..HINT_SIZE { b.out.ways.push(0) }
+    for i in 0..HINT_SIZE {
+        // Most units have the same list as one before, often an empty one.
+        let j: u64 = 0
+        while lists[j] != lists[i] { j += 1 }
+        if j < i {
+            b.out.ways[table + i] = b.out.ways[table + j]
+            continue
+        }
+        b.out.ways[table + i] = b.out.ways.len().to_u32()
+        b.out.ways.append_copy(lists[i])
+        b.out.ways.push(0)
+    }
+    if b.out.ways.len() > MAX_HINTS { b.out.ways.truncate(table) } else { b.out.code[b.choices[choice][0] - 1] = .Switch(table.to_u32()) }
+}
+
+/// A table that has 1 for what `x` allows and 2 for what `y` allows.
+priv fn ProgramBuilder.hint(mut b: ProgramBuilder, x: NextUnit, y: NextUnit) -> u32 {
+    if x.is_open() && y.is_open() || b.out.hints.len() > MAX_HINTS { return NO_HINT }
+    let at = b.out.hints.len().to_u32()
+    for c in 0..128u32 {
+        let (word, bit) = (c >> 6, (c & 63).to_u64())
+        b.out.hints.push(((x.ascii[word] >> bit) & 1 | ((y.ascii[word] >> bit) & 1) << 1).to_u8())
+    }
+    for (first, second) in [(x.beyond, y.beyond), (x.end, y.end)] {
+        b.out.hints.push(if first { 1 } else { 0 } | if second { 2 } else { 0 })
+    }
+    at
+}
+
+priv fn ProgramBuilder.next_unit(b: ProgramBuilder, next: Vec<NextUnit>, at: u64) -> NextUnit {
+    match b.out.code[at] {
+        .Fail => NextUnit {}
+        .Done | .LookDone(_) | .LookFound(_) => NextUnit { sure: true, ..ANYTHING }
+        .Unit(c) => NextUnit.of(c)
+        .Either(x, y) => NextUnit.of(x).or(NextUnit.of(y))
+        .Set(i) => NextUnit { ascii: b.out.sets[i].ascii, beyond: b.out.sets[i].beyond != .Some(false) }
+        .Dot => NextUnit { ascii: [0xFFFF_FFFF_FFFF_DBFF, 0xFFFF_FFFF_FFFF_FFFF], beyond: true }
+        .Any => NextUnit { ascii: ALL_ASCII, beyond: true }
+        .Text { from, .. } => NextUnit.of(b.out.text[from].to_u32())
+        .Back | .Same { .. } => ANYTHING
+        .Jump(to) => next[to]
+        .Split { first, second, .. } => next[first].or(next[second])
+        .Switch(_) => ANYTHING
+        .Many { min, .. } | .Few { min, .. } => {
+            let one = next[at + 1]
+            if min > 0 { one } else { one.or(next[at + 2]) }
+        }
+        .Save(_) | .Clear { .. } => next[at + 1]
+        // Into a loop, whose first turn may have to be taken.
+        .Zero(_) => if b.out.code[at + 1] is .Loop(id) && b.out.loops[id].min > 0 { next[at + 2] } else { next[at + 1] }
+        .Moved(_) => NextUnit { sure: false, ..next[at + 1] }
+        .Loop(id) => NextUnit { sure: false, ..next[at + 1].or(next[b.out.loops[id].exit]) }
+        .Again(id) => NextUnit { sure: false, ..next[b.out.loops[id].head] }
+        .Look { other, .. } => NextUnit { sure: false, ..if other == 0 { next[at + 1] } else { next[other] } }
+        .At(.Start) => NextUnit { sure: false, at_start: true, ..next[at + 1] }
+        .At(.End) => next[at + 1].and(NextUnit { end: true })
+        .At(.LineEnd | .LastLine) => next[at + 1].and(NextUnit { ascii: [0x2400, 0], beyond: true, end: true })
+        .At(_) => NextUnit { sure: false, ..next[at + 1] }
+    }
+}

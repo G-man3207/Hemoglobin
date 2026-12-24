@@ -1,0 +1,375 @@
+/// Generators and async functions: calls that stop halfway. Their registers move from the stack
+/// into `Vm.suspended` and back.
+namespace js
+
+/// A call that can stop, or has. A cell of kind `.Generator` stands for it: the generator itself,
+/// or something scripts never see for an async function.
+@derive(Default)
+pub struct Suspended {
+    /// The cell that stands for it.
+    pub cell: Object = NO_OBJECT
+    pub state: SuspendedState = .Start
+    pub registers: Vec<Value>
+    pub code: u32
+    /// Behind the instruction that stopped it.
+    pub pc: u32
+    /// What an async function gave to its caller.
+    pub promise: Object = NO_OBJECT
+    /// What an async generator was asked for and hasn't answered.
+    pub queue: Vec<Request>
+}
+
+@derive(Copy, Eq)
+pub enum SuspendedState {
+    /// A generator before the first `next`.
+    Start
+    /// At a `yield`.
+    Yield
+    /// At an `await`, which scripts can't tell from running.
+    Await
+    Running
+    /// An async generator that waits for the argument of `return` after it ended.
+    Returning
+    Done
+}
+
+/// How a generator is asked to go on. The numbers are `RESUME_*`.
+@derive(Copy, Eq, js.Builtins)
+@js.Builtins(length: 1)
+pub enum Resumption { Next, Throw, Return }
+
+/// `next(value)` and its kin on an async generator.
+@derive(Copy)
+pub struct Request {
+    how: Resumption
+    value: Value
+    promise: Object
+}
+
+pub fn Suspended.trace(s: Suspended, mut m: Marker) {
+    m.values(s.registers)
+    m.object(s.promise)
+    for q in s.queue {
+        m.value(q.value)
+        m.object(q.promise)
+    }
+}
+
+// --- Stopping and going on ----------------------------------------------------------------------
+
+/// The number in `Vm.suspended` of the running call, if it has one by now.
+priv fn Vm.running_suspended(vm: Vm) -> Option<u32> {
+    let f = vm.exec.frames[vm.exec.frames.len() - 1]
+    let cell = vm.exec.stack[vm.exec.base + vm.exec.codes[f.code].hidden]
+    if cell.is_obj() && vm.objs[cell.index()].kind is .Generator(id) { .Some(id) } else { .None }
+}
+
+/// Makes the cell for the running call and puts it into its register.
+priv fn Vm.make_suspended(mut vm: Vm, proto: Object, state: SuspendedState, promise: Object) -> Object {
+    let f = vm.exec.frames[vm.exec.frames.len() - 1]
+    let id = vm.suspended.add(Suspended { cell: NO_OBJECT, state, registers: [], code: f.code, pc: 0, promise, queue: [] })
+    let o = vm.add_obj(proto, .Generator(id), EXTENSIBLE)
+    vm.suspended.cells[id].cell = o
+    vm.exec.stack[vm.exec.base + vm.exec.codes[f.code].hidden] = o.value()
+    o
+}
+
+/// Moves the registers of the running call off the stack, and goes back to the caller.
+priv fn Vm.suspend(mut vm: Vm, id: u32, state: SuspendedState) -> Frame {
+    let f = vm.exec.frames[vm.exec.frames.len() - 1]
+    let base = vm.exec.base.to_u64()
+    let n = vm.exec.codes[f.code].registers.to_u64()
+    let kept = std.mem.take(mut vm.suspended.cells[id].registers)
+    if kept.cap() < n { vm.debt += n * 8 }
+    kept.clear()
+    for i in base..(base + n) { kept.push(vm.exec.stack[i]) }
+    vm.suspended.cells[id].registers = move kept
+    vm.suspended.cells[id].pc = vm.exec.pc
+    vm.suspended.cells[id].state = state
+    vm.pop_frame()
+}
+
+/// Puts the registers of a call back on the stack at `at` and makes a frame for it.
+priv fn restore_call(mut p: page.Page, id: u32, at: u32, to: u32, kind: FrameKind) fails { Throw } {
+    let code = p.vm.suspended.cells[id].code
+    let n = p.vm.exec.codes[code].registers
+    if at + n + STACK_RESERVE > STACK_SIZE.to_u32() || p.vm.exec.frames.len() >= MAX_FRAMES { fail overflow_error(mut p) }
+    for i in 0..n { p.vm.exec.stack[at + i] = p.vm.suspended.cells[id].registers[i] }
+    p.vm.exec.frames.push(Frame { code, pc: p.vm.exec.pc, base: p.vm.exec.base, top: p.vm.exec.top, to, kind })
+    p.vm.exec.base = at
+    p.vm.exec.top = at + n
+    p.vm.exec.pc = p.vm.suspended.cells[id].pc
+    p.vm.suspended.cells[id].state = .Running
+}
+
+/// Tells the `yield` that stopped the running call how it goes on.
+priv fn answer_yield(mut p: page.Page, how: Resumption, v: Value) fails { Throw } {
+    let base = p.vm.exec.base
+    let pc = p.vm.exec.pc
+    let w = p.vm.exec.code[pc - 1]
+    // The second word of a `Yield` has zeros where others have their operation.
+    if Op.at(w & 0xFFFF) == .YieldResult {
+        p.vm.exec.stack[base + operand_a(w).to_u32()] = v
+        p.vm.exec.stack[base + operand_c(w).to_u32()] = Value.int(Resumption.index(how))
+        return
+    }
+    let word = p.vm.exec.code[pc - 2]
+    p.vm.exec.stack[base + operand_a(word).to_u32()] = v
+    match how {
+        .Next => { p.vm.exec.pc = (w >> 32).to_u32() }
+        .Return => {}
+        .Throw => { fail Throw { value: v } }
+    }
+}
+
+// --- Generators ---------------------------------------------------------------------------------
+
+/// The first stop of a generator function: its caller gets the generator.
+priv fn start_generator(mut p: page.Page) -> bool fails { Throw } {
+    let f = p.vm.exec.frames[p.vm.exec.frames.len() - 1]
+    let c = p.vm.exec.codes[f.code]
+    let callee = p.vm.exec.stack[p.vm.exec.base + c.hidden]
+    let proto = proto_from(mut p, callee, if c.flags & CODE_ASYNC != 0 { .AsyncGenerator } else { .Generator })?
+    let o = p.vm.make_suspended(proto, .Start, NO_OBJECT)
+    let .Some(id) = p.vm.running_suspended() else { return false }
+    let _ = p.vm.suspend(id, .Start)
+    give(mut p, o.value(), UNDEFINED, f.to, f.kind)?
+}
+
+pub fn Vm.is_async_generator(vm: Vm, id: u32) -> bool {
+    vm.exec.codes[vm.suspended.cells[id].code].flags & (CODE_ASYNC | CODE_GENERATOR) == CODE_ASYNC | CODE_GENERATOR
+}
+
+/// `generator.next(v)`, `throw(v)` or `return(v)`, whose registers can go on the stack at `at`.
+priv fn resume_generator(
+    mut p: page.Page, this: Value, how: Resumption, v: Value, at: u32, to: u32, kind: FrameKind,
+) fails { Throw } {
+    let name = Resumption.name(Resumption.index(how))
+    let .Generator(id) = p.vm.objs[this.obj_or_none().id].kind else { fail type_error(mut p, "$name method called on incompatible receiver ${value_text(mut p, this)}") }
+    let code = p.vm.exec.codes[p.vm.suspended.cells[id].code]
+    if code.flags & (CODE_ASYNC | CODE_GENERATOR) != CODE_GENERATOR { fail type_error(mut p, "$name method called on incompatible receiver ${value_text(mut p, this)}") }
+    let state = p.vm.suspended.cells[id].state
+    if state == .Running { fail type_error(mut p, "Generator is already running") }
+    if state == .Done || state == .Start && how != .Next {
+        p.vm.end_suspended(id)
+        if how == .Throw { fail Throw { value: v } }
+        let _ = end_values(mut p, if how == .Return { v } else { UNDEFINED }, to, kind)?
+        return
+    }
+    restore_call(mut p, id, at, to, kind)?
+    if state != .Start { answer_yield(mut p, how, v)? }
+}
+
+/// Hands the last value of a generator to whoever asked for it.
+priv fn end_values(mut p: page.Page, v: Value, to: u32, kind: FrameKind) -> bool fails { Throw } {
+    if kind == .Step {
+        // The end of a loop: it has no use for the value.
+        p.vm.exec.stack[p.vm.exec.base + to] = UNDEFINED
+        jump_away(mut p, p.vm.exec.code[p.vm.exec.pc - 1])
+        return false
+    }
+    give(mut p, p.vm.iter_result(v, true), UNDEFINED, to, kind)?
+}
+
+/// The call is over: nothing of it is needed any more.
+priv fn Vm.end_suspended(mut vm: Vm, id: u32) {
+    vm.suspended.cells[id].state = .Done
+    vm.suspended.cells[id].registers = []
+}
+
+/// `yield v`. `is_result`: `v` is what `next` returns, and not just the value in it.
+priv fn yield_value(mut p: page.Page, v: Value, is_result: bool) -> bool fails { Throw } {
+    let .Some(id) = p.vm.running_suspended() else { return false }
+    if p.vm.is_async_generator(id) { return yield_async(mut p, id, v)? }
+    let it = p.vm.exec.stack[p.vm.exec.base + p.vm.exec.codes[p.vm.suspended.cells[id].code].hidden]
+    let f = p.vm.suspend(id, .Yield)
+    if f.kind == .Step {
+        if is_result {
+            take_step(mut p, v, it)?
+            return false
+        }
+        p.vm.exec.stack[p.vm.exec.base + f.to] = v
+        p.vm.exec.stack[p.vm.exec.base + operand_b(p.vm.exec.code[p.vm.exec.pc - 2]).to_u32()] = it
+        return false
+    }
+    give(mut p, if is_result { v } else { p.vm.iter_result(v, false) }, UNDEFINED, f.to, f.kind)?
+}
+
+/// One round of `yield*`: asks the iterator at `stack[at]` with what is in `stack[x]`, which gets
+/// the result object. `stack[how]` says how.
+priv fn delegate(mut p: page.Page, at: u32, x: u32, how: u32) fails { Throw } {
+    let more = next_word(mut p)
+    let it = p.vm.exec.stack[at]
+    let f = p.vm.exec.stack[at + 1]
+    let asked = Resumption.at(p.vm.exec.stack[how].as_num().to_u64())
+    if asked != .Next {
+        f = get_method(mut p, it, if asked == .Throw { Name.Throw.key() } else { Name.Return.key() })?
+        if f.is_undefined() && asked == .Return {
+            jump_away(mut p, more)
+            return
+        }
+        if f.is_undefined() {
+            // shortcut: an async iterator isn't waited for here, do it if anyone notices
+            finish(mut p, Iteration { iterator: it, next: UNDEFINED })?
+            fail type_error(mut p, "The iterator does not provide a 'throw' method")
+        }
+    }
+    let top = p.vm.exec.top
+    p.vm.exec.stack[top] = f
+    p.vm.exec.stack[top + 1] = it
+    p.vm.exec.stack[top + 2] = p.vm.exec.stack[x]
+    let to = x - p.vm.exec.base
+    begin_call(mut p, top, 1, to, .Plain)?
+}
+
+// --- Async functions ----------------------------------------------------------------------------
+
+priv fn start_async(mut p: page.Page) {
+    let promise = new_promise(mut p.vm)
+    let _ = p.vm.make_suspended(NO_OBJECT, .Running, promise)
+}
+
+/// `await v`: the caller goes on, and this call does once `v` is settled.
+priv fn await_value(mut p: page.Page, v: Value) -> bool fails { Throw } {
+    let .Some(id) = p.vm.running_suspended() else { return false }
+    let c = p.vm.exec.codes[p.vm.suspended.cells[id].code]
+    let cell = p.vm.exec.stack[p.vm.exec.base + c.hidden].as_obj()
+    wait_for(mut p, v, cell)?
+    let f = p.vm.suspend(id, .Await)
+    give(mut p, Value.obj_or_null(p.vm.suspended.cells[id].promise), UNDEFINED, f.to, f.kind)?
+}
+
+/// Goes on with a call that waited.
+priv fn begin_waiter(mut p: page.Page, waiter: Object, value: Value, threw: bool, at: u32) fails { Throw } {
+    let .Generator(id) = p.vm.objs[waiter.id].kind else { return }
+    if p.vm.suspended.cells[id].state != .Await { return }
+    restore_call(mut p, id, at, NOWHERE, .Drop)?
+    if threw { fail Throw { value } }
+    p.vm.exec.stack[at + operand_a(p.vm.exec.code[p.vm.exec.pc - 1]).to_u32()] = value
+}
+
+/// The end of a generator or an async function, with a value.
+priv fn finish_suspended(mut p: page.Page, v: Value) -> bool fails { Throw } {
+    let .Some(id) = p.vm.running_suspended() else { return false }
+    p.vm.end_suspended(id)
+    let f = p.vm.pop_frame()
+    if p.vm.is_async_generator(id) {
+        answer_request(mut p, id, v, false, true)
+        drain_requests(mut p, id)
+        return give(mut p, UNDEFINED, UNDEFINED, f.to, f.kind)?
+    }
+    let promise = p.vm.suspended.cells[id].promise
+    if promise.is_none() { return end_values(mut p, v, f.to, f.kind)? }
+    resolve_promise(mut p, promise, v)
+    give(mut p, promise.value(), UNDEFINED, f.to, f.kind)?
+}
+
+/// The end of a generator or an async function that throws `e`. Answers whether that was the end
+/// of the exception too, because a promise took it.
+priv fn fail_suspended(mut p: page.Page, e: Value) -> bool {
+    let .Some(id) = p.vm.running_suspended() else { return false }
+    p.vm.end_suspended(id)
+    let is_async = p.vm.is_async_generator(id)
+    let promise = p.vm.suspended.cells[id].promise
+    if !is_async && promise.is_none() { return false }
+    let f = p.vm.pop_frame()
+    if is_async {
+        answer_request(mut p, id, e, true, true)
+        drain_requests(mut p, id)
+    } else {
+        reject_promise(mut p, promise, e)
+    }
+    let _ = try give(mut p, Value.obj_or_null(promise), UNDEFINED, f.to, f.kind)
+    true
+}
+
+// --- Async generators ---------------------------------------------------------------------------
+
+/// `next(v)`, `throw(v)` or `return(v)` of an async generator: always gives a promise.
+priv fn ask_generator(mut p: page.Page, this: Value, how: Resumption, v: Value, to: u32, kind: FrameKind) fails { Throw } {
+    let promise = new_promise(mut p.vm)
+    let id = if p.vm.objs[this.obj_or_none().id].kind is .Generator(id) && p.vm.is_async_generator(id) { id } else { NOWHERE }
+    if id == NOWHERE {
+        let e = type_error(mut p, "${Resumption.name(Resumption.index(how))} method called on incompatible receiver ${value_text(mut p, this)}")
+        reject_promise(mut p, promise, e.value)
+        let _ = give(mut p, promise.value(), UNDEFINED, to, kind)?
+        return
+    }
+    let state = p.vm.suspended.cells[id].state
+    if state == .Start && how != .Next {
+        state = .Done
+        p.vm.end_suspended(id)
+    }
+    p.vm.debt += 24
+    p.vm.suspended.cells[id].queue.push(Request { how, value: v, promise })
+    // The caller has its promise before the generator runs, so that has to stay clear of its registers.
+    let _ = give(mut p, promise.value(), UNDEFINED, to, kind)?
+    if state == .Done { drain_requests(mut p, id) }
+    if state != .Start && state != .Yield { return }
+    let top = p.vm.exec.top
+    restore_call(mut p, id, top, if to == NOWHERE { NOWHERE } else { 0 }, .Drop)?
+    if state == .Yield { answer_yield(mut p, how, v)? }
+}
+
+/// `yield v` in an async generator, which has waited for `v` already.
+priv fn yield_async(mut p: page.Page, id: u32, v: Value) -> bool fails { Throw } {
+    answer_request(mut p, id, v, false, false)
+    if p.vm.suspended.cells[id].queue.len() > 0 {
+        // Someone has asked for the next value already.
+        let next = p.vm.suspended.cells[id].queue[0]
+        answer_yield(mut p, next.how, next.value)?
+        return false
+    }
+    let f = p.vm.suspend(id, .Yield)
+    give(mut p, UNDEFINED, UNDEFINED, f.to, f.kind)?
+}
+
+/// Settles the promise of the oldest request.
+priv fn answer_request(mut p: page.Page, id: u32, v: Value, threw: bool, done: bool) {
+    if p.vm.suspended.cells[id].queue.is_empty() { return }
+    let q = p.vm.suspended.cells[id].queue[0]
+    let _ = try p.vm.suspended.cells[id].queue.remove(0)
+    if threw {
+        reject_promise(mut p, q.promise, v)
+    } else {
+        let r = p.vm.iter_result(v, done)
+        resolve_promise(mut p, q.promise, r)
+    }
+}
+
+/// Answers what was asked of a generator that has ended.
+priv fn drain_requests(mut p: page.Page, id: u32) {
+    while !p.vm.suspended.cells[id].queue.is_empty() {
+        let q = p.vm.suspended.cells[id].queue[0]
+        match q.how {
+            .Next => answer_request(mut p, id, UNDEFINED, false, true)
+            .Throw => answer_request(mut p, id, q.value, true, true)
+            .Return => {
+                // The value may be a promise. The rest of the queue waits with it.
+                p.vm.suspended.cells[id].state = .Returning
+                let waits = try promise_from(mut p, q.value, p.vm.ctor(.Promise).value())
+                match waits {
+                    .Ok(promise) => {
+                        let cell = p.vm.suspended.cells[id].cell.value()
+                        let ok = p.vm.new_native_with("", 1, .Run(.Returned(true)), cell)
+                        let error = p.vm.new_native_with("", 1, .Run(.Returned(false)), cell)
+                        promise_then(mut p, promise.as_obj(), ok.value(), error.value())
+                        return
+                    }
+                    .Err(e) => {
+                        p.vm.suspended.cells[id].state = .Done
+                        answer_request(mut p, id, e.value, true, true)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The argument of `return` on an async generator that had ended is known.
+priv fn generator_returned(mut p: page.Page, cell: Object, v: Value, ok: bool) {
+    let .Generator(id) = p.vm.objs[cell.id].kind else { return }
+    p.vm.suspended.cells[id].state = .Done
+    answer_request(mut p, id, v, !ok, true)
+    drain_requests(mut p, id)
+}

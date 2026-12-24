@@ -60,12 +60,14 @@ pub const NO_SLOT: u32 = 0xFFFF_FFFF
 
 /// Objects with more properties than this stop sharing shapes.
 const MAX_SHARED: u64 = 64
+/// A shape that this many properties were added to is a starting point for dictionaries.
+const MAX_STEPS: u64 = 128
 /// Up to this many names, scanning beats hashing.
 const MAX_SCAN: u64 = 12
 pub const LOOKUPS: u64 = 4096
 
 priv fn Vm.add_shape(mut vm: Vm, move s: Shape) -> u32 {
-    vm.debt += 96 + s.props.len() * 8
+    vm.debt += 96
     if vm.free_shapes.try_pop() is .Some(id) {
         vm.shapes[id] = move s
         return id
@@ -75,8 +77,19 @@ priv fn Vm.add_shape(mut vm: Vm, move s: Shape) -> u32 {
 }
 
 /// The shape of an object with this prototype and no properties.
+@inline(always)
 pub fn Vm.root_shape(mut vm: Vm, proto: Object) -> u32 {
-    if vm.root_shapes.get_cloned(proto.id) is .Some(s) { return s }
+    // Its place in a cache of a few: whoever makes objects makes many of the same kinds.
+    let recent = vm.recent_roots[proto.id & 63]
+    if recent != 0 && vm.shapes[recent].proto == proto { recent } else { vm.find_root(proto) }
+}
+
+@inline(never)
+priv fn Vm.find_root(mut vm: Vm, proto: Object) -> u32 {
+    if vm.root_shapes.get_cloned(proto.id) is .Some(s) {
+        vm.recent_roots[proto.id & 63] = s
+        return s
+    }
     if proto.is_some() { vm.objs[proto.id].flags |= USED_AS_PROTO }
     let s = vm.add_shape(Shape { proto, props: [], index: Map.new(), steps: [], owned: false, marked: false })
     vm.root_shapes.insert(proto.id, s)
@@ -123,21 +136,28 @@ priv fn Shape.push_prop(mut s: Shape, key: Key, flags: u8) {
 }
 
 /// Gives `o` a shape of its own under a new number. Whoever remembered the old one looks again.
-priv fn Vm.own_shape(mut vm: Vm, o: Object) -> u32 {
+pub fn Vm.own_shape(mut vm: Vm, o: Object) -> u32 {
     let old = vm.objs[o.id].shape
-    let copy = Shape {
-        proto: vm.shapes[old].proto, props: vm.shapes[old].props.clone(), index: vm.shapes[old].index.clone(),
-        steps: [], owned: true, marked: false,
+    let own = Shape { proto: vm.shapes[old].proto, props: [], index: Map.new(), steps: [], owned: true, marked: false }
+    if vm.shapes[old].owned {
+        // Nobody else has it, so what it knows moves. The old number stays taken until a collection
+        // makes everyone forget it.
+        own.props = std.mem.take(mut vm.shapes[old].props)
+        own.index = std.mem.take(mut vm.shapes[old].index)
+    } else {
+        own.props = vm.shapes[old].props.clone()
+        own.index = vm.shapes[old].index.clone()
+        vm.debt += own.props.len() * 8
     }
-    let s = vm.add_shape(move copy)
+    let s = vm.add_shape(move own)
     vm.objs[o.id].shape = s
     vm.touch_proto(o)
     s
 }
 
 /// Called when an object's layout changes: caches that read through a prototype start over.
-priv fn Vm.touch_proto(mut vm: Vm, o: Object) {
-    if vm.objs[o.id].flags & USED_AS_PROTO != 0 { vm.epoch += 1 }
+pub fn Vm.touch_proto(mut vm: Vm, o: Object) {
+    if vm.objs[o.id].flags & USED_AS_PROTO != 0 { vm.epoch = vm.epoch.wrapping_add(1) }
 }
 
 /// Adds a property the object doesn't have yet. No checks: scripts go through `define_own` or
@@ -145,17 +165,28 @@ priv fn Vm.touch_proto(mut vm: Vm, o: Object) {
 pub fn Vm.add_prop(mut vm: Vm, o: Object, key: Key, value: Value, flags: u8) {
     let s = vm.objs[o.id].shape
     let slot = vm.shapes[s].props.len()
-    if !vm.shapes[s].owned && slot >= MAX_SHARED { s = vm.own_shape(o) }
-    if vm.shapes[s].owned {
+    let next: Option<u32> = if vm.shapes[s].owned { .None } else { vm.next_shape(s, key, flags) }
+    if next is .Some(next) {
+        vm.objs[o.id].shape = next
+    } else {
+        if !vm.shapes[s].owned { s = vm.own_shape(o) }
         vm.shapes[s].push_prop(key, flags)
         vm.remember(s, key, slot.to_u32())
-    } else {
-        vm.objs[o.id].shape = vm.step(s, key, flags)
     }
     vm.touch_proto(o)
     vm.reserve_slots(o, slot + 1)
     let base = vm.objs[o.id].base
     vm.slots[base.to_u64() + slot] = value
+}
+
+/// `step`, or `None` when an object had better get a shape of its own: because it has many
+/// properties, or because so many different ones were added here that the next will differ again.
+pub fn Vm.next_shape(mut vm: Vm, s: u32, key: Key, flags: u8) -> Option<u32> {
+    for x in vm.shapes[s].steps {
+        if x.key == key && x.flags == flags { return .Some(x.shape) }
+    }
+    if vm.shapes[s].props.len() >= MAX_SHARED || vm.shapes[s].steps.len() >= MAX_STEPS { return .None }
+    .Some(vm.step(s, key, flags))
 }
 
 /// The shape that adding `key` to the shared shape `s` leads to.
@@ -168,6 +199,7 @@ pub fn Vm.step(mut vm: Vm, s: u32, key: Key, flags: u8) -> u32 {
         steps: [], owned: false, marked: false,
     }
     next.push_prop(key, flags)
+    vm.debt += next.props.len() * 8
     let id = vm.add_shape(move next)
     vm.shapes[s].steps.push(Step { key, flags, shape: id })
     id
@@ -208,6 +240,25 @@ pub fn Vm.set_prop_flags(mut vm: Vm, o: Object, slot: u32, flags: u8) {
     vm.shapes[s].props[slot].flags = flags
 }
 
+/// Takes the attributes `drop` from every property. Objects of one shape still share one after it.
+pub fn Vm.restrict_props(mut vm: Vm, o: Object, drop: u8) {
+    let s = vm.objs[o.id].shape
+    if !vm.shapes[s].props.any({ x => x.flags & drop != 0 }) { return }
+    vm.touch_proto(o)
+    // A step without a key is this one.
+    for x in vm.shapes[s].steps {
+        if x.key == NO_KEY && x.flags == drop {
+            vm.objs[o.id].shape = x.shape
+            return
+        }
+    }
+    let next = vm.own_shape(o)
+    for x in mut vm.shapes[next].props { x.flags &= ~drop }
+    if vm.shapes[s].owned { return }
+    vm.shapes[next].owned = false
+    vm.shapes[s].steps.push(Step { key: NO_KEY, flags: drop, shape: next })
+}
+
 /// Removes the property in `slot`. The others keep their slots until holes outnumber them.
 pub fn Vm.remove_prop(mut vm: Vm, o: Object, slot: u32) {
     let s = vm.own_shape(o)
@@ -217,7 +268,8 @@ pub fn Vm.remove_prop(mut vm: Vm, o: Object, slot: u32) {
     let base = vm.objs[o.id].base.to_u64()
     vm.slots[base + slot.to_u64()] = UNDEFINED
     let n = vm.shapes[s].props.len()
-    let live = vm.shapes[s].props.count { x => x.key != NO_KEY }
+    // `index` has every name once there are too many to scan.
+    let live = if n > MAX_SCAN { vm.shapes[s].index.len() } else { n }
     if n < 16 || live * 2 > n { return }
     let packed = Shape {
         proto: vm.shapes[s].proto, props: [], index: Map.new(), steps: [], owned: true, marked: false,

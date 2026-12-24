@@ -1,0 +1,281 @@
+/// Calls: how they start, how they end, and who catches what they throw.
+namespace js
+
+/// Starts the call of the value at `stack[at]`, with `this` behind it and `count` arguments behind
+/// that. A script's function gets a frame and runs when the interpreter goes on. A builtin runs
+/// right away.
+@inline(never)
+priv fn begin_call(mut p: page.Page, at: u32, count: u32, to: u32, kind: FrameKind) fails { Throw } {
+    let f = p.vm.exec.stack[at]
+    if f.is_obj() && p.vm.objs[f.index()].kind is .Function(g) {
+        push_frame(mut p, f, g, at, count, UNDEFINED, to, kind)?
+        return
+    }
+    begin_other(mut p, at, count, to, kind)?
+}
+
+/// Makes the frame for a function of a script.
+@inline(always)
+priv fn push_frame(
+    mut p: page.Page, f: Value, g: Func, at: u32, count: u32, new_target: Value, to: u32, kind: FrameKind,
+) fails { Throw } {
+    let c = p.vm.exec.codes[g.code]
+    if c.flags & CODE_CLASS != 0 && new_target.is_undefined() { fail class_call_error(mut p, f) }
+    let top = at + c.registers
+    if top + STACK_RESERVE > STACK_SIZE.to_u32() || p.vm.exec.frames.len() >= MAX_FRAMES { fail overflow_error(mut p) }
+    // Arguments that are missing, and variables.
+    for i in (at + FIRST_PARAMETER + std.num.min(count, c.params))..(at + c.filled) { p.vm.exec.stack[i] = UNDEFINED }
+    p.vm.exec.stack[at] = Value.obj(g.scope)
+    p.vm.exec.frames.push(Frame { code: g.code, pc: p.vm.exec.pc, base: p.vm.exec.base, top: p.vm.exec.top, to, kind })
+    p.vm.exec.callee = f
+    p.vm.exec.new_target = new_target
+    p.vm.exec.count = count
+    p.vm.exec.pc = c.start
+    p.vm.exec.base = at
+    p.vm.exec.top = top
+}
+
+/// Starts a call of anything but a script's function.
+@inline(never)
+priv fn begin_other(mut p: page.Page, first: u32, n: u32, to: u32, kind: FrameKind) fails { Throw } {
+    let at = first
+    let count = n
+    loop {
+        let f = p.vm.exec.stack[at]
+        let this = p.vm.exec.stack[at + 1]
+        if !f.is_obj() { fail not_a_function(mut p, f) }
+        match p.vm.objs[f.index()].kind {
+            .Function(g) => {
+                push_frame(mut p, f, g, at, count, UNDEFINED, to, kind)?
+                return
+            }
+            .Native(g) => {
+                if g.call is .Run(.Method(.Call)) {
+                    // `f.call(this, x)`: everything is in place already, one further.
+                    if count == 0 { p.vm.exec.stack[at + 2] = UNDEFINED } else { count -= 1 }
+                    at += 1
+                    if !p.vm.is_callable(this) { fail not_a_function(mut p, this) }
+                    continue
+                }
+                if g.call is .Run(.Method(.Apply)) {
+                    if !p.vm.is_callable(this) { fail type_error(mut p, "Function.prototype.apply was called on ${value_text(mut p, this)}, which is ${describe_type(p, this)} and not a function") }
+                    let list = if count > 1 { p.vm.exec.stack[at + 3] } else { UNDEFINED }
+                    if count == 0 { p.vm.exec.stack[at + 2] = UNDEFINED }
+                    at += 1
+                    count = spread_arguments(mut p, at, list)?
+                    continue
+                }
+                if g.call is .Run(.Resume(how)) {
+                    let v = if count > 0 { p.vm.exec.stack[at + 2] } else { UNDEFINED }
+                    resume_generator(mut p, this, how, v, at, to, kind)?
+                    return
+                }
+                let a = Args { base: at + FIRST_PARAMETER, len: count, new_target: UNDEFINED, data: g.data }
+                if at + FIRST_PARAMETER + count > p.vm.exec.top {
+                    // Arguments of `apply` lie beyond the caller's registers.
+                    let top = p.vm.exec.top
+                    p.vm.exec.top = at + FIRST_PARAMETER + count
+                    let r = try call_native(mut p, g.call, this, a)
+                    p.vm.exec.top = top
+                    give(mut p, r?, UNDEFINED, to, kind)?
+                    return
+                }
+                let v = call_native(mut p, g.call, this, a)?
+                give(mut p, v, UNDEFINED, to, kind)?
+                return
+            }
+            .Bound { target, this: bound } => {
+                count = add_bound(mut p, f.as_obj(), at, count)?
+                p.vm.exec.stack[at] = target.value()
+                p.vm.exec.stack[at + 1] = bound
+            }
+            .Proxy { .. } => {
+                let args = p.vm.exec.stack[(at + 2).to_u64()..(at + 2 + count).to_u64()].to_vec()
+                let v = proxy_call(mut p, f.as_obj(), this, args)?
+                give(mut p, v, UNDEFINED, to, kind)?
+                return
+            }
+            _ => { fail not_a_function(mut p, f) }
+        }
+    }
+}
+
+/// Puts the arguments of a bound function in front of the others. Answers how many there are now.
+priv fn add_bound(mut p: page.Page, f: Object, at: u32, count: u32) -> u32 fails { Throw } {
+    let n = p.vm.objs[f.id].items.len().to_u32()
+    if n == 0 { return count }
+    if at + n + count + STACK_RESERVE > STACK_SIZE.to_u32() { fail overflow_error(mut p) }
+    let from = at + FIRST_PARAMETER
+    for i in 0..count { p.vm.exec.stack[from + n + count - 1 - i] = p.vm.exec.stack[from + count - 1 - i] }
+    for i in 0..n { p.vm.exec.stack[from + i] = p.vm.objs[f.id].items[i] }
+    count + n
+}
+
+/// Puts the elements of an array-like behind the function and `this` at `at`. Answers how many.
+priv fn spread_arguments(mut p: page.Page, at: u32, list: Value) -> u32 fails { Throw } {
+    if list.is_nullish() { return 0 }
+    if !list.is_obj() { fail type_error(mut p, "CreateListFromArrayLike called on non-object") }
+    let o = list.as_obj()
+    let n = length_of(mut p, o)?
+    if at.to_u64() + n + STACK_RESERVE.to_u64() > STACK_SIZE { fail overflow_error(mut p) }
+    let direct = p.vm.objs[o.id].kind is .Array && p.vm.bare_protos(o) || p.vm.objs[o.id].kind is .Values
+    for i in 0..n {
+        let v = if direct { p.vm.objs[o.id].items[i] } else { get(mut p, o, Key.from_index(i.to_u32()))? }
+        p.vm.exec.stack[at.to_u64() + 2 + i] = if v == EMPTY { UNDEFINED } else { v }
+    }
+    n.to_u32()
+}
+
+/// Starts `new f(...)` with the function at `stack[at]`. The place behind it is free for `this`.
+@inline(never)
+priv fn begin_new(mut p: page.Page, at: u32, n: u32, to: u32, target: Value) fails { Throw } {
+    let count = n
+    let new_target = target
+    loop {
+        let f = p.vm.exec.stack[at]
+        if !p.vm.is_constructor(f) { fail not_a_constructor(mut p, f) }
+        match p.vm.objs[f.index()].kind {
+            .Function(g) => {
+                let derived = p.vm.exec.codes[g.code].flags & CODE_DERIVED != 0
+                let this = if derived { EMPTY } else {
+                    let proto = proto_from(mut p, new_target, .Object)?
+                    p.vm.add_obj(proto, .Plain, EXTENSIBLE).value()
+                }
+                p.vm.exec.stack[at + 1] = this
+                push_frame(mut p, f, g, at, count, new_target, to, .Construct)?
+                return
+            }
+            .Native(g) => {
+                let a = Args { base: at + FIRST_PARAMETER, len: count, new_target, data: g.data }
+                let top = p.vm.exec.top
+                p.vm.exec.top = std.num.max(top, at + FIRST_PARAMETER + count)
+                let r = try call_native(mut p, g.call, UNDEFINED, a)
+                p.vm.exec.top = top
+                give(mut p, r?, UNDEFINED, to, .Construct)?
+                return
+            }
+            .Bound { target: t, .. } => {
+                count = add_bound(mut p, f.as_obj(), at, count)?
+                p.vm.exec.stack[at] = t.value()
+                if new_target == f { new_target = t.value() }
+            }
+            .Proxy { .. } => {
+                let args = p.vm.exec.stack[(at + 2).to_u64()..(at + 2 + count).to_u64()].to_vec()
+                let v = proxy_construct(mut p, f.as_obj(), args, new_target)?
+                give(mut p, v.value(), UNDEFINED, to, .Construct)?
+                return
+            }
+            _ => { fail not_a_constructor(mut p, f) }
+        }
+    }
+}
+
+/// Hands the result of a call to whoever wants it. `this` is what `new` made. Answers whether that
+/// is Blood code.
+priv fn give(mut p: page.Page, v: Value, this: Value, to: u32, kind: FrameKind) -> bool fails { Throw } {
+    let r = match kind {
+        .Plain | .Step => v
+        .Construct => if v.is_obj() { v } else { this }
+        .Drop => {
+            if to == NOWHERE { p.vm.exec.result = UNDEFINED }
+            return to == NOWHERE
+        }
+        .Truth => Value.bool(p.vm.to_bool(v))
+        .StepResult => {
+            take_step(mut p, v, this)?
+            return false
+        }
+    }
+    if to == NOWHERE {
+        p.vm.exec.result = r
+        return true
+    }
+    p.vm.exec.stack[p.vm.exec.base + to] = r
+    false
+}
+
+/// Ends the innermost call with a result. Answers whether Blood code waited for that.
+@inline(never)
+priv fn end_call(mut p: page.Page, v: Value) -> bool fails { Throw } {
+    let this = p.vm.exec.stack[p.vm.exec.base + THIS_REGISTER]
+    let f = pop_frame(mut p.vm)
+    give(mut p, v, this, f.to, f.kind)?
+}
+
+/// Goes back to the caller.
+priv fn pop_frame(mut vm: Vm) -> Frame {
+    let n = vm.exec.frames.len() - 1
+    let f = vm.exec.frames[n]
+    vm.exec.frames.truncate(n)
+    vm.exec.pc = f.pc
+    vm.exec.base = f.base
+    vm.exec.top = f.top
+    f
+}
+
+/// Who took an exception.
+@derive(Copy, Eq)
+priv enum Unwound {
+    /// Code of a script, which goes on there.
+    Caught
+    /// Nobody, up to the call that Blood code waits for.
+    Lost
+    /// An async function, whose promise is the result Blood code waited for.
+    Ended
+}
+
+/// Ends calls until one has a handler for the exception `e`.
+priv fn unwind(mut p: page.Page, e: Value) -> Unwound {
+    while !p.vm.exec.frames.is_empty() {
+        let f = p.vm.exec.frames[p.vm.exec.frames.len() - 1]
+        let c = p.vm.exec.codes[f.code]
+        let pc = p.vm.exec.pc
+        for i in c.handlers..(c.handlers + c.handler_count) {
+            let h = p.vm.exec.handlers[i]
+            if h.from < pc && pc <= h.to {
+                p.vm.exec.stack[p.vm.exec.base + h.register] = e
+                p.vm.exec.pc = h.target
+                return .Caught
+            }
+        }
+        if c.flags & (CODE_ASYNC | CODE_GENERATOR) != 0 {
+            if fail_suspended(mut p, c, e) { return if f.to == NOWHERE { .Ended } else { .Caught } }
+        }
+        let _ = pop_frame(mut p.vm)
+        if f.to == NOWHERE { return .Lost }
+    }
+    .Lost
+}
+
+// --- What goes wrong ----------------------------------------------------------------------------
+
+@inline(never)
+priv fn overflow_error(mut p: page.Page) -> Throw { range_error(mut p, "Maximum call stack size exceeded") }
+
+@inline(never)
+priv fn class_call_error(mut p: page.Page, f: Value) -> Throw {
+    let name = function_name(mut p, f)
+    type_error(mut p, "Class constructor $name cannot be invoked without 'new'")
+}
+
+@inline(never)
+priv fn not_a_function(mut p: page.Page, f: Value) -> Throw {
+    let what = called_text(mut p, f)
+    type_error(mut p, "$what is not a function")
+}
+
+@inline(never)
+priv fn not_a_constructor(mut p: page.Page, f: Value) -> Throw {
+    let what = called_text(mut p, f)
+    type_error(mut p, "$what is not a constructor")
+}
+
+/// `a string`, `an object`: for messages.
+priv fn describe_type(p: page.Page, v: Value) -> str {
+    match v.type() {
+        .Undefined => "undefined"
+        .Null => "null"
+        .Object => "an object"
+        _ => "a ${p.vm.type_of(v)}"
+    }
+}

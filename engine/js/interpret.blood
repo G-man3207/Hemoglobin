@@ -1,0 +1,805 @@
+/// The interpreter's loop.
+///
+/// `interpret` has the instructions that programs spend their time on, and only the common case of
+/// each. Whatever takes longer is a function of its own, never inlined, so that the loop keeps its
+/// few values in registers and little on Blood's stack.
+///
+/// `pc` and `base` are locals. Before anything that can throw, call or look at the stack,
+/// `Exec.pc` has to say where the code is; after anything that can start or end a call, both are
+/// read again.
+namespace js
+
+/// Why the interpreter stops.
+@derive(Copy, Eq)
+priv enum Halt {
+    /// The call that Blood code waits for is over. `Exec.result` has what it gave.
+    Done
+    /// The fuel is gone.
+    Paused
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn operand_a(w: u64) -> u64 { (w >> 16) & 0xFFFF }
+
+@inline(always)
+@overflow(wrap)
+priv fn operand_b(w: u64) -> u64 { (w >> 32) & 0xFFFF }
+
+@inline(always)
+@overflow(wrap)
+priv fn operand_c(w: u64) -> u64 { w >> 48 }
+
+/// An operand as the signed number it stands for.
+@inline(always)
+priv fn signed(x: u64) -> f64 { x.to_u16().to_i16().to_f64() }
+
+@inline(always)
+priv fn is_true(vm: Vm, v: Value) -> bool {
+    if v.bits & TAG == SPECIAL { return v == TRUE }
+    v.is_obj() || vm.to_bool(v)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn interpret(mut p: page.Page) -> Halt fails { Throw } {
+    let pc = p.vm.exec.pc.to_u64()
+    let base = p.vm.exec.base.to_u64()
+    loop {
+        let w = p.vm.exec.code[pc]
+        pc += 1
+        let a = base + operand_a(w)
+        match Op.at(w & 0xFFFF) {
+            .Load => {
+                p.vm.exec.stack[a] = Value { bits: p.vm.exec.code[pc] }
+                pc += 1
+            }
+            .Int => { p.vm.exec.stack[a] = Value { bits: signed(operand_b(w)).to_bits() } }
+            .Special => { p.vm.exec.stack[a] = Value { bits: SPECIAL | operand_b(w) } }
+            .Move => { p.vm.exec.stack[a] = p.vm.exec.stack[base + operand_b(w)] }
+
+            // --- Variables
+            .GetSlot => {
+                let cell = p.vm.exec.stack[base + operand_b(w)].index()
+                let v = p.vm.slots[p.vm.objs[cell].base.to_u64() + operand_c(w)]
+                if v == EMPTY {
+                    p.vm.exec.pc = pc.to_u32()
+                    fail unset_error(mut p)
+                }
+                p.vm.exec.stack[a] = v
+            }
+            .SetSlot => {
+                let cell = p.vm.exec.stack[base + operand_b(w)].index()
+                let i = p.vm.objs[cell].base.to_u64() + operand_c(w)
+                if p.vm.slots[i] == EMPTY {
+                    p.vm.exec.pc = pc.to_u32()
+                    fail unset_error(mut p)
+                }
+                p.vm.slots[i] = p.vm.exec.stack[a]
+            }
+            .InitSlot => {
+                let cell = p.vm.exec.stack[base + operand_b(w)].index()
+                p.vm.slots[p.vm.objs[cell].base.to_u64() + operand_c(w)] = p.vm.exec.stack[a]
+            }
+            .GetOuter => {
+                let cell = outer_cell(p.vm, p.vm.exec.stack[base].index(), operand_b(w))
+                let v = p.vm.slots[p.vm.objs[cell].base.to_u64() + operand_c(w)]
+                if v == EMPTY {
+                    p.vm.exec.pc = pc.to_u32()
+                    fail unset_error(mut p)
+                }
+                p.vm.exec.stack[a] = v
+            }
+            .Check => {
+                if p.vm.exec.stack[a] == EMPTY {
+                    p.vm.exec.pc = pc.to_u32()
+                    fail unset_error(mut p)
+                }
+            }
+            .GetGlobal => {
+                let more = p.vm.exec.code[pc]
+                pc += 1
+                let c = p.vm.exec.caches[more >> 32]
+                let known = p.vm.objs[c.holder.id].shape == c.shape && c.epoch == p.vm.exec.lexical.len()
+                let v = if known { p.vm.slots[p.vm.objs[c.holder.id].base + c.slot] } else { EMPTY }
+                if v == EMPTY {
+                    p.vm.exec.pc = pc.to_u32()
+                    v = read_global(mut p, more, false)?
+                }
+                p.vm.exec.stack[a] = v
+            }
+
+            // --- Operators
+            .Add => {
+                let x = p.vm.exec.stack[base + operand_b(w)]
+                let y = p.vm.exec.stack[base + operand_c(w)]
+                if x.is_num() && y.is_num() {
+                    p.vm.exec.stack[a] = Value.num(x.as_num() + y.as_num())
+                } else {
+                    p.vm.exec.pc = pc.to_u32()
+                    p.vm.exec.stack[a] = add_values(mut p, x, y)?
+                }
+            }
+            .Sub => {
+                let x = p.vm.exec.stack[base + operand_b(w)]
+                let y = p.vm.exec.stack[base + operand_c(w)]
+                if x.is_num() && y.is_num() {
+                    p.vm.exec.stack[a] = Value.num(x.as_num() - y.as_num())
+                } else {
+                    p.vm.exec.pc = pc.to_u32()
+                    p.vm.exec.stack[a] = operate(mut p, .Sub, x, y)?
+                }
+            }
+            .Mul => {
+                let x = p.vm.exec.stack[base + operand_b(w)]
+                let y = p.vm.exec.stack[base + operand_c(w)]
+                if x.is_num() && y.is_num() {
+                    p.vm.exec.stack[a] = Value.num(x.as_num() * y.as_num())
+                } else {
+                    p.vm.exec.pc = pc.to_u32()
+                    p.vm.exec.stack[a] = operate(mut p, .Mul, x, y)?
+                }
+            }
+            .Div => {
+                let x = p.vm.exec.stack[base + operand_b(w)]
+                let y = p.vm.exec.stack[base + operand_c(w)]
+                if x.is_num() && y.is_num() {
+                    p.vm.exec.stack[a] = Value.num(x.as_num() / y.as_num())
+                } else {
+                    p.vm.exec.pc = pc.to_u32()
+                    p.vm.exec.stack[a] = operate(mut p, .Div, x, y)?
+                }
+            }
+            .BitAnd => {
+                let x = p.vm.exec.stack[base + operand_b(w)]
+                let y = p.vm.exec.stack[base + operand_c(w)]
+                if x.is_num() && y.is_num() {
+                    p.vm.exec.stack[a] = Value { bits: (wrap_int32(x.as_num()) & wrap_int32(y.as_num())).to_f64().to_bits() }
+                } else {
+                    p.vm.exec.pc = pc.to_u32()
+                    p.vm.exec.stack[a] = operate(mut p, .BitAnd, x, y)?
+                }
+            }
+            .BitOr => {
+                let x = p.vm.exec.stack[base + operand_b(w)]
+                let y = p.vm.exec.stack[base + operand_c(w)]
+                if x.is_num() && y.is_num() {
+                    p.vm.exec.stack[a] = Value { bits: (wrap_int32(x.as_num()) | wrap_int32(y.as_num())).to_f64().to_bits() }
+                } else {
+                    p.vm.exec.pc = pc.to_u32()
+                    p.vm.exec.stack[a] = operate(mut p, .BitOr, x, y)?
+                }
+            }
+            .BitXor => {
+                let x = p.vm.exec.stack[base + operand_b(w)]
+                let y = p.vm.exec.stack[base + operand_c(w)]
+                if x.is_num() && y.is_num() {
+                    p.vm.exec.stack[a] = Value { bits: (wrap_int32(x.as_num()) ^ wrap_int32(y.as_num())).to_f64().to_bits() }
+                } else {
+                    p.vm.exec.pc = pc.to_u32()
+                    p.vm.exec.stack[a] = operate(mut p, .BitXor, x, y)?
+                }
+            }
+            .AddInt => {
+                let x = p.vm.exec.stack[base + operand_b(w)]
+                if x.is_num() {
+                    p.vm.exec.stack[a] = Value.num(x.as_num() + signed(operand_c(w)))
+                } else {
+                    p.vm.exec.pc = pc.to_u32()
+                    p.vm.exec.stack[a] = add_values(mut p, x, Value.num(signed(operand_c(w))))?
+                }
+            }
+            .SubInt => {
+                let x = p.vm.exec.stack[base + operand_b(w)]
+                if x.is_num() {
+                    p.vm.exec.stack[a] = Value.num(x.as_num() - signed(operand_c(w)))
+                } else {
+                    p.vm.exec.pc = pc.to_u32()
+                    p.vm.exec.stack[a] = operate(mut p, .Sub, x, Value.num(signed(operand_c(w))))?
+                }
+            }
+            .BitAndInt => {
+                let x = p.vm.exec.stack[base + operand_b(w)]
+                if x.is_num() {
+                    p.vm.exec.stack[a] = Value { bits: (wrap_int32(x.as_num()) & operand_c(w).to_u16().to_i16().to_i32()).to_f64().to_bits() }
+                } else {
+                    p.vm.exec.pc = pc.to_u32()
+                    p.vm.exec.stack[a] = operate(mut p, .BitAnd, x, Value.num(signed(operand_c(w))))?
+                }
+            }
+            .BitOrInt => {
+                let x = p.vm.exec.stack[base + operand_b(w)]
+                if x.is_num() {
+                    p.vm.exec.stack[a] = Value { bits: (wrap_int32(x.as_num()) | operand_c(w).to_u16().to_i16().to_i32()).to_f64().to_bits() }
+                } else {
+                    p.vm.exec.pc = pc.to_u32()
+                    p.vm.exec.stack[a] = operate(mut p, .BitOr, x, Value.num(signed(operand_c(w))))?
+                }
+            }
+            .Inc => {
+                let x = p.vm.exec.stack[base + operand_b(w)]
+                if x.is_num() {
+                    p.vm.exec.stack[a] = Value { bits: (x.as_num() + 1.0).to_bits() }
+                } else {
+                    p.vm.exec.pc = pc.to_u32()
+                    p.vm.exec.stack[a] = step_number(mut p, x, true)?
+                }
+            }
+            .Not => {
+                let x = p.vm.exec.stack[base + operand_b(w)]
+                p.vm.exec.stack[a] = Value.bool(!is_true(p.vm, x))
+            }
+
+            // --- Jumps
+            .Jump => {
+                let to = w >> 32
+                if to < pc && tick(mut p, to) { return .Paused }
+                pc = to
+            }
+            .JumpIf => {
+                if is_true(p.vm, p.vm.exec.stack[a]) {
+                    let to = w >> 32
+                    if to < pc && tick(mut p, to) { return .Paused }
+                    pc = to
+                }
+            }
+            .JumpUnless => {
+                if !is_true(p.vm, p.vm.exec.stack[a]) {
+                    let to = w >> 32
+                    if to < pc && tick(mut p, to) { return .Paused }
+                    pc = to
+                }
+            }
+            .JumpNullish => { if p.vm.exec.stack[a].is_nullish() { pc = w >> 32 } }
+            .JumpNotNullish => { if !p.vm.exec.stack[a].is_nullish() { pc = w >> 32 } }
+            .JumpDefined => { if !p.vm.exec.stack[a].is_undefined() { pc = w >> 32 } }
+            .JumpLess => {
+                let x = p.vm.exec.stack[a]
+                let y = p.vm.exec.stack[base + operand_b(w)]
+                let yes = false
+                if x.is_num() && y.is_num() {
+                    yes = x.as_num() < y.as_num()
+                } else {
+                    p.vm.exec.pc = pc.to_u32()
+                    yes = compare_values(mut p, .Less, x, y)?
+                }
+                if yes == (operand_c(w) != 0) {
+                    let to = p.vm.exec.code[pc] >> 32
+                    if to < pc && tick(mut p, to) { return .Paused }
+                    pc = to
+                } else {
+                    pc += 1
+                }
+            }
+            .JumpGreater => {
+                let x = p.vm.exec.stack[a]
+                let y = p.vm.exec.stack[base + operand_b(w)]
+                let yes = false
+                if x.is_num() && y.is_num() {
+                    yes = x.as_num() > y.as_num()
+                } else {
+                    p.vm.exec.pc = pc.to_u32()
+                    yes = compare_values(mut p, .Greater, x, y)?
+                }
+                if yes == (operand_c(w) != 0) {
+                    let to = p.vm.exec.code[pc] >> 32
+                    if to < pc && tick(mut p, to) { return .Paused }
+                    pc = to
+                } else {
+                    pc += 1
+                }
+            }
+            .JumpLessInt => {
+                let x = p.vm.exec.stack[a]
+                let y = signed(operand_b(w))
+                let yes = false
+                if x.is_num() {
+                    yes = x.as_num() < y
+                } else {
+                    p.vm.exec.pc = pc.to_u32()
+                    yes = compare_values(mut p, .Less, x, Value.num(y))?
+                }
+                if yes == (operand_c(w) != 0) {
+                    let to = p.vm.exec.code[pc] >> 32
+                    if to < pc && tick(mut p, to) { return .Paused }
+                    pc = to
+                } else {
+                    pc += 1
+                }
+            }
+            .JumpSame => {
+                let x = p.vm.exec.stack[a]
+                let y = p.vm.exec.stack[base + operand_b(w)]
+                let yes = if x.is_num() && y.is_num() { x.as_num() == y.as_num() } else { x == y || same_values(mut p.vm, x, y) }
+                if yes == (operand_c(w) != 0) {
+                    let to = p.vm.exec.code[pc] >> 32
+                    if to < pc && tick(mut p, to) { return .Paused }
+                    pc = to
+                } else {
+                    pc += 1
+                }
+            }
+            .JumpSameInt => {
+                let x = p.vm.exec.stack[a]
+                if (x.is_num() && x.as_num() == signed(operand_b(w))) == (operand_c(w) != 0) {
+                    let to = p.vm.exec.code[pc] >> 32
+                    if to < pc && tick(mut p, to) { return .Paused }
+                    pc = to
+                } else {
+                    pc += 1
+                }
+            }
+            .JumpSpecial => {
+                if (p.vm.exec.stack[a].bits == SPECIAL | operand_b(w)) == (operand_c(w) != 0) {
+                    let to = p.vm.exec.code[pc] >> 32
+                    if to < pc && tick(mut p, to) { return .Paused }
+                    pc = to
+                } else {
+                    pc += 1
+                }
+            }
+
+            // --- Properties
+            .GetProp => {
+                let x = p.vm.exec.stack[base + operand_b(w)]
+                let more = p.vm.exec.code[pc]
+                pc += 1
+                let c = p.vm.exec.caches[more >> 32]
+                if x.is_obj() && p.vm.objs[x.index()].shape == c.shape && (c.holder.is_none() || c.epoch == p.vm.epoch) {
+                    let from = if c.holder.is_none() { x.index() } else { c.holder.id }
+                    p.vm.exec.stack[a] = p.vm.slots[p.vm.objs[from].base.to_u64() + c.slot.to_u64()]
+                } else {
+                    p.vm.exec.pc = pc.to_u32()
+                    read_prop(mut p, x, more, operand_a(w).to_u32())?
+                    pc = p.vm.exec.pc.to_u64()
+                    base = p.vm.exec.base.to_u64()
+                }
+            }
+            .GetLength => {
+                let x = p.vm.exec.stack[base + operand_b(w)]
+                let more = p.vm.exec.code[pc]
+                pc += 1
+                if x.is_obj() && p.vm.objs[x.index()].kind is .Array {
+                    p.vm.exec.stack[a] = Value.int(p.vm.objs[x.index()].items.len())
+                } else if x.is_str() {
+                    p.vm.exec.stack[a] = Value.int(p.vm.str_len(x.as_str()))
+                } else {
+                    p.vm.exec.pc = pc.to_u32()
+                    read_prop(mut p, x, more, operand_a(w).to_u32())?
+                    pc = p.vm.exec.pc.to_u64()
+                    base = p.vm.exec.base.to_u64()
+                }
+            }
+            .SetProp => {
+                let x = p.vm.exec.stack[a]
+                let v = p.vm.exec.stack[base + operand_b(w)]
+                let more = p.vm.exec.code[pc]
+                pc += 1
+                let c = p.vm.exec.caches[more >> 32]
+                if x.is_obj() && p.vm.objs[x.index()].shape == c.shape && c.holder.is_none() {
+                    p.vm.slots[p.vm.objs[x.index()].base.to_u64() + c.slot.to_u64()] = v
+                } else {
+                    p.vm.exec.pc = pc.to_u32()
+                    write_prop(mut p, x, more, v, operand_c(w) != 0)?
+                    pc = p.vm.exec.pc.to_u64()
+                    base = p.vm.exec.base.to_u64()
+                }
+            }
+            .GetItem => {
+                let x = p.vm.exec.stack[base + operand_b(w)]
+                let k = p.vm.exec.stack[base + operand_c(w)]
+                let v = EMPTY
+                if x.is_obj() && k.is_num() && p.vm.objs[x.index()].kind is .Array {
+                    let i = k.as_num().to_u32()
+                    if i.to_f64() == k.as_num() && i < p.vm.objs[x.index()].items.len() { v = p.vm.objs[x.index()].items[i] }
+                }
+                if v != EMPTY {
+                    p.vm.exec.stack[a] = v
+                } else {
+                    p.vm.exec.pc = pc.to_u32()
+                    read_item(mut p, x, k, operand_a(w).to_u32())?
+                    pc = p.vm.exec.pc.to_u64()
+                    base = p.vm.exec.base.to_u64()
+                }
+            }
+            .GetIndex => {
+                let x = p.vm.exec.stack[base + operand_b(w)]
+                let i = operand_c(w)
+                let v = EMPTY
+                if x.is_obj() && p.vm.objs[x.index()].kind is .Array && i < p.vm.objs[x.index()].items.len() {
+                    v = p.vm.objs[x.index()].items[i]
+                }
+                if v != EMPTY {
+                    p.vm.exec.stack[a] = v
+                } else {
+                    p.vm.exec.pc = pc.to_u32()
+                    read_item(mut p, x, Value.int(i), operand_a(w).to_u32())?
+                    pc = p.vm.exec.pc.to_u64()
+                    base = p.vm.exec.base.to_u64()
+                }
+            }
+            .SetItem | .SetItemStrict => {
+                let x = p.vm.exec.stack[a]
+                let k = p.vm.exec.stack[base + operand_b(w)]
+                let v = p.vm.exec.stack[base + operand_c(w)]
+                let done = false
+                if x.is_obj() && k.is_num() && p.vm.objs[x.index()].kind is .Array {
+                    let i = k.as_num().to_u32()
+                    let cell = x.index()
+                    if i.to_f64() == k.as_num() && i < p.vm.objs[cell].items.len() && p.vm.objs[cell].items[i] != EMPTY
+                        && p.vm.objs[cell].flags & (FROZEN | USED_AS_PROTO) == 0 {
+                        p.vm.objs[cell].items[i] = v
+                        done = true
+                    }
+                }
+                if !done {
+                    p.vm.exec.pc = pc.to_u32()
+                    write_item(mut p, x, k, v, Op.at(w & 0xFFFF) == .SetItemStrict)?
+                    pc = p.vm.exec.pc.to_u64()
+                    base = p.vm.exec.base.to_u64()
+                }
+            }
+
+            // --- Calls
+            .Call | .CallMethod => {
+                if tick(mut p, pc - 1) { return .Paused }
+                p.vm.exec.pc = pc.to_u32()
+                let at = base + operand_b(w)
+                if Op.at(w & 0xFFFF) == .Call { p.vm.exec.stack[at + 1] = UNDEFINED }
+                begin_call(mut p, at.to_u32(), operand_c(w).to_u32(), operand_a(w).to_u32(), .Plain)?
+                pc = p.vm.exec.pc.to_u64()
+                base = p.vm.exec.base.to_u64()
+            }
+            .Return => {
+                let v = p.vm.exec.stack[a]
+                let n = p.vm.exec.frames.len() - 1
+                let f = p.vm.exec.frames[n]
+                if f.kind == .Plain && f.to != NOWHERE {
+                    p.vm.exec.frames.truncate(n)
+                    pc = f.pc.to_u64()
+                    base = f.base.to_u64()
+                    p.vm.exec.base = f.base
+                    p.vm.exec.top = f.top
+                    p.vm.exec.stack[base + f.to.to_u64()] = v
+                } else {
+                    p.vm.exec.pc = pc.to_u32()
+                    if end_call(mut p, v)? { return .Done }
+                    pc = p.vm.exec.pc.to_u64()
+                    base = p.vm.exec.base.to_u64()
+                }
+            }
+            _ => {
+                p.vm.exec.pc = pc.to_u32()
+                if interpret_more(mut p, w)? { return .Done }
+                pc = p.vm.exec.pc.to_u64()
+                base = p.vm.exec.base.to_u64()
+            }
+        }
+    }
+}
+
+/// The scope cell `steps` further out.
+@inline(always)
+priv fn outer_cell(vm: Vm, from: u32, steps: u64) -> u32 {
+    let cell = from
+    for _ in 0..steps {
+        if vm.objs[cell].kind is .Scope { parent, .. } { cell = parent.id }
+    }
+    cell
+}
+
+/// The second word of the instruction at hand.
+@inline(always)
+priv fn next_word(mut p: page.Page) -> u64 {
+    let w = p.vm.exec.code[p.vm.exec.pc]
+    p.vm.exec.pc += 1
+    w
+}
+
+/// Goes where the second word of the instruction says.
+priv fn jump_away(mut p: page.Page, more: u64) { p.vm.exec.pc = (more >> 32).to_u32() }
+
+/// The instructions `interpret` leaves out. Answers whether the call that Blood code waits for has
+/// ended.
+@inline(never)
+@overflow(wrap)
+priv fn interpret_more(mut p: page.Page, w: u64) -> bool fails { Throw } {
+    let base = p.vm.exec.base
+    let (ra, rb, rc) = (operand_a(w).to_u32(), operand_b(w).to_u32(), operand_c(w).to_u32())
+    let (a, b, c) = (base + ra, base + rb, base + rc)
+    let op = Op.at(w & 0xFFFF)
+    match op {
+        .Clear => { for i in 0..rb { p.vm.exec.stack[a + i] = UNDEFINED } }
+        .NewScope => {
+            let more = next_word(mut p)
+            let parent = p.vm.exec.stack[b].as_obj()
+            p.vm.exec.stack[a] = p.vm.new_scope(parent, more.to_u32(), rc, (more >> 32).to_u32()).value()
+        }
+        .CopyScope => { p.vm.exec.stack[a] = p.vm.copy_scope(p.vm.exec.stack[a].as_obj()).value() }
+        .SetOuter => {
+            let cell = outer_cell(p.vm, p.vm.exec.stack[base].index(), rb.to_u64())
+            set_slot(mut p, cell, rc, p.vm.exec.stack[a])?
+        }
+        .GetFar => {
+            let slot = next_word(mut p).to_u32()
+            let cell = outer_cell(p.vm, p.vm.exec.stack[b].index(), rc.to_u64())
+            let v = p.vm.slots[p.vm.objs[cell].base + slot]
+            if v == EMPTY { fail unset_error(mut p) }
+            p.vm.exec.stack[a] = v
+        }
+        .SetFar => {
+            let slot = next_word(mut p).to_u32()
+            let cell = outer_cell(p.vm, p.vm.exec.stack[b].index(), rc.to_u64())
+            set_slot(mut p, cell, slot, p.vm.exec.stack[a])?
+        }
+        .InitFar => {
+            let slot = next_word(mut p).to_u32()
+            let cell = outer_cell(p.vm, p.vm.exec.stack[b].index(), rc.to_u64())
+            p.vm.slots[p.vm.objs[cell].base + slot] = p.vm.exec.stack[a]
+        }
+        .PeekSlot => { p.vm.exec.stack[a] = p.vm.slots[p.vm.objs[p.vm.exec.stack[b].index()].base + rc] }
+        .BadAssign => { fail type_error(mut p, "Assignment to constant variable.") }
+        .GetImport => {
+            let (cell, slot) = p.vm.exec.imports[next_word(mut p)]
+            let v = if cell.is_none() { EMPTY } else { p.vm.slots[p.vm.objs[cell.id].base + slot] }
+            if v == EMPTY { fail unset_error(mut p) }
+            p.vm.exec.stack[a] = v
+        }
+        .PeekGlobal => { p.vm.exec.stack[a] = read_global(mut p, next_word(mut p), true)? }
+        .SetGlobal => write_global(mut p, next_word(mut p), p.vm.exec.stack[a], rc != 0)?
+        .DeleteGlobal => { p.vm.exec.stack[a] = Value.bool(delete_global(mut p, next_word(mut p))?) }
+        .Declare => declare_shared(mut p, next_word(mut p))?
+        .DeclareIn => { p.vm.exec.stack[a] = declare_in(mut p, next_word(mut p), p.vm.exec.stack[a]) }
+        .WithGet | .WithFind | .WithDelete => with_name(mut p, op, a, p.vm.exec.stack[b], rc != 0, next_word(mut p))?
+        .Mod | .Pow | .Shl | .Shr | .UShr => { p.vm.exec.stack[a] = operate(mut p, op, p.vm.exec.stack[b], p.vm.exec.stack[c])? }
+        .MulInt => { p.vm.exec.stack[a] = operate(mut p, .Mul, p.vm.exec.stack[b], Value.num(signed(operand_c(w))))? }
+        .ShlInt => { p.vm.exec.stack[a] = operate(mut p, .Shl, p.vm.exec.stack[b], Value.num(signed(operand_c(w))))? }
+        .ShrInt => { p.vm.exec.stack[a] = operate(mut p, .Shr, p.vm.exec.stack[b], Value.num(signed(operand_c(w))))? }
+        .UShrInt => { p.vm.exec.stack[a] = operate(mut p, .UShr, p.vm.exec.stack[b], Value.num(signed(operand_c(w))))? }
+        .Eq => { p.vm.exec.stack[a] = Value.bool(loose_eq(mut p, p.vm.exec.stack[b], p.vm.exec.stack[c])?) }
+        .NotEq => { p.vm.exec.stack[a] = Value.bool(!loose_eq(mut p, p.vm.exec.stack[b], p.vm.exec.stack[c])?) }
+        .Same => { p.vm.exec.stack[a] = Value.bool(strict_eq(mut p.vm, p.vm.exec.stack[b], p.vm.exec.stack[c])) }
+        .NotSame => { p.vm.exec.stack[a] = Value.bool(!strict_eq(mut p.vm, p.vm.exec.stack[b], p.vm.exec.stack[c])) }
+        .Less | .LessEq | .Greater | .GreaterEq => {
+            p.vm.exec.stack[a] = Value.bool(compare_values(mut p, op, p.vm.exec.stack[b], p.vm.exec.stack[c])?)
+        }
+        .In => { p.vm.exec.stack[a] = Value.bool(value_in(mut p, p.vm.exec.stack[b], p.vm.exec.stack[c])?) }
+        .InstanceOf => check_instance(mut p, p.vm.exec.stack[b], p.vm.exec.stack[c], ra)?
+        .Minus | .BitNot | .Plus | .Numeric => { p.vm.exec.stack[a] = operate_one(mut p, op, p.vm.exec.stack[b])? }
+        .Dec => { p.vm.exec.stack[a] = step_number(mut p, p.vm.exec.stack[b], false)? }
+        .TypeOf => { p.vm.exec.stack[a] = p.vm.key_str(p.vm.type_name(p.vm.exec.stack[b]).key()).value() }
+        .ToKey => { p.vm.exec.stack[a] = key_from(mut p, p.vm.exec.stack[b])? }
+        .ToObject => { p.vm.exec.stack[a] = to_object(mut p, p.vm.exec.stack[b])?.value() }
+        .Concat => { p.vm.exec.stack[a] = join_values(mut p, b, rc)? }
+        .JumpLessEq | .JumpGreaterEq | .JumpEq | .JumpLessEqInt | .JumpGreaterInt | .JumpGreaterEqInt | .JumpTypeOf => {
+            let more = next_word(mut p)
+            let x = p.vm.exec.stack[a]
+            let yes = match op {
+                .JumpLessEq => compare_values(mut p, .LessEq, x, p.vm.exec.stack[b])?
+                .JumpGreaterEq => compare_values(mut p, .GreaterEq, x, p.vm.exec.stack[b])?
+                .JumpEq => loose_eq(mut p, x, p.vm.exec.stack[b])?
+                .JumpLessEqInt => compare_values(mut p, .LessEq, x, Value.num(signed(operand_b(w))))?
+                .JumpGreaterInt => compare_values(mut p, .Greater, x, Value.num(signed(operand_b(w))))?
+                .JumpGreaterEqInt => compare_values(mut p, .GreaterEq, x, Value.num(signed(operand_b(w))))?
+                _ => p.vm.type_name(x) == TypeName.at(operand_b(w)).word()
+            }
+            if yes == (rc != 0) { jump_away(mut p, more) }
+        }
+        .Switch => {
+            let table = next_word(mut p)
+            if p.vm.switch_target(table, p.vm.exec.stack[a]) is .Some(to) { p.vm.exec.pc = to }
+        }
+        .PutProp => put_prop(mut p, p.vm.exec.stack[a], next_word(mut p), p.vm.exec.stack[b])?
+        .PutItem => put_item(mut p, p.vm.exec.stack[a].as_obj(), p.vm.exec.stack[b], p.vm.exec.stack[c])?
+        .Delete | .DeleteStrict => { p.vm.exec.stack[a] = Value.bool(delete_item(mut p, p.vm.exec.stack[b], p.vm.exec.stack[c], op == .DeleteStrict)?) }
+        .PutMethod => put_method(mut p, p.vm.exec.stack[a].as_obj(), p.vm.exec.stack[b], p.vm.exec.stack[c], next_word(mut p))?
+        .SetName => name_function(mut p, p.vm.exec.stack[a].as_obj(), p.vm.exec.stack[b], rc)
+        .SetProto => {
+            let proto = p.vm.exec.stack[b]
+            if proto.is_obj() || proto == NULL { p.vm.replace_proto(p.vm.exec.stack[a].as_obj(), proto.obj_or_none()) }
+        }
+        .CopyProps => copy_props(mut p, p.vm.exec.stack[a].as_obj(), p.vm.exec.stack[b], c, next_word(mut p).to_u32())?
+        .Destructure => {
+            let name = Key { bits: next_word(mut p).to_u32() }
+            if p.vm.exec.stack[a].is_nullish() { fail destructure_error(mut p, p.vm.exec.stack[a], name) }
+        }
+        .GetSuper => {
+            let this = p.vm.exec.stack[base + next_word(mut p).to_u32()]
+            read_super(mut p, p.vm.exec.stack[b], p.vm.exec.stack[c], this, ra)?
+        }
+        .SetSuper => {
+            let more = next_word(mut p)
+            write_super(mut p, p.vm.exec.stack[b], p.vm.exec.stack[c], p.vm.exec.stack[base + more.to_u32()], p.vm.exec.stack[a], more >> 32 != 0)?
+        }
+        .GetPrivate => read_private(mut p, p.vm.exec.stack[b], p.vm.exec.stack[c].as_key(), ra)?
+        .SetPrivate => write_private(mut p, p.vm.exec.stack[a], p.vm.exec.stack[b].as_key(), p.vm.exec.stack[c])?
+        .AddPrivate => add_private(mut p, p.vm.exec.stack[a].as_obj(), p.vm.exec.stack[b].as_key(), p.vm.exec.stack[c], 0, WRITABLE)?
+        .PutPrivate => {
+            let bits = next_word(mut p)
+            add_private(mut p, p.vm.exec.stack[a].as_obj(), p.vm.exec.stack[b].as_key(), p.vm.exec.stack[c], bits, FIXED)?
+        }
+        .HasPrivate => { p.vm.exec.stack[a] = Value.bool(has_private(mut p, p.vm.exec.stack[c], p.vm.exec.stack[b].as_key())?) }
+        .NewPrivate => {
+            let text = p.vm.key_str(Key { bits: next_word(mut p).to_u32() })
+            p.vm.exec.stack[a] = Value.symbol(p.vm.new_private(text))
+        }
+        _ => { return interpret_rest(mut p, op, ra, rb, rc)? }
+    }
+    false
+}
+
+/// More of the same: calls, and what makes things.
+@inline(never)
+priv fn interpret_rest(mut p: page.Page, op: Op, ra: u32, rb: u32, rc: u32) -> bool fails { Throw } {
+    let base = p.vm.exec.base
+    let (a, b, c) = (base + ra, base + rb, base + rc)
+    match op {
+        .NewObject => { p.vm.exec.stack[a] = p.vm.new_object().value() }
+        .MakeObject => { p.vm.exec.stack[a] = p.vm.make_object(next_word(mut p), b).value() }
+        .MakeArray => {
+            let items = p.vm.exec.stack[b.to_u64()..(b + rc).to_u64()].to_vec()
+            p.vm.exec.stack[a] = p.vm.new_array(move items).value()
+        }
+        .Append => {
+            let o = p.vm.exec.stack[a].index()
+            p.vm.debt += rc.to_u64() * 8
+            for i in 0..rc { p.vm.objs[o].items.push(p.vm.exec.stack[b + i]) }
+        }
+        .AppendAll => {
+            let more = next_word(mut p)
+            let x = p.vm.exec.stack[b]
+            if append_array(mut p, p.vm.exec.stack[a].as_obj(), x) { jump_away(mut p, more) } else { begin_iteration(mut p, c, x, 0)? }
+        }
+        .Closure => {
+            let code = next_word(mut p).to_u32()
+            let home = if rc == 0 { NO_OBJECT } else { p.vm.exec.stack[c].as_obj() }
+            p.vm.exec.stack[a] = p.vm.new_function(code, p.vm.exec.stack[b].as_obj(), home).value()
+        }
+        .MakeClass => make_class_pair(mut p, a, p.vm.exec.stack[b].as_obj(), next_word(mut p).to_u32())?
+        .SetFields => {
+            let class = p.vm.exec.stack[a].as_obj()
+            p.vm.define(class, p.vm.exec.fields_key, p.vm.exec.stack[b], FIXED)
+        }
+        .MakeRegExp => {
+            let at = next_word(mut p)
+            let (pattern, flags) = (p.vm.exec.consts[at].as_str(), p.vm.exec.consts[at + 1].as_str())
+            p.vm.exec.stack[a] = new_regexp(mut p, pattern, flags)?.value()
+        }
+        .MakeTemplate => { p.vm.exec.stack[a] = p.vm.template_object(next_word(mut p)).value() }
+        .CallList => {
+            let list = p.vm.exec.stack[b + 2]
+            let n = spread_arguments(mut p, b, list)?
+            begin_call(mut p, b, n, ra, .Plain)?
+        }
+        .CallEval => call_eval(mut p, b, rc, ra, next_word(mut p))?
+        .New => begin_new(mut p, b, rc, ra, p.vm.exec.stack[b])?
+        .NewList => {
+            let list = p.vm.exec.stack[b + 2]
+            let n = spread_arguments(mut p, b, list)?
+            begin_new(mut p, b, n, ra, p.vm.exec.stack[b])?
+        }
+        .SuperCall => begin_super(mut p, b, rc, ra)?
+        .SuperList => {
+            let list = p.vm.exec.stack[b + 2]
+            let n = spread_arguments(mut p, b, list)?
+            begin_super(mut p, b, n, ra)?
+        }
+        .BindThis => {
+            let slot = next_word(mut p).to_u32()
+            let cell = outer_cell(p.vm, p.vm.exec.stack[b].index(), rc.to_u64())
+            let i = p.vm.objs[cell].base + slot
+            if p.vm.slots[i] != EMPTY { fail reference_error(mut p, "Super constructor may only be called once") }
+            p.vm.slots[i] = p.vm.exec.stack[a]
+        }
+        .InitFields => begin_fields(mut p, p.vm.exec.stack[a], p.vm.exec.stack[b])?
+        .StartFields => begin_fields(mut p, p.vm.exec.callee, p.vm.exec.stack[base + THIS_REGISTER])?
+        .ForwardSuper => {
+            let class = p.vm.exec.callee
+            let at = p.vm.exec.top
+            let n = p.vm.exec.count
+            if at + n + STACK_RESERVE > STACK_SIZE.to_u32() { fail overflow_error(mut p) }
+            for i in 0..n { p.vm.exec.stack[at + 2 + i] = p.vm.exec.stack[base + 2 + i] }
+            p.vm.exec.stack[at] = class
+            p.vm.exec.stack[at + 1] = p.vm.exec.new_target
+            p.vm.exec.stack[b] = class
+            begin_super(mut p, at, n, ra)?
+        }
+        .CallBuiltin => {
+            let f = p.vm.exec.builtins[next_word(mut p)]
+            let v = call_native(mut p, f, UNDEFINED, Args { base: b + 2, len: rc, new_target: UNDEFINED, data: UNDEFINED })?
+            p.vm.exec.stack[a] = v
+        }
+        .ReturnThis => {
+            let v = p.vm.exec.stack[a]
+            if !v.is_obj() {
+                if !v.is_undefined() { fail type_error(mut p, "Derived constructors may only return object or undefined") }
+                v = p.vm.exec.stack[b]
+                if v == EMPTY { fail unset_this(mut p) }
+            }
+            return end_call(mut p, v)?
+        }
+        .Finish => { return finish_suspended(mut p, p.vm.exec.stack[a])? }
+        .Throw => { fail Throw { value: p.vm.exec.stack[a] } }
+        .Complain => {
+            fail match Complaint.at(ra.to_u64()) {
+                .NotAssignable => reference_error(mut p, "Invalid left-hand side in assignment")
+                .DeleteSuper => reference_error(mut p, "Unsupported reference to 'super'")
+                .SuperTwice => reference_error(mut p, "Super constructor may only be called once")
+            }
+        }
+        .CoerceThis => {
+            let this = p.vm.exec.stack[base + THIS_REGISTER]
+            if this.is_nullish() { p.vm.exec.stack[base + THIS_REGISTER] = p.vm.global.value() }
+            else if !this.is_obj() { p.vm.exec.stack[base + THIS_REGISTER] = to_object(mut p, this)?.value() }
+        }
+        .Collect => collect_arguments(mut p, ra, rb, rc)
+        .Callee => { p.vm.exec.stack[a] = p.vm.exec.callee }
+        .NewTarget => { p.vm.exec.stack[a] = p.vm.exec.new_target }
+        .Home => {
+            let home = if p.vm.objs[p.vm.exec.callee.index()].kind is .Function(f) { f.home } else { NO_OBJECT }
+            p.vm.exec.stack[a] = if home.is_some() { home.value() } else { UNDEFINED }
+        }
+        .Iterate => begin_iteration(mut p, a, p.vm.exec.stack[b], rc)?
+        .Step => step_iteration(mut p, ra, b, next_word(mut p))?
+        .Close => close_iteration(mut p, a, rc != 0)?
+        .StepAsync => { p.vm.exec.stack[a] = call(mut p, p.vm.exec.stack[b + 1], p.vm.exec.stack[b], [])? }
+        .NeedObject => { if !p.vm.exec.stack[a].is_obj() { fail not_an_iterator_result(mut p, p.vm.exec.stack[a]) } }
+        .Unpack => {
+            let more = next_word(mut p)
+            let r = p.vm.exec.stack[b]
+            if !r.is_obj() { fail not_an_iterator_result(mut p, r) }
+            let done = get_name(mut p, r.as_obj(), .Done)?
+            if p.vm.to_bool(done) { jump_away(mut p, more) } else { p.vm.exec.stack[a] = get_name(mut p, r.as_obj(), .Value)? }
+        }
+        .CloseAsync => {
+            let it = p.vm.exec.stack[b]
+            let f = get_method(mut p, it, Name.Return.key())?
+            p.vm.exec.stack[a] = if f.is_undefined() { EMPTY } else { call(mut p, f, it, [])? }
+        }
+        .Names => begin_names(mut p, a, p.vm.exec.stack[b])?
+        .NextName => next_name(mut p, a, b, next_word(mut p))?
+        .Rest => rest_of_iteration(mut p, a, b, next_word(mut p))?
+        .Generator => { return start_generator(mut p)? }
+        .Async => start_async(mut p)
+        .Yield => { return yield_value(mut p, p.vm.exec.stack[b], false)? }
+        .Await => { return await_value(mut p, p.vm.exec.stack[b])? }
+        .Delegate => delegate(mut p, a, b, c)?
+        .YieldResult => { return yield_value(mut p, p.vm.exec.stack[b], true)? }
+        .Import => { p.vm.exec.stack[a] = import_module(mut p, p.vm.exec.stack[b], p.vm.exec.stack[c]) }
+        .ImportMeta => { p.vm.exec.stack[a] = import_meta(mut p) }
+        _ => {}
+    }
+    false
+}
+
+/// Assigns to a variable that has to be declared by now.
+priv fn set_slot(mut p: page.Page, cell: u32, slot: u32, v: Value) fails { Throw } {
+    let i = p.vm.objs[cell].base + slot
+    if p.vm.slots[i] == EMPTY { fail unset_error(mut p) }
+    p.vm.slots[i] = v
+}
+
+pub fn Vm.new_scope(mut vm: Vm, parent: Object, slots: u32, unset: u32, names: u32) -> Object {
+    let o = vm.add_obj(NO_OBJECT, .Scope { parent, names }, 0)
+    vm.reserve_slots(o, slots.to_u64())
+    let base = vm.objs[o.id].base
+    for i in 0..slots { vm.slots[base + i] = if i < unset { UNDEFINED } else { EMPTY } }
+    o
+}
+
+priv fn Vm.copy_scope(mut vm: Vm, from: Object) -> Object {
+    let o = vm.add_obj(NO_OBJECT, vm.objs[from.id].kind, 0)
+    let n = slot_room(vm.objs[from.id].class)
+    vm.reserve_slots(o, n)
+    let (old, new) = (vm.objs[from.id].base.to_u64(), vm.objs[o.id].base.to_u64())
+    for i in 0..n { vm.slots[new + i] = vm.slots[old + i] }
+    o
+}
+
+/// Where a `switch` with a table goes for a value.
+priv fn Vm.switch_target(mut vm: Vm, table: u64, v: Value) -> Option<u32> {
+    if v.is_num() { return vm.exec.switches[table].get_cloned(Value.num(v.as_num() + 0.0).bits) }
+    if !v.is_str() { return .None }
+    let k = vm.known_key(v.as_str())
+    if k == NO_KEY { .None } else { vm.exec.switches[table].get_cloned(Value.symbol(k).bits) }
+}

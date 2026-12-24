@@ -1,0 +1,365 @@
+namespace hemo.net
+
+/// What the network needs from the system.
+pub bundle Outside = {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs
+}
+
+/// The thread that does a job, and its way of waiting: for the server, a deadline, or the loop.
+struct Hand {
+    key: u64
+    /// The key of the page, and the number of its request or socket.
+    tab: u64
+    id: u32
+    poll: std.sys.Poller
+    events: Vec<std.sys.PollEvent> = []
+}
+
+@derive(Copy, Eq, Show)
+enum Wake {
+    Ready
+    /// The loop has something new for this job.
+    Called
+    Late
+}
+
+priv const SERVER: std.sys.Token = std.sys.Token { raw: 1 }
+const CALL: std.sys.Token = std.sys.Token { raw: 2 }
+
+const SECOND: u64 = 1_000_000_000
+/// For finding a server, connecting, and the TLS handshake.
+const CONNECT_TIME: u64 = 30 * SECOND
+/// How long a server may stay silent.
+const SILENCE: u64 = 300 * SECOND
+const FOREVER: u64 = std.u64.MAX
+
+/// Waits until the server is ready, but not longer than `until`. Fails once the job is stopped.
+fn Hand.wait(mut h: Hand, n: Net, server: std.os.BorrowedFd, want: std.sys.Interest, until: u64) -> Wake
+    needs { Outside } fails { Error } {
+    std.sys.Poll.register_fd(mut h.poll, server, SERVER, want) catch { e => fail io_error(e) }
+    defer std.sys.Poll.deregister_fd(mut h.poll, server) ?? ()
+    h.pause(n, until)?
+}
+
+/// Waits for the loop only.
+fn Hand.pause(mut h: Hand, n: Net, until: u64) -> Wake needs { Outside } fails { Error } {
+    loop {
+        if std.tasks.scope_cancelled() || n.is_stopped(h.key) { fail .Aborted }
+        let now = std.sys.Clock.now()
+        if now >= until { return .Late }
+        let time: Option<u64> = if until == FOREVER { .None } else { .Some(until - now) }
+        let count = std.sys.Poll.wait(mut h.poll, mut h.events, time) catch { e => fail io_error(e) }
+        for i in 0..count { if h.events[i].token == SERVER { return .Ready } }
+        if count > 0 {
+            if n.is_stopped(h.key) { fail .Aborted }
+            return .Called
+        }
+    }
+}
+
+/// A connection to a server.
+struct Conn {
+    line: Line
+    /// Where it leads: `https://a.example:443`.
+    to: str
+    space: Space
+    /// What has arrived and nobody has taken yet.
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// It has carried a request before, and since when it waits for the next.
+    used: bool = false
+    since: u64 = 0
+}
+
+enum Line {
+    Plain(tls.io.Wire)
+    Secure(tls.io.Stream)
+    /// Nothing more comes than what has arrived.
+    Closed
+}
+
+@derive(Copy, Eq, Show)
+enum Got {
+    Bytes
+    Called
+    /// Nothing, for now.
+    Late
+    End
+}
+
+/// Where `u` leads, apart from the path.
+fn destination(u: url.Url) -> str { "${u.scheme}://${u.host ?? ""}:${u.port ?? 0}" }
+
+/// Connects to the server of `u`. A page in `from` gets no farther in than where it is itself.
+fn Net.connect(n: Net, mut h: Hand, u: url.Url, from: Space) -> Conn needs { Outside } fails { Error } {
+    let until = std.sys.Clock.now() + CONNECT_TIME
+    let secure = u.scheme == "https" || u.scheme == "wss"
+    let port: u16 = u.port ?? if secure { 443 } else { 80 }
+    let host = bare_host(u.host ?? "")
+    let name = if u.port is .Some(_) { u.authority() } else { host.clone() }
+    let addresses = find_host(host)?
+    let trouble = ""
+    for i in 0..addresses.len() {
+        let space = space_of(addresses[i])
+        if space < from {
+            trouble = "it is ${if space is .Local { "on this computer" } else { "in a private network" }}, and pages from the ${if from is .Public { "internet" } else { "network" }} may not go there"
+            continue
+        }
+        let address = std.sys.SocketAddr.parse_ip(addresses[i], port) catch { std.Malformed { .. } => continue }
+        // shortcut: one address after the other; race them (RFC 8305) when IPv6 that leads nowhere is slow for somebody.
+        let limit = if i + 1 < addresses.len() { std.num.min(until, std.sys.Clock.now() + 3 * SECOND) } else { until }
+        match try n.dial(mut h, address, limit) {
+            .Ok(fd) => {
+                let line: Line = if secure { .Secure(n.encrypt(mut h, move fd, host, until)?) } else { .Plain(tls.io.Wire.new(move fd)) }
+                return Conn { line: move line, to: destination(u), space }
+            }
+            .Err(Error.Aborted) => fail .Aborted
+            .Err(Error.Failed(why)) => trouble = move why
+        }
+    }
+    fail .Failed("Could not connect to $name: $trouble")
+}
+
+/// The addresses of a host.
+priv fn find_host(host: str) -> Vec<str> needs { Outside } fails { Error } {
+    if http.parse_ip(host).is_some() { return [host.clone()] }
+    // Never ask a name server for this computer.
+    if is_here(host) { return ["::1", "127.0.0.1"] }
+    std.sys.Dns.resolve(host) catch {
+        std.sys.DnsError.TemporaryFailure { .. } => fail .Failed("Could not look up $host: no name server answered")
+        _ => fail .Failed("There is no server called $host")
+    }
+}
+
+priv fn Net.dial(n: Net, mut h: Hand, address: std.sys.SocketAddr, until: u64) -> std.os.Fd from {} needs { Outside } fails { Error } {
+    let begun = std.sys.Net.connect_start(address) catch { e => fail io_error(e) }
+    match move begun {
+        .Connected { fd } => fd
+        .InProgress { fd } => {
+            let done: Result<(), Error> = try {
+                if h.wait_ready(n, fd.borrow(), .Writable, until)? {
+                    std.sys.Net.connect_finish(fd) catch { e => fail io_error(e) }
+                } else {
+                    fail Error.Failed("it doesn't answer")
+                }
+            }
+            if done is .Err(e) {
+                std.sys.Net.close(move fd) ?? ()
+                fail e
+            }
+            fd
+        }
+    }
+}
+
+/// Waits for the server whatever the loop calls. Answers false when it's too late.
+priv fn Hand.wait_ready(mut h: Hand, n: Net, server: std.os.BorrowedFd, want: std.sys.InterestFlag, until: u64) -> bool
+    needs { Outside } fails { Error } {
+    loop {
+        match h.wait(n, server, std.sys.Interest.of(want), until)? {
+            .Ready => return true
+            .Late => return false
+            .Called => {}
+        }
+    }
+}
+
+/// The TLS handshake.
+priv fn Net.encrypt(n: Net, mut h: Hand, move fd: std.os.Fd, host: str, until: u64) -> tls.io.Stream from {}
+    needs { Outside } fails { Error } {
+    let prepared: Result<tls.Client, Error> = try {
+        let name = tls.ServerName.parse(host) catch { tls.BadServerName { .. } => fail Error.Failed("$host is not a name a server can have") }
+        tls.Client.from_shared(move name, n.roots()?, ["http/1.1"], [])
+    }
+    let client = match move prepared {
+        .Ok(c) => c
+        .Err(e) => {
+            std.sys.Net.close(move fd) ?? ()
+            fail e
+        }
+    }
+    let random = std.sys.Random.bytes(32) ?? []
+    let seed: [u8; 32] = [0; 32]
+    if random.len() != 32 {
+        client.close()
+        std.sys.Net.close(move fd) ?? ()
+        fail .Failed("The system gives no random numbers")
+    }
+    for i in 0..32 { seed[i] = random[i] }
+    let begun = tls.io.Handshake.from_client_manual(client, move fd, seed, std.sys.Clock.wall())
+    client.close()
+    loop (shake: tls.io.Handshake = begun) {
+        match shake.advance() catch { e => fail .Failed("Could not connect to $host: ${tls_error(e)}") } {
+            .Open { stream } => break stream
+            .Waiting { hs } => {
+                let want: std.sys.InterestFlag = if hs.wants_write() { .Writable } else { .Readable }
+                match try h.wait_ready(n, hs.borrow_fd(), want, until) {
+                    .Ok(true) => continue(hs)
+                    .Ok(false) => {
+                        hs.close()
+                        fail .Failed("Could not connect to $host: it doesn't finish the TLS handshake")
+                    }
+                    .Err(e) => {
+                        hs.close()
+                        fail e.clone()
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn Conn.wait(c: Conn, n: Net, mut h: Hand, want: std.sys.Interest, until: u64) -> Wake needs { Outside } fails { Error } {
+    match c.line {
+        .Plain(w) => h.wait(n, w.borrow(), want, until)?
+        .Secure(s) => h.wait(n, s.borrow_fd(), want, until)?
+        .Closed => h.pause(n, until)?
+    }
+}
+
+/// Sends all of `bytes`.
+fn Conn.send(mut c: Conn, n: Net, mut h: Hand, bytes: [u8]) needs { Outside } fails { Error } {
+    let at: u64 = 0
+    loop {
+        // One round accepts a part, or finds that the line is full.
+        let end = std.num.min(bytes.len(), at + 256 * 1024)
+        let (took, clear) = c.offer(bytes[at..end])?
+        at += took
+        if clear && at == bytes.len() { return }
+        if !clear && c.wait(n, mut h, std.sys.Interest.of(.Writable), std.sys.Clock.now() + SILENCE)? is .Late {
+            fail .Failed("The server doesn't take the request")
+        }
+    }
+}
+
+/// Gives the line some bytes. Answers how many it took, and whether nothing waits to leave.
+fn Conn.offer(mut c: Conn, bytes: [u8]) -> (u64, bool) needs { Outside } fails { Error } {
+    let line = move c.line
+    match move line {
+        .Plain(w) => {
+            let took: u64 = if w.wants_write() { 0 } else {
+                w.queue_write(bytes)
+                bytes.len()
+            }
+            let sent = w.drain()
+            c.line = .Plain(move w)
+            match sent {
+                .Ok(clear) => (took, clear)
+                .Err(e) => fail .Failed("The connection broke: ${tls_error(e)}")
+            }
+        }
+        .Secure(s) => {
+            let took: u64 = 0
+            let trouble: Option<tls.Error> = .None
+            let current = move s
+            if !bytes.is_empty() {
+                let (next, flow) = current.write(bytes)
+                current = next
+                match flow {
+                    .Moved { n } => took = n
+                    .Blocked => {}
+                    .Ended => trouble = .Some(tls.Error.Truncated { at: .Connected })
+                    .Failed { error } => trouble = .Some(error)
+                }
+            }
+            if trouble.is_none() && current.flush() is .Failed { error } { trouble = .Some(error) }
+            let clear = !current.wants_write()
+            c.line = .Secure(move current)
+            if trouble is .Some(e) { fail .Failed("The connection broke: ${tls_error(e)}") }
+            (took, clear)
+        }
+        .Closed => {
+            c.line = .Closed
+            fail .Failed("The connection is closed")
+        }
+    }
+}
+
+/// Adds what the server sent to `c.rx`, waiting for it when nothing is there yet.
+fn Conn.receive(mut c: Conn, n: Net, mut h: Hand, until: u64) -> Got needs { Outside } fails { Error } {
+    loop {
+        match c.collect()? {
+            .Bytes => return .Bytes
+            .End => return .End
+            _ => {}
+        }
+        match c.wait(n, mut h, std.sys.Interest.of(.Readable), until)? {
+            .Ready => {}
+            .Called => return .Called
+            .Late => return .Late
+        }
+    }
+}
+
+/// Takes what is there without waiting: `Late` when it is nothing.
+fn Conn.collect(mut c: Conn) -> Got needs { Outside } fails { Error } {
+    let before = c.rx.len()
+    let got: Got = .Late
+    while c.rx.len() < before + 64 * 1024 {
+        let line = move c.line
+        let flow = match move line {
+            .Plain(w) => {
+                let f = w.receive()
+                w.take_read(mut c.rx)
+                c.line = .Plain(move w)
+                f
+            }
+            .Secure(s) => {
+                let (next, f) = s.read(mut c.rx)
+                c.line = .Secure(move next)
+                f
+            }
+            .Closed => {
+                c.line = .Closed
+                tls.io.Flow.Ended
+            }
+        }
+        match flow {
+            .Moved { .. } => got = .Bytes
+            .Blocked => break
+            // What came before the end counts first; the next call finds the end again.
+            .Ended => return if got is .Bytes { .Bytes } else { .End }
+            .Failed { error } => if got is .Bytes { break } else { fail .Failed("The connection broke: ${tls_error(error)}") }
+        }
+    }
+    got
+}
+
+fn Conn.close(move c: Conn) needs { Outside } {
+    let Conn { line, .. } = move c
+    match move line {
+        .Plain(w) => w.close()
+        .Secure(s) => s.close()
+        .Closed => {}
+    }
+}
+
+/// Whether nothing has arrived, not even the end, so that the next request can go out.
+fn Conn.is_quiet(mut c: Conn) -> bool needs { Outside } {
+    c.rx.is_empty() && (try c.collect()) is .Ok(.Late)
+}
+
+/// What went wrong, as the end of a sentence.
+priv fn io_error(e: std.sys.IoError) -> Error { .Failed(lower_first(e.kind.message())) }
+
+priv fn lower_first(text: str) -> str {
+    if text.is_empty() { "" } else { "${std.text.lower(text[..1])}${text[1..]}" }
+}
+
+priv fn tls_error(e: tls.Error) -> str {
+    match e {
+        .Cert { fault, .. } => match fault {
+            .Expired => "its certificate has expired"
+            .NotYetValid => "its certificate isn't valid yet"
+            .UnknownIssuer => "nobody we trust has signed its certificate"
+            .NameMismatch => "its certificate is for another name"
+            _ => "its certificate is wrong ($fault)"
+        }
+        .Protocol { rule: .VersionDowngrade, .. } | .Alert { code: 70, .. } => "it has no TLS 1.3, only older versions"
+        .Alert { code: 40, .. } => "it shares no TLS version or cipher with us; maybe it knows only TLS 1.2"
+        .Protocol { rule: .BadRecord, at: .ServerHello } | .Protocol { rule: .RecordOverflow, at: .ServerHello } => "it doesn't speak TLS; is it http:?"
+        .Protocol { rule, .. } => "it breaks the rules of TLS ($rule)"
+        .Alert { code, .. } => "it refuses the TLS connection (alert $code)"
+        .Truncated { .. } => "it closed the connection"
+        .Io { fault } => lower_first(fault.kind.message())
+    }
+}

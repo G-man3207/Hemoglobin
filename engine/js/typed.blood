@@ -1,0 +1,545 @@
+/// Typed arrays: `Uint8Array` and its kin, and the class they extend.
+namespace js
+
+/// The kinds of elements and the classes for them.
+const TYPED_CLASSES: [(ViewKind, Proto); 12] = [
+    (.I8, .Int8Array), (.U8, .Uint8Array), (.U8Clamped, .Uint8ClampedArray), (.I16, .Int16Array), (.U16, .Uint16Array),
+    (.I32, .Int32Array), (.U32, .Uint32Array), (.F16, .Float16Array), (.F32, .Float32Array), (.F64, .Float64Array),
+    (.I64, .BigInt64Array), (.U64, .BigUint64Array),
+]
+
+priv fn ViewKind.class(kind: ViewKind) -> Proto {
+    for (k, class) in TYPED_CLASSES { if k == kind { return class } }
+    .TypedArray
+}
+
+// --- Elements -----------------------------------------------------------------------------------
+
+/// Element `i` when it is a number: what code that runs often tries first. `EMPTY` past the end,
+/// and for BigInts.
+@inline(always)
+pub fn Vm.view_peek(vm: Vm, v: View, i: u64) -> Value {
+    let shift = v.kind.shift()
+    let end = if v.len == REST { i + 1 } else { v.len.to_u64() }
+    if i >= end || v.offset.to_u64() + (end << shift) > vm.buffers.cells[v.data].bytes.len() || v.kind.is_big() { return EMPTY }
+    Value.num(read_number(vm.buffers.cells[v.data].bytes, v.offset.to_u64() + (i << shift), v.kind))
+}
+
+/// Writes `x` to element `i`. Answers `false` when there is none, and for BigInts.
+@inline(always)
+pub fn Vm.view_poke(mut vm: Vm, v: View, i: u64, x: f64) -> bool {
+    let shift = v.kind.shift()
+    let end = if v.len == REST { i + 1 } else { v.len.to_u64() }
+    if i >= end || v.offset.to_u64() + (end << shift) > vm.buffers.cells[v.data].bytes.len() || v.kind.is_big() { return false }
+    write_number(mut vm.buffers.cells[v.data].bytes, v.offset.to_u64() + (i << shift), v.kind, x)
+    true
+}
+
+/// How many elements a typed array shows now. 0 for anything else.
+pub fn Vm.view_length(vm: Vm, o: Object) -> u64 {
+    if vm.objs[o.id].kind is .View(v) && v.kind != .Data { vm.view_room(v) ?? 0 } else { 0 }
+}
+
+/// The element at `i` as a script reads it, or `undefined` past the end.
+pub fn view_get(mut p: page.Page, o: Object, i: u64) -> Value {
+    let .View(v) = p.vm.objs[o.id].kind else { return UNDEFINED }
+    if i >= (p.vm.view_room(v) ?? 0) { return UNDEFINED }
+    p.vm.read_element(v.data, v.offset.to_u64() + (i << v.kind.shift()), v.kind)
+}
+
+/// Converts `x` and writes it to element `i`; past the end nothing is written.
+pub fn view_set(mut p: page.Page, o: Object, i: u64, x: Value) fails { Throw } {
+    let .View(v) = p.vm.objs[o.id].kind else { return }
+    let element = to_element(mut p, v.kind, x)?
+    p.vm.view_put(v, i, element)
+}
+
+/// `view_set` for something that `to_element` gave.
+priv fn Vm.view_put(mut vm: Vm, v: View, i: u64, x: Value) {
+    if i < (vm.view_room(v) ?? 0) { vm.write_element(v.data, v.offset.to_u64() + (i << v.kind.shift()), v.kind, x) }
+}
+
+/// The length of a typed array. Fails when its buffer is gone.
+priv fn view_checked_length(mut p: page.Page, o: Object) -> u64 fails { Throw } {
+    let .View(v) = p.vm.objs[o.id].kind else { return 0 }
+    let room = p.vm.view_room(v)
+    let .Some(n) = room else { fail out_of_bounds(mut p, "%ArrayIteratorPrototype%.next") }
+    n
+}
+
+/// Whether `k` is spelled as `String(number)` spells numbers. Typed arrays have no properties of
+/// that kind but their elements, neither themselves nor from their prototypes.
+pub fn Vm.is_numeric_key(vm: Vm, k: Key) -> bool {
+    if k.is_index() { return true }
+    if vm.atoms[k.bits].kind == .Symbol || vm.atoms[k.bits].kind == .Private { return false }
+    let .Ascii(text) = vm.strs[vm.atoms[k.bits].text.id].chars else { return false }
+    if text.is_empty() { return false }
+    let c = text.byte(0)
+    if !(c >= '0' && c <= '9' || c == '-' || c == 'I' || c == 'N') { return false }
+    text == "-0" || number_text(number_from(text)) == text
+}
+
+/// Whether `o` is a typed array and `k` a number: then `k` is an element or nothing.
+@inline(always)
+pub fn Vm.is_element_key(vm: Vm, o: Object, k: Key) -> bool {
+    vm.is_exotic(o) && vm.objs[o.id].kind is .View(_) && vm.is_numeric_key(k)
+}
+
+/// [[DefineOwnProperty]] for a key that `is_element_key`.
+priv fn define_view_element(mut p: page.Page, o: Object, k: Key, d: Desc) -> bool fails { Throw } {
+    let must = CONFIGURABLE | ENUMERABLE | WRITABLE
+    if !k.is_index() || k.index() >= p.vm.view_length(o) { return false }
+    if d.has & (HAS_GET | HAS_SET) != 0 || d.has & must & ~d.flags != 0 { return false }
+    if d.has & HAS_VALUE != 0 { view_set(mut p, o, k.index().to_u64(), d.value)? }
+    true
+}
+
+// --- Making them --------------------------------------------------------------------------------
+
+@derive(Copy)
+pub enum TypedFn {
+    /// `.Data` for the class that the others extend.
+    New(ViewKind)
+    Getter(TypedGetter)
+    Tag
+    Method(TypedMethod)
+    Helper(TypedHelper)
+}
+
+@derive(Copy, Builtins)
+pub enum TypedGetter { Buffer, ByteLength, ByteOffset, Length }
+
+@derive(Copy, Builtins)
+@js.Builtins(length: 1)
+pub enum TypedMethod {
+    At
+    @js.Builtins(length: 2) CopyWithin
+    @js.Builtins(length: 0) Entries
+    Fill
+    Includes
+    IndexOf
+    Join
+    @js.Builtins(length: 0) Keys
+    LastIndexOf
+    @js.Builtins(length: 0) Reverse
+    Set
+    @js.Builtins(length: 2) Slice
+    @js.Builtins(length: 2) Subarray
+    @js.Builtins(length: 0) ToReversed
+    @js.Builtins(length: 0) Values
+    @js.Builtins(length: 2) With
+}
+
+/// What the methods in `script/typed.blood` build on.
+@derive(Copy, Builtins)
+pub enum TypedHelper {
+    /// `(o, method)`: the length of a typed array that can be used.
+    TypedLength
+    /// `(o, count)`: a new one for the results of a method of `o`.
+    TypedLike
+    /// `(constructor, count)`: a new one that `constructor` makes.
+    TypedMake
+    /// `(o)`: sorts it by value.
+    TypedSort
+    /// `(o)`: a copy.
+    TypedCopy
+}
+
+priv fn init_typed(mut p: page.Page) {
+    let base = make_class(mut p, "TypedArray", 0, .TypedArray, .Data(.Typed(.New(.Data))))
+    define_species(mut p, base)
+    let proto = p.vm.proto(.TypedArray)
+    define_getters<TypedGetter>(mut p, proto, { f => .Data(.Typed(.Getter(f))) })
+    define_methods<TypedMethod>(mut p, proto, { f => .Data(.Typed(.Method(f))) })
+    let values = p.vm.peek(proto, Name.Values.key())
+    p.vm.define(proto, WellKnown.Iterator.key(), values, HIDDEN)
+    let tag = p.vm.new_native("get [Symbol.toStringTag]", 0, .Data(.Typed(.Tag)))
+    p.vm.define_accessor(proto, WellKnown.ToStringTag.key(), tag.value(), UNDEFINED, CONFIGURABLE)
+    let to_text = p.vm.peek(p.vm.proto(.Array), Name.ToString.key())
+    p.vm.define(proto, Name.ToString.key(), to_text, HIDDEN)
+    let bytes = p.vm.key("BYTES_PER_ELEMENT")
+    for (kind, class) in TYPED_CLASSES {
+        let ctor = define_class(mut p, class.title(), 3, class, .Data(.Typed(.New(kind))))
+        p.vm.replace_proto(ctor, base)
+        for o in [ctor, p.vm.proto(class)] { p.vm.define(o, bytes, Value.int(1 << kind.shift()), FIXED) }
+    }
+}
+
+priv fn typed_construct(mut p: page.Page, kind: ViewKind, a: Args) -> Value fails { Throw } {
+    if kind == .Data { fail type_error(mut p, "Abstract class TypedArray not directly constructable") }
+    let class = kind.class()
+    if a.new_target.is_undefined() { fail type_error(mut p, "Constructor ${class.title()} requires 'new'") }
+    let x = p.vm.arg(a, 0)
+    let o = NO_OBJECT
+    let proto = NO_OBJECT
+    if x.is_obj() {
+        proto = proto_from(mut p, a.new_target, class)?
+        o = match p.vm.objs[x.index()].kind {
+            .Buffer(_) => typed_on_buffer(mut p, kind, x.as_obj(), p.vm.arg(a, 1), p.vm.arg(a, 2))?
+            .View(w) if w.kind != .Data => typed_from_view(mut p, kind, w)?
+            _ => typed_from_list(mut p, kind, x)?
+        }
+    } else {
+        let n = to_index(mut p, x, "Invalid typed array length: ${value_text(mut p, x)}")?
+        proto = proto_from(mut p, a.new_target, class)?
+        o = typed_alloc(mut p, kind, n)?
+    }
+    p.vm.replace_proto(o, proto)
+    o.value()
+}
+
+/// A new typed array of zeros.
+priv fn typed_alloc(mut p: page.Page, kind: ViewKind, n: u64) -> Object fails { Throw } {
+    if n > MAX_BUFFER >> kind.shift() { fail range_error(mut p, "Invalid typed array length: $n") }
+    let buffer = buffer_alloc(mut p, n << kind.shift(), FIXED_LENGTH)?
+    p.vm.new_view(p.vm.proto(kind.class()), buffer, 0, n.to_u32(), kind)
+}
+
+priv fn typed_on_buffer(mut p: page.Page, kind: ViewKind, buffer: Object, start: Value, length: Value) -> Object fails { Throw } {
+    let .Buffer(id) = p.vm.objs[buffer.id].kind else { return NO_OBJECT }
+    let size: u64 = 1 << kind.shift()
+    let offset = to_index(mut p, start, "Start offset ${value_text(mut p, start)} is outside the bounds of the buffer")?
+    if offset % size != 0 { fail range_error(mut p, "start offset of ${kind.class().title()} should be a multiple of $size") }
+    let len = to_index(mut p, length, "Invalid typed array length: ${value_text(mut p, length)}")?
+    if p.vm.buffers.cells[id].detached { fail detached(mut p, "Construct") }
+    let n = p.vm.buffers.cells[id].bytes.len()
+    let is_fixed = p.vm.buffers.cells[id].max == FIXED_LENGTH
+    if length.is_undefined() {
+        if is_fixed && n % size != 0 { fail range_error(mut p, "byte length of ${kind.class().title()} should be a multiple of $size") }
+        if offset > n { fail range_error(mut p, "Start offset $offset is outside the bounds of the buffer") }
+        len = if is_fixed { (n - offset) / size } else { REST.to_u64() }
+    } else if offset + len * size > n {
+        fail range_error(mut p, "Invalid typed array length: $len")
+    }
+    p.vm.new_view(p.vm.proto(kind.class()), buffer, offset, len.to_u32(), kind)
+}
+
+/// `new Int8Array(other)` for another typed array.
+priv fn typed_from_view(mut p: page.Page, kind: ViewKind, from: View) -> Object fails { Throw } {
+    let room = p.vm.view_room(from)
+    let .Some(n) = room else { fail detached(mut p, "Construct") }
+    if from.kind.is_big() != kind.is_big() { fail mixed_types(mut p) }
+    let o = typed_alloc(mut p, kind, n)?
+    if p.vm.objs[o.id].kind is .View(to) { p.vm.copy_elements(to, 0, from, 0, n) }
+    o
+}
+
+priv fn mixed_types(mut p: page.Page) -> Throw {
+    type_error(mut p, "Cannot mix BigInt and other types, use explicit conversions")
+}
+
+/// Copies `count` elements, which must be there on both sides, and converts them.
+priv fn Vm.copy_elements(mut vm: Vm, to: View, at: u64, from: View, start: u64, count: u64) {
+    let into = to.offset.to_u64() + (at << to.kind.shift())
+    let source = from.offset.to_u64() + (start << from.kind.shift())
+    if to.kind == from.kind || to.kind.is_big() {
+        vm.copy_bytes(to.data, into, from.data, source, count << to.kind.shift())
+        return
+    }
+    // A copy, because the two may be one buffer.
+    let bytes = vm.buffers.cells[from.data].bytes.slice(source, source + (count << from.kind.shift()))
+    for i in 0..count {
+        write_number(mut vm.buffers.cells[to.data].bytes, into + (i << to.kind.shift()), to.kind, read_number(bytes, i << from.kind.shift(), from.kind))
+    }
+}
+
+/// `new Int8Array(list)` for something iterable, or anything with a `length`.
+priv fn typed_from_list(mut p: page.Page, kind: ViewKind, list: Value) -> Object fails { Throw } {
+    let iterator = get_method(mut p, list, WellKnown.Iterator.key())?
+    if iterator.is_undefined() {
+        let n = length_of(mut p, list.as_obj())?
+        let o = typed_alloc(mut p, kind, n)?
+        for i in 0..n { view_set(mut p, o, i, get(mut p, list.as_obj(), p.vm.index_key(i))?)? }
+        return o
+    }
+    let it = iterate_with(mut p, list, iterator)?
+    let values: Vec<Value> = []
+    while step(mut p, it)? is .Some(x) { values.push(x) }
+    let o = typed_alloc(mut p, kind, values.len())?
+    for i in 0..values.len() { view_set(mut p, o, i, values[i])? }
+    o
+}
+
+/// What `new c(...args)` gives, when that is a typed array with room for what was asked.
+priv fn typed_make(mut p: page.Page, c: Value, args: [Value]) -> Object fails { Throw } {
+    let o = construct(mut p, c, args, c)?
+    let (_, n) = typed_this(mut p, o.value(), "species")?
+    if args.len() == 1 && args[0].is_num() && n.to_f64() < args[0].as_num() {
+        fail type_error(mut p, "Derived TypedArray constructor created an array which was too small")
+    }
+    o
+}
+
+/// A typed array for the results of a method of `o`, with `(count)` or `(buffer, offset, length)`.
+priv fn typed_like(mut p: page.Page, o: Object, kind: ViewKind, args: [Value]) -> Object fails { Throw } {
+    let plain = p.vm.ctor(kind.class()).value()
+    let c = species_constructor(mut p, o, plain)?
+    if c == plain {
+        if args.len() == 1 { return typed_alloc(mut p, kind, args[0].as_num().to_u64())? }
+        return typed_on_buffer(mut p, kind, args[0].as_obj(), args[1], if args.len() > 2 { args[2] } else { UNDEFINED })?
+    }
+    let made = typed_make(mut p, c, args)?
+    if p.vm.objs[made.id].kind is .View(v) && v.kind.is_big() != kind.is_big() {
+        fail type_error(mut p, "Content type of species result differs from the source typed array")
+    }
+    made
+}
+
+// --- Methods ------------------------------------------------------------------------------------
+
+/// The view that `this` is.
+priv fn typed_view(mut p: page.Page, this: Value, method: str) -> View fails { Throw } {
+    if p.vm.objs[this.obj_or_none().id].kind is .View(v) && v.kind != .Data { return v }
+    fail wrong_receiver(mut p, "%TypedArray%.prototype.$method", this)
+}
+
+/// The view that `this` is, and how many elements it shows. Fails when its buffer is gone.
+priv fn typed_this(mut p: page.Page, this: Value, method: str) -> (View, u64) fails { Throw } {
+    let v = typed_view(mut p, this, method)?
+    (v, typed_room(mut p, v, method)?)
+}
+
+priv fn typed_room(mut p: page.Page, v: View, method: str) -> u64 fails { Throw } {
+    let room = p.vm.view_room(v)
+    let .Some(n) = room else { fail out_of_bounds(mut p, "%TypedArray%.prototype.$method") }
+    n
+}
+
+priv fn typed_call(mut p: page.Page, f: TypedFn, this: Value, a: Args) -> Value fails { Throw } {
+    match f {
+        .New(kind) => typed_construct(mut p, kind, a)?
+        .Getter(f) => {
+            let v = typed_view(mut p, this, TypedGetter.name(TypedGetter.index(f)))?
+            let n = p.vm.view_room(v)
+            match f {
+                .Buffer => v.buffer.value()
+                .Length => Value.int(n ?? 0)
+                .ByteLength => Value.int((n ?? 0) << v.kind.shift())
+                .ByteOffset => if n.is_some() { Value.int(v.offset.to_u64()) } else { ZERO }
+            }
+        }
+        .Tag => {
+            if p.vm.objs[this.obj_or_none().id].kind is .View(v) && v.kind != .Data {
+                p.vm.new_str(v.kind.class().title()).value()
+            } else {
+                UNDEFINED
+            }
+        }
+        .Method(f) => typed_method(mut p, f, this, a)?
+        .Helper(f) => typed_help(mut p, f, a)?
+    }
+}
+
+priv fn typed_method(mut p: page.Page, f: TypedMethod, this: Value, a: Args) -> Value fails { Throw } {
+    let name = TypedMethod.name(TypedMethod.index(f))
+    let v = typed_view(mut p, this, name)?
+    if f is .Set {
+        typed_set(mut p, v, p.vm.arg(a, 0), p.vm.arg(a, 1))?
+        return UNDEFINED
+    }
+    if f is .Subarray { return typed_subarray(mut p, this.as_obj(), v, p.vm.arg(a, 0), p.vm.arg(a, 1))? }
+    let n = typed_room(mut p, v, name)?
+    let x = p.vm.arg(a, 0)
+    match f {
+        .At => {
+            let i = to_integer(mut p, x)?
+            if i < 0.0 { i += n.to_f64() }
+            if i < 0.0 || i >= n.to_f64() { UNDEFINED } else { view_get(mut p, this.as_obj(), i.to_u64()) }
+        }
+        .Entries => p.vm.new_iterator(.Array, .Entries, this)
+        .Keys => p.vm.new_iterator(.Array, .Keys, this)
+        .Values => p.vm.new_iterator(.Array, .Values, this)
+        .CopyWithin => {
+            let to = to_position(mut p, x, n, 0)?
+            let from = to_position(mut p, p.vm.arg(a, 1), n, 0)?
+            let end = to_position(mut p, p.vm.arg(a, 2), n, n)?
+            if from >= end || to >= n { return this }
+            let now = typed_room(mut p, v, name)?
+            if from < now && to < now {
+                let count = std.num.min(std.num.min(end, now) - from, now - to)
+                p.vm.copy_elements(v, to, v, from, count)
+            }
+            this
+        }
+        .Fill => {
+            let element = to_element(mut p, v.kind, x)?
+            let from = to_position(mut p, p.vm.arg(a, 1), n, 0)?
+            let end = to_position(mut p, p.vm.arg(a, 2), n, n)?
+            let now = std.num.min(end, typed_room(mut p, v, name)?)
+            for i in from..now { p.vm.write_element(v.data, v.offset.to_u64() + (i << v.kind.shift()), v.kind, element) }
+            this
+        }
+        .Includes => {
+            if n == 0 { return FALSE }
+            let from = to_position(mut p, p.vm.arg(a, 1), n, 0)?
+            // An element that went away since then is `undefined`.
+            let now = p.vm.view_room(v) ?? 0
+            if x.is_undefined() { return Value.bool(from < n && now < n) }
+            for i in from..now { if same_value_zero(mut p.vm, view_get(mut p, this.as_obj(), i), x) { return TRUE } }
+            FALSE
+        }
+        .IndexOf => {
+            if n == 0 { return Value.num(-1.0) }
+            let from = to_position(mut p, p.vm.arg(a, 1), n, 0)?
+            for i in from..(p.vm.view_room(v) ?? 0) {
+                if strict_eq(mut p.vm, view_get(mut p, this.as_obj(), i), x) { return Value.int(i) }
+            }
+            Value.num(-1.0)
+        }
+        .LastIndexOf => {
+            if n == 0 { return Value.num(-1.0) }
+            let last = if a.len > 1 { to_integer(mut p, p.vm.arg(a, 1))? } else { std.f64.INFINITY }
+            if last < 0.0 { last += n.to_f64() }
+            let i = if last < 0.0 { 0 } else { std.num.min(last.min(9.0e15).to_u64() + 1, n) }
+            i = std.num.min(i, p.vm.view_room(v) ?? 0)
+            while i > 0 {
+                i -= 1
+                if strict_eq(mut p.vm, view_get(mut p, this.as_obj(), i), x) { return Value.int(i) }
+            }
+            Value.num(-1.0)
+        }
+        .Join => typed_join(mut p, this.as_obj(), n, x)?
+        .Reverse => {
+            p.vm.typed_reverse(v, n)
+            this
+        }
+        .ToReversed => {
+            let o = typed_from_view(mut p, v.kind, v)?
+            if p.vm.objs[o.id].kind is .View(w) { p.vm.typed_reverse(w, n) }
+            o.value()
+        }
+        .Slice => {
+            let from = to_position(mut p, x, n, 0)?
+            let end = to_position(mut p, p.vm.arg(a, 1), n, n)?
+            let count = if end > from { end - from } else { 0 }
+            let made = typed_like(mut p, this.as_obj(), v.kind, [Value.int(count)])?
+            if count == 0 { return made.value() }
+            end = std.num.min(end, typed_room(mut p, v, name)?)
+            if from < end && p.vm.objs[made.id].kind is .View(w) { p.vm.copy_elements(w, 0, v, from, end - from) }
+            made.value()
+        }
+        .With => {
+            let i = to_integer(mut p, x)?
+            if i < 0.0 { i += n.to_f64() }
+            let element = to_element(mut p, v.kind, p.vm.arg(a, 1))?
+            let now = p.vm.view_room(v) ?? 0
+            if i < 0.0 || i >= now.to_f64() { fail range_error(mut p, "Invalid typed array index") }
+            let o = typed_alloc(mut p, v.kind, n)?
+            for k in 0..n { view_set(mut p, o, k, if k.to_f64() == i { element } else { view_get(mut p, this.as_obj(), k) })? }
+            o.value()
+        }
+        .Set | .Subarray => UNDEFINED
+    }
+}
+
+/// `typed.set(source, offset)`
+priv fn typed_set(mut p: page.Page, v: View, source: Value, offset: Value) fails { Throw } {
+    let at = to_integer(mut p, offset)?
+    if at < 0.0 { fail range_error(mut p, "offset is out of bounds") }
+    let n = typed_room(mut p, v, "set")?
+    if p.vm.objs[source.obj_or_none().id].kind is .View(from) && from.kind != .Data {
+        let count = typed_room(mut p, from, "set")?
+        if from.kind.is_big() != v.kind.is_big() { fail mixed_types(mut p) }
+        if at + count.to_f64() > n.to_f64() { fail range_error(mut p, "offset is out of bounds") }
+        p.vm.copy_elements(v, at.to_u64(), from, 0, count)
+        return
+    }
+    let o = to_object(mut p, source)?
+    let count = length_of(mut p, o)?
+    if at + count.to_f64() > n.to_f64() { fail range_error(mut p, "offset is out of bounds") }
+    for i in 0..count {
+        let element = to_element(mut p, v.kind, get(mut p, o, Key.from_index(i.to_u32()))?)?
+        p.vm.view_put(v, at.to_u64() + i, element)
+    }
+}
+
+/// `typed.subarray(start, end)`
+priv fn typed_subarray(mut p: page.Page, o: Object, v: View, start: Value, end: Value) -> Value fails { Throw } {
+    let n = p.vm.view_room(v) ?? 0
+    let from = to_position(mut p, start, n, 0)?
+    let args = [v.buffer.value(), Value.int(v.offset.to_u64() + (from << v.kind.shift()))]
+    if v.len == REST && end.is_undefined() { return typed_like(mut p, o, v.kind, args)?.value() }
+    let to = to_position(mut p, end, n, n)?
+    typed_like(mut p, o, v.kind, [args[0], args[1], Value.int(if to > from { to - from } else { 0 })])?.value()
+}
+
+/// `typed.join(separator)`
+priv fn typed_join(mut p: page.Page, o: Object, n: u64, separator: Value) -> Value fails { Throw } {
+    let between = if separator.is_undefined() { p.vm.unit_str(',') } else { to_str(mut p, separator)? }
+    if n > 0 && (n - 1) * p.vm.str_len(between) > MAX_STR_LEN { fail range_error(mut p, "Invalid string length") }
+    let glue = p.vm.units(between)
+    let out: Vec<u16> = []
+    for i in 0..n {
+        if i > 0 { out.append_copy(glue) }
+        // The separator may have come from a script that took elements away.
+        let x = view_get(mut p, o, i)
+        if x.is_undefined() { continue }
+        let text = value_text(mut p, x)
+        let bytes: [u8] = text
+        for b in bytes { out.push(b.to_u16()) }
+        if out.len() > MAX_STR_LEN { fail range_error(mut p, "Invalid string length") }
+    }
+    p.vm.new_wide(move out).value()
+}
+
+priv fn Vm.typed_reverse(mut vm: Vm, v: View, n: u64) {
+    let size: u64 = 1 << v.kind.shift()
+    let start = v.offset.to_u64()
+    for i in 0..(n / 2) {
+        for b in 0..size { vm.buffers.cells[v.data].bytes.swap(start + i * size + b, start + (n - 1 - i) * size + b) }
+    }
+}
+
+/// Sorts by value: -0 comes before 0, and NaN last.
+pub fn Vm.typed_sort(mut vm: Vm, v: View) {
+    let n = vm.view_room(v) ?? 0
+    let start = v.offset.to_u64()
+    let shift = v.kind.shift()
+    let sign: u64 = 1 << 63
+    let is_float = v.kind == .F16 || v.kind == .F32 || v.kind == .F64
+    // Whole numbers that are in the same order.
+    let keys: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let at = start + (i << shift)
+        if v.kind.is_big() {
+            let bits = std.bytes.load_u64_le(vm.buffers.cells[v.data].bytes, at)
+            keys.push(if v.kind == .I64 { bits ^ sign } else { bits })
+        } else {
+            let x = read_number(vm.buffers.cells[v.data].bytes, at, v.kind)
+            let bits = Value.num(x).bits
+            keys.push(if !is_float { x.to_i64().to_u64() ^ sign } else if bits & sign != 0 { ~bits } else { bits | sign })
+        }
+    }
+    keys.sort()
+    for i in 0..n {
+        let at = start + (i << shift)
+        let k = keys[i]
+        if v.kind.is_big() {
+            std.bytes.store_u64_le_slice(mut vm.buffers.cells[v.data].bytes, at, if v.kind == .I64 { k ^ sign } else { k })
+        } else {
+            let x = if !is_float { (k ^ sign).to_i64().to_f64() } else { std.f64.from_bits(if k & sign != 0 { k ^ sign } else { ~k }) }
+            write_number(mut vm.buffers.cells[v.data].bytes, at, v.kind, x)
+        }
+    }
+}
+
+priv fn typed_help(mut p: page.Page, f: TypedHelper, a: Args) -> Value fails { Throw } {
+    let x = p.vm.arg(a, 0)
+    let y = p.vm.arg(a, 1)
+    match f {
+        .TypedLength => Value.int(typed_this(mut p, x, to_text(mut p, y)?)?.1)
+        .TypedLike => {
+            let v = typed_view(mut p, x, "species")?
+            typed_like(mut p, x.as_obj(), v.kind, [y])?.value()
+        }
+        .TypedMake => typed_make(mut p, x, [y])?.value()
+        .TypedSort => {
+            p.vm.typed_sort(typed_view(mut p, x, "sort")?)
+            x
+        }
+        .TypedCopy => {
+            let v = typed_view(mut p, x, "toSorted")?
+            typed_from_view(mut p, v.kind, v)?.value()
+        }
+    }
+}

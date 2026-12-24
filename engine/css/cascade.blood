@@ -46,12 +46,13 @@ pub struct Cascade {
     priv frames: Map<dom.Word, Vec<u32>>
     /// The fonts that `font.Fonts` knows about.
     priv faces: Vec<Face>
-    /// Which states the rules mention, as bits by `State.index`, and what such a state decides besides
-    /// the style of the element itself.
+    /// Which states the rules mention, as bits by `State.index`.
     priv states: u64
-    priv watches: Vec<Watch>
-    /// The same for `:has()`.
-    priv has_watches: Vec<Watch>
+    /// They have `:has()`, and these compounds have one that looks at siblings.
+    priv uses_has: bool
+    priv beside_has: Vec<Span>
+    /// They have `:host-context()`, which looks at everything around a shadow tree.
+    priv looks_out: bool
 
     // What matched. `lists[0]` is empty.
     priv ranks: Vec<u64>
@@ -65,8 +66,6 @@ pub struct Cascade {
     priv rows: Vec<Row>
 
     // As of the last update.
-    /// What `:has()` came to, by its list and the element.
-    priv had: Map<u64, bool>
     priv pointed: Pointed
     priv tree_version: u64
     priv content_version: u64
@@ -82,6 +81,7 @@ pub struct Cascade {
     priv effect: Effect
     priv m: Matcher
     priv found: [Vec<u64>; 5]
+    priv marks: Marks
 }
 
 /// A sheet and the node that brought it.
@@ -117,7 +117,13 @@ priv struct Slot {
     pseudo: Pseudo
     /// Being in the bucket is all it asks for.
     sure: bool
+    about: Use
 }
+
+/// What a slot is for: a rule, or a part of one that decides about elements inside of those that fit,
+/// or about their siblings. The rank of these two is just a number for the part.
+@derive(Copy, Eq)
+priv enum Use { Rule, Inside, Beside }
 
 /// A block of declarations of a sheet.
 @derive(Copy)
@@ -152,7 +158,18 @@ priv struct Matched {
 priv struct Row {
     list: u32
     from: u32
+    marks: Marks
 }
+
+/// Stands for the parts of rules that an element fits, those about elements inside and those about
+/// siblings.
+@derive(Copy, Eq)
+priv struct Marks {
+    inside: u64
+    beside: u64
+}
+
+priv const NO_MARKS: Marks = Marks { inside: 0, beside: 0 }
 
 priv const NOTHING: u32 = 0xFFFF_FFFF
 
@@ -198,10 +215,10 @@ pub fn Cascade.new() -> Cascade {
     Cascade {
         sheets: [], free_sheets: [], known_sheets: Map.new(), owned: [], imports: [], asked: 0, sel: Selectors.new(), vars: Vars.new(),
         scratch: Cx.new(Style.initial(), view), node: dom.NONE, inside: NOTHING, changed: false, trees: Map.new(),
-        slots: [], around: [], states: 0, watches: [], has_watches: [], had: Map.new(), pointed: Pointed.none(),
+        slots: [], around: [], states: 0, uses_has: false, beside_has: [], looks_out: false, pointed: Pointed.none(),
         tree_version: 0, content_version: 0, fresh_size: 0, effect: .None, buckets: Map.new(), blocks: [], attr_blocks: [], known_attrs: Map.new(), frames: Map.new(), faces: [], ranks: [], lists: [], known_lists: Map.new(),
         known_styles: Map.new(), made: Map.new(), seen: [], rows: [], root_size: 16.0, root_line: 19.2, view: .None,
-        m: Matcher.new(), found: [[], [], [], [], []],
+        m: Matcher.new(), found: [[], [], [], [], []], marks: NO_MARKS,
     }
 }
 
@@ -408,13 +425,19 @@ pub fn Cascade.text_fits(mut k: Cascade, mut c: Css, text: str, view: Viewport) 
 // --- Matching -----------------------------------------------------------------------------------
 
 /// Tries the slots of a bucket on `n`, for rules of a tree.
+@overflow(wrap)
 priv fn Cascade.probe(mut k: Cascade, d: dom.Dom, n: dom.NodeId, names: Around, key: u64, tree: u64) {
     let .Some(s) = k.buckets.get_cloned(key) else { return }
     for i in s.from..s.to {
         // Most of a long bucket fails here.
         if !names.has_all(k.around[i]) { continue }
         let slot = k.slots[i]
-        if slot.sure || k.sel.matches(d, mut k.m, slot.parts, n) { k.found[slot.pseudo.index()].push(slot.rank | tree << TREE) }
+        if !slot.sure && !k.sel.matches(d, mut k.m, slot.parts, n) { continue }
+        match slot.about {
+            .Rule => k.found[slot.pseudo.index()].push(slot.rank | tree << TREE)
+            .Inside => { k.marks.inside += slot.rank }
+            .Beside => { k.marks.beside += slot.rank }
+        }
     }
 }
 
@@ -428,16 +451,26 @@ pub fn Pseudo.index(p: Pseudo) -> u64 {
     }
 }
 
-/// Finds everything that matches `n` and answers the number of the list. `at` is where it is.
+/// Finds everything that matches `n` and answers the number of the list. `at` is where it is. Leaves
+/// what `n` decides for others in `k.marks`.
+@overflow(wrap)
 pub fn Cascade.match_node(mut k: Cascade, mut c: Css, d: dom.Dom, n: dom.NodeId, at: Frame) -> u32 {
     for i in 0..5 { k.found[i].clear() }
+    k.marks = NO_MARKS
     let e: view dom.Node = d.nodes[n.i]
     let names = at.names
     k.probe(d, n, names, bucket(at.tree, ANY_ELEMENT, dom.NO_WORD), OWN_TREE)
     k.probe(d, n, names, bucket(at.tree, WITH_NAME, k.sel.name_of(e)), OWN_TREE)
     if e.id != dom.NO_WORD { k.probe(d, n, names, bucket(at.tree, WITH_ID, k.sel.folded(e.id)), OWN_TREE) }
     for i in 0..e.classes.len() { k.probe(d, n, names, bucket(at.tree, WITH_CLASS, k.sel.folded(e.classes[i])), OWN_TREE) }
-    for a in e.attrs { if d.words.find(a.name) is .Some(w) { k.probe(d, n, names, bucket(at.tree, WITH_ATTR, w), OWN_TREE) } }
+    for a in e.attrs {
+        if d.words.find(a.name) is .Some(w) { k.probe(d, n, names, bucket(at.tree, WITH_ATTR, w), OWN_TREE) }
+        // These concern what is inside without any selector: languages, states of controls, and hints.
+        let name: view str = a.name
+        if name is "dir" | "lang" | "xml:lang" | "disabled" | "contenteditable" | "multiple" | "size" | "border" | "cellpadding" | "rules" | "reversed" {
+            k.marks.inside += name.hash() * (a.value.hash() | 1)
+        }
+    }
 
     // Rules of other trees. Those of trees further inside are weaker.
     if e.shadow.is_some() { k.probe_from(d, n, names, e.shadow, HOSTS, OWN_TREE - 1) }

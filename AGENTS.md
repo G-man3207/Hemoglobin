@@ -1,0 +1,48 @@
+# Hemoglobin
+
+A web browser written from scratch in [Blood](https://blood-lang.org), for Linux. The command is `hemo`. It has to be small, secure, easy to build on, and as good for agents that test web apps as for people. Language docs: `blood guide list`, and the `references/` in the `share/skill` folder of the toolchain.
+
+## Rules
+
+- **Nothing from another browser.** Don't copy, translate or link code from Blink, WebKit, Gecko, Servo, V8, SpiderMonkey, JavaScriptCore, QuickJS or any other engine, or from Skia, FreeType or HarfBuzz. Write from the standards (WHATWG, W3C, ECMA-262, OpenType). Blood's own `std` and packages are fine.
+- **`engine` stays `caps: []`.** It gets bytes in and gives messages out. If it needs something from outside, add a message to `engine/page/protocol.blood`.
+- **The browser process trusts no page.** Check every `page.Out` as if an attacker wrote it. Enforce origins, CORS and cookies there, never in the page.
+- **Never trap on input.** A trap ends the process. Malformed HTML, CSS, scripts, fonts and images are normal: bound your recursion and your sizes, and use checked access wherever input decides the index.
+- **Small.** The shortest code that does the whole job. No option, layer or abstraction that nothing uses yet. A shortcut with a known limit says so: `// shortcut: <the limit>, <when to upgrade>`.
+- Comments and docs are short, plain sentences about what the code can't show.
+
+## Layout
+
+| Folder | Namespace | What it does |
+|---|---|---|
+| `engine/js/` | `js` | JavaScript: values and heap, parser, interpreter, builtins |
+| `engine/dom/` | `dom` | The document tree |
+| `engine/html/` | `html` | Parsing and printing HTML |
+| `engine/css/` | `css` | Stylesheets, selectors, computed styles |
+| `engine/font/` | `font` | Font files, shaping, glyph pixels |
+| `engine/paint/` | `paint` | Drawing into memory |
+| `engine/layout/` | `layout` | Where everything goes, hit testing, painting the page |
+| `engine/url/` | `url` | Web addresses |
+| `engine/web/` | `web` | What scripts see of the page: `document`, events, `fetch` |
+| `engine/page/` | `page` | One page as a whole, its event loop, and the protocol with the browser |
+| everything else | `hemo` | The browser process: network, storage, window, agents, one process per page |
+
+`page.Page` holds everything a page is. Functions that can run a script take `mut p: page.Page` and `fails { js.Throw }`.
+
+## Commands
+
+- `blood test engine/css`: the inner loop, for what you are working on.
+- `blood check && blood lint && blood test`: before you call work done. Lint advice counts when it is right.
+- `blood build hemo.main -o ./hemo`: the release build.
+
+## Blood, as we learned it
+
+- The payload of an enum can't be changed in place. Keep state that changes in a struct field, or in a pool that a `Copy` enum names by number (`js.Kind`, `js.Pool`).
+- `match` and `is` bind views. Copy what you need out of a `view` before you change its owner: `.clone()`, `.to_owned()` for `view str`. Matching on a `Copy` enum has no such problem.
+- `for x in v` refuses a `view Vec`; use `for i in 0..v.len()`.
+- `priv fn Type.method` is visible in its own file only. A free `priv fn` is visible in the whole namespace of the package.
+- Function pointers can't declare `fails`, and calls through them confuse the ownership checker. Use a `Copy` enum and a `match`.
+- `m.get_view(k)` gives `Option<view V>`; for small values `m.get_cloned(k) ?? fallback` is simpler.
+- In a condition, a closure needs parentheses: `if xs.any({ x => x > 0 })`.
+- `test`, `region`, `view`, `move`, `mut`, `scope`, `fork` and `provide` are keywords.
+- Integer arithmetic traps on overflow, `a - b` on unsigned numbers included. Mark hashing and bit tricks `@overflow(wrap)`.

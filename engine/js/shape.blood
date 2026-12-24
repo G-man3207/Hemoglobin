@@ -1,0 +1,249 @@
+namespace js
+
+/// Property attributes.
+pub const WRITABLE: u8 = 1
+pub const ENUMERABLE: u8 = 2
+pub const CONFIGURABLE: u8 = 4
+/// The slot names an `.Accessor` cell instead of holding the value.
+pub const ACCESSOR: u8 = 8
+
+/// What `o.x = 1` makes.
+pub const OPEN: u8 = 7
+/// What methods of builtins and classes are: writable and configurable, but not enumerable.
+pub const HIDDEN: u8 = 5
+/// Neither writable, enumerable nor configurable.
+pub const FIXED: u8 = 0
+
+@derive(Copy)
+pub struct Prop {
+    /// `NO_KEY` once deleted.
+    pub key: Key
+    pub flags: u8
+}
+
+/// The prototype and the property names of an object, in the order they were added. Objects built
+/// the same way share one, so code can remember a property's slot by shape instead of looking the
+/// name up again.
+///
+/// A shape many objects share never changes. An object with many properties, or one that lost
+/// some, gets a shape of its own (`owned`) that may gain properties in place. Anything that moves
+/// or removes a slot, or changes attributes, gives the object a shape with a new number, so a
+/// remembered (shape, slot) pair stays true for as long as the shape lives.
+pub struct Shape {
+    pub proto: Object
+    /// `props[i]` names the property in slot `i`.
+    pub props: Vec<Prop>
+    /// Slots by key, once there are too many names to scan.
+    pub index: Map<u32, u32>
+    /// The shapes that adding one property leads to.
+    pub steps: Vec<Step>
+    pub owned: bool
+    pub marked: bool
+}
+
+@derive(Copy)
+pub struct Step {
+    pub key: Key
+    pub flags: u8
+    pub shape: u32
+}
+
+/// A remembered lookup. `slot` is `NO_SLOT` when the shape lacks the key.
+@derive(Copy)
+pub struct Lookup {
+    pub shape: u32
+    pub key: Key
+    pub slot: u32
+}
+
+pub const NO_SLOT: u32 = 0xFFFF_FFFF
+
+/// Objects with more properties than this stop sharing shapes.
+const MAX_SHARED: u64 = 64
+/// Up to this many names, scanning beats hashing.
+const MAX_SCAN: u64 = 12
+pub const LOOKUPS: u64 = 4096
+
+priv fn Vm.add_shape(mut vm: Vm, move s: Shape) -> u32 {
+    vm.debt += 96 + s.props.len() * 8
+    if vm.free_shapes.try_pop() is .Some(id) {
+        vm.shapes[id] = move s
+        return id
+    }
+    vm.shapes.push(move s)
+    (vm.shapes.len() - 1).to_u32()
+}
+
+/// The shape of an object with this prototype and no properties.
+pub fn Vm.root_shape(mut vm: Vm, proto: Object) -> u32 {
+    if vm.root_shapes.get_cloned(proto.id) is .Some(s) { return s }
+    if proto.is_some() { vm.objs[proto.id].flags |= USED_AS_PROTO }
+    let s = vm.add_shape(Shape { proto, props: [], index: Map.new(), steps: [], owned: false, marked: false })
+    vm.root_shapes.insert(proto.id, s)
+    s
+}
+
+/// The slot of `key` in `shape`, or `NO_SLOT`.
+@inline(always)
+@overflow(wrap)
+pub fn Vm.find_slot(mut vm: Vm, shape: u32, key: Key) -> u32 {
+    let at = ((shape * 0x9E37_79B1) ^ (key.bits * 0x85EB_CA77)) >> 20
+    let hit = vm.lookups[at]
+    if hit.shape == shape && hit.key == key { return hit.slot }
+    let slot = vm.scan_shape(shape, key)
+    vm.lookups[at] = Lookup { shape, key, slot }
+    slot
+}
+
+@overflow(wrap)
+priv fn Vm.remember(mut vm: Vm, shape: u32, key: Key, slot: u32) {
+    vm.lookups[((shape * 0x9E37_79B1) ^ (key.bits * 0x85EB_CA77)) >> 20] = Lookup { shape, key, slot }
+}
+
+@inline(never)
+priv fn Vm.scan_shape(vm: Vm, shape: u32, key: Key) -> u32 {
+    if vm.shapes[shape].props.len() > MAX_SCAN {
+        return vm.shapes[shape].index.get_cloned(key.bits) ?? NO_SLOT
+    }
+    for i in 0..vm.shapes[shape].props.len() {
+        if vm.shapes[shape].props[i].key == key { return i.to_u32() }
+    }
+    NO_SLOT
+}
+
+priv fn Shape.push_prop(mut s: Shape, key: Key, flags: u8) {
+    s.props.push(Prop { key, flags })
+    if s.props.len() == MAX_SCAN + 1 {
+        for i in 0..s.props.len() {
+            if s.props[i].key != NO_KEY { s.index.insert(s.props[i].key.bits, i.to_u32()) }
+        }
+    } else if s.props.len() > MAX_SCAN {
+        s.index.insert(key.bits, (s.props.len() - 1).to_u32())
+    }
+}
+
+/// Gives `o` a shape of its own under a new number. Whoever remembered the old one looks again.
+priv fn Vm.own_shape(mut vm: Vm, o: Object) -> u32 {
+    let old = vm.objs[o.id].shape
+    let copy = Shape {
+        proto: vm.shapes[old].proto, props: vm.shapes[old].props.clone(), index: vm.shapes[old].index.clone(),
+        steps: [], owned: true, marked: false,
+    }
+    let s = vm.add_shape(move copy)
+    vm.objs[o.id].shape = s
+    vm.touch_proto(o)
+    s
+}
+
+/// Called when an object's layout changes: caches that read through a prototype start over.
+priv fn Vm.touch_proto(mut vm: Vm, o: Object) {
+    if vm.objs[o.id].flags & USED_AS_PROTO != 0 { vm.epoch += 1 }
+}
+
+/// Adds a property the object doesn't have yet. No checks: scripts go through `define_own` or
+/// `set`.
+pub fn Vm.add_prop(mut vm: Vm, o: Object, key: Key, value: Value, flags: u8) {
+    let s = vm.objs[o.id].shape
+    let slot = vm.shapes[s].props.len()
+    if !vm.shapes[s].owned && slot >= MAX_SHARED { s = vm.own_shape(o) }
+    if vm.shapes[s].owned {
+        vm.shapes[s].push_prop(key, flags)
+        vm.remember(s, key, slot.to_u32())
+    } else {
+        vm.objs[o.id].shape = vm.step(s, key, flags)
+    }
+    vm.touch_proto(o)
+    vm.reserve_slots(o, slot + 1)
+    let base = vm.objs[o.id].base
+    vm.slots[base.to_u64() + slot] = value
+}
+
+/// The shape that adding `key` to the shared shape `s` leads to.
+pub fn Vm.step(mut vm: Vm, s: u32, key: Key, flags: u8) -> u32 {
+    for x in vm.shapes[s].steps {
+        if x.key == key && x.flags == flags { return x.shape }
+    }
+    let next = Shape {
+        proto: vm.shapes[s].proto, props: vm.shapes[s].props.clone(), index: vm.shapes[s].index.clone(),
+        steps: [], owned: false, marked: false,
+    }
+    next.push_prop(key, flags)
+    let id = vm.add_shape(move next)
+    vm.shapes[s].steps.push(Step { key, flags, shape: id })
+    id
+}
+
+/// Makes room for `want` property slots.
+pub fn Vm.reserve_slots(mut vm: Vm, o: Object, want: u64) {
+    let class = vm.objs[o.id].class
+    if want <= slot_room(class) { return }
+    let next = class
+    while slot_room(next) < want { next += 1 }
+    let base = vm.alloc_slots(next)
+    let old = vm.objs[o.id].base.to_u64()
+    for i in 0..slot_room(class) { vm.slots[base.to_u64() + i] = vm.slots[old + i] }
+    if class != 0 { vm.free_slots[class].push(vm.objs[o.id].base) }
+    vm.objs[o.id].base = base
+    vm.objs[o.id].class = next
+}
+
+/// How many slots a block of this size class holds: none, then 4, 8, 16 and so on.
+@inline(always)
+pub fn slot_room(class: u8) -> u64 { if class == 0 { 0 } else { 2u64 << class } }
+
+pub fn Vm.alloc_slots(mut vm: Vm, class: u8) -> u32 {
+    while vm.free_slots.len() <= class { vm.free_slots.push([]) }
+    let room = slot_room(class)
+    vm.debt += room * 8
+    if vm.free_slots[class].try_pop() is .Some(base) { return base }
+    let base = vm.slots.len()
+    for _ in 0..room { vm.slots.push(UNDEFINED) }
+    base.to_u32()
+}
+
+/// Changes the attributes of the property in `slot`.
+pub fn Vm.set_prop_flags(mut vm: Vm, o: Object, slot: u32, flags: u8) {
+    if vm.shapes[vm.objs[o.id].shape].props[slot].flags == flags { return }
+    let s = vm.own_shape(o)
+    vm.shapes[s].props[slot].flags = flags
+}
+
+/// Removes the property in `slot`. The others keep their slots until holes outnumber them.
+pub fn Vm.remove_prop(mut vm: Vm, o: Object, slot: u32) {
+    let s = vm.own_shape(o)
+    let key = vm.shapes[s].props[slot].key
+    vm.shapes[s].props[slot].key = NO_KEY
+    let _ = vm.shapes[s].index.remove(key.bits)
+    let base = vm.objs[o.id].base.to_u64()
+    vm.slots[base + slot.to_u64()] = UNDEFINED
+    let n = vm.shapes[s].props.len()
+    let live = vm.shapes[s].props.count { x => x.key != NO_KEY }
+    if n < 16 || live * 2 > n { return }
+    let packed = Shape {
+        proto: vm.shapes[s].proto, props: [], index: Map.new(), steps: [], owned: true, marked: false,
+    }
+    let to: u64 = 0
+    for i in 0..n {
+        let x = vm.shapes[s].props[i]
+        if x.key == NO_KEY { continue }
+        packed.push_prop(x.key, x.flags)
+        vm.slots[base + to] = vm.slots[base + i]
+        to += 1
+    }
+    let id = vm.add_shape(move packed)
+    vm.objs[o.id].shape = id
+}
+
+/// Changes the prototype without asking anyone.
+pub fn Vm.replace_proto(mut vm: Vm, o: Object, proto: Object) {
+    let old = vm.objs[o.id].shape
+    if vm.shapes[old].proto == proto { return }
+    if vm.shapes[old].props.is_empty() {
+        vm.objs[o.id].shape = vm.root_shape(proto)
+        vm.touch_proto(o)
+        return
+    }
+    if proto.is_some() { vm.objs[proto.id].flags |= USED_AS_PROTO }
+    let s = vm.own_shape(o)
+    vm.shapes[s].proto = proto
+}

@@ -1,0 +1,712 @@
+namespace js
+
+/// One cell of the object heap. Property values sit in `vm.slots[base..]`, in the order
+/// `vm.shapes[shape].props` names them.
+pub struct ObjCell {
+    pub shape: u32
+    pub base: u32
+    /// How many slots are reserved, as `slot_room` counts.
+    pub class: u8
+    pub flags: u8
+    pub marked: bool
+    pub kind: Kind
+    /// The elements of an array or `arguments` (`EMPTY` marks a hole), the arguments a bound
+    /// function adds, or what a `.Values` cell holds.
+    pub items: Vec<Value>
+}
+
+/// New properties may be added.
+pub const EXTENSIBLE: u8 = 1
+/// Some shape has it as prototype.
+pub const USED_AS_PROTO: u8 = 2
+/// Some properties aren't in the shape: `virtual_prop` or `proxy_*` knows them.
+pub const EXOTIC: u8 = 4
+/// A function whose `name`, `length` and `prototype` nobody has asked for yet.
+pub const LAZY: u8 = 8
+/// Array elements can't be written. Set by `Object.freeze`.
+pub const FROZEN: u8 = 16
+/// Array elements can't be removed. Set by `Object.seal` and `Object.freeze`.
+pub const SEALED: u8 = 32
+/// `new` works on it.
+pub const CONSTRUCTOR: u8 = 64
+
+/// What makes an object more than its properties. State that changes sits in `ObjCell.items` or in
+/// one of the pools in `Vm`; the numbers here say where.
+@derive(Copy)
+pub enum Kind {
+    Free
+    Plain
+    /// `length` is `items.len()`.
+    Array
+    Arguments
+    Function(Func)
+    Native(NativeFunc)
+    /// `f.bind(this, ...items)`
+    Bound { target: Object, this: Value }
+    Error
+    Boolean(bool)
+    Number(f64)
+    String(Str)
+    Symbol(Key)
+    /// `Object(1n)`, around the BigInt cell.
+    BigIntObject(Object)
+    Date(f64)
+    /// In `vm.regexps`.
+    RegExp(u32)
+    /// In `vm.tables`, like the next three.
+    Map(u32)
+    Set(u32)
+    WeakMap(u32)
+    WeakSet(u32)
+    WeakRef(Value)
+    /// In `vm.iters`.
+    Iterator(u32)
+    /// In `vm.promises`.
+    Promise(u32)
+    /// `NO_OBJECT` for both once revoked.
+    Proxy { target: Object, handler: Object }
+    /// The bytes of an ArrayBuffer, in `vm.buffers`.
+    Buffer(u32)
+    /// A typed array or a DataView.
+    View(View)
+    /// A suspended call, in `vm.suspended`: a generator, or an async function that waits.
+    Generator(u32)
+    /// Something of the page: `web` knows what `class` and `id` mean.
+    Host { class: u16, id: u32 }
+    // The rest are cells scripts can't hold.
+    /// A BigInt, in `vm.bigints`.
+    BigInt(u32)
+    Accessor { get: Value, set: Value }
+    /// Captured variables, in slots. `parent` is the scope around it.
+    Scope { parent: Object }
+    /// Values a builtin keeps for itself, in `items`.
+    Values
+}
+
+/// A builtin as a function object. `data` is its own, such as the promise a `resolve` belongs to.
+@derive(Copy)
+pub struct NativeFunc {
+    pub call: Native
+    pub data: Value
+}
+
+/// A property as reflection sees it. `get` and `set` count only when `flags` has `ACCESSOR`.
+/// `has` says which parts a partial descriptor gives: attribute bits, and the `HAS_*` bits.
+@derive(Copy)
+pub struct Desc {
+    pub value: Value = UNDEFINED
+    pub get: Value = UNDEFINED
+    pub set: Value = UNDEFINED
+    pub flags: u8 = 0
+    pub has: u8 = 0
+}
+
+pub const HAS_VALUE: u8 = 16
+pub const HAS_GET: u8 = 32
+pub const HAS_SET: u8 = 64
+
+/// A complete data property.
+pub fn Desc.data(value: Value, flags: u8) -> Desc {
+    Desc { value, flags, has: HAS_VALUE | WRITABLE | ENUMERABLE | CONFIGURABLE }
+}
+
+// --- Making objects -----------------------------------------------------------------------------
+
+pub fn Vm.add_obj(mut vm: Vm, proto: Object, kind: Kind, flags: u8) -> Object {
+    vm.debt += 64
+    let shape = vm.root_shape(proto)
+    let cell = ObjCell { shape, base: 0, class: 0, flags, marked: false, kind, items: [] }
+    if vm.free_objs.try_pop() is .Some(id) {
+        vm.objs[id] = move cell
+        return Object { id }
+    }
+    vm.objs.push(move cell)
+    Object { id: (vm.objs.len() - 1).to_u32() }
+}
+
+/// `{}`
+pub fn Vm.new_object(mut vm: Vm) -> Object {
+    let proto = vm.proto(.Object)
+    vm.add_obj(proto, .Plain, EXTENSIBLE)
+}
+
+/// An object of a builtin class, with that class's prototype.
+pub fn Vm.new_kind(mut vm: Vm, proto: Proto, kind: Kind) -> Object {
+    let o = vm.proto(proto)
+    vm.add_obj(o, kind, EXTENSIBLE)
+}
+
+pub fn Vm.new_array(mut vm: Vm, move items: Vec<Value>) -> Object {
+    vm.debt += items.len() * 8
+    let proto = vm.proto(.Array)
+    let o = vm.add_obj(proto, .Array, EXTENSIBLE | EXOTIC)
+    vm.objs[o.id].items = move items
+    o
+}
+
+/// A cell scripts can't reach that keeps `items` for a builtin.
+pub fn Vm.new_values(mut vm: Vm, move items: Vec<Value>) -> Object {
+    let o = vm.add_obj(NO_OBJECT, .Values, 0)
+    vm.objs[o.id].items = move items
+    o
+}
+
+/// A builtin function. Its `name` and `length` are ordinary properties.
+pub fn Vm.new_native(mut vm: Vm, name: str, length: u64, call: Native) -> Object {
+    vm.new_native_with(name, length, call, UNDEFINED)
+}
+
+/// A builtin function that keeps `data`, which it finds in `Args.data`.
+pub fn Vm.new_native_with(mut vm: Vm, name: str, length: u64, call: Native, data: Value) -> Object {
+    let proto = vm.proto(.Function)
+    let f = vm.add_obj(proto, .Native(NativeFunc { call, data }), EXTENSIBLE)
+    vm.add_prop(f, Name.Length.key(), Value.int(length), CONFIGURABLE)
+    let text = vm.new_str(name.clone())
+    vm.add_prop(f, Name.Name.key(), text.value(), CONFIGURABLE)
+    f
+}
+
+/// Sets a data property without asking anyone. Builtins use it to build objects of their own.
+pub fn Vm.define(mut vm: Vm, o: Object, k: Key, value: Value, flags: u8) {
+    let slot = vm.find_slot(vm.objs[o.id].shape, k)
+    if slot == NO_SLOT {
+        vm.add_prop(o, k, value, flags)
+        return
+    }
+    vm.set_prop_flags(o, slot, flags)
+    let base = vm.objs[o.id].base
+    vm.slots[base.to_u64() + slot.to_u64()] = value
+}
+
+/// `define` with a name, for `o.name = value` as a script would write it.
+pub fn Vm.put(mut vm: Vm, o: Object, name: str, value: Value) {
+    let k = vm.key(name)
+    vm.define(o, k, value, OPEN)
+}
+
+pub fn Vm.define_accessor(mut vm: Vm, o: Object, k: Key, get: Value, set: Value, flags: u8) {
+    let pair = vm.add_obj(NO_OBJECT, .Accessor { get, set }, 0)
+    vm.define(o, k, pair.value(), (flags & ~WRITABLE) | ACCESSOR)
+}
+
+// --- Reading ------------------------------------------------------------------------------------
+
+pub fn Vm.proto_of(vm: Vm, o: Object) -> Object { vm.shapes[vm.objs[o.id].shape].proto }
+
+pub fn Vm.is_callable(vm: Vm, v: Value) -> bool {
+    if !v.is_obj() { return false }
+    match vm.objs[v.index()].kind {
+        .Function(_) | .Native(_) | .Bound { .. } => true
+        .Proxy { target, .. } => target.is_some() && vm.is_callable(target.value())
+        _ => false
+    }
+}
+
+pub fn Vm.is_constructor(vm: Vm, v: Value) -> bool {
+    v.is_obj() && vm.objs[v.index()].flags & CONSTRUCTOR != 0
+}
+
+pub fn Vm.is_array(vm: Vm, v: Value) -> bool {
+    if !v.is_obj() { return false }
+    match vm.objs[v.index()].kind {
+        .Array => true
+        .Proxy { target, .. } => target.is_some() && vm.is_array(target.value())
+        _ => false
+    }
+}
+
+@inline(always)
+pub fn Vm.is_exotic(vm: Vm, o: Object) -> bool { vm.objs[o.id].flags & EXOTIC != 0 }
+
+/// `o[k]`
+pub fn get(mut p: page.Page, o: Object, k: Key) -> Value fails { Throw } { get_with(mut p, o, k, o.value())? }
+
+/// `o.name`, for names the engine knows.
+pub fn get_name(mut p: page.Page, o: Object, name: Name) -> Value fails { Throw } {
+    get_with(mut p, o, name.key(), o.value())?
+}
+
+/// Looks `k` up along the prototype chain. A getter runs with `this`.
+pub fn get_with(mut p: page.Page, o: Object, k: Key, this: Value) -> Value fails { Throw } {
+    let at = o
+    while at.is_some() {
+        if p.vm.is_exotic(at) {
+            if p.vm.objs[at.id].kind is .Proxy { .. } { return proxy_get(mut p, at, k, this)? }
+            if virtual_prop(mut p, at, k) is .Some(d) { return desc_get(mut p, d, this)? }
+        }
+        let shape = p.vm.objs[at.id].shape
+        let slot = p.vm.find_slot(shape, k)
+        if slot != NO_SLOT {
+            let v = p.vm.slots[p.vm.objs[at.id].base.to_u64() + slot.to_u64()]
+            if p.vm.shapes[shape].props[slot].flags & ACCESSOR == 0 { return v }
+            return desc_get(mut p, p.vm.accessor_desc(v, 0), this)?
+        }
+        at = p.vm.shapes[shape].proto
+    }
+    UNDEFINED
+}
+
+/// `v[k]` for any value. Fails on `undefined` and `null`.
+pub fn get_value(mut p: page.Page, v: Value, k: Key) -> Value fails { Throw } {
+    if v.is_obj() { return get_with(mut p, v.as_obj(), k, v)? }
+    if v.is_str() {
+        if k == Name.Length.key() { return Value.int(p.vm.str_len(v.as_str())) }
+        if k.is_index() && k.index() < p.vm.str_len(v.as_str()) {
+            let u = p.vm.unit(v.as_str(), k.index().to_u64())
+            return p.vm.unit_str(u).value()
+        }
+    }
+    let .Some(proto) = p.vm.proto_for(v) else {
+        let name = p.vm.key_text(k)
+        fail type_error(mut p, "Cannot read properties of ${if v == NULL { "null" } else { "undefined" }} (reading '$name')")
+    }
+    get_with(mut p, proto, k, v)?
+}
+
+/// Where a primitive finds its methods. `None` for `undefined` and `null`.
+pub fn Vm.proto_for(vm: Vm, v: Value) -> Option<Object> {
+    match v.type() {
+        .Undefined | .Null => .None
+        .Boolean => .Some(vm.proto(.Boolean))
+        .Number => .Some(vm.proto(.Number))
+        .String => .Some(vm.proto(.String))
+        .Symbol => .Some(vm.proto(.Symbol))
+        .BigInt => .Some(vm.proto(.BigInt))
+        .Object => .Some(vm.proto_of(v.as_obj()))
+    }
+}
+
+priv fn desc_get(mut p: page.Page, d: Desc, this: Value) -> Value fails { Throw } {
+    if d.flags & ACCESSOR == 0 { return d.value }
+    if d.get.is_undefined() { return UNDEFINED }
+    call(mut p, d.get, this, [])?
+}
+
+/// The descriptor for an `.Accessor` cell found in a slot.
+priv fn Vm.accessor_desc(vm: Vm, pair: Value, flags: u8) -> Desc {
+    if vm.objs[pair.index()].kind is .Accessor { get, set } {
+        return Desc {
+            get, set, flags: flags | ACCESSOR, has: HAS_GET | HAS_SET | ENUMERABLE | CONFIGURABLE,
+        }
+    }
+    Desc {}
+}
+
+/// The property `k` of `o` itself.
+pub fn get_own(mut p: page.Page, o: Object, k: Key) -> Option<Desc> fails { Throw } {
+    if p.vm.is_exotic(o) {
+        if p.vm.objs[o.id].kind is .Proxy { .. } { return proxy_get_own(mut p, o, k)? }
+        if virtual_prop(mut p, o, k) is .Some(d) { return .Some(d) }
+    }
+    p.vm.own_slot(o, k)
+}
+
+/// The property `k` in `o`'s slots.
+pub fn Vm.own_slot(mut vm: Vm, o: Object, k: Key) -> Option<Desc> {
+    let shape = vm.objs[o.id].shape
+    let slot = vm.find_slot(shape, k)
+    if slot == NO_SLOT { return .None }
+    let v = vm.slots[vm.objs[o.id].base.to_u64() + slot.to_u64()]
+    let flags = vm.shapes[shape].props[slot].flags
+    if flags & ACCESSOR != 0 { return .Some(vm.accessor_desc(v, flags)) }
+    .Some(Desc.data(v, flags))
+}
+
+/// Properties that aren't in the shape: array elements, `length`, a string object's units, a typed
+/// array's numbers, what the page adds, and a function's own names until someone asks.
+pub fn virtual_prop(mut p: page.Page, o: Object, k: Key) -> Option<Desc> {
+    let flags = p.vm.objs[o.id].flags
+    if flags & LAZY != 0 {
+        if k == Name.Prototype.key() || k == Name.Name.key() || k == Name.Length.key() { fill_function(mut p, o) }
+        return .None
+    }
+    let element: u8 = if flags & FROZEN != 0 { ENUMERABLE } else if flags & SEALED != 0 { WRITABLE | ENUMERABLE } else { OPEN }
+    match p.vm.objs[o.id].kind {
+        .Array | .Arguments => {
+            if k.is_index() {
+                let v = p.vm.element(o, k.index().to_u64())
+                return if v == EMPTY { .None } else { .Some(Desc.data(v, element)) }
+            }
+            if k == Name.Length.key() && p.vm.objs[o.id].kind is .Array {
+                let n = Value.int(p.vm.objs[o.id].items.len())
+                return .Some(Desc.data(n, if flags & FROZEN != 0 { 0 } else { WRITABLE }))
+            }
+        }
+        .String(text) => {
+            if k == Name.Length.key() { return .Some(Desc.data(Value.int(p.vm.str_len(text)), 0)) }
+            if k.is_index() && k.index() < p.vm.str_len(text) {
+                let u = p.vm.unit(text, k.index().to_u64())
+                return .Some(Desc.data(p.vm.unit_str(u).value(), ENUMERABLE))
+            }
+        }
+        .View(_) => {
+            if k.is_index() {
+                let v = view_get(mut p, o, k.index().to_u64())
+                return if v.is_undefined() { .None } else { .Some(Desc.data(v, OPEN)) }
+            }
+        }
+        .Host { .. } => { return web.host_prop(mut p, o, k) }
+        _ => {}
+    }
+    .None
+}
+
+pub fn has_own(mut p: page.Page, o: Object, k: Key) -> bool fails { Throw } { get_own(mut p, o, k)?.is_some() }
+
+/// `k in o`
+pub fn has(mut p: page.Page, o: Object, k: Key) -> bool fails { Throw } {
+    let at = o
+    while at.is_some() {
+        if p.vm.objs[at.id].kind is .Proxy { .. } { return proxy_has(mut p, at, k)? }
+        if get_own(mut p, at, k)?.is_some() { return true }
+        at = p.vm.proto_of(at)
+    }
+    false
+}
+
+// --- Writing ------------------------------------------------------------------------------------
+
+/// `o[k] = v` in strict mode: fails when the property can't be written.
+pub fn set(mut p: page.Page, o: Object, k: Key, v: Value) fails { Throw } {
+    if !set_with(mut p, o, k, v, o.value())? {
+        let name = p.vm.key_text(k)
+        fail type_error(mut p, "Cannot assign to read only property '$name'")
+    }
+}
+
+pub fn set_name(mut p: page.Page, o: Object, name: Name, v: Value) fails { Throw } { set(mut p, o, name.key(), v)? }
+
+/// `v[k] = x` for any value on the left, in strict mode.
+pub fn set_value(mut p: page.Page, v: Value, k: Key, x: Value) fails { Throw } {
+    if v.is_obj() {
+        set(mut p, v.as_obj(), k, x)?
+        return
+    }
+    let name = p.vm.key_text(k)
+    let .Some(proto) = p.vm.proto_for(v) else {
+        fail type_error(mut p, "Cannot set properties of ${if v == NULL { "null" } else { "undefined" }} (setting '$name')")
+    }
+    if !set_with(mut p, proto, k, x, v)? { fail type_error(mut p, "Cannot create property '$name' on a primitive value") }
+}
+
+/// Writes `k` as an assignment does: a setter or a read-only property up the prototype chain wins,
+/// and a new property lands on `this`. Answers whether the write happened.
+pub fn set_with(mut p: page.Page, o: Object, k: Key, v: Value, this: Value) -> bool fails { Throw } {
+    let at = o
+    while at.is_some() {
+        if p.vm.is_exotic(at) {
+            if p.vm.objs[at.id].kind is .Proxy { .. } { return proxy_set(mut p, at, k, v, this)? }
+            if this == at.value() {
+                if set_virtual(mut p, at, k, v)? is .Some(done) { return done }
+            }
+            if virtual_prop(mut p, at, k) is .Some(d) {
+                if d.flags & ACCESSOR != 0 { return desc_set(mut p, d, v, this)? }
+                if d.flags & WRITABLE == 0 { return false }
+                break
+            }
+        }
+        let shape = p.vm.objs[at.id].shape
+        let slot = p.vm.find_slot(shape, k)
+        if slot != NO_SLOT {
+            let flags = p.vm.shapes[shape].props[slot].flags
+            let i = p.vm.objs[at.id].base.to_u64() + slot.to_u64()
+            if flags & ACCESSOR != 0 {
+                return desc_set(mut p, p.vm.accessor_desc(p.vm.slots[i], flags), v, this)?
+            }
+            if flags & WRITABLE == 0 { return false }
+            if this == at.value() {
+                p.vm.slots[i] = v
+                return true
+            }
+            break
+        }
+        at = p.vm.shapes[shape].proto
+    }
+    if !this.is_obj() { return false }
+    let to = this.as_obj()
+    if to != o || p.vm.is_exotic(to) {
+        // The receiver may already have the property, hidden behind what the walk found.
+        if get_own(mut p, to, k)? is .Some(d) {
+            if d.flags & ACCESSOR != 0 || d.flags & WRITABLE == 0 { return false }
+            return define_own(mut p, to, k, Desc { value: v, has: HAS_VALUE })?
+        }
+        return define_own(mut p, to, k, Desc.data(v, OPEN))?
+    }
+    if p.vm.objs[to.id].flags & EXTENSIBLE == 0 { return false }
+    p.vm.add_prop(to, k, v, OPEN)
+    true
+}
+
+priv fn desc_set(mut p: page.Page, d: Desc, v: Value, this: Value) -> bool fails { Throw } {
+    if d.set.is_undefined() { return false }
+    let _ = call(mut p, d.set, this, [v])?
+    true
+}
+
+/// Writes a property that isn't in the shape. `None` when `k` is an ordinary one.
+priv fn set_virtual(mut p: page.Page, o: Object, k: Key, v: Value) -> Option<bool> fails { Throw } {
+    let flags = p.vm.objs[o.id].flags
+    if p.vm.objs[o.id].kind is .Array | .Arguments {
+        if k.is_index() {
+            if flags & FROZEN != 0 { return .Some(false) }
+            let i = k.index().to_u64()
+            if p.vm.element(o, i) != EMPTY {
+                p.vm.objs[o.id].items[i] = v
+                return .Some(true)
+            }
+            return .None
+        }
+        if k == Name.Length.key() && p.vm.objs[o.id].kind is .Array {
+            return .Some(set_length(mut p, o, v)?)
+        }
+        return .None
+    }
+    if k.is_index() && p.vm.objs[o.id].kind is .View(_) {
+        view_set(mut p, o, k.index().to_u64(), v)?
+        return .Some(true)
+    }
+    if p.vm.objs[o.id].kind is .Host { .. } { return web.host_set(mut p, o, k, v)? }
+    .None
+}
+
+/// The element at `i` of an array or `arguments`, or `EMPTY` for a hole and past the end.
+@inline(always)
+pub fn Vm.element(vm: Vm, o: Object, i: u64) -> Value {
+    if i < vm.objs[o.id].items.len() { vm.objs[o.id].items[i] } else { EMPTY }
+}
+
+pub fn Vm.push_element(mut vm: Vm, o: Object, v: Value) {
+    vm.debt += 8
+    vm.objs[o.id].items.push(v)
+}
+
+/// An array may not grow past this many elements.
+pub const MAX_ELEMENTS: u64 = 0x0400_0000
+
+/// `array.length = v`
+priv fn set_length(mut p: page.Page, o: Object, v: Value) -> bool fails { Throw } {
+    let n = to_number(mut p, v)?
+    let want = n.to_u32().to_u64()
+    if want.to_f64() != n { fail range_error(mut p, "Invalid array length") }
+    if p.vm.objs[o.id].flags & (FROZEN | SEALED) != 0 { return want == p.vm.objs[o.id].items.len() }
+    resize_array(mut p, o, want)?
+    true
+}
+
+pub fn resize_array(mut p: page.Page, o: Object, want: u64) fails { Throw } {
+    if want > MAX_ELEMENTS { fail range_error(mut p, "Invalid array length") }
+    p.vm.debt += want * 8
+    p.vm.objs[o.id].items.truncate(want)
+    while p.vm.objs[o.id].items.len() < want { p.vm.objs[o.id].items.push(EMPTY) }
+}
+
+/// The specification's [[DefineOwnProperty]]: applies the parts of `d` that `d.has` names, and
+/// answers `false` when an existing property or a sealed object forbids it.
+pub fn define_own(mut p: page.Page, o: Object, k: Key, d: Desc) -> bool fails { Throw } {
+    if p.vm.objs[o.id].kind is .Proxy { .. } { return proxy_define(mut p, o, k, d)? }
+    let old = get_own(mut p, o, k)?
+    let .Some(was) = old else {
+        if p.vm.objs[o.id].flags & EXTENSIBLE == 0 { return false }
+        if k.is_index() && define_element(mut p, o, k.index().to_u64(), d)? { return true }
+        if p.vm.objs[o.id].kind is .Host { .. } && d.has & HAS_VALUE != 0 {
+            if web.host_set(mut p, o, k, d.value)? is .Some(done) { return done }
+        }
+        if d.has & (HAS_GET | HAS_SET) != 0 {
+            p.vm.define_accessor(o, k, d.get, d.set, d.flags & (ENUMERABLE | CONFIGURABLE))
+        } else {
+            p.vm.add_prop(o, k, d.value, d.flags & OPEN)
+        }
+        return true
+    }
+    let is_accessor = d.has & (HAS_GET | HAS_SET) != 0
+    let is_data = d.has & (HAS_VALUE | WRITABLE) != 0
+    let was_accessor = was.flags & ACCESSOR != 0
+    if was.flags & CONFIGURABLE == 0 {
+        if d.has & CONFIGURABLE != 0 && d.flags & CONFIGURABLE != 0 { return false }
+        if d.has & ENUMERABLE != 0 && (d.flags ^ was.flags) & ENUMERABLE != 0 { return false }
+        if is_accessor != was_accessor && (is_accessor || is_data) { return false }
+        if was_accessor {
+            if d.has & HAS_GET != 0 && d.get != was.get { return false }
+            if d.has & HAS_SET != 0 && d.set != was.set { return false }
+        } else if was.flags & WRITABLE == 0 {
+            if d.has & WRITABLE != 0 && d.flags & WRITABLE != 0 { return false }
+            if d.has & HAS_VALUE != 0 && !same_value(mut p.vm, d.value, was.value) { return false }
+        }
+    }
+    let slot = p.vm.find_slot(p.vm.objs[o.id].shape, k)
+    if slot == NO_SLOT {
+        // An element, `length` or something of the page: only its value can change.
+        if d.has & HAS_VALUE == 0 { return true }
+        return set_virtual(mut p, o, k, d.value)? ?? false
+    }
+    let flags = (was.flags & ~d.has | d.flags & d.has) & OPEN
+    if is_accessor {
+        let get = if d.has & HAS_GET != 0 { d.get } else { was.get }
+        let set = if d.has & HAS_SET != 0 { d.set } else { was.set }
+        p.vm.define_accessor(o, k, get, set, flags)
+    } else if was_accessor && !is_data {
+        p.vm.set_prop_flags(o, slot, (flags & ~WRITABLE) | ACCESSOR)
+    } else {
+        // An accessor turned into data starts out read-only.
+        if was_accessor && d.has & WRITABLE == 0 { flags &= ~WRITABLE }
+        p.vm.define(o, k, if d.has & HAS_VALUE != 0 || was_accessor { d.value } else { was.value }, flags)
+    }
+    true
+}
+
+/// Adds the element `i` to an array or `arguments`. Answers whether `o` is one.
+// shortcut: elements ignore attributes and getters, give arrays a slow form if a site needs them
+priv fn define_element(mut p: page.Page, o: Object, i: u64, d: Desc) -> bool fails { Throw } {
+    match p.vm.objs[o.id].kind {
+        .Array => { if i >= p.vm.objs[o.id].items.len() { resize_array(mut p, o, i + 1)? } }
+        .Arguments => { if i >= p.vm.objs[o.id].items.len() { return false } }
+        .View(_) => { return true }
+        _ => { return false }
+    }
+    p.vm.objs[o.id].items[i] = d.value
+    true
+}
+
+/// `o[k] = v` that makes or replaces an ordinary property, whatever the prototypes say.
+pub fn create_data(mut p: page.Page, o: Object, k: Key, v: Value) fails { Throw } {
+    if !define_own(mut p, o, k, Desc.data(v, OPEN))? {
+        let name = p.vm.key_text(k)
+        fail type_error(mut p, "Cannot define property $name, object is not extensible")
+    }
+}
+
+/// `delete o[k]`. Answers `false` when the property has to stay.
+pub fn delete(mut p: page.Page, o: Object, k: Key) -> bool fails { Throw } {
+    if p.vm.objs[o.id].kind is .Proxy { .. } { return proxy_delete(mut p, o, k)? }
+    let .Some(d) = get_own(mut p, o, k)? else { return true }
+    if d.flags & CONFIGURABLE == 0 { return false }
+    let slot = p.vm.find_slot(p.vm.objs[o.id].shape, k)
+    if slot != NO_SLOT {
+        p.vm.remove_prop(o, slot)
+    } else if p.vm.objs[o.id].kind is .Host { .. } {
+        return web.host_delete(mut p, o, k)
+    } else if p.vm.objs[o.id].kind is .Array | .Arguments {
+        p.vm.objs[o.id].items[k.index()] = EMPTY
+    } else {
+        return false
+    }
+    true
+}
+
+// --- Whole objects ------------------------------------------------------------------------------
+
+/// The object's own keys: indexes in order, then names, then symbols, as scripts list them.
+pub fn own_keys(mut p: page.Page, o: Object) -> Vec<Key> fails { Throw } {
+    if p.vm.objs[o.id].kind is .Proxy { .. } { return proxy_own_keys(mut p, o)? }
+    if p.vm.objs[o.id].flags & LAZY != 0 { fill_function(mut p, o) }
+    let keys: Vec<Key> = []
+    let names: Vec<Key> = []
+    let symbols: Vec<Key> = []
+    let has_length = false
+    match p.vm.objs[o.id].kind {
+        .Array | .Arguments => {
+            for i in 0..p.vm.objs[o.id].items.len() {
+                if p.vm.objs[o.id].items[i] != EMPTY { keys.push(Key.from_index(i.to_u32())) }
+            }
+            has_length = p.vm.objs[o.id].kind is .Array
+        }
+        .String(s) => {
+            for i in 0..p.vm.str_len(s) { keys.push(Key.from_index(i.to_u32())) }
+            has_length = true
+        }
+        .View(_) => { for i in 0..p.vm.view_length(o) { keys.push(Key.from_index(i.to_u32())) } }
+        .Host { .. } => { web.host_keys(p, o, mut keys, mut names) }
+        _ => {}
+    }
+    let virtual_count = keys.len()
+    if has_length { names.push(Name.Length.key()) }
+    let shape = p.vm.objs[o.id].shape
+    for x in p.vm.shapes[shape].props {
+        if x.key == NO_KEY { continue }
+        if x.key.is_index() {
+            keys.push(x.key)
+        } else {
+            match p.vm.atoms[x.key.bits].kind {
+                .Name => names.push(x.key)
+                .Symbol => symbols.push(x.key)
+                _ => {}
+            }
+        }
+    }
+    if keys.len() > virtual_count { keys.sort_by { a, b => a.bits.cmp(b.bits) } }
+    keys.append_copy(names)
+    keys.append_copy(symbols)
+    keys
+}
+
+/// `Object.getPrototypeOf(o)`
+pub fn get_proto(mut p: page.Page, o: Object) -> Object fails { Throw } {
+    if p.vm.objs[o.id].kind is .Proxy { .. } { return proxy_get_proto(mut p, o)? }
+    p.vm.proto_of(o)
+}
+
+/// `Object.setPrototypeOf(o, proto)`. Answers `false` when that would make a cycle or `o` is not
+/// extensible.
+pub fn set_proto(mut p: page.Page, o: Object, proto: Object) -> bool fails { Throw } {
+    if p.vm.objs[o.id].kind is .Proxy { .. } { return proxy_set_proto(mut p, o, proto)? }
+    if p.vm.proto_of(o) == proto { return true }
+    if p.vm.objs[o.id].flags & EXTENSIBLE == 0 { return false }
+    let at = proto
+    while at.is_some() {
+        if at == o { return false }
+        if p.vm.objs[at.id].kind is .Proxy { .. } { break }
+        at = p.vm.proto_of(at)
+    }
+    p.vm.replace_proto(o, proto)
+    true
+}
+
+pub fn is_extensible(mut p: page.Page, o: Object) -> bool fails { Throw } {
+    if p.vm.objs[o.id].kind is .Proxy { .. } { return proxy_is_extensible(mut p, o)? }
+    p.vm.objs[o.id].flags & EXTENSIBLE != 0
+}
+
+pub fn prevent_extensions(mut p: page.Page, o: Object) -> bool fails { Throw } {
+    if p.vm.objs[o.id].kind is .Proxy { .. } { return proxy_prevent_extensions(mut p, o)? }
+    p.vm.objs[o.id].flags &= ~EXTENSIBLE
+    true
+}
+
+// --- Common errands -----------------------------------------------------------------------------
+
+/// The method `o[k]`, or `undefined` when there is none. Fails when it isn't callable.
+pub fn get_method(mut p: page.Page, v: Value, k: Key) -> Value fails { Throw } {
+    let f = get_value(mut p, v, k)?
+    if f.is_nullish() { return UNDEFINED }
+    if !p.vm.is_callable(f) {
+        let name = p.vm.key_text(k)
+        fail type_error(mut p, "$name is not a function")
+    }
+    f
+}
+
+/// `v[k](...args)`
+pub fn invoke(mut p: page.Page, v: Value, k: Key, args: [Value]) -> Value fails { Throw } {
+    let f = get_value(mut p, v, k)?
+    if !p.vm.is_callable(f) {
+        let name = p.vm.key_text(k)
+        fail type_error(mut p, "$name is not a function")
+    }
+    call(mut p, f, v, args)?
+}
+
+/// `o.length` as a count.
+pub fn length_of(mut p: page.Page, o: Object) -> u64 fails { Throw } {
+    if p.vm.objs[o.id].kind is .Array { return p.vm.objs[o.id].items.len() }
+    to_length(mut p, get_name(mut p, o, .Length)?)?
+}
+
+/// The prototype for an object that `new_target` constructs: its `prototype` property, or the
+/// builtin's own.
+pub fn proto_from(mut p: page.Page, new_target: Value, fallback: Proto) -> Object fails { Throw } {
+    if new_target.is_obj() {
+        let proto = get_name(mut p, new_target.as_obj(), .Prototype)?
+        if proto.is_obj() { return proto.as_obj() }
+    }
+    p.vm.proto(fallback)
+}

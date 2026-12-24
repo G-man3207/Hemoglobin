@@ -77,11 +77,11 @@ pub fn Canvas.draw_bitmap(mut c: Canvas, image: Bitmap, from: Rect, to: Rect, op
 
 /// Which pixels of an image each pixel of the canvas averages along one axis, and how much of each.
 priv struct Windows {
-    /// The one in the middle, and the first of those that count.
+    /// The one in the middle, and the first of the `taps` that count.
     pub nearest: Vec<u32>
     pub first: Vec<u32>
-    /// Where its weights start in `weights`; one longer than `first`. They add up to 65536.
-    pub start: Vec<u32>
+    pub taps: u64
+    /// `taps` for each pixel, adding up to 65536.
     pub weights: Vec<u32>
     /// Everything that counts for any pixel, up to but not including `high`.
     pub low: u32
@@ -91,34 +91,40 @@ priv struct Windows {
 /// The windows of `n` pixels from `from` on, when `x` lies at `x * step + zero` in the image. What
 /// they average stays between `low` and `high`.
 priv fn windows(from: i32, n: u64, zero: f32, step: f32, low: f32, high: f32, crisp: bool) -> Windows {
-    let w = Windows { nearest: [], first: [], start: [0], weights: [], low: std.u32.MAX, high: 0 }
-    let half = step.abs().max(1.0).to_f64() * 0.5
+    let half = if crisp { 0.0 } else { step.abs().max(1.0).to_f64() * 0.5 }
     let (low, high) = (low.to_f64(), high.to_f64())
+    let w = Windows { nearest: [], first: [], taps: 1, weights: [], low: std.u32.MAX, high: 0 }
+    let parts: Vec<(f64, f64)> = []
     for i in 0..n {
         let at = (from.to_f64() + i.to_f64() + 0.5) * step.to_f64() + zero.to_f64()
         let middle = at.max(low).min(high).floor().min(high.ceil() - 1.0)
         let (a, b) = ((at - half).max(low), (at + half).min(high))
-        let first = middle
-        if crisp || !(b - a > 1.0e-6) {
-            w.weights.push(65536)
-        } else {
-            first = a.floor()
-            // Differences of rounded sums, so that nothing gets lost.
-            let k = 65536.0 / (b - a)
-            let before: u32 = 0
-            let end = first
-            while end < b {
-                end += 1.0
-                let sum = ((end.min(b) - a) * k).round().to_u32()
-                w.weights.push(sum - before)
-                before = sum
-            }
+        // Less than a thousandth of a pixel doesn't count.
+        if (a - a.round()).abs() < 0.001 { a = a.round() }
+        if (b - b.round()).abs() < 0.001 { b = b.round() }
+        if !(b > a) {
+            a = middle
+            b = middle + 1.0
         }
         w.nearest.push(middle.to_u32())
-        w.first.push(first.to_u32())
-        w.low = std.num.min(w.low, first.to_u32())
-        w.high = std.num.max(w.high, first.to_u32() + w.weights.len().to_u32() - w.start[i])
-        w.start.push(w.weights.len().to_u32())
+        parts.push((a, b))
+        w.low = std.num.min(w.low, a.to_u32())
+        w.high = std.num.max(w.high, b.ceil().to_u32())
+        w.taps = std.num.max(w.taps, b.ceil().to_u64() - a.to_u64())
+    }
+    w.weights = Vec.filled<u32>(n * w.taps, 0)
+    for i in 0..n {
+        let (a, b) = parts[i]
+        let first = std.num.min(a.to_u32(), w.high - w.taps.to_u32())
+        // Differences of rounded sums, so that nothing gets lost.
+        let k = 65536.0 / (b - a)
+        let before: u32 = 0
+        for j in 0..w.taps {
+            let sum = (((first.to_u64() + j + 1).to_f64().max(a).min(b) - a) * k).round().to_u32()
+            w.weights[i * w.taps + j] = sum - before
+            before = sum
+        }
+        w.first.push(first)
     }
     w
 }
@@ -131,29 +137,83 @@ priv fn resample(image: Bitmap, columns: Windows, rows: Windows) -> Bitmap {
     out
 }
 
-/// Where the bytes of a pixel are, for a lane each.
-const BYTES: [u32; 4] = [0, 8, 16, 24]
-
 /// Row `i` of an image under these windows. `sums` is room for one row of the image.
 @overflow(wrap)
 priv fn image_row(image: Bitmap, columns: Windows, rows: Windows, i: u64, mut sums: Vec<u32>, mut out: [u32]) {
     let width = (columns.high - columns.low).to_u64()
+    let top = rows.first[i].to_u64() * image.width.to_u64() + columns.low.to_u64()
+    if rows.taps <= 2 && columns.taps <= 2 {
+        // Two pixels down and two across, at most. 8 bits of each weight will do.
+        let below = top + (rows.taps - 1) * image.width.to_u64()
+        let row = image.pixels.view_of()[top..top + width]
+        make_room(mut sums, width)
+        mix_rows(mut sums.slice_mut(0, width), row, image.pixels.view_of()[below..below + width], if rows.taps == 2 { rows.weights[i * 2 + 1] / 256 } else { 0 })
+        mix_pairs(mut out, sums.view_of()[..width], columns)
+        return
+    }
+    // First down: four numbers for each pixel of the image.
     sums.clear()
     sums.append_copy(Vec.filled<u32>(width * 4, 0))
-    let start = rows.start[i].to_u64()
-    for k in start..rows.start[i + 1].to_u64() {
-        let row = (rows.first[i].to_u64() + k - start) * image.width.to_u64() + columns.low.to_u64()
-        add_row(mut sums.view_of_mut(), image.pixels.view_of()[row..row + width], rows.weights[k])
+    for k in 0..rows.taps {
+        let row = top + k * image.width.to_u64()
+        let weight = rows.weights[i * rows.taps + k]
+        if weight != 0 { add_row(mut sums.view_of_mut(), image.pixels.view_of()[row..row + width], weight) }
     }
+    // Then across.
+    let bytes = std.simd.u32x4.from_array([0, 8, 16, 24])
+    let half = std.simd.u32x4.splat(1 << 23)
     for x in 0..out.len {
-        let sum = std.simd.u32x4.splat(1 << 23)
-        let from = columns.start[x].to_u64()
-        let first = (columns.first[x] - columns.low).to_u64()
-        for k in from..columns.start[x + 1].to_u64() {
-            let p = std.simd.u32x4.load_slice(sums, (first + k - from) * 4)
-            sum = sum + (p >> 8) * std.simd.u32x4.splat(columns.weights[k])
+        let first = (columns.first[x] - columns.low).to_u64() * 4
+        let weights = columns.weights.view_of()[x * columns.taps..(x + 1) * columns.taps]
+        let near = sums.view_of()[first..first + columns.taps * 4]
+        let sum = half
+        for k in 0..weights.len {
+            sum = sum + (std.simd.u32x4.load_slice(near, k * 4) >> 8) * std.simd.u32x4.splat(weights[k])
         }
-        out[x] = ((sum >> 24) << std.simd.u32x4.from_array(BYTES)).reduce_add()
+        out[x] = ((sum >> 24) << bytes).reduce_add()
+    }
+}
+
+/// `k` of 256 parts `q`, the rest `p`.
+@overflow(wrap)
+priv fn mix_rows(mut out: [u32], p: [u32], q: [u32], k: u32) {
+    if p.len < out.len || q.len < out.len { return }
+    let i: u64 = 0
+    while out.len - i >= 8 {
+        mix8(std.simd.u32x8.load_slice(p, i), std.simd.u32x8.load_slice(q, i), std.simd.u32x8.splat(k)).store_slice(mut out, i)
+        i += 8
+    }
+    while i < out.len {
+        out[i] = mix(p[i], q[i], k)
+        i += 1
+    }
+}
+
+/// For each window of at most two pixels, a mix of those of `row`, which starts at `columns.low`.
+@overflow(wrap)
+priv fn mix_pairs(mut out: [u32], row: [u32], columns: Windows) {
+    let next = columns.taps - 1
+    let i: u64 = 0
+    while out.len - i >= 8 {
+        let f = columns.first.view_of()[i..i + 8]
+        let at = [0u64; 8]
+        for j in 0..8u64 { at[j] = (f[j] - columns.low).to_u64() }
+        let p = std.simd.u32x8.from_array([row[at[0]], row[at[1]], row[at[2]], row[at[3]], row[at[4]], row[at[5]], row[at[6]], row[at[7]]])
+        if next == 1 {
+            let w = columns.weights.view_of()[i * 2..i * 2 + 16]
+            let q = std.simd.u32x8.from_array([
+                row[at[0] + 1], row[at[1] + 1], row[at[2] + 1], row[at[3] + 1], row[at[4] + 1], row[at[5] + 1], row[at[6] + 1],
+                row[at[7] + 1],
+            ])
+            p = mix8(p, q, std.simd.u32x8.from_array([w[1], w[3], w[5], w[7], w[9], w[11], w[13], w[15]]) >> 8)
+        }
+        p.store_slice(mut out, i)
+        i += 8
+    }
+    while i < out.len {
+        let at = (columns.first[i] - columns.low).to_u64()
+        out[i] = mix(row[at], row[at + next], if next == 1 { columns.weights[i * 2 + 1] / 256 } else { 0 })
+        i += 1
     }
 }
 
@@ -169,7 +229,7 @@ priv fn add_row(mut sums: [u32], row: [u32], weight: u32) {
         (std.simd.u32x8.load_slice(sums, i * 4) + v).store_slice(mut sums, i * 4)
         i += 2
     }
-    if i < row.len { for k in 0..4u64 { sums[i * 4 + k] += ((row[i] >> BYTES[k]) & 255) * weight } }
+    if i < row.len { for k in 0..4u32 { sums[i * 4 + k.to_u64()] += ((row[i] >> (k * 8)) & 255) * weight } }
 }
 
 /// The pixel at `(u, v)`. `within` includes its far corner here.
@@ -194,4 +254,15 @@ priv fn mix(p: u32, q: u32, k: u32) -> u32 {
     let rb = (p & 0x00FF_00FF) * (256 - k) + (q & 0x00FF_00FF) * k + 0x0080_0080
     let ag = ((p >> 8) & 0x00FF_00FF) * (256 - k) + ((q >> 8) & 0x00FF_00FF) * k + 0x0080_0080
     ((rb >> 8) & 0x00FF_00FF) | (ag & 0xFF00_FF00)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mix8(p: simd<u32, 8>, q: simd<u32, 8>, k: simd<u32, 8>) -> simd<u32, 8> {
+    let low = std.simd.u32x8.splat(0x00FF_00FF)
+    let half = std.simd.u32x8.splat(0x0080_0080)
+    let rest = std.simd.u32x8.splat(256) - k
+    let rb = (p & low) * rest + (q & low) * k + half
+    let ag = ((p >> 8) & low) * rest + ((q >> 8) & low) * k + half
+    ((rb >> 8) & low) | (ag & ~low)
 }

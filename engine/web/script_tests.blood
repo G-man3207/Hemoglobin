@@ -1,0 +1,398 @@
+/// Scripts in a page, with a small stand-in for the browser: it answers requests, sockets and dialogs,
+/// and lets time pass once nothing else is left to do.
+namespace web
+
+priv struct Stage {
+    p: page.Page
+    /// What the page wrote to the console, and what it asked of the browser.
+    said: Vec<str>
+}
+
+priv fn Stage.new(document: str) -> Stage {
+    let p = page.Page.new()
+    p.opening.url = "https://a.example/dir/page?q#top"
+    p.opening.languages = ["en-US", "de"]
+    p.opening.user_agent = "Hemoglobin"
+    p.started = 1.0e12
+    p.now = p.started
+    p.vm.now = p.started
+    seed(mut p, b"tests")
+    opened(mut p)
+    let parser = html.Parser.new()
+    parser.feed("<!DOCTYPE html>$document")
+    parser.end()
+    let _ = parser.run(mut p.dom, true)
+    Stage { p: move p, said: [] }
+}
+
+/// Runs a script and whatever comes of it, for up to ten seconds.
+priv fn Stage.run(mut s: Stage, source: str) {
+    let made = try js.compile_script(mut s.p, source, "https://a.example/test.js", 1)
+    match made {
+        .Ok(f) => s.call(f, js.UNDEFINED, [])
+        .Err(e) => s.after(.Threw(e.value))
+    }
+    let end = s.p.vm.now + 10_000.0
+    while s.turn(end) {}
+}
+
+priv fn Stage.call(mut s: Stage, f: js.Value, this: js.Value, args: Vec<js.Value>) { s.after(js.run(mut s.p, f, this, args)) }
+
+/// What a script ended with. One that stands still goes on once the browser has answered.
+priv fn Stage.after(mut s: Stage, r: js.Outcome) {
+    let next = r
+    loop {
+        match next {
+            .Done(_) => return
+            .Threw(e) => {
+                let _ = js.run(mut s.p, s.p.web.hooks[Hook.index(.Failed)], js.UNDEFINED, [e])
+                return
+            }
+            .Paused => {
+                s.serve()
+                s.p.vm.exec.fuel = 1_000_000
+                next = js.resume(mut s.p)
+            }
+        }
+    }
+}
+
+/// Does the next thing. Answers whether there was one before `end`.
+priv fn Stage.turn(mut s: Stage, end: f64) -> bool {
+    while js.run_job(mut s.p) is .Some(r) { s.after(r) }
+    s.serve()
+    if s.p.tasks.pop_front() is .Some(.Call { f, this, args }) {
+        s.call(f, this, args)
+        return true
+    }
+    let due = next_due(s.p) ?? std.f64.INFINITY
+    if wants_frame(s.p) && due > s.p.vm.now {
+        s.pass(s.p.vm.now + 16.0)
+        let time = js.Value.num(s.p.vm.now - s.p.started)
+        for f in take_frames(mut s.p) { if !is_canceled(s.p, f) { s.call(f.call, js.UNDEFINED, [time]) } }
+        return true
+    }
+    if due > end { return false }
+    s.pass(due)
+    if take_due(mut s.p) is .Some((f, args)) {
+        s.call(f, s.p.vm.global.value(), args)
+        timer_done(mut s.p)
+    }
+    true
+}
+
+priv fn Stage.pass(mut s: Stage, now: f64) {
+    s.p.vm.now = s.p.vm.now.max(now)
+    s.p.now = s.p.vm.now
+}
+
+priv fn Stage.serve(mut s: Stage) {
+    for x in std.mem.take(mut s.p.out) {
+        match x {
+            .Console(m) => s.said.push(m.text.clone())
+            .Fetch(r) => s.answer(r)
+            .Abort(_) => s.said.push("(abort)")
+            .Dialog { kind, message, initial } => {
+                s.said.push("(dialog: $message)")
+                got_answer(mut s.p, if kind == .Prompt { .Some("$initial!") } else { .Some("") })
+            }
+            .SocketOpen { id, protocols, .. } => socket_opened(mut s.p, id, protocols.get_cloned(0) ?? "")
+            .SocketText { id, text } => socket_text(mut s.p, id, "you said $text")
+            .SocketData { id, data } => socket_data(mut s.p, id, data.clone())
+            .SocketClose { id, code, reason } => socket_closed(mut s.p, id, code, reason, true)
+            .Navigate(n) => s.said.push("(go to ${n.url})")
+            .History { url, replace, .. } => s.said.push("(${if replace { "replace" } else { "push" }} $url)")
+            .Go(n) => s.said.push("(go $n)")
+            _ => {}
+        }
+    }
+}
+
+/// `/echo` tells what was asked, `/two` comes in two parts, and `/none` never comes.
+priv fn Stage.answer(mut s: Stage, r: page.Request) {
+    let .Some(to) = parse_url(r.url) else { return }
+    let path = url_part(to, .Pathname)
+    if path == "/none" { return }
+    if path == "/fails" {
+        let _ = got_failed(mut s.p, r.id, "nobody there")
+        return
+    }
+    let (status, type, body) = match path {
+        "/echo" => {
+            let names = [("$name=$value") for (name, value) in r.headers]
+            (200u16, "text/plain", "${r.method} ${std.text.join(names, "&")} ${std.text.from_utf8_lossy(r.body)}")
+        }
+        "/json" => (200u16, "application/json", "{\"list\": [1, 2]}")
+        "/two" => (200u16, "text/plain;charset=utf-8", "one two")
+        "/events" => (200u16, "text/event-stream", "retry: 50\nid: 7\ndata: first\ndata: lines\n\nevent: own\ndata: second\n\n")
+        _ => (404u16, "text/html", "<title>no</title>")
+    }
+    let headers: Vec<(str, str)> = [("content-type", type.clone()), ("x-own", "yes")]
+    let _ = got_head(mut s.p, page.Head { id: r.id, url: r.url.clone(), redirected: false, status, status_text: "Fine", headers, visibility: .Basic })
+    let bytes: [u8] = body
+    let half = if path == "/two" { bytes.len() / 2 } else { 0 }
+    if half > 0 { let _ = got_body(mut s.p, r.id, bytes[..half].to_vec(), false) }
+    let _ = got_body(mut s.p, r.id, bytes[half..].to_vec(), true)
+}
+
+priv fn says_in(document: str, source: str) -> str {
+    let s = Stage.new(document)
+    s.run(source)
+    std.text.join(s.said, "\n")
+}
+
+/// What a page without content says when it runs a script.
+priv fn says(source: str) -> str { says_in("<body>", source) }
+
+test "timers, jobs and frames in their order" {
+    assert says(r##"
+        setTimeout(() => console.log('later'), 5)
+        setTimeout(x => console.log('timer', x), 0, 7)
+        queueMicrotask(() => console.log('job'))
+        requestAnimationFrame(t => console.log('frame', typeof t))
+        cancelAnimationFrame(requestAnimationFrame(() => console.log('never')))
+        let n = 0
+        const id = setInterval(() => { if (++n === 3) { clearInterval(id); console.log('three') } }, 10)
+        setTimeout("console.log('text', this === window)")
+        requestIdleCallback(d => console.log('idle', d.timeRemaining() > 0, d.didTimeout))
+        console.log('now')
+    "##) == "now\njob\ntimer 7\ntext true\nframe number\nidle true false\nlater\nthree"
+}
+
+test "errors that nobody catches" {
+    assert says(r##"
+        addEventListener('error', e => { console.log(e.message, e.filename, e.lineno); if (e.error.quiet) e.preventDefault() })
+        window.onerror = (...x) => console.log(x.length, x[4] instanceof Error)
+        setTimeout(() => { throw Object.assign(new Error('hidden'), { quiet: true }) })
+        setTimeout(() => { null.x })
+    "##).starts_with("Uncaught Error: hidden https://a.example/test.js 4\n5 true\nUncaught TypeError: Cannot read properties of null (reading 'x') https://a.example/test.js 5\n5 true\nUncaught TypeError: Cannot read")
+}
+
+test "fetch" {
+    assert says(r##"
+        (async () => {
+            const r = await fetch('/json')
+            console.log(r.status, r.ok, r.statusText, r.url, r.type, r.headers.get('X-Own'), await r.json())
+            console.log(r.bodyUsed, await r.text().catch(e => e.name))
+            const sent = await fetch('../echo', { method: 'post', headers: { 'X-A': 1 }, body: new URLSearchParams({ a: 'b c' }) })
+            console.log(await sent.text())
+            const parts = []
+            for await (const part of (await fetch('/two')).body) parts.push(new TextDecoder().decode(part))
+            console.log(parts)
+            console.log((await fetch('/nothing')).status, await fetch('/fails').catch(e => `${e}`))
+            const stop = new AbortController
+            const never = fetch('/none', { signal: stop.signal })
+            setTimeout(() => stop.abort(), 5)
+            console.log(await never.catch(e => e.name))
+            console.log(await fetch('/none', { signal: AbortSignal.timeout(5) }).catch(e => e.name))
+            console.log(await (await fetch('data:text/plain,a%20b')).text())
+        })()
+    "##) == "200 true Fine https://a.example/json basic yes {list: [1, 2]}\ntrue TypeError\nPOST X-A=1&Content-Type=application/x-www-form-urlencoded;charset=UTF-8 a=b+c\n['one', ' two']\n404 TypeError: Failed to fetch\n(abort)\nAbortError\n(abort)\nTimeoutError\na b"
+}
+
+test "XMLHttpRequest" {
+    assert says(r##"
+        const r = new XMLHttpRequest
+        const seen = []
+        r.onreadystatechange = () => seen.push(r.readyState)
+        for (const type of ['loadstart', 'progress', 'load', 'loadend']) r.addEventListener(type, e => seen.push(type))
+        r.open('PUT', '/echo')
+        r.setRequestHeader('X-B', '2')
+        r.send('body')
+        r.onloadend = () => {
+            console.log(seen.join(), r.status, r.responseText, r.getResponseHeader('content-type'))
+            const now = new XMLHttpRequest
+            now.open('GET', '/json', false)
+            now.send()
+            console.log(now.responseText)
+            const failed = new XMLHttpRequest
+            failed.open('GET', '/fails')
+            failed.responseType = 'json'
+            failed.onerror = e => console.log(e.type, failed.status, failed.response)
+            failed.send()
+        }
+    "##) == "1,loadstart,2,3,progress,4,load,loadend 200 PUT X-B=2&Content-Type=text/plain;charset=UTF-8 body text/plain\n{\"list\": [1, 2]}\nerror 0 null"
+}
+
+test "scripts wait for dialogs" {
+    assert says(r##"
+        alert('hello')
+        console.log(confirm('sure?'), prompt('name', 'x'))
+    "##) == "(dialog: hello)\n(dialog: sure?)\n(dialog: name)\ntrue x!"
+}
+
+test "WebSocket and EventSource" {
+    assert says(r##"
+        const s = new WebSocket('wss://a.example/chat', ['p1', 'p2'])
+        s.binaryType = 'arraybuffer'
+        s.onopen = () => { console.log('open', s.protocol, s.readyState); s.send('hi'); s.send(new Uint8Array([1, 2])) }
+        s.onmessage = e => {
+            if (typeof e.data === 'string') return console.log(e.data, e.origin)
+            console.log(new Uint8Array(e.data))
+            s.close(3001, 'bye')
+        }
+        s.onclose = e => console.log('closed', e.code, e.reason, e.wasClean)
+    "##) == "open p1 1\nyou said hi wss://a.example\nUint8Array(2) [1, 2]\nclosed 3001 bye true"
+    assert says(r##"
+        const s = new EventSource('/events')
+        let n = 0
+        s.onmessage = e => console.log([e.data, e.lastEventId])
+        s.addEventListener('own', e => { console.log(e.data); if (++n === 2) s.close() })
+        s.onerror = () => console.log('again', s.readyState)
+    "##) == "['first\\nlines', '7']\nsecond\nagain 0\n['first\\nlines', '7']\nsecond"
+}
+
+test "messages, copies and channels" {
+    assert says(r##"
+        addEventListener('message', e => console.log('window', e.data, e.origin, e.source === window))
+        postMessage({ a: [new Date(0), /x/g] }, '*')
+        const { port1, port2 } = new MessageChannel
+        port1.onmessage = e => console.log('port', e.data, e.data instanceof Map)
+        port2.postMessage(new Map([['k', new Set([1])]]))
+        const [a, b] = [new BroadcastChannel('c'), new BroadcastChannel('c')]
+        b.onmessage = e => { console.log('all', e.data); a.close(); b.close() }
+        a.postMessage(1n)
+        const self = { list: [] }
+        self.list.push(self)
+        const copy = structuredClone(self)
+        console.log(copy !== self, copy.list[0] === copy)
+        const bytes = new Uint8Array([1, 2]).buffer
+        console.log(structuredClone(bytes, { transfer: [bytes] }).byteLength, bytes.byteLength)
+        try { structuredClone(() => 1) } catch (e) { console.log(e.name, e.code) }
+    "##) == "true true\n2 0\nDataCloneError 25\nwindow {\n  a: [Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time), /x/g]\n} https://a.example true\nport Map(1) {'k' => Set(1) {1}} true\nall 1n"
+}
+
+test "history and location" {
+    assert says(r##"
+        console.log(location.href, location.origin, location.search, location.hash, `${location}` === document.URL)
+        history.pushState({ n: 1 }, '', '/new')
+        console.log(history.length, history.state, location.pathname)
+        try { history.pushState(null, '', 'https://b.example/') } catch (e) { console.log(e.name) }
+        addEventListener('hashchange', e => console.log(e.oldURL, e.newURL))
+        location.hash = 'here'
+        history.back()
+        location.href = '/away'
+        location = 'javascript:console.log("ran")'
+    "##) == "https://a.example/dir/page?q#top https://a.example ?q #top true\n(push https://a.example/new)\n2 {n: 1} /new\nSecurityError\n(push https://a.example/new#here)\n(go -1)\n(go to https://a.example/away)\nhttps://a.example/new https://a.example/new#here\nran"
+}
+
+test "storage, cookies and databases" {
+    assert says(r##"
+        localStorage.a = 1
+        localStorage.setItem('b', 'two')
+        console.log(localStorage.length, localStorage.getItem('a'), localStorage.none, Object.keys(localStorage), 'a' in localStorage)
+        document.cookie = 'x=1; path=/'
+        document.cookie = 'y=2'
+        console.log(document.cookie)
+        const open = indexedDB.open('db', 2)
+        open.onupgradeneeded = e => {
+            const store = open.result.createObjectStore('people', { keyPath: 'id', autoIncrement: true })
+            store.createIndex('name', 'name')
+            console.log(e.oldVersion, e.newVersion)
+        }
+        open.onsuccess = () => {
+            const t = open.result.transaction('people', 'readwrite'), store = t.objectStore('people')
+            for (const name of ['bo', 'al', 'cy']) store.add({ name })
+            store.index('name').getAll(IDBKeyRange.upperBound('bo')).onsuccess = e => console.log(e.target.result.map(x => x.name + x.id))
+            store.add({ id: 1 }).onerror = e => { console.log(e.target.error.name); e.preventDefault() }
+            t.oncomplete = () => console.log('done')
+        }
+    "##) == "2 1 undefined ['a', 'b'] true\nx=1; y=2\n0 2\n['al2', 'bo1']\nConstraintError\ndone"
+}
+
+test "text and bytes in their many forms" {
+    assert says(r##"
+        console.log(new TextEncoder().encode('é€').join(), new TextDecoder('latin1').decode(new Uint8Array([0xE9, 0x80])), atob(btoa('ab')))
+        const u = new URL('../x?a=1&a=2#h', 'https://user:pw@b.example:8080/y/z')
+        u.searchParams.append('b', 'c d')
+        console.log(u.href, u.port, u.searchParams.getAll('a'), URL.canParse('nope'))
+        const f = new FormData
+        f.append('t', 'v')
+        f.append('f', new File(['abc'], 'n.txt', { type: 'text/plain' }))
+        ;(async () => {
+            const back = await new Response(f).formData()
+            console.log([...back.keys()], back.get('f').name, await back.get('f').text())
+            const small = new Blob(['x'.repeat(1000)]).stream().pipeThrough(new CompressionStream('gzip'))
+            const packed = await new Response(small).arrayBuffer()
+            console.log(packed.byteLength < 100, (await new Response(new Blob([packed]).stream().pipeThrough(new DecompressionStream('gzip'))).text()).length)
+            const reader = new FileReader
+            reader.onload = () => console.log(reader.result)
+            reader.readAsDataURL(new Blob(['hi'], { type: 'text/plain' }))
+            const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('abc'))
+            console.log(new Uint8Array(hash).toHex().slice(0, 16), /^[\da-f-]{36}$/.test(crypto.randomUUID()))
+        })()
+    "##) == "195,169,226,130,172 é€ ab\nhttps://user:pw@b.example:8080/x?a=1&a=2&b=c+d#h 8080 ['1', '2'] false\n['t', 'f'] n.txt abc\ntrue 1000\nba7816bf8f01cfea true\ndata:text/plain;base64,aGk="
+}
+
+test "streams" {
+    assert says(r##"
+        (async () => {
+            let n = 0
+            const numbers = new ReadableStream({ pull(c) { ++n > 3 ? c.close() : c.enqueue(n) } })
+            const doubled = numbers.pipeThrough(new TransformStream({ transform(x, c) { c.enqueue(x * 2) } }))
+            const [a, b] = doubled.tee()
+            const got = []
+            await a.pipeTo(new WritableStream({ write(x) { got.push(x) }, close() { got.push('end') } }))
+            console.log(got, await Array.fromAsync(b))
+        })()
+    "##) == "[2, 4, 6, 'end'] [2, 4, 6]"
+}
+
+test "observers and forms" {
+    let page_text = "<body><form id=f><input name=a value=1><select name=s><option>x<option selected>y</select></form><div id=d></div>"
+    assert says_in(page_text, r##"
+        new MutationObserver(list => console.log(list.map(x => x.type + (x.attributeName ?? x.addedNodes.length)))).observe(d, { attributes: true, childList: true })
+        d.title = 't'
+        d.append('a', 'b')
+        console.log([...new FormData(f)], new URLSearchParams(new FormData(f)).toString())
+        f.onsubmit = e => { console.log('submit', e.submitter); e.preventDefault() }
+        f.requestSubmit()
+        class Own extends HTMLElement {
+            static formAssociated = true
+            static observedAttributes = ['x']
+            #inner = this.attachInternals()
+            connectedCallback() { this.#inner.setFormValue('own'); console.log('connected', this.#inner.form === f) }
+            attributeChangedCallback(...x) { console.log(x) }
+        }
+        customElements.define('own-field', Own)
+        f.insertAdjacentHTML('beforeend', '<own-field name=o x=1></own-field>')
+        console.log(new FormData(f).get('o'))
+    "##) == "[['a', '1'], ['s', 'y']] a=1&s=y\nsubmit null\n['x', null, '1', null]\nconnected true\nown\n['attributestitle', 'childList2']"
+}
+
+test "measuring time and animations" {
+    assert says(r##"
+        performance.mark('a')
+        const seen = new PerformanceObserver(list => console.log(list.getEntries().map(e => `${e.entryType} ${e.name} ${e.duration}`)))
+        seen.observe({ entryTypes: ['measure'] })
+        setTimeout(() => { performance.measure('m', 'a'); console.log(performance.now() >= 20, Date.now() - performance.timeOrigin >= 20) }, 20)
+        const move = document.body.animate([{ opacity: 0 }, { opacity: 0.5 }], { duration: 100, fill: 'forwards' })
+        move.onfinish = () => console.log('finish', move.playState, document.body.style.opacity)
+        move.finished.then(x => { console.log(x === move, document.getAnimations().length); x.cancel(); console.log(`[${document.body.style.opacity}]`) })
+    "##) == "true 1\n[]\ntrue true\n['measure m 20']"
+}
+
+test "pixels of a canvas" {
+    assert says_in("<canvas id=c width=2 height=1></canvas>", r##"
+        const x = c.getContext('2d')
+        x.putImageData(new ImageData(new Uint8ClampedArray([255, 0, 0, 255, 0, 0, 0, 0]), 2), 0, 0)
+        console.log(x.getImageData(0, 0, 2, 1).data, c.getContext('webgl'), x === c.getContext('2d'))
+        x.font = 'BOLD 2em "Open Sans", serif'
+        x.fillStyle = 'rebeccapurple'
+        x.letterSpacing = '1em'
+        console.log(x.font, x.fillStyle, x.letterSpacing)
+        const back = new Image
+        createImageBitmap(new Blob([Uint8Array.from(atob(c.toDataURL().split(',')[1]), x => x.charCodeAt(0))])).then(b => console.log(b.width, b.height))
+        c.width = 3
+        console.log(x.getImageData(0, 0, 1, 1).data[3], x.font)
+    "##) == "Uint8ClampedArray(8) [255, 0, 0, 255, 0, 0, 0, 0] null true\nbold 32px \"Open Sans\", serif #663399 1em\n0 10px sans-serif\n2 1"
+}
+
+test "what isn't there is not there at all" {
+    assert says(r##"
+        console.log(['Worker', 'SharedWorker', 'Notification', 'trustedTypes', 'caches', 'webkitURL'].filter(x => x in window))
+        console.log(['serviceWorker', 'geolocation', 'bluetooth'].filter(x => x in navigator))
+        console.log(self === window, top === window, parent === window, frames === window, length, isSecureContext, crossOriginIsolated, origin)
+        console.log(navigator.language, navigator.languages, navigator.onLine, innerWidth, matchMedia('(min-width: 1000px)').matches, CSS.supports('display', 'grid'), CSS.escape('1a'))
+    "##) == "[]\n[]\ntrue true true true 0 true false https://a.example\nen-US ['en-US', 'de'] true 1280 true true \\31 a"
+}

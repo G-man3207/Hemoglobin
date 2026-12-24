@@ -10,11 +10,19 @@ pub struct Cascade {
     /// Sheets by number. The browser's own comes first, then the one for quirks mode, and one that
     /// holds the declarations of `style` attributes.
     pub sheets: Vec<Sheet>
+    priv free_sheets: Vec<u32>
     /// Whose sheets they are.
     pub owned: Vec<Owned>
+    /// The `@import`s of all sheets, and how many of them were asked for.
+    pub imports: Vec<Imported>
+    pub asked: u64
     pub sel: Selectors
+    pub vars: Vars
     /// Declarations are tried on this as they are read.
     pub scratch: Cx
+    /// The sheet being read is for this node, and is what this import brings.
+    priv node: dom.NodeId
+    priv inside: u32
     /// Sheets came, went or changed.
     pub changed: bool
 
@@ -27,6 +35,10 @@ pub struct Cascade {
     /// The same for `style` attributes, and which text gave which.
     priv attr_blocks: Vec<Block>
     priv known_attrs: Map<str, u32>
+    /// Animations by name: the blocks for how they end.
+    priv frames: Map<dom.Word, Vec<u32>>
+    /// The fonts that `font.Fonts` knows about.
+    priv faces: Vec<Face>
 
     // What matched. `lists[0]` is empty.
     priv ranks: Vec<u64>
@@ -50,10 +62,28 @@ pub struct Cascade {
 }
 
 /// A sheet and the node that brought it.
-@derive(Copy)
 pub struct Owned {
     pub node: dom.NodeId
     pub sheet: u32
+    /// The node's `media` attribute, and whether that lets the sheet apply.
+    pub media: str
+    pub on: bool
+}
+
+/// An `@import`.
+pub struct Imported {
+    pub node: dom.NodeId
+    pub url: str
+    /// The import that brought the sheet it is in, or `NOTHING`.
+    pub inside: u32
+    /// What it brought, or `NOTHING`.
+    pub sheet: u32
+    pub in_layer: bool
+    /// The name of its layer, if that has one.
+    pub layer: Vec<dom.Word>
+    /// Its media queries, in the tokens of the sheet it is in, and whether they fit.
+    pub media: Span
+    pub on: bool
 }
 
 /// A selector of a rule, in the bucket where elements look for it.
@@ -70,6 +100,8 @@ priv struct Slot {
 @derive(Copy)
 priv struct Block {
     sheet: u32
+    /// In `Sheet.texts`.
+    text: u32
     decls: Span
     flags: u8
 }
@@ -81,6 +113,9 @@ priv const IMPORTANT: u8 = 2
 priv const CONTENT: u8 = 4
 /// It inherits what isn't inherited by itself, so the parent's whole style matters.
 priv const PEEKS: u8 = 8
+/// It has custom properties.
+priv const CUSTOM: u8 = 16
+priv const ANIMATES: u8 = 32
 
 /// The ranks that an element and its pseudo-elements matched.
 @derive(Copy, Eq)
@@ -115,12 +150,14 @@ priv const OWN_TREE: u64 = 3
 
 priv const BROWSER: u64 = 0
 priv const PAGE: u64 = 1
+/// How animations end.
+priv const ANIMATED: u64 = 2
 priv const PAGE_IMPORTANT: u64 = 3
 priv const BROWSER_IMPORTANT: u64 = 4
 
 /// The block that a rank stands for.
 @inline
-priv fn Cascade.block(k: Cascade, r: u64) -> Block {
+pub fn Cascade.block(k: Cascade, r: u64) -> Block {
     let i = r & ORDER_MASK
     if r >> ATTRIBUTE & 1 == 0 { k.blocks[i] } else { k.attr_blocks[i] }
 }
@@ -136,8 +173,9 @@ priv fn important_rank(r: u64) -> u64 {
 pub fn Cascade.new() -> Cascade {
     let view = Viewport { width: 0.0, height: 0.0, scale: 1.0, dark: false, reduced_motion: false, touch: false, print: false }
     Cascade {
-        sheets: [], owned: [], sel: Selectors.new(), scratch: Cx.new(Style.initial(), view), changed: false,
-        slots: [], buckets: Map.new(), blocks: [], attr_blocks: [], known_attrs: Map.new(), ranks: [], lists: [], known_lists: Map.new(),
+        sheets: [], free_sheets: [], owned: [], imports: [], asked: 0, sel: Selectors.new(), vars: Vars.new(),
+        scratch: Cx.new(Style.initial(), view), node: dom.NONE, inside: NOTHING, changed: false, slots: [],
+        buckets: Map.new(), blocks: [], attr_blocks: [], known_attrs: Map.new(), frames: Map.new(), faces: [], ranks: [], lists: [], known_lists: Map.new(),
         known_styles: Map.new(), made: Map.new(), seen: [], rows: [], root_size: 16.0, root_line: 19.2, view: .None,
         m: Matcher.new(), found: [[], [], [], [], []],
     }
@@ -158,24 +196,157 @@ priv fn Cascade.start(mut k: Cascade, mut c: Css, mut d: dom.Dom) {
 
 pub fn Cascade.add(mut k: Cascade, mut c: Css, mut d: dom.Dom, node: dom.NodeId, source: str, base: str) {
     k.start(mut c, mut d)
+    k.remove(node)
+    k.node = node
+    k.inside = NOTHING
     let s = k.read_sheet(mut c, mut d, source, base)
+    k.owned.push(Owned { node, sheet: k.put_sheet(move s), media: "", on: true })
     k.changed = true
-    for o in k.owned {
-        if o.node == node {
-            k.sheets[o.sheet] = move s
-            return
-        }
-    }
-    k.sheets.push(move s)
-    k.owned.push(Owned { node, sheet: (k.sheets.len() - 1).to_u32() })
 }
 
 pub fn Cascade.remove(mut k: Cascade, node: dom.NodeId) {
     let .Some(i) = k.owned.find_index({ o => o.node == node }) else { return }
-    let sheet = k.owned[i].sheet
+    k.drop_sheet(k.owned[i].sheet)
     let _ = k.owned.try_remove(i)
-    k.sheets[sheet] = Sheet.new("")
     k.changed = true
+}
+
+priv fn Cascade.put_sheet(mut k: Cascade, move s: Sheet) -> u32 {
+    if k.free_sheets.try_pop() is .Some(i) {
+        k.sheets[i] = move s
+        return i
+    }
+    k.sheets.push(move s)
+    (k.sheets.len() - 1).to_u32()
+}
+
+/// Forgets a sheet and what it imported.
+priv fn Cascade.drop_sheet(mut k: Cascade, i: u32) {
+    let s = std.mem.replace(mut k.sheets[i], Sheet.new(""))
+    k.free_sheets.push(i)
+    for r in s.rules {
+        if r.kind != .Import { continue }
+        let inner = k.imports[r.import].sheet
+        k.imports[r.import].sheet = NOTHING
+        if inner != NOTHING { k.drop_sheet(inner) }
+    }
+}
+
+/// Imports that go deeper than this are left out.
+priv const MAX_IMPORTS: u32 = 8
+
+/// Takes note of the `@import` rule `r`, which `Css.take_imports` hands out.
+pub fn Cascade.want_import(mut k: Cascade, mut c: Css, mut s: Sheet, r: u32) {
+    let v: [Token] = s.tokens
+    let i = s.rules[r].head.from.to_u64()
+    let to = s.rules[r].head.to.to_u64()
+    let base = (try url.parse(s.base, .None)).ok()
+    let word = if v[i].kind == .String { c.absolute(v[i].word, base) } else { v[i].word }
+    let made = Imported {
+        node: k.node, url: c.words.text(word).to_owned(), inside: k.inside, sheet: NOTHING, in_layer: false, layer: [],
+        media: span(0, 0), on: true,
+    }
+    i = skip_space(v, i + 1, to)
+    if i < to && v[i].kind is .Name | .Function && lower(c, v[i].word) == "layer" {
+        made.in_layer = true
+        if v[i].kind == .Function {
+            let (a, b) = trim(v, i + 1, std.num.min(i + v[i].n.to_u64(), to))
+            let names = s.layer_names(c, a, b)
+            if names.len() == 1 { made.layer = names[0].clone() } else { s.rules[r].on = false }
+        }
+        i = skip_space(v, after(v, i), to)
+    }
+    if i < to && v[i].kind == .Function && lower(c, v[i].word) == "supports" {
+        let (a, b) = trim(v, i + 1, std.num.min(i + v[i].n.to_u64(), to))
+        let ok = if s.is_decl(c, a, b) {
+            k.check_decl(mut c, s, v[a].word, skip_space(v, a + 1, b) + 1, b).is_some()
+        } else {
+            let view = k.scratch.view
+            k.condition(mut c, s, a, b, .Support, view, 0) == .Some(true)
+        }
+        if !ok { s.rules[r].on = false }
+        i = skip_space(v, after(v, i), to)
+    }
+    made.media = span(std.num.min(i, to), to)
+    // A sheet that imports itself, over some others maybe, would never end.
+    let up = k.inside
+    let depth: u32 = 0
+    while up != NOTHING {
+        if k.imports[up].url == made.url { s.rules[r].on = false }
+        up = k.imports[up].inside
+        depth += 1
+    }
+    if depth >= MAX_IMPORTS { s.rules[r].on = false }
+    // Nobody has to load what never applies.
+    if !s.rules[r].on { made.url = "" }
+    k.imports.push(move made)
+}
+
+/// Brings the sheet that import `i` asked for.
+pub fn Cascade.add_import(mut k: Cascade, mut c: Css, mut d: dom.Dom, i: u32, source: str, base: str) {
+    if i >= k.imports.len() || k.imports[i].sheet != NOTHING { return }
+    k.node = k.imports[i].node
+    k.inside = i
+    let s = k.read_sheet(mut c, mut d, source, base)
+    k.imports[i].sheet = k.put_sheet(move s)
+    k.changed = true
+}
+
+/// Checks all conditions about the view, and answers whether the result is another for any of them.
+priv fn Cascade.check_view(mut k: Cascade, mut c: Css, view: Viewport) -> bool {
+    let news = false
+    for i in 0..k.sheets.len() {
+        let s = std.mem.replace(mut k.sheets[i], Sheet.new(""))
+        for r in 0..s.rules.len() {
+            let from = s.rules[r].head.from.to_u64()
+            let to = s.rules[r].head.to.to_u64()
+            let on = match s.rules[r].kind {
+                .Media => k.media_fits(mut c, s, from, to, view)
+                .Container => {
+                    // shortcut: every container counts as large as the view, until layout tells the sizes
+                    if !(name_at(c, s.tokens, from, to) is "" | "not") { from = skip_space(s.tokens, from + 1, to) }
+                    from >= to || k.condition(mut c, s, from, to, .View, view, 0) == .Some(true)
+                }
+                .Import => {
+                    let import = s.rules[r].import
+                    let media = k.imports[import].media
+                    let fits = k.media_fits(mut c, s, media.from.to_u64(), media.to.to_u64(), view)
+                    news = news || fits != k.imports[import].on
+                    k.imports[import].on = fits
+                    continue
+                }
+                _ => continue
+            }
+            news = news || on != s.rules[r].on
+            s.rules[r].on = on
+        }
+        k.sheets[i] = move s
+    }
+    news
+}
+
+/// Looks at the attributes of the nodes that sheets belong to, and answers whether that turned one on
+/// or off.
+priv fn Cascade.check_owners(mut k: Cascade, mut c: Css, d: dom.Dom, view: Viewport, again: bool) -> bool {
+    let news = false
+    for i in 0..k.owned.len() {
+        let node = k.owned[i].node
+        let media = d.attr_or_empty(node, "media")
+        if d.is_tag(node, .Link) && d.has_attr(node, "disabled") { media = "not all" }
+        if !again && media == k.owned[i].media { continue }
+        let on = k.text_fits(mut c, media, view)
+        news = news || on != k.owned[i].on
+        k.owned[i].media = move media
+        k.owned[i].on = on
+    }
+    news
+}
+
+/// Whether media queries written in `text` fit a view.
+pub fn Cascade.text_fits(mut k: Cascade, mut c: Css, text: str, view: Viewport) -> bool {
+    let s = Sheet.new("")
+    let all = s.add(mut c, text)
+    k.media_fits(mut c, s, all.from.to_u64(), all.to.to_u64(), view)
 }
 
 // --- The index ----------------------------------------------------------------------------------
@@ -189,73 +360,290 @@ priv const WITH_NAME: u32 = 1
 priv const WITH_ID: u32 = 2
 priv const WITH_CLASS: u32 = 3
 
+/// What `build` collects.
+priv struct Gathered {
+    /// Slots with the bucket they belong in. The rank has the number of the layer for its place.
+    slots: Vec<(u64, Slot)>
+    /// The first one is for rules outside of all layers.
+    layers: Vec<LayerNode>
+    faces: Vec<Face>
+    registered: Map<dom.Word, Registered>
+}
+
+@derive(Copy)
+priv struct LayerNode {
+    parent: u32
+    name: dom.Word
+    /// Among all layers, from the weakest to the strongest.
+    place: u64
+}
+
+/// A font that `@font-face` declares, as `font.Fonts.declare` takes it.
+@derive(Eq)
+priv struct Face {
+    family: str
+    weights: (u16, u16)
+    italic: bool
+    urls: Vec<str>
+    ranges: Vec<(u32, u32)>
+}
+
 /// Sorts the rules of all sheets into buckets.
-priv fn Cascade.build(mut k: Cascade, d: dom.Dom) {
+priv fn Cascade.build(mut k: Cascade, c: Css, d: dom.Dom, mut fonts: font.Fonts) {
     k.blocks = []
-    // Slots with the bucket they belong in.
-    let all: Vec<(u64, Slot)> = []
-    k.gather(0, BROWSER, mut all)
-    if d.quirks { k.gather(1, BROWSER, mut all) }
+    k.frames = Map.new()
+    let g = Gathered { slots: [], layers: [LayerNode { parent: NOTHING, name: dom.NO_WORD, place: 0 }], faces: [], registered: Map.new() }
+    k.gather(c, 0, BROWSER, 0, mut g)
+    if d.quirks { k.gather(c, 1, BROWSER, 0, mut g) }
     k.owned.sort_by { a, b => if a.node == b.node { .Equal } else if d.is_before(a.node, b.node) { .Less } else { .Greater } }
     for i in 0..k.owned.len() {
         let sheet = k.owned[i].sheet
-        k.gather(sheet, PAGE, mut all)
+        if k.owned[i].on { k.gather(c, sheet, PAGE, 0, mut g) }
     }
-    all.sort_by { a, b => a.0.cmp(b.0) }
+    let next: u64 = 0
+    place_layers(mut g.layers, 0, mut next)
+    g.layers[0].place = LAYER_MASK
+    for s in mut g.slots {
+        let layer = s.1.rank >> LAYER & LAYER_MASK
+        s.1.rank = s.1.rank & ~(LAYER_MASK << LAYER) | g.layers[layer].place << LAYER
+    }
+
+    g.slots.sort_by { a, b => a.0.cmp(b.0) }
     k.buckets = Map.new()
-    k.slots = Vec.with_capacity(all.len())
+    k.slots = Vec.with_capacity(g.slots.len())
     let i: u64 = 0
-    while i < all.len() {
+    while i < g.slots.len() {
         let from = i
-        while i < all.len() && all[i].0 == all[from].0 {
-            k.slots.push(all[i].1)
+        while i < g.slots.len() && g.slots[i].0 == g.slots[from].0 {
+            k.slots.push(g.slots[i].1)
             i += 1
         }
-        k.buckets.insert(all[from].0, span(from, i))
+        k.buckets.insert(g.slots[from].0, span(from, i))
+    }
+
+    for f in g.faces {
+        if k.faces.contains(f) { continue }
+        fonts.declare(f.family, f.weights, f.italic, f.urls, f.ranges)
+        k.faces.push(f.clone())
+    }
+    if g.registered != k.vars.registered {
+        // Which properties go on to children is part of every set.
+        k.vars.sets = [VarSet { items: [], inherited: 0 }]
+        k.vars.known_sets = Map.new()
+        k.vars.registered = move g.registered
+        k.seen = []
     }
 }
 
-/// Collects the rules of a sheet.
-priv fn Cascade.gather(mut k: Cascade, sheet: u32, level: u64, mut all: Vec<(u64, Slot)>) {
+/// Numbers the layers inside of `of`, and then `of` itself, which is stronger than those.
+priv fn place_layers(mut layers: Vec<LayerNode>, of: u64, mut next: u64) {
+    for i in of + 1..layers.len() { if layers[i].parent == of { place_layers(mut layers, i, mut next) } }
+    layers[of].place = std.num.min(next, LAYER_MASK - 1)
+    next += 1
+}
+
+/// The layer with a name inside of another, made if it is new. Without a name it always is.
+priv fn Gathered.layer(mut g: Gathered, parent: u32, name: dom.Word) -> u32 {
+    if name != dom.NO_WORD {
+        for i in 0..g.layers.len() { if g.layers[i].parent == parent && g.layers[i].name == name { return i.to_u32() } }
+    }
+    if g.layers.len() >= LAYER_MASK { return parent }
+    g.layers.push(LayerNode { parent, name, place: 0 })
+    (g.layers.len() - 1).to_u32()
+}
+
+priv fn Gathered.layer_path(mut g: Gathered, parent: u32, names: Vec<dom.Word>) -> u32 {
+    let at = parent
+    if names.is_empty() { return g.layer(parent, dom.NO_WORD) }
+    for name in names { at = g.layer(at, name) }
+    at
+}
+
+/// Collects the rules of a sheet that apply.
+priv fn Cascade.gather(mut k: Cascade, c: Css, sheet: u32, level: u64, layer: u32, mut g: Gathered) {
     for i in 0..k.sheets[sheet].top.len() {
         let r = k.sheets[sheet].top[i]
-        k.gather_rule(sheet, r, level, mut all)
+        k.gather_rule(c, sheet, r, level, layer, mut g)
     }
 }
 
-priv fn Cascade.gather_rule(mut k: Cascade, sheet: u32, r: u32, level: u64, mut all: Vec<(u64, Slot)>) {
-    let list = k.sheets[sheet].rules[r].list
-    let decls = k.sheets[sheet].rules[r].decls
-    if list != NO_LIST && decls.from < decls.to && k.blocks.len() < ORDER_MASK {
-        let order = k.blocks.len()
-        k.blocks.push(Block { sheet, decls, flags: k.sheets[sheet].flags(decls) })
-        let chains = k.sel.lists[list]
-        for i in chains.from..chains.to {
-            let chain = k.sel.chains[i]
-            let slot = Slot {
-                parts: chain.parts, pseudo: chain.pseudo, around: k.sel.around(chain.parts),
-                rank: level << LEVEL | LAYER_MASK << LAYER | chain.weight.to_u64() << WEIGHT | order,
-            }
-            let keys: Vec<u64> = []
-            if !k.sel.keys(chain.parts, mut keys) { keys = [bucket(ANY_ELEMENT, dom.NO_WORD)] }
-            for key in keys { all.push((key, slot)) }
+priv fn Cascade.gather_rule(mut k: Cascade, c: Css, sheet: u32, r: u32, level: u64, outer: u32, mut g: Gathered) {
+    let rule: view Rule = k.sheets[sheet].rules[r]
+    let head = rule.head
+    let layer = outer
+    match rule.kind {
+        .Style | .Nested => {
+            let list = rule.list
+            let text = rule.text
+            let decls = rule.decls
+            if list != NO_LIST && decls.from < decls.to { k.gather_style(c, sheet, text, decls, list, level, layer, mut g) }
         }
+        .Media | .Supports | .Container => if !rule.on { return }
+        .Layer => {
+            let names = k.sheets[sheet].layer_names(c, head.from.to_u64(), head.to.to_u64())
+            layer = if names.is_empty() { g.layer(outer, dom.NO_WORD) } else { g.layer_path(outer, names[0]) }
+        }
+        .LayerNames => {
+            for names in k.sheets[sheet].layer_names(c, head.from.to_u64(), head.to.to_u64()) { let _ = g.layer_path(outer, names) }
+            return
+        }
+        .Import => {
+            let import: view Imported = k.imports[rule.import]
+            if import.in_layer { layer = g.layer_path(outer, import.layer) }
+            let inner = import.sheet
+            if rule.on && import.on && inner != NOTHING { k.gather(c, inner, level, layer, mut g) }
+            return
+        }
+        .FontFace => {
+            if k.sheets[sheet].face(c, rule) is .Some(face) { g.faces.push(face) }
+            return
+        }
+        .Property => {
+            let block = rule.block
+            let name = k.sheets[sheet].tokens[head.from].word
+            let text = rule.text
+            if k.register(c, sheet, text, block) is .Some(it) { g.registered.insert(name, it) }
+            return
+        }
+        .Keyframes => {
+            let name = k.sheets[sheet].tokens[head.from].word
+            let ends: Vec<u32> = []
+            for frame in rule.rules {
+                let f: view Rule = k.sheets[sheet].rules[frame]
+                if f.decls.from == f.decls.to || !k.sheets[sheet].is_last_frame(c, f.head) || k.blocks.len() >= ORDER_MASK { continue }
+                ends.push(k.blocks.len().to_u32())
+                k.blocks.push(Block { sheet, text: f.text, decls: f.decls, flags: k.sheets[sheet].flags(c, f.decls) })
+            }
+            k.frames.insert(name, move ends)
+            return
+        }
+        .Keyframe => return
     }
     for i in 0..k.sheets[sheet].rules[r].rules.len() {
         let child = k.sheets[sheet].rules[r].rules[i]
-        k.gather_rule(sheet, child, level, mut all)
+        k.gather_rule(c, sheet, child, level, layer, mut g)
     }
 }
 
+/// Collects a block of declarations for the selectors of a list.
+priv fn Cascade.gather_style(mut k: Cascade, c: Css, sheet: u32, text: u32, decls: Span, list: u32, level: u64, layer: u32, mut g: Gathered) {
+    if k.blocks.len() >= ORDER_MASK { return }
+    let order = k.blocks.len()
+    let chains = k.sel.lists[list]
+    for i in chains.from..chains.to {
+        let chain = k.sel.chains[i]
+        let slot = Slot {
+            parts: chain.parts, pseudo: chain.pseudo, around: k.sel.around(chain.parts),
+            rank: level << LEVEL | layer.to_u64() << LAYER | chain.weight.to_u64() << WEIGHT | order,
+        }
+        let keys: Vec<u64> = []
+        if !k.sel.keys(chain.parts, mut keys) { keys = [bucket(ANY_ELEMENT, dom.NO_WORD)] }
+        for key in keys { g.slots.push((key, slot)) }
+    }
+    k.blocks.push(Block { sheet, text, decls, flags: k.sheets[sheet].flags(c, decls) })
+}
+
+/// Whether a frame of `@keyframes`, with these selectors, is for the end.
+priv fn Sheet.is_last_frame(s: Sheet, c: Css, head: Span) -> bool {
+    for i in head.from..head.to {
+        let t = s.tokens[i]
+        if t.kind == .Percent && t.num == 100.0 || t.kind == .Name && lower(c, t.word) == "to" { return true }
+    }
+    false
+}
+
+/// What an `@property` rule says, unless it isn't valid.
+priv fn Cascade.register(mut k: Cascade, c: Css, sheet: u32, text: u32, block: Span) -> Option<Registered> {
+    let s: view Sheet = k.sheets[sheet]
+    let out = Registered { inherits: false, initial: 0 }
+    let syntax = ""
+    let inherits = ""
+    for (name, value) in s.descriptors(c, block) {
+        if value.from == value.to { continue }
+        let word = c.words.text(s.tokens[value.from].word).to_owned()
+        match name {
+            "syntax" => { syntax = move word }
+            "inherits" => { inherits = move word }
+            "initial-value" => { out.initial = k.vars.value(s.text_of(text, value), s.tokens.view_of()[value.from..value.to]) }
+            _ => {}
+        }
+    }
+    // Only a property that takes anything may do without a first value.
+    if syntax == "" || !(inherits is "true" | "false") || syntax != "*" && out.initial == 0 { return .None }
+    out.inherits = inherits == "true"
+    .Some(out)
+}
+
+/// Reads an `@font-face` rule.
+priv fn Sheet.face(s: Sheet, c: Css, rule: Rule) -> Option<Face> {
+    let f = Face { family: "", weights: (400, 400), italic: false, urls: [], ranges: [] }
+    for (name, value) in s.descriptors(c, rule.block) {
+        let v = s.tokens.view_of()[value.from..value.to]
+        if v.is_empty() { continue }
+        match name {
+            "font-family" => {
+                f.family = c.words.text(v[0].word).to_owned()
+                for t in v[1..] { if t.kind == .Name { f.family = "${f.family} ${c.words.text(t.word).to_owned()}" } }
+            }
+            "font-weight" => {
+                let found: Vec<u16> = []
+                for t in v {
+                    if t.kind == .Number { found.push(t.num.to_u16()) }
+                    if t.kind == .Name { found.push(if lower(c, t.word) == "bold" { 700 } else { 400 }) }
+                }
+                if found.len() > 0 { f.weights = (found[0], found[found.len() - 1]) }
+            }
+            "font-style" => { f.italic = lower(c, v[0].word) is "italic" | "oblique" }
+            "src" => {
+                let i: u64 = 0
+                while i < v.len() {
+                    let end = find_kind(v, i, v.len(), .Comma)
+                    let (a, b) = trim(v, i, end)
+                    // The format comes behind the address.
+                    let usable = a < b && v[a].kind == .Url
+                    for t in v[a..b] { if t.kind is .Name | .String && lower(c, t.word) is "embedded-opentype" | "svg" { usable = false } }
+                    if usable { f.urls.push(c.words.text(v[a].word).to_owned()) }
+                    i = end + 1
+                }
+            }
+            "unicode-range" => { f.ranges = unicode_ranges(s.text_of(rule.text, value)) }
+            _ => {}
+        }
+    }
+    // shortcut: fonts that only name an installed one with `local()` are left out
+    if f.family == "" || f.urls.is_empty() { .None } else { .Some(move f) }
+}
+
+/// `U+26, U+0-7F, U+4??`
+priv fn unicode_ranges(text: str) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    for piece in text.split(",") {
+        let range = piece.trim().ascii_lower_str()
+        if !range.starts_with("u+") { continue }
+        let ends = range[2..].clone().split("-")
+        let low = std.num.parse_u64_radix(ends[0].replace("?", "0"), 16) ?? continue
+        let high = std.num.parse_u64_radix(ends[ends.len() - 1].replace("?", "f"), 16) ?? continue
+        out.push((low.to_u32(), std.num.min(high, 0x10FFFF).to_u32()))
+    }
+    out
+}
+
 /// What a block of declarations has in it.
-priv fn Sheet.flags(s: Sheet, decls: Span) -> u8 {
+priv fn Sheet.flags(s: Sheet, c: Css, decls: Span) -> u8 {
     let flags: u8 = 0
     for i in decls.from..decls.to {
         let decl = s.decls[i]
         flags |= if decl.important { IMPORTANT } else { NORMAL }
         if decl.prop is .Content | .All { flags |= CONTENT }
+        if decl.prop == .Custom { flags |= CUSTOM }
+        if decl.prop is .Animation | .AnimationName | .AnimationFillMode | .AnimationIterationCount { flags |= ANIMATES }
         if decl.value is .Common(word) {
             if word == .Inherit && !decl.prop.is_inherited() { flags |= PEEKS }
+        } else if decl.value is .Open {
+            // What stands behind a comma may be `inherit` too.
+            for j in decl.tokens.from..decl.tokens.to {
+                if s.tokens[j].kind == .Name && c.words.text(s.tokens[j].word).eq_ignore_ascii_case("inherit") { flags |= PEEKS }
+            }
         }
     }
     flags
@@ -396,7 +784,7 @@ priv fn Cascade.attr_block(mut k: Cascade, mut c: Css, text: str) -> u32 {
     let s = std.mem.replace(mut k.sheets[ATTRS], Sheet.new(c.base))
     let decls = k.read_decls(mut c, mut s, text)
     let i = k.attr_blocks.len().to_u32()
-    k.attr_blocks.push(Block { sheet: ATTRS, decls, flags: s.flags(decls) })
+    k.attr_blocks.push(Block { sheet: ATTRS, text: (s.texts.len() - 1).to_u32(), decls, flags: s.flags(c, decls) })
     k.sheets[ATTRS] = move s
     k.known_attrs.insert(text.clone(), i)
     i
@@ -481,6 +869,7 @@ priv fn Cascade.seen_by_children(mut k: Cascade, mut c: Css, style: u32) -> u32 
     if k.seen[style] != NOTHING { return k.seen[style] }
     let s = Style.inherit(c.styles[style])
     // Items of a flex or grid container turn into blocks.
+    s.vars = k.vars.sets[s.vars].inherited
     let display = c.styles[style].display
     if display is .Flex | .InlineFlex | .Grid | .InlineGrid { s.display = .Flex }
     let i = k.number(mut c, s)
@@ -507,52 +896,39 @@ priv fn Cascade.style_for(
 priv fn Cascade.compute(
     mut k: Cascade, mut c: Css, d: dom.Dom, mut fonts: font.Fonts, hinted: dom.NodeId, ranks: Span, parent: Style, pseudo: Pseudo, root: bool,
 ) -> Style {
-    let view = k.view ?? k.scratch.view
-    let x = Cx.new(parent, view)
+    let x = Cx.new(parent, k.view ?? k.scratch.view)
     x.quirks = d.quirks
     x.root = root
     x.root_size = if root { 16.0 } else { k.root_size }
     x.root_line = if root { 19.2 } else { k.root_line }
-    // What `revert` and `revert-layer` go back to.
-    let browser = x.s
-    let below = x.s
+    x.s.vars = k.vars_for(c, ranks, parent.vars)
+    let order = k.ranks.slice(ranks.from.to_u64(), ranks.to.to_u64())
+    k.add_frames(c, x.s.vars, mut order)
     for step in 0..3 {
         let phase: u8 = step.to_u8()
         let level = BROWSER
         let layer: u64 = 0
-        browser = x.s
-        below = x.s
-        for i in ranks.from..ranks.to {
-            let rank = k.ranks[i]
-            if rank >> LEVEL != level && level == BROWSER {
+        // What `revert` and `revert-layer` go back to.
+        let browser = x.s
+        let below = x.s
+        for i in 0..=order.len() {
+            // The page's rules start here, if it has any.
+            if level == BROWSER && (i == order.len() || order[i] >> LEVEL != BROWSER) {
+                level = PAGE
                 browser = x.s
                 if hinted.is_some() { hints(mut c, d, hinted, mut x, phase) }
             }
+            if i == order.len() { break }
+            let rank = order[i]
             if rank >> LAYER != layer { below = x.s }
-            level = rank >> LEVEL
             layer = rank >> LAYER
             let block = k.block(rank)
-            let important = level >= PAGE_IMPORTANT
+            let important = rank >> LEVEL >= PAGE_IMPORTANT
             for j in block.decls.from..block.decls.to {
                 let decl = k.sheets[block.sheet].decls[j]
-                if decl.important != important || decl.prop != .All && decl.prop.phase() != phase { continue }
-                match decl.value {
-                    .Plain => {
-                        let v: [Token] = k.sheets[block.sheet].tokens.view_of()[decl.tokens.from..decl.tokens.to]
-                        let _ = apply(mut c, mut x, decl.prop, v)
-                        // For these it means that there is nothing, which isn't the same as an empty text.
-                        if decl.prop == .Content && pseudo is .Before | .After && v[0].kind == .Name && c.words.text(v[0].word) == "none" {
-                            x.s.content = .None
-                        }
-                    }
-                    .Open => {}
-                    .Common(word) => put_common(mut x, decl.prop, word, phase, browser, below)
-                }
+                if decl.important != important || decl.prop == .Custom || decl.prop != .All && decl.prop.phase() != phase { continue }
+                k.put(mut c, mut x, block, decl, phase, pseudo, browser, below)
             }
-        }
-        if level == BROWSER {
-            browser = x.s
-            if hinted.is_some() { hints(mut c, d, hinted, mut x, phase) }
         }
         if phase == 0 {
             if x.family != 0 { x.s.font_family = fonts.family_list(c.families[x.family]) }
@@ -569,24 +945,51 @@ priv fn Cascade.compute(
     finish(mut c, mut x)
     if root {
         k.root_size = x.s.font_size
-        k.root_line = match x.s.line_height {
-            .Px(px) => px
-            .Number(n) => n * x.s.font_size
-            .Normal => x.metrics.ascent + x.metrics.descent + x.metrics.line_gap
-        }
+        k.root_line = line_px(x.s.line_height, x.s.font_size, x.metrics)
     }
     x.s
+}
+
+/// Puts one declaration into effect.
+priv fn Cascade.put(
+    mut k: Cascade, mut c: Css, mut x: Cx, block: Block, decl: Decl, phase: u8, pseudo: Pseudo, browser: Style, below: Style,
+) {
+    match decl.value {
+        .Plain => {
+            let v: [Token] = k.sheets[block.sheet].tokens.view_of()[decl.tokens.from..decl.tokens.to]
+            let _ = put_value(mut c, mut x, decl.prop, v, pseudo)
+        }
+        .Common(word) => put_common(mut x, decl.prop, word, phase, browser, below)
+        .Open => {
+            let out = Filled { tokens: [], text: "" }
+            let scope = VarScope { won: [], busy: [], parent: x.s.vars, start: x.s.vars }
+            let ok = k.vars.fill_decl(k.sheets, c.words, block.sheet, block.text, decl, mut scope, mut out)
+            let (a, b) = trim(out.tokens, 0, out.tokens.len())
+            let v: [Token] = out.tokens.view_of()[a..b]
+            if ok && v.len() == 1 && v[0].kind == .Name && keyword<Common>(c.words.text(v[0].word)) is .Some(word) {
+                put_common(mut x, decl.prop, word, phase, browser, below)
+            } else if !ok || !put_value(mut c, mut x, decl.prop, v, pseudo) {
+                put_common(mut x, decl.prop, .Unset, phase, browser, below)
+            }
+        }
+    }
+}
+
+priv fn put_value(mut c: Css, mut x: Cx, p: Prop, v: [Token], pseudo: Pseudo) -> bool {
+    let ok = apply(mut c, mut x, p, v)
+    // For these it means that there is nothing, which isn't the same as an empty text.
+    if p == .Content && pseudo is .Before | .After && v.len() == 1 && v[0].kind == .Name && lower(c, v[0].word) == "none" { x.s.content = .None }
+    ok
 }
 
 /// Puts a keyword that every property takes into effect.
 priv fn put_common(mut x: Cx, p: Prop, word: Common, phase: u8, browser: Style, below: Style) {
     let all = p == .All
-    let parts: Vec<Prop> = if all { [Prop.at(i) for i in 0..Prop.index(.InsetInlineStart)] } else { p.longhands() }
+    let parts: Vec<Prop> = if all { [Prop.at(i) for i in Prop.index(.Color)..Prop.index(.InsetInlineStart)] } else { p.longhands() }
     for q in parts {
-        if all && (q is .All | .Custom | .Direction || q.phase() != phase) { continue }
-        let inherit = word == .Inherit || word == .Unset && q.is_inherited()
+        if all && (q == .Direction || q.phase() != phase) { continue }
         if q == .FontFamily { x.family = 0 }
-        if inherit {
+        if word == .Inherit || word == .Unset && q.is_inherited() {
             copy_prop(q, x.parent, mut x.s)
         } else if word == .Revert {
             copy_prop(q, browser, mut x.s)
@@ -598,6 +1001,53 @@ priv fn put_common(mut x: Cx, p: Prop, word: Common, phase: u8, browser: Style, 
     }
 }
 
+/// Adds what animations leave in effect when they are over.
+// shortcut: takes the last frame, also of animations that run backwards
+priv fn Cascade.add_frames(mut k: Cascade, c: Css, set: u32, mut order: Vec<u64>) {
+    if k.frames.is_empty() { return }
+    let names: Vec<dom.Word> = []
+    let stays: Vec<bool> = [false]
+    let endless: Vec<bool> = [false]
+    for rank in order {
+        let block = k.block(rank)
+        if block.flags & ANIMATES == 0 { continue }
+        for j in block.decls.from..block.decls.to {
+            let decl = k.sheets[block.sheet].decls[j]
+            if decl.important != (rank >> LEVEL >= PAGE_IMPORTANT) || !(decl.prop is .Animation | .AnimationName | .AnimationFillMode | .AnimationIterationCount) { continue }
+            let out = Filled { tokens: [], text: "" }
+            let scope = VarScope { won: [], busy: [], parent: set, start: set }
+            if !k.vars.fill_decl(k.sheets, c.words, block.sheet, block.text, decl, mut scope, mut out) { continue }
+            if decl.prop is .Animation | .AnimationName { names = [] }
+            if decl.prop is .Animation | .AnimationFillMode { stays = [] }
+            if decl.prop is .Animation | .AnimationIterationCount { endless = [] }
+            // One animation after the other, between the commas.
+            let i: u64 = 0
+            while i <= out.tokens.len() {
+                let end = find_kind(out.tokens, i, out.tokens.len(), .Comma)
+                let name = dom.NO_WORD
+                let stay = false
+                let forever = false
+                for t in out.tokens.view_of()[i..end] {
+                    if !(t.kind is .Name | .String) { continue }
+                    if k.frames.contains(t.word) { name = t.word }
+                    let word = lower(c, t.word)
+                    stay = stay || word == "forwards" || word == "both"
+                    forever = forever || word == "infinite"
+                }
+                if decl.prop is .Animation | .AnimationName { names.push(name) }
+                if decl.prop is .Animation | .AnimationFillMode { stays.push(stay) }
+                if decl.prop is .Animation | .AnimationIterationCount { endless.push(forever) }
+                i = end + 1
+            }
+        }
+    }
+    for i in 0..names.len() {
+        if !stays[i % stays.len()] || endless[i % endless.len()] { continue }
+        for b in k.frames.get_cloned(names[i]) ?? [] { order.push(ANIMATED << LEVEL | OWN_TREE << TREE | std.num.min(i, 255) << WEIGHT | b.to_u64()) }
+    }
+    sort_ranks(mut order, 0)
+}
+
 // --- Going over the document --------------------------------------------------------------------
 
 /// What has to happen to the children of an element.
@@ -606,7 +1056,9 @@ priv enum Force {
     None
     /// The style around them is another.
     Inherit
-    /// Other rules may match.
+    /// Something that every style depends on is another, here and further inside.
+    Redo
+    /// Other rules may match, here and further inside.
     Match
 }
 
@@ -625,9 +1077,16 @@ pub fn Cascade.update(mut k: Cascade, mut c: Css, mut d: dom.Dom, mut fonts: fon
     k.start(mut c, mut d)
     k.sel.sync(mut d)
     k.m = Matcher.new()
+    let was = k.view ?? Viewport { width: -1.0, ..view }
+    let resized = was.width != view.width || was.height != view.height
+    let moved = resized || was.scale != view.scale || was.dark != view.dark || was.reduced_motion != view.reduced_motion
+        || was.touch != view.touch || was.print != view.print
+    let news = k.check_owners(mut c, d, view, moved || k.changed)
+    if (moved || k.changed) && k.check_view(mut c, view) { news = true }
+    k.view = .Some(view)
     let force = Force.None
-    if k.changed {
-        k.build(d)
+    if news || k.changed {
+        k.build(c, d, mut fonts)
         k.changed = false
         k.ranks = []
         k.lists = []
@@ -635,17 +1094,18 @@ pub fn Cascade.update(mut k: Cascade, mut c: Css, mut d: dom.Dom, mut fonts: fon
         k.made = Map.new()
         k.rows = []
         force = .Match
+    } else if was.dark != view.dark || was.scale != view.scale || resized && k.sheets.any({ s => s.uses_view }) {
+        k.made = Map.new()
+        for row in mut k.rows { row.from = NOTHING }
+        force = .Redo
     }
     if k.lists.is_empty() { k.lists.push(Matched { at: [0; 6], flags: 0 }) }
     if k.known_styles.is_empty() { k.known_styles.insert(c.styles[0].hash(), 0) }
-    if k.view is .Some(old) && !(old.width == view.width && old.height == view.height && old.dark == view.dark) {
-        k.made = Map.new()
-        for row in mut k.rows { row.from = NOTHING }
-        if force == .None { force = .Inherit }
-    }
-    k.view = .Some(view)
     while c.of_node.len() < d.nodes.len() { c.of_node.push(0) }
     while k.rows.len() < d.nodes.len() { k.rows.push(Row { list: 0, from: NOTHING }) }
+
+    // A change to the root element marks the document.
+    if d.nodes[dom.DOCUMENT.i].dirty == .All { force = .Match }
 
     let html = d.html()
     let frames: Vec<Frame> = []
@@ -673,7 +1133,7 @@ pub fn Cascade.update(mut k: Cascade, mut c: Css, mut d: dom.Dom, mut fonts: fon
             // Everything in `rem` changes.
             k.made = Map.new()
             for row in mut k.rows { row.from = NOTHING }
-            inner = std.num.max(inner, Force.Inherit)
+            inner = std.num.max(inner, Force.Redo)
         }
         if dirty < .Inside && inner == .None { continue }
         let names = outer.names
@@ -694,7 +1154,7 @@ priv fn Cascade.visit(mut k: Cascade, mut c: Css, d: dom.Dom, mut fonts: font.Fo
     let list = if fresh { k.match_node(mut c, d, n, outer.names) } else { row.list }
     let peeks = k.lists[list].flags & PEEKS != 0
     let from = if peeks { outer.style } else { k.seen_by_children(mut c, outer.style) }
-    let inner: Force = if dirty == .All || outer.force == .Match { .Match } else { .None }
+    let inner: Force = if dirty == .All || outer.force == .Match { .Match } else if outer.force == .Redo { .Redo } else { .None }
     // Hints aren't in the list, so a change to them shows only when the style is worked out again.
     if list == row.list && from == row.from && !(fresh && may_have_hints(d, n)) { return inner }
     let style = k.style_for(mut c, d, mut fonts, n, list, .None, from)

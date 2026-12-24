@@ -236,7 +236,10 @@ pub fn gen_effect(mut vm: Vm, mut c: Compiler, a: Ast, at: NodeId) {
             c.place(skip)
         }
         .Unary { op, value } if op == .Not || op == .Void => gen_effect(mut vm, mut c, a, value)
-        _ => gen_expr(mut vm, mut c, a, at, c.temp())
+        _ => {
+            let r = c.temp()
+            gen_expr(mut vm, mut c, a, at, r)
+        }
     }
     c.next = saved
 }
@@ -272,7 +275,7 @@ priv fn gen_name(mut vm: Vm, mut c: Compiler, id: NodeId, at: u32, name: Key, to
     } else if name == Name.Undefined.key() {
         c.special(to, SPECIAL_UNDEFINED)
     } else {
-        if c.top == .Builtin { c.stray(mut vm, name) }
+        if c.top == .Builtin && c.task != 0 { c.stray(mut vm, name) }
         c.mark(at)
         c.emit(if peek { .PeekGlobal } else { .GetGlobal }, to, 0, 0)
         c.named(name)
@@ -280,7 +283,8 @@ priv fn gen_name(mut vm: Vm, mut c: Compiler, id: NodeId, at: u32, name: Key, to
     c.place(found)
 }
 
-/// Built-in scripts don't use globals, because a page could change them.
+/// Functions of built-in scripts don't use globals, because a page could change them. What runs at
+/// the start may.
 priv fn Compiler.stray(mut c: Compiler, mut vm: Vm, name: Key) {
     if c.problem == "" { c.problem = "a built-in script uses the global '${vm.key_text(name)}'" }
 }
@@ -293,7 +297,9 @@ priv fn gen_look(mut c: Compiler, name: Key, v: u32, op: Op, to: u32, this: u32,
     while s != 0 && c.scopes[s].level > level {
         let t = c.temp()
         c.read(c.scopes[s].object, t, 0)
-        c.emit(op, to, t, this)
+        // What an `eval` declared is called without `this`.
+        let is_with = c.variables[c.scopes[s].object].name == Name.With.key()
+        c.emit(op, to, t, if this == 0 || is_with { this } else { 2 })
         c.keep(name)
         c.more(name.bits.to_u64())
         c.goes_to(found)
@@ -957,10 +963,14 @@ pub fn gen_arguments(mut vm: Vm, mut c: Compiler, a: Ast, args: List) -> u32 {
     let spread = n > 250
     for i in 0..n.to_u64() { if a.node(a.items(args)[i]) is .Spread(_) { spread = true } }
     if spread {
-        gen_array(mut vm, mut c, a, args, c.temp())
+        let list = c.temp()
+        gen_array(mut vm, mut c, a, args, list)
         return NOWHERE
     }
-    for i in 0..n.to_u64() { gen_expr(mut vm, mut c, a, a.items(args)[i], c.temp()) }
+    for i in 0..n.to_u64() {
+        let r = c.temp()
+        gen_expr(mut vm, mut c, a, a.items(args)[i], r)
+    }
     n
 }
 
@@ -978,7 +988,7 @@ priv fn gen_chain(mut vm: Vm, mut c: Compiler, a: Ast, id: NodeId, to: u32, call
             .TaggedTemplate { tag, .. } => tag
             _ => NO_NODE
         }
-        if first.is_none() || a.node(first) is .Super { break }
+        if first.is_none() || a.node(first) is .Super || a.node(at) is .Call { .. } && c.helper_name(a, first) != NO_KEY { break }
         c.spine.push(at)
         at = first
     }
@@ -1001,9 +1011,9 @@ priv fn gen_chain(mut vm: Vm, mut c: Compiler, a: Ast, id: NodeId, to: u32, call
                 method = true
             }
         }
-        .Call { args, .. } => {
+        .Call { callee: g, args, .. } => {
             x = if alone { to } else { this }
-            gen_super_call(mut vm, mut c, a, at, args, x)
+            if a.node(g) is .Super { gen_super_call(mut vm, mut c, a, at, args, x) } else { gen_helper(mut vm, mut c, a, at, c.helper_name(a, g), args, x) }
         }
         .Ident(name) if called && c.may_hide(c.refs[at.i]) => {
             // What a `with` finds is called as a method of its object.
@@ -1036,7 +1046,7 @@ priv fn gen_chain(mut vm: Vm, mut c: Compiler, a: Ast, id: NodeId, to: u32, call
             method = true
         }
         _ => {
-            let plain = if a.node(at) is .Ident(_) | .This { c.plain(c.refs[at.i]) } else { .None }
+            let plain = if a.node(at) is .Ident(_) | .This { c.plain(c.refs[at.i]) } else { Option<u32>.None }
             if plain is .Some(r) {
                 x = r
             } else {
@@ -1168,7 +1178,10 @@ priv fn gen_tagged(
     }
     let list = vm.new_values([vm.new_values(move cooked).value(), vm.new_values(move raw).value()])
     vm.exec.templates.push(list.value())
-    for i in 0..exprs.len.to_u64() { gen_expr(mut vm, mut c, a, a.items(exprs)[i], c.temp()) }
+    for i in 0..exprs.len.to_u64() {
+        let x = c.temp()
+        gen_expr(mut vm, mut c, a, a.items(exprs)[i], x)
+    }
     c.mark_call(a.start(id), c.text_start(a, first_part(a.node(id))))
     c.emit(if method { .CallMethod } else { .Call }, to, f, exprs.len + 1)
 }
@@ -1209,15 +1222,58 @@ pub fn Compiler.peek_this(mut c: Compiler, to: u32) {
     if x.captured { c.emit(.PeekSlot, to, c.scopes[x.scope].register, x.place) } else { c.move_to(to, x.place) }
 }
 
+/// The name in `$.name`, in a built-in script.
+pub fn Compiler.helper_name(c: Compiler, a: Ast, id: NodeId) -> Key {
+    if c.top != .Builtin { return NO_KEY }
+    let .Member { object, name, .. } = a.node(id) else { return NO_KEY }
+    if a.node(object) is .Ident(k) && k == c.dollar { name } else { NO_KEY }
+}
+
+/// `$.name(...)`: a builtin of the engine, called directly.
+priv fn gen_helper(mut vm: Vm, mut c: Compiler, a: Ast, id: NodeId, name: Key, args: List, to: u32) {
+    let changes = c.refs[id.i] != 0
+    if name == Name.Call.key() {
+        let f = c.temps(2)
+        gen_expr(mut vm, mut c, a, a.items(args)[0], f)
+        if args.len > 1 { gen_expr(mut vm, mut c, a, a.items(args)[1], f + 1) } else { c.special(f + 1, SPECIAL_UNDEFINED) }
+        let more = if args.len > 2 { List { from: args.from + 2, len: args.len - 2 } } else { NO_LIST }
+        let n = gen_arguments(mut vm, mut c, a, more)
+        c.mark(a.start(id))
+        c.emit(if n == NOWHERE { .CallList } else { .CallMethod }, to, f, if n == NOWHERE { 0 } else { n })
+        return
+    }
+    if vm.key_text(name) == "put" {
+        let o = gen_operand(mut vm, mut c, a, a.items(args)[0], changes)
+        let k = gen_operand(mut vm, mut c, a, a.items(args)[1], changes)
+        let v = gen_value(mut vm, mut c, a, a.items(args)[2])
+        c.emit(.PutItem, o, k, v)
+        c.special(to, SPECIAL_UNDEFINED)
+        return
+    }
+    let .Some(which) = c.helpers.get_cloned(name.bits) else {
+        if c.problem == "" { c.problem = "there is no $.${vm.key_text(name)}" }
+        return
+    }
+    let f = c.temps(2)
+    let n = gen_arguments(mut vm, mut c, a, args)
+    c.mark(a.start(id))
+    c.emit(.CallBuiltin, to, f, n)
+    c.more(which.to_u64())
+}
+
 // --- Literals -----------------------------------------------------------------------------------
 
 priv fn gen_template(mut vm: Vm, mut c: Compiler, a: Ast, texts: List, exprs: List, to: u32) {
     let first = c.next
     for i in 0..texts.len.to_u64() {
         if a.node(a.items(texts)[i]) is .TemplateText { cooked, .. } && vm.str_len(cooked) != 0 {
-            c.constant(mut vm, c.temp(), cooked.value())
+            let r = c.temp()
+            c.constant(mut vm, r, cooked.value())
         }
-        if i < exprs.len.to_u64() { gen_expr(mut vm, mut c, a, a.items(exprs)[i], c.temp()) }
+        if i < exprs.len.to_u64() {
+            let r = c.temp()
+            gen_expr(mut vm, mut c, a, a.items(exprs)[i], r)
+        }
     }
     let n = c.next - first
     if n == 0 {

@@ -42,6 +42,7 @@ pub struct Net {
 }
 
 /// What `run` hears.
+@derive(Copy)
 enum Order {
     Start(u64)
     Ended(u64)
@@ -73,6 +74,8 @@ struct Tab {
     /// Nothing until the document's answer begins.
     document: Option<Document> = .None
     held: bool = false
+    /// The job that may decode something in one go.
+    turn: u64 = 0
     log: Vec<Entry> = []
     /// `document.cookie` as the page knows it.
     cookies: str = ""
@@ -94,8 +97,9 @@ struct Job {
     waker: Option<std.sys.Waker> = .None
     /// What the page sends over a socket.
     mail: Vec<Mail> = []
-    /// Bytes it holds.
+    /// About how many bytes the page gave it, and how many its thread has gathered.
     size: u64
+    gathered: u64 = 0
 }
 
 enum Work {
@@ -137,9 +141,9 @@ const MAX_PAGE_WORKING: u64 = 48
 const MAX_PAGE_LASTING: u64 = 30
 /// Of one page to one host, like other browsers.
 const MAX_HOST_WORKING: u64 = 6
-/// What one page may have waiting.
-const MAX_WAITING: u64 = 4000
-const MAX_WAITING_BYTES: u64 = 512 * 1024 * 1024
+/// How many jobs one page may have, and how much of our memory they get.
+const MAX_JOBS: u64 = 4000
+const MAX_BYTES: u64 = 512 * 1024 * 1024
 /// Messages for the loop. Threads wait when it falls behind.
 const MAX_ANSWERS: u64 = 64
 
@@ -221,27 +225,30 @@ pub fn Net.navigate(n: Net, tab: u32, from: Option<u32>, move t: page.Navigation
     n.forget(tab)
     let key = std.sync.next_unique_id()
     std.sync.Shared.with_mutex(n.state, { mut s => s.pages.push(Tab { number: tab, key }) })
-    let (method, address) = (t.method.clone(), t.url.clone())
+    let (method, address, size) = (t.method.clone(), t.url.clone(), t.body.len() + t.url.len())
     let lost = from.is_some() && source.is_none()
     let made = if lost { Result<Quest, Error>.Err(.Failed("The page that leads there is gone")) } else { try Quest.document(move t, move source) }
-    n.begin(key, 0, method, address, move made)
+    n.begin(key, 0, method, address, size, move made)
 }
 
 /// Starts a request of page `tab`.
 pub fn Net.fetch(n: Net, tab: u32, move r: page.Request) {
     let key = n.key(tab) ?? return
     let (id, method, address) = (r.id, r.method.clone(), r.url.clone())
+    let size = r.url.len() + r.method.len() + r.referrer.len() + r.referrer_policy.len() + r.integrity.len()
+    for i in 0..r.headers.len() { size += r.headers[i].0.len() + r.headers[i].1.len() }
+    // There are several copies of all but the body.
+    size = 4 * size + r.body.len()
     let from = n.document(key)
     let made = if from is .Some(d) { try Quest.of(move r, d) } else { Result<Quest, Error>.Err(.Failed("This page has no document yet")) }
-    n.begin(key, id, method, address, move made)
+    n.begin(key, id, method, address, size, move made)
 }
 
-priv fn Net.begin(n: Net, tab: u64, id: u32, method: str, address: str, move made: Result<Quest, Error>) {
+priv fn Net.begin(n: Net, tab: u64, id: u32, method: str, address: str, size: u64, move made: Result<Quest, Error>) {
     match move made {
         .Ok(q) => {
             let lasting = false
             for i in 0..q.headers.len() { if q.headers[i].1.contains("text/event-stream") { lasting = true } }
-            let size = q.body.len()
             n.add(tab, id, q.to.authority(), lasting, size, .Load(q))
         }
         .Err(.Failed(why)) => {
@@ -295,9 +302,9 @@ pub fn Net.take(n: Net) -> Vec<(u32, page.In)> {
 
 /// The document of page `tab` got another address, by `history.pushState` or a `#fragment`. Answers
 /// false, and changes nothing, when that address isn't the page's to take.
-pub fn Net.move_page(n: Net, tab: u32, to: str) -> bool {
+pub fn Net.move_page(n: Net, tab: u32, address: str) -> bool {
     let key = n.key(tab) ?? return false
-    let to = url.parse(to, .None) catch { url.BadUrl { .. } => return false }
+    let to = url.parse(address, .None) catch { url.BadUrl { .. } => return false }
     std.sync.Shared.with_mutex(n.state, { mut s => s.move_page(key, to) })
 }
 
@@ -367,7 +374,11 @@ fn Net.key(n: Net, tab: u32) -> Option<u64> {
 priv fn Net.work(n: Net, key: u64) needs { Outside } {
     let job = std.sync.Shared.with_mutex(n.state, { mut s => s.start(key) })
     if move job is .Some((tab, id, work)) { n.serve(key, tab, id, move work) }
-    std.sync.Shared.with_mutex(n.state, { mut s => s.end(key) })
+    call(std.sync.Shared.with_mutex(n.state, { mut s =>
+        let waiting = s.pass_turn(key)
+        s.end(key)
+        waiting
+    }))
     let _ = n.orders.try_send(.Ended(key))
 }
 
@@ -419,10 +430,33 @@ fn Net.is_stopped(n: Net, key: u64) -> bool {
     std.sync.Shared.with_mutex(n.state, { mut s => if s.job(key) is .Some(i) { s.jobs[i].stopped } else { true } })
 }
 
-/// This request goes on for as long as the page likes.
+/// This request goes on for as long as the page likes. It makes room for others, as long as there
+/// aren't too many of its kind.
 fn Net.is_lasting(n: Net, key: u64) {
-    std.sync.Shared.with_mutex(n.state, { mut s => if s.job(key) is .Some(i) { s.jobs[i].lasting = true } })
+    std.sync.Shared.with_mutex(n.state, { mut s =>
+        if s.job(key) is .Some(i) {
+            let (all, of_page, _) = s.at_work(s.jobs[i].tab, "", true)
+            if all < MAX_LASTING && of_page < MAX_PAGE_LASTING { s.jobs[i].lasting = true }
+        }
+    })
     n.schedule()
+}
+
+/// The thread of this job keeps `size` bytes, if the page may have that much.
+fn Net.gather(n: Net, key: u64, size: u64) fails { Error } {
+    let fits = std.sync.Shared.with_mutex(n.state, { mut s =>
+        if s.job(key) is .Some(i) {
+            s.jobs[i].gathered = size
+            s.bytes_of(s.jobs[i].tab) <= MAX_BYTES
+        } else { true }
+    })
+    if !fits { fail .Failed("This page wants too much at once") }
+}
+
+/// Waits until no other job of the page decodes something in one go. A few bytes can become very
+/// many, and then there are only those of one job.
+fn Net.wait_turn(n: Net, mut h: Hand) needs { Outside } fails { Error } {
+    while !std.sync.Shared.with_mutex(n.state, { mut s => s.take_turn(h.tab, h.key) }) { let _ = h.pause(n, FOREVER)? }
 }
 
 fn Net.document(n: Net, tab: u64) -> Option<Document> {
@@ -559,16 +593,46 @@ fn State.job(s: State, key: u64) -> Option<u64> {
 
 priv fn State.add(mut s: State, move j: Job) -> bool {
     let count: u64 = 0
-    let size = j.size
-    for x in s.jobs.view_linear() {
-        if x.tab == j.tab {
-            count += 1
-            size += x.size
-        }
-    }
-    let fits = count < MAX_WAITING && size <= MAX_WAITING_BYTES
+    for x in s.jobs.view_linear() { if x.tab == j.tab { count += 1 } }
+    let fits = count < MAX_JOBS && s.bytes_of(j.tab) + j.size <= MAX_BYTES
     if fits { s.jobs.push_linear(move j) } else { j.release() }
     fits
+}
+
+/// How much the jobs of a page hold.
+fn State.bytes_of(s: State, tab: u64) -> u64 {
+    let sum: u64 = 0
+    for j in s.jobs.view_linear() { if j.tab == tab { sum += j.size + j.gathered } }
+    sum
+}
+
+/// How many jobs have started: of all pages, of this one, and of this one to one host.
+priv fn State.at_work(s: State, tab: u64, host: str, lasting: bool) -> (u64, u64, u64) {
+    let all: u64 = 0
+    let of_page: u64 = 0
+    let of_host: u64 = 0
+    for x in s.jobs.view_linear() {
+        if !x.started || x.lasting != lasting { continue }
+        all += 1
+        if x.tab == tab { of_page += 1 }
+        if x.tab == tab && x.host == host { of_host += 1 }
+    }
+    (all, of_page, of_host)
+}
+
+priv fn State.take_turn(mut s: State, tab: u64, key: u64) -> bool {
+    let i = s.tab(tab) ?? return true
+    if s.pages[i].turn != key && s.job(s.pages[i].turn).is_some() { return false }
+    s.pages[i].turn = key
+    true
+}
+
+/// A job ends. Answers the threads that may have waited for its turn.
+priv fn State.pass_turn(mut s: State, key: u64) -> Vec<std.sys.Waker> {
+    let wakers: Vec<std.sys.Waker> = Vec.new_linear()
+    let i = s.pages.find_index({ p => p.turn == key }) ?? return wakers
+    for j in s.jobs.view_linear() { if j.tab == s.pages[i].key && j.waker is .Some(w) { wakers.push_linear(w.share()) } }
+    wakers
 }
 
 /// Marks the jobs that may start now, and answers their keys.
@@ -580,15 +644,7 @@ priv fn State.choose(mut s: State) -> Vec<u64> {
         if s.jobs[i].started { continue }
         let (tab, host, lasting) = (s.jobs[i].tab, s.jobs[i].host.clone(), s.jobs[i].lasting)
         if full.any({ f => f.0 == tab && f.2 == lasting && (f.1 == host || f.1.is_empty()) }) { continue }
-        let all: u64 = 0
-        let of_page: u64 = 0
-        let of_host: u64 = 0
-        for x in s.jobs.view_linear() {
-            if !x.started || x.lasting != lasting { continue }
-            all += 1
-            if x.tab == tab { of_page += 1 }
-            if x.tab == tab && x.host == host { of_host += 1 }
-        }
+        let (all, of_page, of_host) = s.at_work(tab, host, lasting)
         if all >= (if lasting { MAX_LASTING } else { MAX_WORKING }) { continue }
         if of_page >= (if lasting { MAX_PAGE_LASTING } else { MAX_PAGE_WORKING }) {
             full.push((tab, "", lasting))

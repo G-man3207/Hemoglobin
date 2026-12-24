@@ -76,6 +76,8 @@ struct Conn {
 enum Line {
     Plain(tls.io.Wire)
     Secure(tls.io.Stream)
+    /// TLS 1.2
+    Older(Older)
     /// Nothing more comes than what has arrived.
     Closed
 }
@@ -112,7 +114,7 @@ fn Net.connect(n: Net, mut h: Hand, u: url.Url, from: Space) -> Conn needs { Out
         let limit = if i + 1 < addresses.len() { std.num.min(until, std.sys.Clock.now() + 3 * SECOND) } else { until }
         match try n.dial(mut h, address, limit) {
             .Ok(fd) => {
-                let line: Line = if secure { .Secure(n.encrypt(mut h, move fd, host, until)?) } else { .Plain(tls.io.Wire.new(move fd)) }
+                let line: Line = if secure { n.secure(mut h, move fd, address, host, until)? } else { .Plain(tls.io.Wire.new(move fd)) }
                 return Conn { line: move line, to: destination(u), space }
             }
             .Err(Error.Aborted) => fail .Aborted
@@ -155,7 +157,7 @@ priv fn Net.dial(n: Net, mut h: Hand, address: std.sys.SocketAddr, until: u64) -
 }
 
 /// Waits for the server whatever the loop calls. Answers false when it's too late.
-priv fn Hand.wait_ready(mut h: Hand, n: Net, server: std.os.BorrowedFd, want: std.sys.InterestFlag, until: u64) -> bool
+fn Hand.wait_ready(mut h: Hand, n: Net, server: std.os.BorrowedFd, want: std.sys.InterestFlag, until: u64) -> bool
     needs { Outside } fails { Error } {
     loop {
         match h.wait(n, server, std.sys.Interest.of(want), until)? {
@@ -166,8 +168,21 @@ priv fn Hand.wait_ready(mut h: Hand, n: Net, server: std.os.BorrowedFd, want: st
     }
 }
 
-/// The TLS handshake.
-priv fn Net.encrypt(n: Net, mut h: Hand, move fd: std.os.Fd, host: str, until: u64) -> tls.io.Stream from {}
+/// Encrypts a connection. A server without TLS 1.3 gets another one, with TLS 1.2.
+priv fn Net.secure(n: Net, mut h: Hand, move fd: std.os.Fd, address: std.sys.SocketAddr, host: str, until: u64) -> Line from {} needs { Outside } fails { Error } {
+    let line = move fd
+    if !std.sync.Shared.with_mutex(n.state, { mut s => s.older.contains(host) }) {
+        if n.encrypt(mut h, move line, host, until)? is .Some(s) { return .Secure(s) }
+        line = n.dial(mut h, address, until)?
+    }
+    let r = try n.encrypt_older(mut h, move line, host, until)
+    // Should it be a newer server by now, the next try starts with that.
+    std.sync.Shared.with_mutex(n.state, { mut s => if r.is_ok() { let _ = s.older.insert(host.clone()) } else { let _ = s.older.remove(host) } })
+    .Older(r?)
+}
+
+/// The handshake of TLS 1.3. Nothing when the server doesn't have that.
+priv fn Net.encrypt(n: Net, mut h: Hand, move fd: std.os.Fd, host: str, until: u64) -> Option<tls.io.Stream> from {}
     needs { Outside } fails { Error } {
     let prepared: Result<tls.Client, Error> = try {
         let name = tls.ServerName.parse(host) catch { tls.BadServerName { .. } => fail Error.Failed("$host is not a name a server can have") }
@@ -191,8 +206,8 @@ priv fn Net.encrypt(n: Net, mut h: Hand, move fd: std.os.Fd, host: str, until: u
     let begun = tls.io.Handshake.from_client_manual(client, move fd, seed, std.sys.Clock.wall())
     client.close()
     loop (shake: tls.io.Handshake = begun) {
-        match shake.advance() catch { e => fail .Failed("Could not connect to $host: ${tls_error(e)}") } {
-            .Open { stream } => break stream
+        match shake.advance() catch { e => if is_older(e) { return .None } else { fail .Failed("Could not connect to $host: ${tls_error(e)}") } } {
+            .Open { stream } => break .Some(stream)
             .Waiting { hs } => {
                 let want: std.sys.InterestFlag = if hs.wants_write() { .Writable } else { .Readable }
                 match try h.wait_ready(n, hs.borrow_fd(), want, until) {
@@ -215,6 +230,7 @@ fn Conn.wait(c: Conn, n: Net, mut h: Hand, want: std.sys.Interest, until: u64) -
     match c.line {
         .Plain(w) => h.wait(n, w.borrow(), want, until)?
         .Secure(s) => h.wait(n, s.borrow_fd(), want, until)?
+        .Older(o) => h.wait(n, o.borrow(), want, until)?
         .Closed => h.pause(n, until)?
     }
 }
@@ -270,6 +286,15 @@ fn Conn.offer(mut c: Conn, bytes: [u8]) -> (u64, bool) needs { Outside } fails {
             if trouble is .Some(e) { fail .Failed("The connection broke: ${tls_error(e)}") }
             (took, clear)
         }
+        .Older(o) => {
+            let took = o.write(bytes)
+            let sent = o.wire.drain()
+            c.line = .Older(move o)
+            match sent {
+                .Ok(clear) => (took, clear)
+                .Err(e) => fail .Failed("The connection broke: ${tls_error(e)}")
+            }
+        }
         .Closed => {
             c.line = .Closed
             fail .Failed("The connection is closed")
@@ -313,6 +338,11 @@ fn Conn.collect(mut c: Conn) -> Got needs { Outside } fails { Error } {
                 c.line = .Secure(move next)
                 f
             }
+            .Older(o) => {
+                let r = try o.read(mut c.rx)
+                c.line = .Older(move o)
+                r?
+            }
             .Closed => {
                 c.line = .Closed
                 tls.io.Flow.Ended
@@ -334,6 +364,7 @@ fn Conn.close(move c: Conn) needs { Outside } {
     match move line {
         .Plain(w) => w.close()
         .Secure(s) => s.close()
+        .Older(o) => o.close()
         .Closed => {}
     }
 }
@@ -343,6 +374,15 @@ fn Conn.is_quiet(mut c: Conn) -> bool needs { Outside } {
     c.rx.is_empty() && (try c.collect()) is .Ok(.Late)
 }
 
+/// Whether a handshake ended as it does with a server that has no TLS 1.3. Some of them just hang up.
+priv fn is_older(e: tls.Error) -> bool {
+    match e {
+        .Protocol { rule: .VersionDowngrade, .. } | .Alert { code: 40 | 70 | 71, .. } | .Truncated { at: .ServerHello } => true
+        .Io { fault } => fault.kind is .Other { code } && code == std.os.ECONNRESET
+        _ => false
+    }
+}
+
 /// What went wrong, as the end of a sentence.
 priv fn io_error(e: std.sys.IoError) -> Error { .Failed(lower_first(e.kind.message())) }
 
@@ -350,7 +390,7 @@ priv fn lower_first(text: str) -> str {
     if text.is_empty() { "" } else { "${std.text.lower(text[..1])}${text[1..]}" }
 }
 
-priv fn tls_error(e: tls.Error) -> str {
+fn tls_error(e: tls.Error) -> str {
     match e {
         .Cert { fault, .. } => match fault {
             .Expired => "its certificate has expired"
@@ -359,8 +399,6 @@ priv fn tls_error(e: tls.Error) -> str {
             .NameMismatch => "its certificate is for another name"
             _ => "its certificate is wrong ($fault)"
         }
-        .Protocol { rule: .VersionDowngrade, .. } | .Alert { code: 70, .. } => "it has no TLS 1.3, only older versions"
-        .Alert { code: 40, .. } => "it shares no TLS version or cipher with us; maybe it knows only TLS 1.2"
         .Protocol { rule: .BadRecord, at: .ServerHello } | .Protocol { rule: .RecordOverflow, at: .ServerHello } => "it doesn't speak TLS; is it http:?"
         .Protocol { rule, .. } => "it breaks the rules of TLS ($rule)"
         .Alert { code, .. } => "it refuses the TLS connection (alert $code)"

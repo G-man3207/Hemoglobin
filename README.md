@@ -68,5 +68,5 @@ A plugin is a folder in `~/.config/hemo/plugins` with a `plugin.json` that says 
 ## What it lacks
 
 - Video and audio, WebAssembly, WebGL, service workers, and extensions of other browsers.
-- TLS is version 1.3 only, in Blood's own implementation, which nobody outside the project has audited.
+- An audit of its TLS by somebody outside the project: version 1.3 is Blood's own package, and 1.2, for servers that have nothing newer, is `net/older.blood`.
 - HTTP/2 and HTTP/3; requests go over HTTP/1.1.

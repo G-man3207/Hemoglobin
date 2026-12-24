@@ -1,0 +1,191 @@
+/// Destructuring: taking a value apart into variables and other targets.
+namespace js
+
+/// How the names in a pattern get their values.
+@derive(Copy, Eq)
+pub enum Binds {
+    Assign
+    /// For the first time: `let`, `const`, parameters, `catch`.
+    Declare
+}
+
+/// The name a target gives to a nameless function, or `NO_KEY`.
+pub fn target_name(a: Ast, id: NodeId) -> Key { if a.node(id) is .Ident(name) { name } else { NO_KEY } }
+
+/// Takes the value in `from` apart. `value` is the expression it is of, for messages: `id` itself
+/// inside another pattern, and `NO_NODE` for arguments and the like.
+pub fn gen_pattern(mut vm: Vm, mut c: Compiler, a: Ast, id: NodeId, from: u32, how: Binds, value: NodeId) {
+    let saved = c.next
+    match a.node(id) {
+        .Ident(_) if how == .Declare => c.init(c.refs[id.i], from)
+        .ArrayPattern(list) => gen_array_pattern(mut vm, mut c, a, id, list, from, how, value)
+        .ObjectPattern(list) => gen_object_pattern(mut vm, mut c, a, id, list, from, how, value)
+        _ => {
+            let target = gen_target(mut vm, mut c, a, id, false, false)
+            gen_write(mut vm, mut c, a, target, from, a.start(id))
+        }
+    }
+    c.next = saved
+}
+
+/// One element of a pattern: its target, and the value it takes when there is none.
+@derive(Copy)
+priv struct Element {
+    target: NodeId
+    default: NodeId
+    /// What an assignment evaluates before it asks for the value.
+    place: Target
+    /// The register the value goes into first, often the variable itself.
+    register: u32
+}
+
+priv fn gen_element(mut vm: Vm, mut c: Compiler, a: Ast, id: NodeId, how: Binds) -> Element {
+    let x = Element { target: id, default: NO_NODE, place: .Nothing, register: 0 }
+    if a.node(id) is .Default { target, value } {
+        x.target = target
+        x.default = value
+    }
+    if how == .Assign { x.place = gen_target(mut vm, mut c, a, x.target, true, false) }
+    if a.node(x.target) is .Ident(_) && how == .Declare {
+        let v = c.refs[x.target.i]
+        if v != 0 && !c.variables[v].captured && !c.variables[v].checked && (x.default.is_none() || c.variables[v].kind != .Var) {
+            x.register = c.variables[v].place
+            return x
+        }
+    }
+    x.register = c.temp()
+    x
+}
+
+/// Once the value is in its register: the default value, and the target.
+priv fn gen_store(mut vm: Vm, mut c: Compiler, a: Ast, x: Element, how: Binds) {
+    if x.default.is_some() {
+        let given = c.label()
+        c.jump_on(.JumpDefined, x.register, given)
+        gen_named(mut vm, mut c, a, x.default, target_name(a, x.target), x.register)
+        c.place(given)
+    }
+    if how == .Assign {
+        gen_write(mut vm, mut c, a, x.place, x.register, a.start(x.target))
+    } else {
+        gen_pattern(mut vm, mut c, a, x.target, x.register, how, x.target)
+    }
+}
+
+/// Whether taking an element can fail, or run code that can.
+priv fn is_plain_element(a: Ast, id: NodeId) -> bool {
+    match a.node(id) {
+        .None | .Ident(_) => true
+        .Rest(target) => a.node(target) is .Ident(_)
+        _ => false
+    }
+}
+
+priv fn gen_array_pattern(mut vm: Vm, mut c: Compiler, a: Ast, id: NodeId, list: List, from: u32, how: Binds, value: NodeId) {
+    let it = c.temps(3)
+    let called = c.mark_value(a, value, a.start(id))
+    c.emit(.Iterate, it, from, called * ITERATE_RESULT)
+    let guarded = how == .Assign
+    for i in 0..list.len.to_u64() { if !is_plain_element(a, a.items(list)[i]) { guarded = true } }
+    let (handler, caught) = (c.label(), if guarded { c.temp() } else { 0 })
+    if guarded {
+        c.push_control(.Iteration, NOWHERE, NOWHERE, it)
+        c.guard(handler, caught)
+    }
+    let free = c.next
+    for i in 0..list.len.to_u64() {
+        c.next = free
+        let e = a.items(list)[i]
+        let next = c.label()
+        if a.node(e) is .Rest(target) {
+            let x = gen_element(mut vm, mut c, a, target, how)
+            let t = c.temp()
+            let done = c.label()
+            c.emit(.Rest, t, it, 0)
+            c.more(0)
+            c.goes_to(done)
+            gen_append_rest(mut c, t, it, done)
+            c.move_to(x.register, t)
+            gen_store(mut vm, mut c, a, x, how)
+            continue
+        }
+        if e.is_none() {
+            c.emit(.Step, c.temp(), it, 0)
+            c.more(0)
+            c.goes_to(next)
+            c.place(next)
+            continue
+        }
+        let x = gen_element(mut vm, mut c, a, e, how)
+        c.emit(.Step, x.register, it, 0)
+        c.more(0)
+        c.goes_to(next)
+        c.place(next)
+        gen_store(mut vm, mut c, a, x, how)
+    }
+    c.next = free
+    if guarded { c.pop_control() }
+    c.emit(.Close, it, 0, 0)
+    if !guarded { return }
+    let done = c.label()
+    c.jump(done)
+    c.place(handler)
+    gen_close_and_throw(mut c, it, caught, false)
+    c.place(done)
+}
+
+priv fn gen_object_pattern(mut vm: Vm, mut c: Compiler, a: Ast, id: NodeId, list: List, from: u32, how: Binds, value: NodeId) {
+    let n = list.len.to_u64()
+    let first = NO_KEY
+    let rest = false
+    if n > 0 {
+        if a.node(a.items(list)[0]) is .PropertyPattern { key, computed, .. } && !computed {
+            if a.node(key) is .String(s) { first = vm.key_of(s) }
+        }
+        rest = a.node(a.items(list)[n - 1]) is .Rest(_)
+    }
+    // Inside another pattern, reading the first property complains just as well.
+    if value != id || how == .Assign || first == NO_KEY {
+        let called = c.mark_value(a, value, a.start(id))
+        c.emit(.Destructure, from, called, 0)
+        c.keep(first)
+        c.more(first.bits.to_u64())
+    }
+    // `...rest` leaves out what the others took.
+    let taken = if rest { c.temps(list.len - 1) } else { 0u32 }
+    let free = c.next
+    for i in 0..n {
+        c.next = free
+        match a.node(a.items(list)[i]) {
+            .PropertyPattern { key, target, computed } => {
+                let k = if rest { taken + i.to_u32() } else { c.temp() }
+                let name = NO_KEY
+                if !computed && a.node(key) is .String(s) {
+                    name = vm.key_of(s)
+                    if rest || name.is_index() { c.key(mut vm, k, name) }
+                } else {
+                    gen_expr(mut vm, mut c, a, key, k)
+                    c.emit(.ToKey, k, k, 0)
+                }
+                let x = gen_element(mut vm, mut c, a, target, how)
+                if name == NO_KEY || name.is_index() {
+                    c.mark(a.start(key))
+                    c.emit(.GetItem, x.register, from, k)
+                } else {
+                    c.get(mut vm, x.register, from, name, a.start(key))
+                }
+                gen_store(mut vm, mut c, a, x, how)
+            }
+            .Rest(target) => {
+                let x = gen_element(mut vm, mut c, a, target, how)
+                let t = c.temp()
+                c.emit(.NewObject, t, 0, 0)
+                c.emit(.CopyProps, t, from, taken)
+                c.more(n - 1)
+                c.move_to(x.register, t)
+                gen_store(mut vm, mut c, a, x, how)
+            }
+            _ => {}
+        }
+    }
+}

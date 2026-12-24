@@ -1,0 +1,356 @@
+/// Functions as objects: making them, their properties, `arguments`, classes, and the class
+/// `Function` with its kin.
+namespace js
+
+/// Builtins tied to running code.
+@derive(Copy)
+pub enum RunFn {
+    /// `new Function(...)`; the flags say which of the four kinds of functions.
+    New(u32)
+    Method(FunctionMethod)
+    /// `next`, `throw` and `return` of generators, and of async ones.
+    Resume(Resumption)
+    ResumeAsync(Resumption)
+    /// The argument of `return` on an async generator is known. `Args.data` is the generator.
+    Returned(bool)
+    Eval
+    /// `caller` and `arguments` of functions, which nobody may use.
+    Poison
+    /// `$.keepFromSync(f)`: see `Exec.from_sync`.
+    KeepFromSync
+    Module(ModuleFn)
+}
+
+@derive(Copy, js.Builtins)
+@js.Builtins(length: 1)
+pub enum FunctionMethod {
+    Call
+    @js.Builtins(length: 2) Apply
+    Bind
+    @js.Builtins(length: 0) ToString
+    /// `[Symbol.hasInstance]`
+    HasInstance
+}
+
+priv fn init_run(mut p: page.Page) {
+    let nothing = p.vm.add_obj(NO_OBJECT, .Values, 0)
+    p.vm.reserve_slots(nothing, 1)
+    p.vm.exec.nothing = nothing
+    p.vm.exec.fields_key = p.vm.new_private(p.vm.new_str("fields"))
+    let proto = p.vm.proto(.Function)
+    p.vm.define(proto, Name.Length.key(), ZERO, CONFIGURABLE)
+    p.vm.define(proto, Name.Name.key(), p.vm.empty.value(), CONFIGURABLE)
+    let ctor = define_class(mut p, "Function", 1, .Function, .Run(.New(0)))
+    for f in [FunctionMethod.Call, .Apply, .Bind, .ToString] {
+        let i = FunctionMethod.index(f)
+        define_method(mut p, proto, FunctionMethod.name(i), FunctionMethod.length(i), .Run(.Method(f)))
+    }
+    let has_instance = p.vm.new_native("[Symbol.hasInstance]", 1, .Run(.Method(.HasInstance)))
+    p.vm.define(proto, WellKnown.HasInstance.key(), has_instance.value(), FIXED)
+    let poison = p.vm.new_native("", 0, .Run(.Poison))
+    for name in [Name.Length, .Name] { p.vm.set_prop_flags(poison, p.vm.find_slot(p.vm.objs[poison.id].shape, name.key()), 0) }
+    p.vm.objs[poison.id].flags &= ~EXTENSIBLE
+    for name in [Name.Caller, .Arguments] {
+        p.vm.define_accessor(proto, name.key(), poison.value(), poison.value(), CONFIGURABLE)
+    }
+    // The other three have no global name.
+    for (name, class, flags, instances) in [
+        ("GeneratorFunction", Proto.GeneratorFunction, CODE_GENERATOR, Proto.Generator),
+        ("AsyncFunction", .AsyncFunction, CODE_ASYNC, .AsyncFunction),
+        ("AsyncGeneratorFunction", .AsyncGeneratorFunction, CODE_GENERATOR | CODE_ASYNC, .AsyncGenerator),
+    ] {
+        let c = make_class(mut p, name, 1, class, .Run(.New(flags)))
+        p.vm.replace_proto(c, ctor)
+        let own = p.vm.proto(class)
+        p.vm.define(own, Name.Constructor.key(), c.value(), CONFIGURABLE)
+        p.vm.define(c, Name.Prototype.key(), own.value(), FIXED)
+        define_tag(mut p, own, name)
+        if instances == .AsyncFunction { continue }
+        let each = p.vm.proto(instances)
+        p.vm.define(own, Name.Prototype.key(), each.value(), CONFIGURABLE)
+        p.vm.define(each, Name.Constructor.key(), own.value(), CONFIGURABLE)
+        define_tag(mut p, each, if flags & CODE_ASYNC != 0 { "AsyncGenerator" } else { "Generator" })
+        for i in 0..Resumption.count() {
+            let how = Resumption.at(i)
+            define_method(mut p, each, Resumption.name(i), 1, if flags & CODE_ASYNC != 0 { .Run(.ResumeAsync(how)) } else { .Run(.Resume(how)) })
+        }
+    }
+    let global = p.vm.global
+    define_method(mut p, global, "eval", 1, .Run(.Eval))
+    run_builtin(mut p, "generator", GENERATOR_SCRIPT, [("keepFromSync", Native.Run(.KeepFromSync))])
+    run_builtin(mut p, "module", MODULE_SCRIPT, [
+        ("keepRunModules", Native.Run(.Module(.Keep))), ("nextModule", .Run(.Module(.Next))),
+        ("moduleThrew", .Run(.Module(.Threw))), ("moduleRan", .Run(.Module(.Ran))),
+    ])
+}
+
+/// These run when a builtin or the page calls them. When a script does, `begin_other` mostly finds
+/// a way without another level on Blood's stack.
+priv fn run_call(mut p: page.Page, f: RunFn, this: Value, a: Args) -> Value fails { Throw } {
+    let x = p.vm.arg(a, 0)
+    match f {
+        .New(flags) => new_function_from(mut p, flags, a)?
+        .Method(.Call) => {
+            let rest = if a.len > 1 { p.vm.exec.stack[(a.base + 1).to_u64()..(a.base + a.len).to_u64()].to_vec() } else { [] }
+            call(mut p, this, x, rest)?
+        }
+        .Method(.Apply) => {
+            let list = p.vm.arg(a, 1)
+            let args: Vec<Value> = []
+            if !list.is_nullish() {
+                if !list.is_obj() { fail type_error(mut p, "CreateListFromArrayLike called on non-object") }
+                for i in 0..length_of(mut p, list.as_obj())? { args.push(get(mut p, list.as_obj(), p.vm.index_key(i))?) }
+            }
+            call(mut p, this, x, args)?
+        }
+        .Method(.Bind) => bind_function(mut p, this, a)?
+        .Method(.ToString) => {
+            let text = function_text(mut p, this)?
+            p.vm.new_str(move text).value()
+        }
+        .Method(.HasInstance) => if this.is_obj() { Value.bool(ordinary_instance_of(mut p, x, this.as_obj())?) } else { FALSE }
+        .Resume(how) => {
+            let method = p.vm.new_native("", 1, .Run(.Resume(how)))
+            call(mut p, method.value(), this, [x])?
+        }
+        .ResumeAsync(how) => {
+            let method = p.vm.new_native("", 1, .Run(.ResumeAsync(how)))
+            call(mut p, method.value(), this, [x])?
+        }
+        .Returned(ok) => {
+            generator_returned(mut p, a.data.as_obj(), x, ok)
+            UNDEFINED
+        }
+        .Eval => if x.is_str() { eval_outside(mut p, x.as_str())? } else { x }
+        .Poison => {
+            // Sloppy functions only keep it to themselves.
+            let hidden = CODE_STRICT | CODE_ARROW | CODE_METHOD | CODE_ASYNC | CODE_GENERATOR | CODE_BUILTIN
+            if this.is_obj() && p.vm.objs[this.index()].kind is .Function(f) && p.vm.exec.codes[f.code].flags & hidden == 0 { return NULL }
+            fail type_error(mut p, "'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them")
+        }
+        .Module(f) => module_call(mut p, f, a)?
+        .KeepFromSync => {
+            p.vm.exec.from_sync = x
+            UNDEFINED
+        }
+    }
+}
+
+/// A closure: which code, the scope it was made in, and where `super` looks.
+@derive(Copy)
+pub struct Func {
+    pub code: u32
+    pub scope: Object
+    pub home: Object
+}
+
+pub fn Func.trace(f: Func, vm: Vm, mut m: Marker) {
+    m.object(f.scope)
+    m.object(f.home)
+}
+
+pub fn Vm.new_function(mut vm: Vm, code: u32, scope: Object, home: Object) -> Object {
+    let flags = vm.exec.codes[code].flags
+    let class: Proto = match flags & (CODE_ASYNC | CODE_GENERATOR) {
+        0 => .Function
+        CODE_ASYNC => .AsyncFunction
+        CODE_GENERATOR => .GeneratorFunction
+        _ => .AsyncGeneratorFunction
+    }
+    let plain = flags & (CODE_ASYNC | CODE_GENERATOR | CODE_ARROW | CODE_METHOD) == 0
+    let proto = vm.proto(class)
+    vm.add_obj(proto, .Function(Func { code, scope, home }), EXTENSIBLE | EXOTIC | LAZY | (if plain { CONSTRUCTOR } else { 0 }))
+}
+
+/// Gives a `LAZY` function its `length`, `name` and `prototype` properties.
+priv fn fill_function(mut p: page.Page, o: Object) {
+    if p.vm.objs[o.id].flags & LAZY == 0 { return }
+    p.vm.objs[o.id].flags &= ~(LAZY | EXOTIC)
+    let .Function(f) = p.vm.objs[o.id].kind else {
+        // What resolves or rejects a promise.
+        p.vm.define(o, Name.Length.key(), Value.int(1), CONFIGURABLE)
+        p.vm.define(o, Name.Name.key(), p.vm.empty.value(), CONFIGURABLE)
+        return
+    }
+    let c = p.vm.exec.codes[f.code]
+    p.vm.define(o, Name.Length.key(), Value.int(c.length.to_u64()), CONFIGURABLE)
+    let name = if c.name == NO_KEY { "" } else { p.vm.key_text(c.name) }
+    let prefix = if c.flags & CODE_GETTER != 0 { "get " } else if c.flags & CODE_SETTER != 0 { "set " } else { "" }
+    p.vm.define(o, Name.Name.key(), p.vm.new_str("$prefix$name").value(), CONFIGURABLE)
+    if c.flags & CODE_GENERATOR != 0 {
+        let up = p.vm.proto(if c.flags & CODE_ASYNC != 0 { .AsyncGenerator } else { .Generator })
+        p.vm.define(o, Name.Prototype.key(), p.vm.add_obj(up, .Plain, EXTENSIBLE).value(), WRITABLE)
+    } else if p.vm.objs[o.id].flags & CONSTRUCTOR != 0 && c.flags & CODE_CLASS == 0 {
+        let proto = p.vm.new_object()
+        p.vm.define(proto, Name.Constructor.key(), o.value(), HIDDEN)
+        p.vm.define(o, Name.Prototype.key(), proto.value(), WRITABLE)
+    }
+}
+
+/// Gives a function the name of the property it goes into. `prefix`: 1 for a getter, 2 for a
+/// setter.
+priv fn name_function(mut p: page.Page, o: Object, key: Value, prefix: u32) {
+    let text = if key.is_symbol() {
+        let s = p.vm.key_str(key.as_key())
+        if s == NO_STR { "" } else { "[${p.vm.text(s)}]" }
+    } else {
+        value_name(mut p, key)
+    }
+    fill_function(mut p, o)
+    // A class with a static `name` keeps that.
+    if p.vm.own_slot(o, Name.Name.key()) is .Some(d) && (d.flags & ACCESSOR != 0 || !d.value.is_str()) { return }
+    let before = match prefix { 1 => "get ", 2 => "set ", _ => "" }
+    p.vm.define(o, Name.Name.key(), p.vm.new_str("$before$text").value(), CONFIGURABLE)
+}
+
+priv fn value_name(mut p: page.Page, key: Value) -> str { if key.is_str() { p.vm.text(key.as_str()) } else { number_text(key.as_num()) } }
+
+/// What the source says between the start and the end of a function.
+priv fn function_text(mut p: page.Page, v: Value) -> str fails { Throw } {
+    if !p.vm.is_callable(v) { fail type_error(mut p, "Function.prototype.toString requires that 'this' be a Function") }
+    if p.vm.objs[v.index()].kind is .Function(f) {
+        let c = p.vm.exec.codes[f.code]
+        if c.flags & CODE_BUILTIN == 0 { return p.vm.exec.sources[c.source].text[c.from.to_u64()..c.to.to_u64()].clone() }
+    }
+    let name = if p.vm.objs[v.index()].kind is .Bound { .. } | .Proxy { .. } { "" } else { function_name(mut p, v) }
+    "function $name() { [native code] }"
+}
+
+/// `f.bind(this, ...args)`
+priv fn bind_function(mut p: page.Page, f: Value, a: Args) -> Value fails { Throw } {
+    if !p.vm.is_callable(f) { fail type_error(mut p, "Bind must be called on a function") }
+    let target = f.as_obj()
+    let proto = get_proto(mut p, target)?
+    let o = p.vm.add_obj(proto, .Bound { target, this: p.vm.arg(a, 0) }, EXTENSIBLE | (p.vm.objs[target.id].flags & CONSTRUCTOR))
+    if a.len > 1 { p.vm.objs[o.id].items = p.vm.exec.stack[(a.base + 1).to_u64()..(a.base + a.len).to_u64()].to_vec() }
+    let left = 0.0
+    if has_own(mut p, target, Name.Length.key())? {
+        let n = get_name(mut p, target, .Length)?
+        if n.is_num() && n.as_num() == n.as_num() { left = (n.as_num().trunc() - a.len.saturating_sub(1).to_f64()).max(0.0) }
+    }
+    p.vm.define(o, Name.Length.key(), Value.num(left), CONFIGURABLE)
+    let name = get_name(mut p, target, .Name)?
+    let text = if name.is_str() { p.vm.text(name.as_str()) } else { "" }
+    p.vm.define(o, Name.Name.key(), p.vm.new_str("bound $text").value(), CONFIGURABLE)
+    o.value()
+}
+
+/// `new Function("a", "b", "return a + b")`
+priv fn new_function_from(mut p: page.Page, flags: u32, a: Args) -> Value fails { Throw } {
+    let params = ""
+    let body = ""
+    for i in 0..a.len {
+        let text = to_text(mut p, p.vm.arg(a, i))?
+        if i + 1 == a.len {
+            body = move text
+        } else {
+            if i > 0 { params.push(",") }
+            params.push(text)
+        }
+    }
+    let kind = match flags { 0 => "function", CODE_ASYNC => "async function", CODE_GENERATOR => "function*", _ => "async function*" }
+    let whole = "($kind anonymous($params\n) {\n$body\n})"
+    // Each part has to make sense alone, or one could close what the other opens.
+    for part in ["($kind anonymous(\n) {\n$body\n})", "($kind anonymous($params\n) {\n})", whole.clone()] { check_source(mut p, part)? }
+    let f = compile_dynamic(mut p, whole)?
+    let o = call(mut p, f, UNDEFINED, [])?.as_obj()
+    if p.vm.objs[o.id].kind is .Function(g) { p.vm.exec.codes[g.code].name = p.vm.key("anonymous") }
+    let class: Proto = match flags { 0 => .Function, CODE_ASYNC => .AsyncFunction, CODE_GENERATOR => .GeneratorFunction, _ => .AsyncGeneratorFunction }
+    let proto = proto_from(mut p, a.new_target, class)?
+    p.vm.replace_proto(o, proto)
+    o.value()
+}
+
+// --- `arguments` --------------------------------------------------------------------------------
+
+/// Makes `arguments` and the array of a rest parameter, before other registers get their values.
+priv fn collect_arguments(mut p: page.Page, object: u32, rest: u32, from: u32) {
+    let base = p.vm.exec.base
+    let n = p.vm.exec.count
+    let first = (base + FIRST_PARAMETER).to_u64()
+    let all: Vec<Value> = if object != 0 { p.vm.exec.stack[first..(first + n.to_u64())].to_vec() } else { [] }
+    let more: Vec<Value> = if rest != 0 && from < n { p.vm.exec.stack[(first + from.to_u64())..(first + n.to_u64())].to_vec() } else { [] }
+    if object != 0 {
+        let code = p.vm.exec.codes[p.vm.exec.frames[p.vm.exec.frames.len() - 1].code]
+        // shortcut: `arguments` of sloppy functions doesn't follow the parameters, map it if a page needs that
+        p.vm.debt += all.len() * 8
+        let o = p.vm.add_obj(p.vm.proto(.Object), .Arguments, EXTENSIBLE | EXOTIC)
+        p.vm.objs[o.id].items = move all
+        p.vm.define(o, Name.Length.key(), Value.int(n.to_u64()), HIDDEN)
+        let values = p.vm.peek(p.vm.proto(.Array), Name.Values.key())
+        if code.flags & CODE_STRICT != 0 {
+            let poison = p.vm.own_slot(p.vm.proto(.Function), Name.Caller.key()) ?? Desc {}
+            p.vm.define_accessor(o, Name.Callee.key(), poison.get, poison.get, FIXED)
+        } else {
+            p.vm.define(o, Name.Callee.key(), p.vm.exec.callee, HIDDEN)
+        }
+        p.vm.define(o, WellKnown.Iterator.key(), values, HIDDEN)
+        p.vm.exec.stack[base + object] = o.value()
+    }
+    if rest != 0 { p.vm.exec.stack[base + rest] = p.vm.new_array(move more).value() }
+}
+
+// --- Classes ------------------------------------------------------------------------------------
+
+/// Makes a class and its prototype in `stack[at]`, where its parent is, and behind it.
+priv fn make_class_pair(mut p: page.Page, at: u32, scope: Object, code: u32) fails { Throw } {
+    let parent = p.vm.exec.stack[at]
+    let up = p.vm.proto(.Object)
+    let above = p.vm.proto(.Function)
+    if parent != EMPTY {
+        up = NO_OBJECT
+        if parent != NULL {
+            if !p.vm.is_constructor(parent) { fail type_error(mut p, "Class extends value ${value_text(mut p, parent)} is not a constructor or null") }
+            let proto = get_name(mut p, parent.as_obj(), .Prototype)?
+            if !proto.is_obj() && proto != NULL {
+                fail type_error(mut p, "Class extends value does not have valid prototype property ${value_text(mut p, proto)}")
+            }
+            up = proto.obj_or_none()
+            above = parent.as_obj()
+        }
+    }
+    let proto = p.vm.add_obj(up, .Plain, EXTENSIBLE)
+    let class = p.vm.add_obj(above, .Function(Func { code, scope, home: proto }), EXTENSIBLE | EXOTIC | LAZY | CONSTRUCTOR)
+    fill_function(mut p, class)
+    p.vm.define(class, Name.Prototype.key(), proto.value(), FIXED)
+    p.vm.define(proto, Name.Constructor.key(), class.value(), HIDDEN)
+    p.vm.exec.stack[at] = class.value()
+    p.vm.exec.stack[at + 1] = proto.value()
+}
+
+/// `super(...)`: `stack[at]` is the active constructor and `new.target` follows, with the arguments
+/// behind.
+priv fn begin_super(mut p: page.Page, at: u32, count: u32, to: u32) fails { Throw } {
+    let new_target = p.vm.exec.stack[at + 1]
+    let parent = get_proto(mut p, p.vm.exec.stack[at].as_obj())?
+    if parent.is_none() || !p.vm.is_constructor(parent.value()) {
+        let name = function_name(mut p, parent.value())
+        let class = function_name(mut p, p.vm.exec.stack[at])
+        fail type_error(mut p, "Super constructor ${if name == "" { "null" } else { name }} of ${if class == "" { "anonymous class" } else { class }} is not a constructor")
+    }
+    p.vm.exec.stack[at] = parent.value()
+    begin_new(mut p, at, count, to, new_target)?
+}
+
+/// Runs the function that sets up the fields of a class, if it has one.
+priv fn begin_fields(mut p: page.Page, class: Value, this: Value) fails { Throw } {
+    let .Some(d) = p.vm.own_slot(class.as_obj(), p.vm.exec.fields_key) else { return }
+    let at = p.vm.exec.top
+    p.vm.exec.stack[at] = d.value
+    p.vm.exec.stack[at + 1] = this
+    begin_call(mut p, at, 0, 0, .Drop)?
+}
+
+// --- Tagged templates ---------------------------------------------------------------------------
+
+/// The array of strings a tag function gets: always the same one for the same place in the source.
+pub fn Vm.template_object(mut vm: Vm, which: u64) -> Object {
+    let o = vm.exec.templates[which].as_obj()
+    if !(vm.objs[o.id].kind is .Values) { return o }
+    let cooked = vm.new_array(vm.objs[vm.objs[o.id].items[0].index()].items.clone())
+    let raw = vm.new_array(vm.objs[vm.objs[o.id].items[1].index()].items.clone())
+    vm.define(cooked, Name.Raw.key(), raw.value(), FIXED)
+    for x in [cooked, raw] { vm.objs[x.id].flags = (vm.objs[x.id].flags & ~EXTENSIBLE) | FROZEN | SEALED }
+    vm.exec.templates[which] = cooked.value()
+    cooked
+}

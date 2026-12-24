@@ -1,24 +1,922 @@
-/// Regular expressions: from a pattern to a program, and running it.
+/// RegExp objects, and what String's methods do with them.
+///
+/// Nearly every regular expression is one nobody tampered with. `plain_regexp` recognises those, and
+/// their methods work on the program directly. Where scripts have to run for every match, a method
+/// answers `EMPTY`: the interpreter then calls the function in `NativeFunc.data` with the same
+/// arguments, which is in `script/text.blood`.
 namespace js
 
-// Stub: everything below keeps its signature and gets its real body here.
-
+/// A pattern with flags. Objects made from the same ones share it: `Kind.RegExp` has its number.
 @derive(Default)
 pub struct RegExp {
+    pub program: Program
+    pub pattern: Str = NO_STR
+    /// The pattern as `source` shows it.
     pub source: Str = NO_STR
-    pub flags: Str = NO_STR
+    pub flags: u8 = 0
+    /// The keys of the program's names.
+    names: Vec<Key>
+    /// Where `Vm.regexp.numbers` has it.
+    id: u64 = 0
+    /// The names that `id` is made of.
+    pattern_key: Key = NO_KEY
+    flags_key: Key = NO_KEY
+    /// How many objects use it.
+    users: u32 = 0
 }
 
 pub fn RegExp.trace(r: RegExp, mut m: Marker) {
+    m.str(r.pattern)
     m.str(r.source)
-    m.str(r.flags)
+    m.key(r.pattern_key)
+    m.key(r.flags_key)
+    for k in r.names { m.key(k) }
 }
 
+/// What regular expressions share, and keep from one call to the next.
+@derive(Default)
+pub struct RegexpState {
+    /// Numbers in `Vm.regexps`, by the keys of pattern and flags.
+    numbers: Map<u64, u32>
+    run: RegexpRun
+    /// The last match there was, for whoever asked for it and for `RegExp.$$1` and its kin.
+    last: RegexpRun
+    last_groups: u32 = 0
+    text: Str = NO_STR
+    /// `RegExp.input`, which scripts can set.
+    input: Str = NO_STR
+    /// The properties RegExp.prototype started out with, and the shape in which they were last seen.
+    methods: Vec<(Key, Value)>
+    shape: u32 = 0
+}
+
+pub fn RegexpState.trace(r: RegexpState, mut m: Marker) {
+    m.str(r.text)
+    m.str(r.input)
+    // Or a page could get the number of a function it replaced for one of its own.
+    for (_, f) in r.methods { m.value(f) }
+}
+
+/// Shapes get new numbers: forget the one that was checked. The collector calls it.
+pub fn RegexpState.forget_shapes(mut r: RegexpState) { r.shape = 0 }
+
+@derive(Copy)
+pub enum RegexpFn {
+    /// `RegExp(...)` and `new RegExp(...)`
+    Construct
+    Escape
+    Method(RegexpMethod)
+    Get(RegexpGet)
+    /// The methods that String's methods call.
+    Symbol(RegexpSymbol)
+    /// `RegExp.$$1` and its kin.
+    Static(RegexpStatic)
+    SetInput
+    Help(RegexpHelp)
+}
+
+@derive(Copy, js.Builtins)
+pub enum RegexpMethod {
+    @js.Builtins(length: 1) Exec
+    @js.Builtins(length: 1) Test
+    ToString
+    @js.Builtins(length: 2) Compile
+}
+
+/// The flags come first, in the order of their bits.
+@derive(Copy, Eq, js.Builtins)
+pub enum RegexpGet { HasIndices, Global, IgnoreCase, Multiline, DotAll, Unicode, UnicodeSets, Sticky, Flags, Source }
+
+@derive(Copy, Eq)
+pub enum RegexpSymbol { Match, MatchAll, Replace, Search, Split }
+
+@derive(Copy)
+pub enum RegexpStatic { Input, LastMatch, LastParen, LeftContext, RightContext, Group(u32) }
+
+/// What `script/text.blood` calls.
+@derive(Copy, js.Builtins)
+pub enum RegexpHelp {
+    /// `$$.fallbacks(target, { replace(..) {..} })`: what runs when the builtin methods of `target` give up.
+    Fallbacks
+    /// `$$.create(pattern, flags)`: `new RegExp(pattern, flags)`, whatever the page did to it.
+    Create
+    /// `$$.isRegExp(v)`: whether it was made by RegExp.
+    IsRegExp
+    /// `$$.exec(regexp, text)` with the builtin `exec`.
+    Exec
+    /// `$$.advance(text, i, full)`: the place after the unit or, if `full`, the character at `i`.
+    Advance
+    /// `$$.matches(regexp, text)`: what `regexp_matches` says, or `undefined` when the regular
+    /// expression isn't a plain one.
+    Matches
+    /// `$$.weave(text, matches, parts)`: `text` with those matches replaced.
+    Weave
+    /// `$$.expand(template, text, matched, at, groups, named)`: what `$$&` and so on stand for.
+    Expand
+    /// `$$.replaceText(text, pattern, value, all)` with strings.
+    ReplaceText
+    /// `$$.splitText(text, separator, limit)` with a string.
+    SplitText
+    /// `$$.find(text, part, from)`: `indexOf`.
+    Find
+    /// `$$.cut(text, from, to)`
+    Cut
+}
+
+priv fn init_regexp(mut p: page.Page) {
+    let ctor = define_class(mut p, "RegExp", 2, .RegExp, .Text(.Regexp(.Construct)))
+    let proto = p.vm.proto(.RegExp)
+    define_species(mut p, ctor)
+    define_method(mut p, ctor, "escape", 1, .Text(.Regexp(.Escape)))
+    define_methods<RegexpMethod>(mut p, proto, { f => .Text(.Regexp(.Method(f))) })
+    define_getters<RegexpGet>(mut p, proto, { f => .Text(.Regexp(.Get(f))) })
+    define_symbol_method(mut p, proto, .Match, 1, .Text(.Regexp(.Symbol(.Match))))
+    define_symbol_method(mut p, proto, .MatchAll, 1, .Text(.Regexp(.Symbol(.MatchAll))))
+    define_symbol_method(mut p, proto, .Replace, 2, .Text(.Regexp(.Symbol(.Replace))))
+    define_symbol_method(mut p, proto, .Search, 1, .Text(.Regexp(.Symbol(.Search))))
+    define_symbol_method(mut p, proto, .Split, 2, .Text(.Regexp(.Symbol(.Split))))
+    for name in ["input", "$$_"] {
+        define_accessor_pair(mut p, ctor, name, .Text(.Regexp(.Static(.Input))), .Text(.Regexp(.SetInput)))
+    }
+    for (name, short, get) in [
+        ("lastMatch", "$$&", RegexpStatic.LastMatch), ("lastParen", "$$+", .LastParen), ("leftContext", "$$`", .LeftContext),
+        ("rightContext", "$$'", .RightContext),
+    ] {
+        define_getter(mut p, ctor, name, .Text(.Regexp(.Static(get))))
+        define_getter(mut p, ctor, short, .Text(.Regexp(.Static(get))))
+    }
+    for i in 1..10u32 { define_getter(mut p, ctor, "$$$i", .Text(.Regexp(.Static(.Group(i))))) }
+    run_builtin(mut p, "text", TEXT_SCRIPT, [(RegexpHelp.name(i), Native.Text(.Regexp(.Help(RegexpHelp.at(i))))) for i in 0..RegexpHelp.count()])
+    let shape = p.vm.objs[proto.id].shape
+    let base = p.vm.objs[proto.id].base.to_u64()
+    p.vm.regexp.methods = [(p.vm.shapes[shape].props[i].key, p.vm.slots[base + i]) for i in 0..p.vm.shapes[shape].props.len()]
+}
+
+priv fn regexp_call(mut p: page.Page, f: RegexpFn, this: Value, a: Args) -> Value fails { Throw } {
+    let x = p.vm.arg(a, 0)
+    let y = p.vm.arg(a, 1)
+    match f {
+        .Construct => regexp_construct(mut p, x, y, a.new_target)?
+        .Escape => {
+            if !x.is_str() { fail type_error(mut p, "RegExp.escape requires a string") }
+            p.vm.escape_pattern(x.as_str()).value()
+        }
+        .Method(method) => regexp_method(mut p, method, this, x, y)?
+        .Get(get) => regexp_get(mut p, get, this)?
+        .Symbol(symbol) => regexp_symbol(mut p, symbol, this, x, y)?
+        .Static(get) => {
+            regexp_static_this(mut p, this)?
+            p.vm.last_match(get).value()
+        }
+        .SetInput => {
+            regexp_static_this(mut p, this)?
+            p.vm.regexp.input = to_str(mut p, x)?
+            UNDEFINED
+        }
+        .Help(help) => regexp_help(mut p, help, a)?
+    }
+}
+
+// --- Making them --------------------------------------------------------------------------------
+
 /// What is wrong with a pattern or its flags, if anything. The parser asks for every literal.
-pub fn regexp_problem(mut vm: Vm, pattern: Str, flags: Str) -> Option<str> { .None }
+pub fn regexp_problem(mut vm: Vm, pattern: Str, flags: Str) -> Option<str> {
+    match try vm.regexp_pattern(pattern, flags) {
+        .Ok(_) => .None
+        .Err(e) => .Some(e.message)
+    }
+}
+
+/// The pattern taken apart, and its flags.
+priv fn Vm.regexp_pattern(mut vm: Vm, pattern: Str, flags: Str) -> (Pattern, u8) fails { PatternError } {
+    let letters = vm.text(flags)
+    let .Some(bits) = regexp_flags(letters) else { fail PatternError { message: "Invalid regular expression flags" } }
+    let units = vm.units(pattern)
+    let parsed = parse_pattern(regexp_source(units, bits), bits) catch {
+        PatternError { message } => { fail PatternError { message: "Invalid regular expression: /${from_utf16(units)}/$letters: $message" } }
+    }
+    (move parsed, bits)
+}
+
+/// The characters of a pattern: code points with `u` or `v`, or else units.
+priv fn regexp_source(units: [u16], flags: u8) -> Vec<u32> {
+    if flags & (FLAG_UNICODE | FLAG_UNICODE_SETS) == 0 { return [u.to_u32() for u in units] }
+    let out: Vec<u32> = Vec.with_capacity(units.len())
+    let i: u64 = 0
+    while i < units.len() {
+        let (c, n) = unit_scalar(units, i)
+        out.push(c)
+        i += n
+    }
+    out
+}
 
 /// `/pattern/flags`, or `new RegExp(pattern, flags)`. Throws a SyntaxError for a bad one.
 pub fn new_regexp(mut p: page.Page, pattern: Str, flags: Str) -> Object fails { Throw } {
-    let id = p.vm.regexps.add(RegExp { source: pattern, flags })
-    p.vm.new_kind(.RegExp, .RegExp(id))
+    let id = regexp_number(mut p, pattern, flags)?
+    let proto = p.vm.proto(.RegExp)
+    p.vm.regexp_object(proto, id)
+}
+
+/// The number in `vm.regexps` for a pattern with flags. It is compiled only when no object has it.
+priv fn regexp_number(mut p: page.Page, pattern: Str, flags: Str) -> u32 fails { Throw } {
+    let pattern_key = p.vm.key_of(pattern)
+    let flags_key = p.vm.key_of(flags)
+    let id = pattern_key.bits.to_u64() << 32 | flags_key.bits.to_u64()
+    if p.vm.regexp.numbers.get_cloned(id) is .Some(i) { return i }
+    let compiled = try {
+        let (parsed, bits) = p.vm.regexp_pattern(pattern, flags)?
+        (compile_pattern(move parsed)?, bits)
+    }
+    let (program, bits) = match move compiled {
+        .Ok(done) => done
+        .Err(e) => { fail syntax_error(mut p, e.message) }
+    }
+    p.vm.debt += 256 + program.code.len() * 16 + program.hints.len() + program.text.len() * 2 + program.sets.len() * 64
+    let names = [p.vm.key(name.name) for name in program.names]
+    let source = p.vm.shown_pattern(pattern)
+    let i = p.vm.regexps.add(RegExp { program: move program, pattern, source, flags: bits, names, id, pattern_key, flags_key, users: 0 })
+    p.vm.regexp.numbers.insert(id, i)
+    i
+}
+
+/// A RegExp object. `lastIndex` stays its first property for good, because nobody can delete it.
+priv fn Vm.regexp_object(mut vm: Vm, proto: Object, id: u32) -> Object {
+    vm.regexps.cells[id].users += 1
+    let o = vm.add_obj(proto, .RegExp(id), EXTENSIBLE)
+    vm.add_prop(o, Name.LastIndex.key(), ZERO, WRITABLE)
+    o
+}
+
+/// An object with this one is gone. The collector calls it.
+pub fn Vm.release_regexp(mut vm: Vm, id: u32) {
+    vm.regexps.cells[id].users -= 1
+    if vm.regexps.cells[id].users > 0 { return }
+    let _ = vm.regexp.numbers.remove(vm.regexps.cells[id].id)
+    vm.regexps.remove(id)
+}
+
+priv fn regexp_construct(mut p: page.Page, pattern: Value, flags: Value, new_target: Value) -> Value fails { Throw } {
+    let like_regexp = is_regexp(mut p, pattern)?
+    let target = new_target
+    if new_target.is_undefined() {
+        target = p.vm.ctor(.RegExp).value()
+        if like_regexp && flags.is_undefined() && get_name(mut p, pattern.as_obj(), .Constructor)? == target { return pattern }
+    }
+    let source = pattern
+    let letters = flags
+    if p.vm.regexp_of(pattern) is .Some(id) {
+        source = p.vm.regexps.cells[id].pattern.value()
+        if flags.is_undefined() { letters = p.vm.flag_text(p.vm.regexps.cells[id].flags).value() }
+    } else if like_regexp {
+        source = get_name(mut p, pattern.as_obj(), .Source)?
+        if flags.is_undefined() { letters = get_name(mut p, pattern.as_obj(), .Flags)? }
+    }
+    let proto = proto_from(mut p, target, .RegExp)?
+    let id = regexp_number_of(mut p, source, letters)?
+    p.vm.regexp_object(proto, id).value()
+}
+
+/// The number for a pattern and flags as `new RegExp` takes them.
+priv fn regexp_number_of(mut p: page.Page, pattern: Value, flags: Value) -> u32 fails { Throw } {
+    let source = if pattern.is_undefined() { p.vm.empty } else { to_str(mut p, pattern)? }
+    let letters = if flags.is_undefined() { p.vm.empty } else { to_str(mut p, flags)? }
+    if regexp_flags(p.vm.text(letters)).is_none() {
+        fail syntax_error(mut p, "Invalid flags supplied to RegExp constructor '${p.vm.text(letters)}'")
+    }
+    regexp_number(mut p, source, letters)?
+}
+
+/// The number in `vm.regexps` of an object made by RegExp.
+pub fn Vm.regexp_of(vm: Vm, v: Value) -> Option<u32> {
+    if v.is_obj() && vm.objs[v.index()].kind is .RegExp(id) { .Some(id) } else { .None }
+}
+
+pub fn Vm.flag_text(mut vm: Vm, flags: u8) -> Str {
+    let text = ""
+    for i in 0..8u8 { if (flags >> i) & 1 == 1 { text.push(FLAG_LETTERS[i..i + 1]) } }
+    vm.new_str(move text)
+}
+
+/// A pattern as `source` gives it, so that it can stand between two slashes.
+priv fn Vm.shown_pattern(mut vm: Vm, pattern: Str) -> Str {
+    if vm.str_len(pattern) == 0 { return vm.new_str("(?:)") }
+    let units = vm.units(pattern)
+    let out = TextBuilder.new()
+    let done: u64 = 0
+    let in_class = false
+    let escaped = false
+    for i in 0..units.len() {
+        let c = units[i]
+        let text = match c {
+            10 => "\\n"
+            13 => "\\r"
+            0x2028 => "\\u2028"
+            0x2029 => "\\u2029"
+            '/' if !in_class && !escaped => "\\/"
+            _ => ""
+        }
+        if text != "" {
+            out.push_range(mut vm, pattern, done, if escaped { i - 1 } else { i })
+            out.push_ascii(text)
+            done = i + 1
+        }
+        if !escaped && (c == '[' || c == ']') { in_class = c == '[' }
+        escaped = c == '\\' && !escaped
+    }
+    if done == 0 { return pattern }
+    out.push_range(mut vm, pattern, done, units.len())
+    vm.finish_text(move out)
+}
+
+/// `RegExp.escape(s)`
+priv fn Vm.escape_pattern(mut vm: Vm, s: Str) -> Str {
+    let units = vm.units(s)
+    let out = TextBuilder.new()
+    let done: u64 = 0
+    let i: u64 = 0
+    while i < units.len() {
+        let (c, n) = unit_scalar(units, i)
+        let text = ""
+        if c < 128 {
+            let b = c.to_u8()
+            let shown = std.text.from_scalar(c)
+            if i == 0 && std.text.is_ascii_alnum(b) || ",-=<>#&!%:;@~'`\"".contains(shown) || c == ' ' {
+                text = "\\x${std.text.fmt_hex_u64(c.to_u64(), 2)}"
+            } else if "^$$\\.*+?()[]{}|/".contains(shown) {
+                text = "\\$shown"
+            } else if c >= 9 && c <= 13 {
+                text = "\\${"tnvfr"[(c - 9).to_u64()..(c - 8).to_u64()]}"
+            }
+        } else if c == 0xA0 {
+            text = "\\xa0"
+        } else if is_space(c) || c >= 0xD800 && c < 0xE000 {
+            text = "\\u${std.text.fmt_hex_u64(c.to_u64(), 4)}"
+        }
+        if text != "" {
+            out.push_range(mut vm, s, done, i)
+            out.push_ascii(text)
+            done = i + n
+        }
+        i += n
+    }
+    if done == 0 { return s }
+    out.push_range(mut vm, s, done, units.len())
+    vm.finish_text(move out)
+}
+
+// --- Matching -----------------------------------------------------------------------------------
+
+/// The number of a RegExp that does what it was made for: neither it nor RegExp.prototype got other
+/// methods, and `lastIndex` is a number that can be written.
+pub fn Vm.plain_regexp(mut vm: Vm, v: Value) -> Option<u32> {
+    let .Some(id) = vm.regexp_of(v) else { return .None }
+    let proto = vm.proto(.RegExp)
+    let shape = vm.objs[v.index()].shape
+    if vm.shapes[shape].proto != proto || vm.shapes[shape].props.len() != 1 || vm.shapes[shape].props[0].flags != WRITABLE {
+        return .None
+    }
+    if !vm.slots[vm.objs[v.index()].base].is_num() { return .None }
+    let shared = vm.objs[proto.id].shape
+    let count = vm.regexp.methods.len()
+    if shared != vm.regexp.shape {
+        if vm.shapes[shared].props.len() < count { return .None }
+        for i in 0..count { if vm.shapes[shared].props[i].key != vm.regexp.methods[i].0 { return .None } }
+        vm.regexp.shape = shared
+    }
+    let base = vm.objs[proto.id].base.to_u64()
+    for i in 0..count { if vm.slots[base + i] != vm.regexp.methods[i].1 { return .None } }
+    .Some(id)
+}
+
+/// `ToLength(regexp.lastIndex)`. `o` has to be a RegExp.
+priv fn regexp_last_index(mut p: page.Page, o: Object) -> u64 fails { Throw } {
+    let v = p.vm.slots[p.vm.objs[o.id].base]
+    to_length(mut p, v)?
+}
+
+priv fn set_last_index(mut p: page.Page, o: Object, i: u64) fails { Throw } {
+    if p.vm.shapes[p.vm.objs[o.id].shape].props[0].flags & WRITABLE == 0 {
+        fail type_error(mut p, "Cannot assign to read only property 'lastIndex' of object '[object RegExp]'")
+    }
+    p.vm.slots[p.vm.objs[o.id].base] = Value.int(i)
+}
+
+/// Finds a match from `from` on, or only there when `sticky`. It is then in `p.vm.regexp.last`.
+priv fn regexp_find(mut p: page.Page, id: u32, s: Str, from: u64, sticky: bool) -> bool fails { Throw } {
+    p.vm.flatten(s)
+    let end = p.vm.regexps.cells[id].program.run(p.vm.strs[s.id].chars, from, sticky, mut p.vm.regexp.run)
+    if end == .TooMuch { fail range_error(mut p, "Maximum call stack size exceeded") }
+    if end == .Failed { return false }
+    std.mem.swap(mut p.vm.regexp.run, mut p.vm.regexp.last)
+    p.vm.regexp.last_groups = p.vm.regexps.cells[id].program.groups
+    p.vm.regexp.text = s
+    p.vm.regexp.input = s
+    true
+}
+
+/// The builtin `exec` on a RegExp object, without making a result: the match is in
+/// `p.vm.regexp.last`.
+priv fn regexp_step(mut p: page.Page, o: Object, s: Str) -> bool fails { Throw } {
+    let last = regexp_last_index(mut p, o)?
+    // Reading `lastIndex` can run a script, and that can compile another pattern into the object.
+    let id = p.vm.regexp_of(o.value()) ?? 0
+    let flags = p.vm.regexps.cells[id].flags
+    let moves = flags & (FLAG_GLOBAL | FLAG_STICKY) != 0
+    let from = if moves { last } else { 0 }
+    if from > p.vm.str_len(s) || !regexp_find(mut p, id, s, from, flags & FLAG_STICKY != 0)? {
+        if moves { set_last_index(mut p, o, 0)? }
+        return false
+    }
+    if moves { set_last_index(mut p, o, p.vm.regexp.last.end)? }
+    true
+}
+
+/// `regexp.exec(s)` with the builtin `exec`.
+priv fn regexp_builtin_exec(mut p: page.Page, o: Object, s: Str) -> Value fails { Throw } {
+    if !regexp_step(mut p, o, s)? { return NULL }
+    let id = p.vm.regexp_of(o.value()) ?? 0
+    p.vm.regexp_result(id).value()
+}
+
+/// `regexp.exec(s)` with whatever `exec` it has.
+priv fn regexp_exec(mut p: page.Page, v: Value, s: Str) -> Value fails { Throw } {
+    if p.vm.plain_regexp(v).is_some() { return regexp_builtin_exec(mut p, v.as_obj(), s)? }
+    let exec = get_name(mut p, v.as_obj(), .Exec)?
+    if p.vm.is_callable(exec) {
+        let r = call(mut p, exec, v, [s.value()])?
+        if !r.is_obj() && r != NULL { fail type_error(mut p, "RegExp exec method returned something other than an Object or null") }
+        return r
+    }
+    if p.vm.regexp_of(v).is_none() { fail regexp_receiver(mut p, "exec", v) }
+    regexp_builtin_exec(mut p, v.as_obj(), s)?
+}
+
+/// What group `i` matched last, or `undefined`. Group 0 is the whole match.
+priv fn Vm.last_group(mut vm: Vm, i: u32) -> Value {
+    let part = vm.last_part(i)
+    if part.text == NO_STR { UNDEFINED } else { vm.slice(part.text, part.from, part.to).value() }
+}
+
+priv fn Vm.last_part(vm: Vm, i: u32) -> TextPart {
+    if i == 0 { return TextPart { text: vm.regexp.text, from: vm.regexp.last.start, to: vm.regexp.last.end } }
+    let from = vm.regexp.last.registers[i * 2 - 2]
+    let to = vm.regexp.last.registers[i * 2 - 1]
+    if from == NO_REGISTER || to == NO_REGISTER { return TextPart { text: NO_STR, from: 0, to: 0 } }
+    TextPart { text: vm.regexp.text, from: from.to_u64(), to: to.to_u64() }
+}
+
+/// The array that `exec` gives for the last match, which regexp `id` made.
+priv fn Vm.regexp_result(mut vm: Vm, id: u32) -> Object {
+    let groups = vm.regexps.cells[id].program.groups
+    let items: Vec<Value> = Vec.with_capacity(groups.to_u64() + 1)
+    for i in 0..(groups + 1) { items.push(vm.last_group(i)) }
+    let named = vm.named_groups(id, items)
+    let indices = if vm.regexps.cells[id].flags & FLAG_INDICES != 0 { vm.match_indices(id) } else { UNDEFINED }
+    let out = vm.new_array(move items)
+    vm.add_prop(out, Name.Index.key(), Value.int(vm.regexp.last.start), OPEN)
+    vm.add_prop(out, Name.Input.key(), vm.regexp.text.value(), OPEN)
+    vm.add_prop(out, Name.Groups.key(), named, OPEN)
+    if !indices.is_undefined() { vm.add_prop(out, Name.Indices.key(), indices, OPEN) }
+    out
+}
+
+/// The object with a property for each name in the pattern, or `undefined` when there is none. `items`
+/// has what the groups matched, by number.
+priv fn Vm.named_groups(mut vm: Vm, id: u32, items: Vec<Value>) -> Value {
+    let count = vm.regexps.cells[id].names.len()
+    if count == 0 { return UNDEFINED }
+    let o = vm.add_obj(NO_OBJECT, .Plain, EXTENSIBLE)
+    for i in 0..count {
+        let v = UNDEFINED
+        // At most one group of a name took part.
+        for g in vm.regexps.cells[id].program.names[i].groups { if !items[g].is_undefined() { v = items[g] } }
+        vm.add_prop(o, vm.regexps.cells[id].names[i], v, OPEN)
+    }
+    o.value()
+}
+
+/// `named_groups` for the last match.
+priv fn Vm.last_names(mut vm: Vm, id: u32) -> Value {
+    let items = [vm.last_group(i) for i in 0..(vm.regexps.cells[id].program.groups + 1)]
+    vm.named_groups(id, items)
+}
+
+/// `indices`, for the flag `d`: where each group starts and ends.
+priv fn Vm.match_indices(mut vm: Vm, id: u32) -> Value {
+    let items: Vec<Value> = []
+    for i in 0..(vm.regexps.cells[id].program.groups + 1) {
+        let part = vm.last_part(i)
+        items.push(if part.text == NO_STR { UNDEFINED } else { vm.new_array([Value.int(part.from), Value.int(part.to)]).value() })
+    }
+    let named = vm.named_groups(id, items)
+    let out = vm.new_array(move items)
+    vm.add_prop(out, Name.Groups.key(), named, OPEN)
+    out.value()
+}
+
+/// The place after the unit at `i`, or after the character when `full`.
+priv fn Vm.advance(mut vm: Vm, s: Str, i: u64, full: bool) -> u64 {
+    if full && i + 1 < vm.str_len(s) { i + vm.code_point(s, i).1 } else { i + 1 }
+}
+
+/// Goes on to the next match of a `g` regexp after the last one. `at` says where to look.
+priv fn regexp_next(mut p: page.Page, id: u32, s: Str, mut at: u64) -> bool fails { Throw } {
+    let flags = p.vm.regexps.cells[id].flags
+    if at > p.vm.str_len(s) || !regexp_find(mut p, id, s, at, flags & FLAG_STICKY != 0)? { return false }
+    let end = p.vm.regexp.last.end
+    at = if end == p.vm.regexp.last.start { p.vm.advance(s, end, flags & (FLAG_UNICODE | FLAG_UNICODE_SETS) != 0) } else { end }
+    true
+}
+
+// --- Methods ------------------------------------------------------------------------------------
+
+priv fn regexp_receiver(mut p: page.Page, method: str, this: Value) -> Throw {
+    let shown = value_text(mut p, this)
+    type_error(mut p, "Method RegExp.prototype.$method called on incompatible receiver $shown")
+}
+
+priv fn regexp_method(mut p: page.Page, f: RegexpMethod, this: Value, x: Value, y: Value) -> Value fails { Throw } {
+    if !this.is_obj() { fail regexp_receiver(mut p, RegexpMethod.name(RegexpMethod.index(f)), this) }
+    match f {
+        .Exec => {
+            if p.vm.regexp_of(this).is_none() { fail regexp_receiver(mut p, "exec", this) }
+            let s = to_str(mut p, x)?
+            regexp_builtin_exec(mut p, this.as_obj(), s)?
+        }
+        .Test => {
+            let s = to_str(mut p, x)?
+            if p.vm.plain_regexp(this).is_some() { return Value.bool(regexp_step(mut p, this.as_obj(), s)?) }
+            Value.bool(regexp_exec(mut p, this, s)? != NULL)
+        }
+        .ToString => {
+            let source = to_str(mut p, get_name(mut p, this.as_obj(), .Source)?)?
+            let flags = to_str(mut p, get_name(mut p, this.as_obj(), .Flags)?)?
+            let slash = p.vm.ascii_strs[47]
+            let start = text_concat(mut p, slash, source)?
+            let most = text_concat(mut p, start, slash)?
+            text_concat(mut p, most, flags)?.value()
+        }
+        .Compile => {
+            let .Some(old) = p.vm.regexp_of(this) else { fail regexp_receiver(mut p, "compile", this) }
+            // Subclasses count on their constructor to run.
+            if p.vm.proto_of(this.as_obj()) != p.vm.proto(.RegExp) { fail regexp_receiver(mut p, "compile", this) }
+            let id = if p.vm.regexp_of(x) is .Some(other) {
+                if !y.is_undefined() { fail type_error(mut p, "Invalid regular expression flags") }
+                other
+            } else {
+                regexp_number_of(mut p, x, y)?
+            }
+            p.vm.regexps.cells[id].users += 1
+            p.vm.objs[this.index()].kind = .RegExp(id)
+            p.vm.release_regexp(old)
+            set_last_index(mut p, this.as_obj(), 0)?
+            this
+        }
+    }
+}
+
+priv fn regexp_get(mut p: page.Page, f: RegexpGet, this: Value) -> Value fails { Throw } {
+    let name = RegexpGet.name(RegexpGet.index(f))
+    if !this.is_obj() { fail type_error(mut p, "RegExp.prototype.$name getter called on non-object ${value_text(mut p, this)}") }
+    if f == .Flags {
+        if p.vm.plain_regexp(this) is .Some(id) { return p.vm.flag_text(p.vm.regexps.cells[id].flags).value() }
+        let flags: u8 = 0
+        for i in 0..8u8 {
+            let k = p.vm.key(RegexpGet.name(i.to_u64()))
+            let v = get(mut p, this.as_obj(), k)?
+            if p.vm.to_bool(v) { flags |= 1 << i }
+        }
+        return p.vm.flag_text(flags).value()
+    }
+    if p.vm.regexp_of(this) is .Some(id) {
+        if f == .Source { return p.vm.regexps.cells[id].source.value() }
+        return Value.bool((p.vm.regexps.cells[id].flags >> RegexpGet.index(f).to_u8()) & 1 == 1)
+    }
+    if this.as_obj() != p.vm.proto(.RegExp) { fail type_error(mut p, "RegExp.prototype.$name getter called on non-RegExp object") }
+    if f == .Source { p.vm.new_str("(?:)").value() } else { UNDEFINED }
+}
+
+/// `regexp[Symbol.replace](x, y)` and its kin.
+priv fn regexp_symbol(mut p: page.Page, f: RegexpSymbol, this: Value, x: Value, y: Value) -> Value fails { Throw } {
+    if !this.is_obj() {
+        fail regexp_receiver(mut p, match f { .Match => "@@match", .MatchAll => "@@matchAll", .Replace => "@@replace", .Search => "@@search", .Split => "@@split" }, this)
+    }
+    match f {
+        .Search => {
+            let s = to_str(mut p, x)?
+            regexp_search_method(mut p, this, s)?
+        }
+        .MatchAll => {
+            let s = to_str(mut p, x)?
+            regexp_match_all(mut p, this.as_obj(), s)?
+        }
+        _ => {
+            let .Some(id) = p.vm.plain_regexp(this) else { return EMPTY }
+            if x.is_obj() || y.is_obj() { return EMPTY }
+            regexp_direct(mut p, f, this.as_obj(), id, x, y)?
+        }
+    }
+}
+
+/// `match`, `replace` and `split` with a plain regexp. `x` and `y` are primitives, so turning them into
+/// strings runs no script.
+priv fn regexp_direct(mut p: page.Page, f: RegexpSymbol, o: Object, id: u32, x: Value, y: Value) -> Value fails { Throw } {
+    match f {
+        .Match => {
+            let s = to_str(mut p, x)?
+            if p.vm.regexps.cells[id].flags & FLAG_GLOBAL == 0 { return regexp_builtin_exec(mut p, o, s)? }
+            let items: Vec<Value> = []
+            let at: u64 = 0
+            while regexp_next(mut p, id, s, mut at)? {
+                if items.len() >= MAX_ELEMENTS { fail range_error(mut p, "Invalid array length") }
+                items.push(p.vm.last_group(0))
+            }
+            set_last_index(mut p, o, 0)?
+            if items.is_empty() { NULL } else { p.vm.new_array(move items).value() }
+        }
+        .Replace => {
+            let s = to_str(mut p, x)?
+            let template = to_str(mut p, y)?
+            regexp_replace(mut p, o, id, s, template)?
+        }
+        _ => {
+            if !p.vm.is_plain(o, .RegExp) { return EMPTY }
+            let s = to_str(mut p, x)?
+            let most = if y.is_undefined() { std.u32.MAX } else { to_uint32(mut p, y)? }.to_u64()
+            regexp_split(mut p, id, s, most)?
+        }
+    }
+}
+
+priv fn regexp_replace(mut p: page.Page, o: Object, id: u32, s: Str, template: Str) -> Value fails { Throw } {
+    let global = p.vm.regexps.cells[id].flags & FLAG_GLOBAL != 0
+    let groups = p.vm.regexps.cells[id].program.groups
+    let is_text = p.vm.str_find(template, p.vm.ascii_strs['$'], 0).is_none()
+    let out = TextBuilder.new()
+    let done: u64 = 0
+    let at: u64 = 0
+    let found = false
+    while if global { regexp_next(mut p, id, s, mut at)? } else { !found && regexp_step(mut p, o, s)? } {
+        found = true
+        let whole = p.vm.last_part(0)
+        out.push_range(mut p.vm, s, done, whole.from)
+        if is_text {
+            out.push(mut p.vm, template)
+        } else {
+            let parts = [p.vm.last_part(i) for i in 1..(groups + 1)]
+            let named = if p.vm.regexps.cells[id].names.is_empty() { UNDEFINED } else { p.vm.last_names(id) }
+            expand_template(mut p, mut out, template, s, whole, whole.from, parts, named)?
+        }
+        done = whole.to
+        let _ = text_length(mut p, out.len())?
+    }
+    if global { set_last_index(mut p, o, 0)? }
+    if !found { return s.value() }
+    out.push_range(mut p.vm, s, done, p.vm.str_len(s))
+    let _ = text_length(mut p, out.len())?
+    p.vm.finish_text(move out).value()
+}
+
+priv fn regexp_split(mut p: page.Page, id: u32, s: Str, most: u64) -> Value fails { Throw } {
+    let n = p.vm.str_len(s)
+    let groups = p.vm.regexps.cells[id].program.groups
+    let full = p.vm.regexps.cells[id].program.unicode
+    let items: Vec<Value> = []
+    if most == 0 || n == 0 && regexp_find(mut p, id, s, 0, true)? { return p.vm.new_array([]).value() }
+    let done: u64 = 0
+    let at: u64 = 0
+    while at < n && regexp_find(mut p, id, s, at, false)? {
+        let whole = p.vm.last_part(0)
+        if whole.from >= n { break }
+        if whole.to == done {
+            // Nothing, right behind the last part.
+            at = p.vm.advance(s, at, full)
+            continue
+        }
+        items.push(p.vm.slice(s, done, whole.from).value())
+        for i in 1..(groups + 1) { if items.len() < most { items.push(p.vm.last_group(i)) } }
+        if items.len() >= most { return p.vm.new_array(move items).value() }
+        if items.len() >= MAX_ELEMENTS { fail range_error(mut p, "Invalid array length") }
+        done = whole.to
+        at = done
+    }
+    items.push(p.vm.slice(s, done, n).value())
+    p.vm.new_array(move items).value()
+}
+
+priv fn regexp_search_method(mut p: page.Page, this: Value, s: Str) -> Value fails { Throw } {
+    let o = this.as_obj()
+    if p.vm.plain_regexp(this) is .Some(id) {
+        let found = regexp_find(mut p, id, s, 0, p.vm.regexps.cells[id].flags & FLAG_STICKY != 0)?
+        return if found { Value.int(p.vm.regexp.last.start) } else { Value.num(-1.0) }
+    }
+    let before = get_name(mut p, o, .LastIndex)?
+    if !same_value(mut p.vm, before, ZERO) { set_name(mut p, o, .LastIndex, ZERO)? }
+    let r = regexp_exec(mut p, this, s)?
+    let after = get_name(mut p, o, .LastIndex)?
+    if !same_value(mut p.vm, after, before) { set_name(mut p, o, .LastIndex, before)? }
+    if r == NULL { Value.num(-1.0) } else { get_name(mut p, r.as_obj(), .Index)? }
+}
+
+priv fn regexp_match_all(mut p: page.Page, o: Object, s: Str) -> Value fails { Throw } {
+    let own = p.vm.ctor(.RegExp).value()
+    let c = species_constructor(mut p, o, own)?
+    let flags = to_str(mut p, get_name(mut p, o, .Flags)?)?
+    let matcher = if c == own {
+        regexp_construct(mut p, o.value(), flags.value(), own)?.as_obj()
+    } else {
+        construct(mut p, c, [o.value(), flags.value()], c)?
+    }
+    let last = to_length(mut p, get_name(mut p, o, .LastIndex)?)?
+    set_name(mut p, matcher, .LastIndex, Value.int(last))?
+    let letters = p.vm.text(flags)
+    let state = p.vm.new_values([
+        matcher.value(), s.value(), Value.bool(letters.contains("g")), Value.bool(letters.contains("u") || letters.contains("v")),
+    ])
+    p.vm.new_iterator(.Matches, .Values, state.value())
+}
+
+/// `next()` of what `matchAll` gives. Its state is the matcher, the text, and whether to find all
+/// matches and to go by characters.
+priv fn matches_step(mut p: page.Page, id: u32) -> Option<Value> fails { Throw } {
+    let source = p.vm.iters.cells[id].source
+    let state = source.as_obj()
+    let matcher = p.vm.objs[state.id].items[0]
+    let s = p.vm.objs[state.id].items[1].as_str()
+    if p.vm.iters.cells[id].at > 0 { return .None }
+    // Whatever goes wrong ends the iteration.
+    p.vm.iters.cells[id].source = UNDEFINED
+    let r = regexp_exec(mut p, matcher, s)?
+    if r == NULL { return .None }
+    if p.vm.objs[state.id].items[2] != TRUE {
+        p.vm.iters.cells[id].at = 1
+    } else {
+        let found = to_str(mut p, get(mut p, r.as_obj(), Key.from_index(0))?)?
+        if p.vm.str_len(found) == 0 {
+            let last = to_length(mut p, get_name(mut p, matcher.as_obj(), .LastIndex)?)?
+            let next = p.vm.advance(s, last, p.vm.objs[state.id].items[3] == TRUE)
+            set_name(mut p, matcher.as_obj(), .LastIndex, Value.int(next))?
+        }
+    }
+    p.vm.iters.cells[id].source = source
+    .Some(r)
+}
+
+// --- String's methods ---------------------------------------------------------------------------
+
+/// `match`, `matchAll` and `search` of String.
+priv fn text_by_regexp(mut p: page.Page, f: TextMethod, this: Value, pattern: Value) -> Value fails { Throw } {
+    let name = TextMethod.name(TextMethod.index(f))
+    if this.is_nullish() { fail type_error(mut p, "String.prototype.$name called on null or undefined") }
+    if f is .Match && !this.is_obj() && p.vm.plain_regexp(pattern) is .Some(id) {
+        return regexp_direct(mut p, .Match, pattern.as_obj(), id, this, UNDEFINED)?
+    }
+    let symbol: WellKnown = match f { .Match => .Match, .MatchAll => .MatchAll, _ => .Search }
+    if pattern.is_obj() {
+        if f is .Match { return EMPTY }
+        if f is .MatchAll { check_global(mut p, pattern, "matchAll")? }
+        let own = get_method(mut p, pattern, symbol.key())?
+        if !own.is_undefined() { return call(mut p, own, pattern, [this])? }
+    }
+    let s = to_str(mut p, this)?
+    let flags = if f is .MatchAll { p.vm.new_str("g").value() } else { UNDEFINED }
+    let id = regexp_number_of(mut p, pattern, flags)?
+    let proto = p.vm.proto(.RegExp)
+    let o = p.vm.regexp_object(proto, id)
+    invoke(mut p, o.value(), symbol.key(), [s.value()])?
+}
+
+/// Fails when `v` is a regular expression without the flag `g`.
+priv fn check_global(mut p: page.Page, v: Value, method: str) fails { Throw } {
+    if !is_regexp(mut p, v)? { return }
+    let flags = get_name(mut p, v.as_obj(), .Flags)?
+    if flags.is_nullish() || !to_text(mut p, flags)?.contains("g") {
+        fail type_error(mut p, "String.prototype.$method called with a non-global RegExp argument")
+    }
+}
+
+// --- `RegExp.$$1` and its kin -------------------------------------------------------------------
+
+priv fn regexp_static_this(mut p: page.Page, this: Value) fails { Throw } {
+    if this != p.vm.ctor(.RegExp).value() { fail type_error(mut p, "RegExp's static properties are only on RegExp itself") }
+}
+
+priv fn Vm.last_match(mut vm: Vm, get: RegexpStatic) -> Str {
+    let text = vm.regexp.text
+    if get is .Input { return if vm.regexp.input == NO_STR { vm.empty } else { vm.regexp.input } }
+    if text == NO_STR { return vm.empty }
+    let part = match get {
+        .LeftContext => TextPart { text, from: 0, to: vm.regexp.last.start }
+        .RightContext => TextPart { text, from: vm.regexp.last.end, to: vm.str_len(text) }
+        .LastParen if vm.regexp.last_groups > 0 => vm.last_part(vm.regexp.last_groups)
+        .Group(i) if i <= vm.regexp.last_groups => vm.last_part(i)
+        .LastMatch => vm.last_part(0)
+        _ => TextPart { text: NO_STR, from: 0, to: 0 }
+    }
+    if part.text == NO_STR { vm.empty } else { vm.slice(text, part.from, part.to) }
+}
+
+// --- Helpers of the script ----------------------------------------------------------------------
+
+priv fn regexp_help(mut p: page.Page, f: RegexpHelp, a: Args) -> Value fails { Throw } {
+    let x = p.vm.arg(a, 0)
+    let y = p.vm.arg(a, 1)
+    let z = p.vm.arg(a, 2)
+    match f {
+        .Fallbacks => {
+            for k in own_keys(mut p, y.as_obj())? {
+                let script = get(mut p, y.as_obj(), k)?
+                let native = get(mut p, x.as_obj(), k)?
+                if native.is_obj() && p.vm.objs[native.index()].kind is .Native(old) {
+                    p.vm.objs[native.index()].kind = .Native(NativeFunc { call: old.call, data: script })
+                }
+            }
+            UNDEFINED
+        }
+        .Create => {
+            let id = regexp_number_of(mut p, x, y)?
+            let proto = p.vm.proto(.RegExp)
+            p.vm.regexp_object(proto, id).value()
+        }
+        .IsRegExp => Value.bool(p.vm.regexp_of(x).is_some())
+        .Exec => {
+            if p.vm.regexp_of(x).is_none() { fail regexp_receiver(mut p, "exec", x) }
+            regexp_builtin_exec(mut p, x.as_obj(), y.as_str())?
+        }
+        .Advance => Value.num(if y.as_num() < p.vm.str_len(x.as_str()).to_f64() {
+            p.vm.advance(x.as_str(), y.as_num().to_u64(), z == TRUE).to_f64()
+        } else {
+            y.as_num() + 1.0
+        })
+        .Matches => regexp_matches(mut p, x, y.as_str())?
+        .Weave => regexp_weave(mut p, x.as_str(), y.as_obj(), z.as_obj())?
+        .Expand => {
+            let matched = z.as_str()
+            let at = p.vm.arg(a, 3).as_num().to_u64()
+            let groups: Vec<TextPart> = []
+            let list = p.vm.arg(a, 4).as_obj()
+            for i in 0..p.vm.objs[list.id].items.len() {
+                let v = p.vm.objs[list.id].items[i]
+                groups.push(if v.is_str() { TextPart { text: v.as_str(), from: 0, to: p.vm.str_len(v.as_str()) } } else { TextPart { text: NO_STR, from: 0, to: 0 } })
+            }
+            let out = TextBuilder.new()
+            let whole = TextPart { text: matched, from: 0, to: p.vm.str_len(matched) }
+            expand_template(mut p, mut out, x.as_str(), y.as_str(), whole, at, groups, p.vm.arg(a, 5))?
+            let _ = text_length(mut p, out.len())?
+            p.vm.finish_text(move out).value()
+        }
+        .ReplaceText => text_replace(mut p, x.as_str(), y.as_str(), z.as_str(), p.vm.arg(a, 3) == TRUE)?
+        .SplitText => text_split(mut p, x.as_str(), y, z)?
+        .Find => {
+            let from = z.as_num().to_u64()
+            match p.vm.str_find(x.as_str(), y.as_str(), from) { .Some(i) => Value.int(i), .None => Value.num(-1.0) }
+        }
+        .Cut => p.vm.slice(x.as_str(), y.as_num().to_u64(), z.as_num().to_u64()).value()
+    }
+}
+
+/// All matches in one list: first how many values each has, then the match, the groups, the place, and
+/// the named groups if the pattern has names.
+priv fn regexp_matches(mut p: page.Page, v: Value, s: Str) -> Value fails { Throw } {
+    let .Some(id) = p.vm.plain_regexp(v) else { return UNDEFINED }
+    let o = v.as_obj()
+    let global = p.vm.regexps.cells[id].flags & FLAG_GLOBAL != 0
+    let groups = p.vm.regexps.cells[id].program.groups
+    let has_names = !p.vm.regexps.cells[id].names.is_empty()
+    let out: Vec<Value> = [Value.int(groups.to_u64() + if has_names { 3 } else { 2 })]
+    let at: u64 = 0
+    while if global { regexp_next(mut p, id, s, mut at)? } else { out.len() == 1 && regexp_step(mut p, o, s)? } {
+        if out.len() >= MAX_ELEMENTS { fail range_error(mut p, "Invalid array length") }
+        let named = if has_names { p.vm.last_names(id) } else { UNDEFINED }
+        for i in 0..(groups + 1) { out.push(p.vm.last_group(i)) }
+        out.push(Value.int(p.vm.regexp.last.start))
+        if has_names { out.push(named) }
+    }
+    if global { set_last_index(mut p, o, 0)? }
+    p.vm.new_array(move out).value()
+}
+
+/// `s` with each of the matches in `list`, which `regexp_matches` made, replaced by a string of
+/// `parts`.
+priv fn regexp_weave(mut p: page.Page, s: Str, list: Object, parts: Object) -> Value fails { Throw } {
+    let count = p.vm.objs[parts.id].items.len()
+    if count == 0 { return s.value() }
+    let width = p.vm.objs[list.id].items[0].as_num().to_u64()
+    // Groups are strings or `undefined`, so the first number is the place.
+    let place: u64 = 1
+    while !p.vm.objs[list.id].items[1 + place].is_num() { place += 1 }
+    let out = TextBuilder.new()
+    let done: u64 = 0
+    for i in 0..count {
+        let first = 1 + i * width
+        let at = p.vm.objs[list.id].items[first + place].as_num().to_u64()
+        out.push_range(mut p.vm, s, done, at)
+        out.push(mut p.vm, p.vm.objs[parts.id].items[i].as_str())
+        done = at + p.vm.str_len(p.vm.objs[list.id].items[first].as_str())
+        let _ = text_length(mut p, out.len())?
+    }
+    out.push_range(mut p.vm, s, done, p.vm.str_len(s))
+    let _ = text_length(mut p, out.len())?
+    p.vm.finish_text(move out).value()
 }

@@ -1,0 +1,1049 @@
+/// The compiler's first pass. It finds out which variables every scope has, which of them inner
+/// functions use, and what each name in the tree means.
+namespace js
+
+/// What a name stands for, as far as reading and writing it goes.
+@derive(Copy, Eq)
+pub enum NameKind {
+    /// `var`, a parameter or a function: never unset.
+    Var
+    Let
+    Const
+    /// The name of a function expression inside itself. Assigning to it does nothing, or fails in
+    /// strict code.
+    Own
+    /// Something of another module; `place` is its number in `Exec.imports`.
+    Import
+    /// No name of the script: `this`, the object of a `with`, a private name.
+    Hidden
+}
+
+@derive(Copy)
+pub struct Variable {
+    pub name: Key
+    pub kind: NameKind
+    pub scope: u32
+    /// The next one of the scope, and what the name meant outside of it.
+    pub next: u32
+    pub hides: u32
+    /// An inner function uses it, so it lives in a slot of the scope's cell and not in a register.
+    pub captured: bool
+    pub used: bool
+    /// The pass is behind its declaration.
+    pub ready: bool
+    /// Some code of its own function may use it before its declaration ran.
+    pub checked: bool
+    /// Its slot starts out empty, so that whoever comes too early fails.
+    pub empty: bool
+    /// Its slot or its register.
+    pub place: u32
+}
+
+@derive(Copy, Eq)
+pub enum ScopeKind {
+    /// Around everything.
+    None
+    Function
+    /// The body of a function whose parameters contain functions, which mustn't see its variables.
+    Body
+    Block
+    With
+    /// A scope around an `eval`, that exists already.
+    Outer
+}
+
+@derive(Copy)
+pub struct VarScope {
+    pub kind: ScopeKind
+    pub parent: u32
+    /// The function whose code opens it, by number in `Compiler.tasks`.
+    pub task: u32
+    pub level: u32
+    pub first: u32
+    pub last: u32
+    /// The variable with the object that names are looked up in first: for `with`, and for what a
+    /// sloppy `eval` may add to a function. 0 for other scopes.
+    pub object: u32
+    /// The next scope outside that has such an object.
+    pub outer_object: u32
+    /// An `eval` sees it, so its cell needs names.
+    pub named: bool
+    // The second pass fills these in.
+    pub slots: u32
+    /// How many cells a function made in here has around it.
+    pub cells: u32
+    /// The register with its cell.
+    pub register: u32
+}
+
+@derive(Copy, Eq)
+pub enum TaskKind {
+    /// A function of the tree; `node` is its number in `Ast.funcs`.
+    Function
+    /// Gives a new object the fields of the class with the number `node`.
+    Fields
+    /// Does the same for the static members of a class.
+    Statics
+    /// The constructor of a class that doesn't write one.
+    Constructor
+    /// Makes the functions a module declares, before any module runs.
+    Setup
+}
+
+/// A function to compile. Its number, counted from `Compiler.first_code`, is that of its `Code`.
+@derive(Copy)
+pub struct Task {
+    pub kind: TaskKind
+    pub node: u32
+    /// Where it is made.
+    pub around: u32
+    pub scope: u32
+    pub body: u32
+    pub name: Key
+    pub strict: bool
+    /// The parameters are just names.
+    pub simple: bool
+    /// The variables with `this`, `new.target`, the active function and `arguments`, as far as the
+    /// function has them.
+    pub this: u32
+    pub target: u32
+    pub active: u32
+    pub arguments: u32
+    /// For a constructor, the number of its class, plus 1.
+    pub class: u32
+}
+
+/// What the passes know about a class.
+@derive(Copy)
+pub struct ClassPlan {
+    pub scope: u32
+    /// The variable a declaration makes, and the one its own code sees.
+    pub outer: u32
+    pub inner: u32
+    pub name: Key
+    /// Tasks; 0 for none.
+    pub constructor: u32
+    pub fields: u32
+    pub statics: u32
+    /// Where in `Compiler.members` it has a variable per member: the private name, the key of a
+    /// computed field, or the function of a private method.
+    pub members: u32
+}
+
+/// Names from the script's own top level, where scripts and `eval` differ.
+@derive(Copy, Eq)
+pub enum TopKind {
+    /// `var` and functions become properties of `window`; `let` and `const` are for all scripts.
+    Script
+    Module
+    /// `eval` from outside, which shares only `var` and functions, and nothing in strict code.
+    Indirect
+    /// `eval(...)`, which sees the variables around the call.
+    Direct
+    /// Part of the engine, all private.
+    Builtin
+}
+
+pub fn Compiler.open(mut c: Compiler, kind: ScopeKind) -> u32 {
+    let s = c.scopes.len().to_u32()
+    let level = c.scopes[c.scope].level + 1
+    c.scopes.push(VarScope {
+        kind, parent: c.scope, task: c.task, level, first: 0, last: 0, object: 0, outer_object: 0, named: false,
+        slots: 0, cells: 0, register: 0,
+    })
+    c.scope = s
+    s
+}
+
+pub fn Compiler.close(mut c: Compiler) {
+    let s = c.scope
+    let v = c.scopes[s].first
+    while v != 0 {
+        let x = c.variables[v]
+        if x.name != NO_KEY { c.current[x.name.bits] = x.hides }
+        v = x.next
+    }
+    if c.object_scope == s { c.object_scope = c.scopes[s].outer_object }
+    c.scope = c.scopes[s].parent
+}
+
+/// Adds a variable to the current scope, or finds the one it has under that name.
+pub fn Compiler.declare(mut c: Compiler, name: Key, kind: NameKind) -> u32 {
+    let hides: u32 = 0
+    if name != NO_KEY {
+        hides = c.current[name.bits]
+        if hides != 0 && c.variables[hides].scope == c.scope {
+            // A parameter wins over the name of the function, and `let arguments` over the object.
+            if kind != .Var || c.variables[hides].kind == .Own {
+                c.variables[hides].kind = kind
+                c.variables[hides].ready = kind != .Let && kind != .Const
+                c.variables[hides].empty = !c.variables[hides].ready
+                if c.tasks[c.task].arguments == hides { c.tasks[c.task].arguments = 0 }
+            }
+            return hides
+        }
+    }
+    let v = c.variables.len().to_u32()
+    c.variables.push(Variable {
+        name, kind, scope: c.scope, next: 0, hides, captured: false, used: false,
+        ready: kind != .Let && kind != .Const, checked: false, empty: kind == .Let || kind == .Const, place: 0,
+    })
+    if name != NO_KEY { c.current[name.bits] = v }
+    if c.scopes[c.scope].first == 0 { c.scopes[c.scope].first = v } else { c.variables[c.scopes[c.scope].last].next = v }
+    c.scopes[c.scope].last = v
+    v
+}
+
+/// Makes the current scope one whose names an object can hide.
+pub fn Compiler.hide_behind(mut c: Compiler, v: u32) {
+    c.scopes[c.scope].object = v
+    c.scopes[c.scope].outer_object = c.object_scope
+    c.object_scope = c.scope
+}
+
+/// Notes that the code at hand uses a variable.
+pub fn Compiler.touch(mut c: Compiler, v: u32) {
+    if v == 0 { return }
+    c.variables[v].used = true
+    if c.scopes[c.variables[v].scope].task != c.task {
+        c.variables[v].captured = true
+    } else if !c.variables[v].ready {
+        c.variables[v].checked = true
+    }
+}
+
+/// Finds out what the name at a node means.
+priv fn Compiler.refer(mut c: Compiler, id: NodeId, name: Key) {
+    let v = c.current[name.bits]
+    c.refs[id.i] = v
+    let level: u32 = if v == 0 { 0 } else { c.scopes[c.variables[v].scope].level }
+    let s = c.object_scope
+    while s != 0 && c.scopes[s].level > level {
+        c.touch(c.scopes[s].object)
+        s = c.scopes[s].outer_object
+    }
+    c.touch(v)
+}
+
+/// An `eval` here can use every variable in sight.
+priv fn Compiler.expose(mut c: Compiler) {
+    let s = c.scope
+    while s != 0 {
+        c.scopes[s].named = true
+        let v = c.scopes[s].first
+        while v != 0 {
+            let x = c.variables[v]
+            if x.kind != .Hidden && x.name != Name.Arguments.key() || c.current[x.name.bits] == v {
+                c.variables[v].used = true
+                c.variables[v].captured = true
+            }
+            v = x.next
+        }
+        s = c.scopes[s].parent
+    }
+}
+
+priv fn Compiler.add_task(mut c: Compiler, kind: TaskKind, node: u32, name: Key) -> u32 {
+    let t = c.tasks.len().to_u32()
+    c.tasks.push(Task {
+        kind, node, around: c.scope, scope: 0, body: 0, name, strict: c.strict, simple: true, this: 0, target: 0,
+        active: 0, arguments: 0, class: 0,
+    })
+    t
+}
+
+// --- The top level ------------------------------------------------------------------------------
+
+/// Goes through the whole tree. `c.scope` is what an `eval` sees around it.
+pub fn resolve_top(mut c: Compiler, a: Ast) {
+    let f = a.top
+    c.strict = a.funcs[f].strict || c.strict
+    c.task = c.add_task(.Function, f, NO_KEY)
+    c.numbers[f] = c.task
+    let s = c.open(.Function)
+    c.tasks[c.task].scope = s
+    c.tasks[c.task].body = s
+    if c.top != .Direct { c.tasks[c.task].this = c.declare(Name.This.key(), .Hidden) } else { c.inherit_context() }
+    let body = a.funcs[f].body
+    c.shares = c.top == .Script || !c.strict && (c.top == .Direct || c.top == .Indirect)
+    if a.module is .Some(m) {
+        for x in m.imports {
+            let v = c.declare(x.local, .Import)
+            c.variables[v].place = c.first_import + c.imported
+            c.imported += 1
+        }
+    }
+    declare_body(mut c, a, body)
+    if c.top == .Script || c.top == .Module { c.share_top(a, body) }
+    let shares = c.shares
+    c.shares = false
+    for i in 0..body.len.to_u64() { resolve(mut c, a, a.items(body)[i]) }
+    c.shares = shares
+    if c.top == .Module {
+        c.setup = c.add_task(.Setup, f, NO_KEY)
+        c.tasks[c.setup].around = s
+        c.tasks[c.setup].scope = s
+        c.tasks[c.setup].body = s
+    }
+    c.close()
+}
+
+/// What other code can see from the start lives in the cell of the top scope: the `let` and
+/// `const` of a script, the exports of a module, and the functions `Setup` makes.
+priv fn Compiler.share_top(mut c: Compiler, a: Ast, body: List) {
+    if a.module is .Some(m) {
+        for x in m.exports {
+            if x.request.is_none() && x.local != NO_KEY {
+                let v = c.current[x.local.bits]
+                if v != 0 && c.variables[v].kind != .Import { c.variables[v].captured = true }
+            }
+        }
+        for i in 0..body.len.to_u64() {
+            if a.node(unlabeled(a, a.items(body)[i])) is .FunctionDeclaration(f) {
+                let v = c.current[function_key(a, f).bits]
+                c.variables[v].captured = true
+            }
+        }
+        return
+    }
+    let v = c.scopes[c.scope].first
+    while v != 0 {
+        if c.variables[v].kind != .Hidden { c.variables[v].captured = true }
+        v = c.variables[v].next
+    }
+}
+
+/// `this` and its kin come from the function around.
+priv fn Compiler.inherit_context(mut c: Compiler) {
+    c.tasks[c.task].this = c.current[Name.This.key().bits]
+    c.tasks[c.task].target = c.current[Name.NewTarget.key().bits]
+    c.tasks[c.task].active = c.current[Name.Function.key().bits]
+}
+
+// --- Declarations -------------------------------------------------------------------------------
+
+/// The statement behind any number of labels.
+pub fn unlabeled(a: Ast, id: NodeId) -> NodeId {
+    let at = id
+    while a.node(at) is .Labeled { body, .. } { at = body }
+    at
+}
+
+/// The name a function declaration is known by: `*default*` for an anonymous `export default`.
+pub fn function_key(a: Ast, f: u32) -> Key {
+    let name = a.funcs[f].name
+    if name == NO_KEY { Name.DefaultExport.key() } else { name }
+}
+
+/// Declares what the statements of a function body declare for all of it.
+priv fn declare_body(mut c: Compiler, a: Ast, body: List) {
+    let n = body.len.to_u64()
+    let blocked = c.blocked.len()
+    if !c.strict { block_names(mut c, a, body, false) }
+    for i in 0..n { hoist(mut c, a, a.items(body)[i]) }
+    c.blocked.truncate(blocked)
+    for i in 0..n {
+        if a.node(unlabeled(a, a.items(body)[i])) is .FunctionDeclaration(f) {
+            if c.shares { c.shared_functions.push(function_key(a, f)) } else { let _ = c.declare(function_key(a, f), .Var) }
+        }
+    }
+    declare_lexical(mut c, a, body)
+}
+
+/// Declares the `let`, `const` and classes among some statements.
+priv fn declare_lexical(mut c: Compiler, a: Ast, list: List) {
+    for i in 0..list.len.to_u64() {
+        match a.node(a.items(list)[i]) {
+            .Declare { kind, list: names } => {
+                if kind != .Var { declare_all(mut c, a, names, if kind == .Let { .Let } else { .Const }) }
+            }
+            .ClassDeclaration(k) => {
+                let name = a.classes[k].name
+                let _ = c.declare(if name == NO_KEY { Name.DefaultExport.key() } else { name }, .Let)
+            }
+            .ExportDefault(_) => { let _ = c.declare(Name.DefaultExport.key(), .Let) }
+            _ => {}
+        }
+    }
+}
+
+/// Declares the names of a list of declarators.
+priv fn declare_all(mut c: Compiler, a: Ast, list: List, kind: NameKind) {
+    for i in 0..list.len.to_u64() {
+        if a.node(a.items(list)[i]) is .Declarator { target, .. } { declare_target(mut c, a, target, kind) }
+    }
+}
+
+/// Declares every name in a pattern.
+priv fn declare_target(mut c: Compiler, a: Ast, id: NodeId, kind: NameKind) {
+    match a.node(id) {
+        .Ident(name) => {
+            if kind == .Var && c.shares { c.shared_vars.push(name) } else { let _ = c.declare(name, kind) }
+        }
+        .Default { target, .. } | .PropertyPattern { target, .. } | .Rest(target) => declare_target(mut c, a, target, kind)
+        .ArrayPattern(list) | .ObjectPattern(list) => {
+            for i in 0..list.len.to_u64() { declare_target(mut c, a, a.items(list)[i], kind) }
+        }
+        _ => {}
+    }
+}
+
+/// Notes the names that keep a function in a block from becoming a `var` too.
+priv fn block_names(mut c: Compiler, a: Ast, list: List, functions: bool) {
+    for i in 0..list.len.to_u64() {
+        match a.node(unlabeled(a, a.items(list)[i])) {
+            .Declare { kind, list: names } => {
+                if kind != .Var {
+                    for j in 0..names.len.to_u64() {
+                        if a.node(a.items(names)[j]) is .Declarator { target, .. } { block_target(mut c, a, target) }
+                    }
+                }
+            }
+            .ClassDeclaration(k) => c.blocked.push(a.classes[k].name)
+            .FunctionDeclaration(f) => { if functions { c.blocked.push(a.funcs[f].name) } }
+            _ => {}
+        }
+    }
+}
+
+priv fn block_target(mut c: Compiler, a: Ast, id: NodeId) {
+    match a.node(id) {
+        .Ident(name) => c.blocked.push(name)
+        .Default { target, .. } | .PropertyPattern { target, .. } | .Rest(target) => block_target(mut c, a, target)
+        .ArrayPattern(list) | .ObjectPattern(list) => {
+            for i in 0..list.len.to_u64() { block_target(mut c, a, a.items(list)[i]) }
+        }
+        _ => {}
+    }
+}
+
+/// Declares the `var`s inside a statement, and in sloppy code the functions in its blocks, which
+/// are visible in the whole function as well.
+priv fn hoist(mut c: Compiler, a: Ast, at: NodeId) {
+    let id = at
+    loop {
+        match a.node(id) {
+            .Declare { kind, list } => {
+                if kind == .Var { declare_all(mut c, a, list, .Var) }
+                return
+            }
+            .If { yes, no, .. } => {
+                hoist(mut c, a, yes)
+                id = no
+            }
+            .For { init, body, .. } => {
+                let blocked = c.blocked.len()
+                hoist(mut c, a, init)
+                block_head(mut c, a, init)
+                hoist(mut c, a, body)
+                c.blocked.truncate(blocked)
+                return
+            }
+            .ForIn { left, body, .. } | .ForOf { left, body, .. } => {
+                let blocked = c.blocked.len()
+                hoist(mut c, a, left)
+                block_head(mut c, a, left)
+                hoist(mut c, a, body)
+                c.blocked.truncate(blocked)
+                return
+            }
+            .While { body, .. } | .DoWhile { body, .. } | .With { body, .. } | .Labeled { body, .. } => { id = body }
+            .Try { body, handler, finally } => {
+                hoist(mut c, a, body)
+                if a.node(handler) is .Catch { param, body: inner } {
+                    let blocked = c.blocked.len()
+                    if !(a.node(param) is .Ident(_)) { block_target(mut c, a, param) }
+                    hoist(mut c, a, inner)
+                    c.blocked.truncate(blocked)
+                }
+                id = finally
+            }
+            .Block(list) => {
+                hoist_block(mut c, a, list)
+                return
+            }
+            .Switch { cases, .. } => {
+                let blocked = c.blocked.len()
+                for i in 0..cases.len.to_u64() {
+                    if a.node(a.items(cases)[i]) is .Case { body, .. } { hoist_functions(mut c, a, body) }
+                }
+                for i in 0..cases.len.to_u64() {
+                    if a.node(a.items(cases)[i]) is .Case { body, .. } { block_names(mut c, a, body, true) }
+                }
+                for i in 0..cases.len.to_u64() {
+                    if a.node(a.items(cases)[i]) is .Case { body, .. } {
+                        for j in 0..body.len.to_u64() { hoist(mut c, a, a.items(body)[j]) }
+                    }
+                }
+                c.blocked.truncate(blocked)
+                return
+            }
+            _ => { return }
+        }
+    }
+}
+
+priv fn hoist_block(mut c: Compiler, a: Ast, list: List) {
+    let blocked = c.blocked.len()
+    hoist_functions(mut c, a, list)
+    if !c.strict { block_names(mut c, a, list, true) }
+    for i in 0..list.len.to_u64() { hoist(mut c, a, a.items(list)[i]) }
+    c.blocked.truncate(blocked)
+}
+
+/// The names in the head of a loop are in the way of functions in its body.
+priv fn block_head(mut c: Compiler, a: Ast, head: NodeId) {
+    if c.strict { return }
+    if a.node(head) is .Declare { kind, list } && kind != .Var {
+        for j in 0..list.len.to_u64() {
+            if a.node(a.items(list)[j]) is .Declarator { target, .. } { block_target(mut c, a, target) }
+        }
+    }
+}
+
+/// Annex B.3.2: a plain function in a block of sloppy code is a `var` too, unless that would clash.
+priv fn hoist_functions(mut c: Compiler, a: Ast, list: List) {
+    if c.strict { return }
+    for i in 0..list.len.to_u64() {
+        let id = unlabeled(a, a.items(list)[i])
+        let .FunctionDeclaration(f) = a.node(id) else { continue }
+        let name = a.funcs[f].name
+        if a.funcs[f].is_async || a.funcs[f].is_generator || c.blocked.contains(name) || c.parameters.contains(name) { continue }
+        let v: u32 = 0
+        if c.shares { c.shared_vars.push(name) } else { v = c.declare(name, .Var) }
+        c.copies.insert(id.i, v)
+    }
+}
+
+// --- Functions ----------------------------------------------------------------------------------
+
+/// What `resolve_function` puts back when it is done.
+@derive(Copy)
+priv struct Around {
+    task: u32
+    strict: bool
+    writes: u32
+    shares: bool
+}
+
+priv fn Compiler.around(c: Compiler) -> Around {
+    Around { task: c.task, strict: c.strict, writes: c.writes, shares: c.shares }
+}
+
+priv fn Compiler.go_back(mut c: Compiler, x: Around) {
+    c.task = x.task
+    c.strict = x.strict
+    c.writes = x.writes
+    c.shares = x.shares
+}
+
+/// Resolves a function. `expression`: its own name is a variable inside it.
+priv fn resolve_function(mut c: Compiler, a: Ast, f: u32, expression: bool) -> u32 {
+    let kind = a.funcs[f].kind
+    let name = a.funcs[f].name
+    let params = a.funcs[f].params
+    let body = a.funcs[f].body
+    let evals = a.funcs[f].uses_eval
+    let around = c.around()
+    let t = c.add_task(.Function, f, name)
+    c.numbers[f] = t
+    c.task = t
+    c.strict = a.funcs[f].strict
+    c.shares = false
+    c.tasks[t].strict = c.strict
+    let s = c.open(.Function)
+    c.tasks[t].scope = s
+    if expression && kind == .Normal && name != NO_KEY { let _ = c.declare(name, .Own) }
+    if kind != .Arrow {
+        if evals || a.funcs[f].uses_this { c.declare_context(kind == .Derived, evals || kind != .Normal) }
+        if evals || a.funcs[f].uses_arguments { c.tasks[t].arguments = c.declare(Name.Arguments.key(), .Var) }
+    }
+    let parameters = c.parameters.len()
+    let simple = true
+    for i in 0..params.len.to_u64() {
+        let id = a.items(params)[i]
+        if a.node(id) is .Ident(k) {
+            if c.tasks[t].arguments != 0 && k == Name.Arguments.key() { c.tasks[t].arguments = 0 }
+        } else {
+            let whole = if a.node(id) is .Rest(t) { t } else { NO_NODE }
+            if !(a.node(whole) is .Ident(_)) { simple = false }
+        }
+        declare_target(mut c, a, id, .Var)
+        if !c.strict { parameter_names(mut c, a, id) }
+    }
+    c.inherit_context()
+    if evals && !c.strict {
+        let v = c.declare(Name.Var.key(), .Hidden)
+        c.hide_behind(v)
+    }
+    c.tasks[t].simple = simple
+    if !simple { c.set_ready(s, false) }
+    let tasks = c.tasks.len()
+    for i in 0..params.len.to_u64() { resolve_binding(mut c, a, a.items(params)[i]) }
+    if !simple { c.set_ready(s, true) }
+    c.tasks[t].body = if c.tasks.len() != tasks || c.scopes[s].named { c.open(.Body) } else { s }
+    // The object `arguments` stands for is in the way of nothing.
+    declare_body(mut c, a, body)
+    c.parameters.truncate(parameters)
+    for i in 0..body.len.to_u64() { resolve(mut c, a, a.items(body)[i]) }
+    if c.scope != s { c.close() }
+    c.close()
+    c.go_back(around)
+    t
+}
+
+/// Declares what functions other than arrows have besides their parameters. `all` includes what
+/// this one can't use, so that an `eval` in it doesn't take that from further out.
+priv fn Compiler.declare_context(mut c: Compiler, derived: bool, all: bool) {
+    let this = c.declare(Name.This.key(), .Hidden)
+    if derived { c.variables[this].checked = true }
+    let _ = c.declare(Name.NewTarget.key(), .Hidden)
+    if all {
+        let _ = c.declare(Name.Super.key(), .Hidden)
+        let _ = c.declare(Name.Function.key(), .Hidden)
+    }
+}
+
+/// Notes parameter names for `hoist_functions`.
+priv fn parameter_names(mut c: Compiler, a: Ast, id: NodeId) {
+    let blocked = c.blocked.len()
+    block_target(mut c, a, id)
+    while c.blocked.len() > blocked { c.parameters.push(c.blocked.pop() ?? NO_KEY) }
+}
+
+/// Marks the parameters in a scope as declared or not yet. Those with default values are empty
+/// until it is their turn.
+priv fn Compiler.set_ready(mut c: Compiler, s: u32, ready: bool) {
+    let v = c.scopes[s].first
+    while v != 0 {
+        let x = c.variables[v]
+        if x.kind == .Var && v != c.tasks[c.task].arguments {
+            c.variables[v].ready = ready
+            c.variables[v].empty = true
+        }
+        v = x.next
+    }
+}
+
+// --- Classes ------------------------------------------------------------------------------------
+
+priv fn resolve_class(mut c: Compiler, a: Ast, id: NodeId, k: u32, outer: u32) {
+    let around = c.around()
+    c.strict = true
+    let name = a.classes[k].name
+    let s = c.open(.Block)
+    let inner = if name == NO_KEY { 0u32 } else { c.declare(name, .Const) }
+    let members = c.members.len().to_u32()
+    c.classes[k] = ClassPlan { scope: s, outer, inner, name, constructor: 0, fields: 0, statics: 0, members }
+    let n = a.classes[k].members.len()
+    let fields = false
+    let statics = false
+    for i in 0..n {
+        let m = a.classes[k].members[i]
+        let v: u32 = 0
+        if a.node(m.key) is .PrivateName(key) && !m.computed {
+            v = c.declare(key, .Hidden)
+            if m.kind != .Field && !m.is_static { fields = true }
+        }
+        if m.kind == .Field || m.kind == .StaticBlock { if m.is_static { statics = true } else { fields = true } }
+        c.members.push(v)
+    }
+    resolve(mut c, a, a.classes[k].parent)
+    if a.node(a.classes[k].constructor) is .Function(f) {
+        c.classes[k].constructor = resolve_function(mut c, a, f, false)
+    } else {
+        c.classes[k].constructor = c.add_task(.Constructor, k, name)
+    }
+    c.tasks[c.classes[k].constructor].class = k + 1
+    for i in 0..n {
+        let m = a.classes[k].members[i]
+        if m.computed { resolve(mut c, a, m.key) }
+        let is_private = c.members[members.to_u64() + i] != 0
+        if m.kind == .Field {
+            if m.computed { c.members[members.to_u64() + i] = c.declare(NO_KEY, .Hidden) }
+        } else if a.node(m.value) is .Function(f) && m.kind != .StaticBlock {
+            let _ = resolve_function(mut c, a, f, false)
+            // The function of a private method waits for the objects it is added to.
+            if is_private && !m.is_static { c.methods.insert(m.value.i, c.declare(NO_KEY, .Hidden)) }
+        }
+    }
+    if inner != 0 { c.variables[inner].ready = true }
+    if fields { c.classes[k].fields = resolve_members(mut c, a, k, false) }
+    if statics { c.classes[k].statics = resolve_members(mut c, a, k, true) }
+    c.close()
+    c.go_back(around)
+    c.refs[id.i] = s
+}
+
+/// Resolves the function that gives an object the fields of a class, or a class its static ones.
+priv fn resolve_members(mut c: Compiler, a: Ast, k: u32, statics: bool) -> u32 {
+    let around = c.around()
+    let t = c.add_task(if statics { .Statics } else { .Fields }, k, NO_KEY)
+    c.task = t
+    let s = c.open(.Function)
+    c.tasks[t].scope = s
+    c.tasks[t].body = s
+    c.declare_context(false, true)
+    c.inherit_context()
+    c.touch(c.tasks[t].this)
+    let from = c.classes[k].members.to_u64()
+    for i in 0..a.classes[k].members.len() {
+        let m = a.classes[k].members[i]
+        if m.is_static != statics { continue }
+        c.touch(c.members[from + i])
+        if m.kind != .Field && m.kind != .StaticBlock {
+            if c.methods.get_cloned(m.value.i) is .Some(v) { c.touch(v) }
+            continue
+        }
+        let .Function(f) = a.node(m.value) else { continue }
+        let body = a.funcs[f].body
+        // Each one has variables of its own.
+        c.refs[m.value.i] = c.open(.Block)
+        declare_body(mut c, a, body)
+        for j in 0..body.len.to_u64() { resolve(mut c, a, a.items(body)[j]) }
+        c.close()
+    }
+    c.close()
+    c.go_back(around)
+    t
+}
+
+// --- Statements and expressions -----------------------------------------------------------------
+
+/// Opens a scope for the names some statements declare, if there are any. Answers whether it did.
+priv fn open_block(mut c: Compiler, a: Ast, id: NodeId, list: List) -> bool {
+    let needed = false
+    for i in 0..list.len.to_u64() {
+        match a.node(unlabeled(a, a.items(list)[i])) {
+            .Declare { kind, .. } => { if kind != .Var { needed = true } }
+            .ClassDeclaration(_) | .FunctionDeclaration(_) => { needed = true }
+            _ => {}
+        }
+    }
+    if !needed { return false }
+    c.refs[id.i] = c.open(.Block)
+    declare_block(mut c, a, list)
+    true
+}
+
+priv fn declare_block(mut c: Compiler, a: Ast, list: List) {
+    for i in 0..list.len.to_u64() {
+        if a.node(unlabeled(a, a.items(list)[i])) is .FunctionDeclaration(f) { let _ = c.declare(a.funcs[f].name, .Var) }
+    }
+    declare_lexical(mut c, a, list)
+}
+
+/// Resolves a pattern whose names are being declared, and marks them as declared.
+priv fn resolve_binding(mut c: Compiler, a: Ast, id: NodeId) {
+    match a.node(id) {
+        .Ident(name) => {
+            let v = c.current[name.bits]
+            c.refs[id.i] = v
+            if v != 0 { c.variables[v].ready = true }
+        }
+        .Default { target, value } => {
+            resolve(mut c, a, value)
+            resolve_binding(mut c, a, target)
+        }
+        .Rest(target) => resolve_binding(mut c, a, target)
+        .PropertyPattern { key, target, computed } => {
+            if computed { resolve(mut c, a, key) }
+            resolve_binding(mut c, a, target)
+        }
+        .ArrayPattern(list) | .ObjectPattern(list) => {
+            for i in 0..list.len.to_u64() { resolve_binding(mut c, a, a.items(list)[i]) }
+        }
+        _ => {}
+    }
+}
+
+/// Resolves what stands on the left of an assignment.
+priv fn resolve_target(mut c: Compiler, a: Ast, id: NodeId) {
+    match a.node(id) {
+        .Ident(name) => {
+            c.refer(id, name)
+            c.writes += 1
+        }
+        .Default { target, value } => {
+            resolve_target(mut c, a, target)
+            resolve(mut c, a, value)
+        }
+        .Rest(target) => resolve_target(mut c, a, target)
+        .PropertyPattern { key, target, computed } => {
+            if computed { resolve(mut c, a, key) }
+            resolve_target(mut c, a, target)
+        }
+        .ArrayPattern(list) | .ObjectPattern(list) => {
+            for i in 0..list.len.to_u64() { resolve_target(mut c, a, a.items(list)[i]) }
+        }
+        _ => resolve(mut c, a, id)
+    }
+}
+
+/// Resolves the value of an assignment, and notes at `id` whether it changes variables that the
+/// target may have read before.
+priv fn resolve_value(mut c: Compiler, a: Ast, id: NodeId, value: NodeId) {
+    let writes = c.writes
+    resolve(mut c, a, value)
+    c.refs[id.i] = if c.writes != writes { 1 } else { 0 }
+}
+
+/// The part that runs first, for nodes that can be nested there without end: `a + b + c`,
+/// `a.b().c()`.
+pub fn first_part(n: Node) -> NodeId {
+    match n {
+        .Binary { left, .. } => left
+        .Logical { left, .. } => left
+        .Member { object, .. } => object
+        .PrivateMember { object, .. } => object
+        .Index { object, .. } => object
+        .Call { callee, .. } => callee
+        .TaggedTemplate { tag, .. } => tag
+        _ => NO_NODE
+    }
+}
+
+/// Resolves the names in a statement or an expression, in the order they run.
+priv fn resolve(mut c: Compiler, a: Ast, at: NodeId) {
+    let from = c.spine.len()
+    let id = at
+    let first = first_part(a.node(id))
+    while first.is_some() {
+        c.spine.push(id)
+        id = first
+        first = first_part(a.node(id))
+    }
+    resolve_node(mut c, a, id)
+    while c.spine.len() > from {
+        let n = c.spine.pop() ?? NO_NODE
+        resolve_rest(mut c, a, n)
+    }
+}
+
+/// Resolves what comes after the first part of a node.
+priv fn resolve_rest(mut c: Compiler, a: Ast, id: NodeId) {
+    match a.node(id) {
+        .Binary { right, .. } => resolve_value(mut c, a, id, right)
+        .Logical { right, .. } => resolve(mut c, a, right)
+        .Index { index, .. } => resolve_value(mut c, a, id, index)
+        .PrivateMember { name, .. } => c.refer(id, name)
+        .Call { callee, args, optional } => {
+            let writes = c.writes
+            resolve_list(mut c, a, args)
+            c.refs[id.i] = if c.writes != writes { 1 } else { 0 }
+            match a.node(callee) {
+                .Ident(name) => { if name == Name.Eval.key() && !optional { c.expose() } }
+                .Super => {
+                    let t = c.tasks[c.task]
+                    c.touch(t.active)
+                    c.touch(t.target)
+                    c.touch(t.this)
+                }
+                _ => {}
+            }
+        }
+        .TaggedTemplate { template, .. } => resolve(mut c, a, template)
+        _ => {}
+    }
+}
+
+priv fn resolve_list(mut c: Compiler, a: Ast, list: List) {
+    for i in 0..list.len.to_u64() { resolve(mut c, a, a.items(list)[i]) }
+}
+
+priv fn resolve_node(mut c: Compiler, a: Ast, at: NodeId) {
+    let id = at
+    loop {
+        match a.node(id) {
+            .Ident(name) => c.refer(id, name)
+            .PrivateName(name) => c.refer(id, name)
+            .This => {
+                let v = c.tasks[c.task].this
+                c.refs[id.i] = v
+                c.touch(v)
+            }
+            .NewTarget => c.refer(id, Name.NewTarget.key())
+            .Super => {
+                c.refer(id, Name.Super.key())
+                c.touch(c.tasks[c.task].this)
+            }
+            .Template { exprs, .. } => resolve_list(mut c, a, exprs)
+            .Array(list) | .Object(list) | .Sequence(list) => resolve_list(mut c, a, list)
+            .Property { key, value, computed, .. } => {
+                if computed { resolve(mut c, a, key) }
+                resolve(mut c, a, value)
+            }
+            .Function(f) => { let _ = resolve_function(mut c, a, f, true) }
+            .Class(k) => resolve_class(mut c, a, id, k, 0)
+            .Spread(value) | .Await(value) | .Chain(value) | .Throw(value) | .Return(value) | .Expression(value) => resolve(mut c, a, value)
+            .Unary { value, .. } | .Yield { value, .. } => resolve(mut c, a, value)
+            .Update { target, .. } => resolve_target(mut c, a, target)
+            .Assign { target, value } => {
+                if a.node(target) is .ArrayPattern(_) | .ObjectPattern(_) {
+                    resolve(mut c, a, value)
+                    resolve_target(mut c, a, target)
+                } else {
+                    resolve_target(mut c, a, target)
+                    resolve_value(mut c, a, id, value)
+                }
+            }
+            .AssignOp { target, value, .. } | .AssignLogical { target, value, .. } => {
+                resolve_target(mut c, a, target)
+                resolve_value(mut c, a, id, value)
+            }
+            .Conditional { cond, yes, no } => {
+                resolve(mut c, a, cond)
+                resolve(mut c, a, yes)
+                if first_part(a.node(no)).is_none() {
+                    id = no
+                    continue
+                }
+                resolve(mut c, a, no)
+            }
+            .New { callee, args } => {
+                resolve(mut c, a, callee)
+                resolve_list(mut c, a, args)
+            }
+            .ImportCall { value, options } => {
+                resolve(mut c, a, value)
+                resolve(mut c, a, options)
+            }
+            .Declare { kind, list } => {
+                for i in 0..list.len.to_u64() {
+                    let .Declarator { target, value } = a.node(a.items(list)[i]) else { continue }
+                    resolve(mut c, a, value)
+                    if kind == .Var { resolve_target(mut c, a, target) } else { resolve_binding(mut c, a, target) }
+                }
+            }
+            .FunctionDeclaration(f) => {
+                let t = resolve_function(mut c, a, f, false)
+                // `export default function () {}`
+                if a.funcs[f].name == NO_KEY { c.tasks[t].name = Name.Default.key() }
+                let v = c.current[function_key(a, f).bits]
+                c.refs[id.i] = v
+                c.touch(v)
+                if c.copies.get_cloned(id.i) is .Some(to) { c.touch(to) }
+            }
+            .ClassDeclaration(k) => {
+                let name = a.classes[k].name
+                let v = c.current[(if name == NO_KEY { Name.DefaultExport.key() } else { name }).bits]
+                resolve_class(mut c, a, id, k, v)
+                if v != 0 { c.variables[v].ready = true }
+            }
+            .ExportDefault(value) => {
+                resolve(mut c, a, value)
+                let v = c.current[Name.DefaultExport.key().bits]
+                c.refs[id.i] = v
+                c.variables[v].ready = true
+            }
+            .If { cond, yes, no } => {
+                resolve(mut c, a, cond)
+                resolve(mut c, a, yes)
+                id = no
+                continue
+            }
+            .Labeled { body, .. } => {
+                id = body
+                continue
+            }
+            .For { .. } | .ForIn { .. } | .ForOf { .. } => resolve_loop(mut c, a, id)
+            .While { cond, body } => {
+                resolve(mut c, a, cond)
+                resolve(mut c, a, body)
+            }
+            .DoWhile { body, cond } => {
+                resolve(mut c, a, body)
+                resolve(mut c, a, cond)
+            }
+            .Try { body, handler, finally } => {
+                resolve(mut c, a, body)
+                if a.node(handler) is .Catch { param, body: inner } {
+                    c.refs[handler.i] = c.open(.Block)
+                    // Annex B.3.4: a `var` may share a plain name.
+                    declare_target(mut c, a, param, if a.node(param) is .Ident(_) { .Var } else { .Let })
+                    resolve_binding(mut c, a, param)
+                    resolve(mut c, a, inner)
+                    c.close()
+                }
+                resolve(mut c, a, finally)
+            }
+            .Switch { value, cases } => resolve_switch(mut c, a, id, value, cases)
+            .Block(list) => {
+                let opened = open_block(mut c, a, id, list)
+                resolve_list(mut c, a, list)
+                if opened { c.close() }
+            }
+            .With { object, body } => {
+                resolve(mut c, a, object)
+                c.refs[id.i] = c.open(.With)
+                let v = c.declare(Name.With.key(), .Hidden)
+                c.hide_behind(v)
+                resolve(mut c, a, body)
+                c.close()
+            }
+            _ => {}
+        }
+        return
+    }
+}
+
+priv fn resolve_loop(mut c: Compiler, a: Ast, id: NodeId) {
+    match a.node(id) {
+        .For { init, cond, update, body } => {
+            let lexical = false
+            if a.node(init) is .Declare { kind, list } && kind != .Var {
+                lexical = true
+                c.refs[id.i] = c.open(.Block)
+                declare_all(mut c, a, list, if kind == .Let { .Let } else { .Const })
+            }
+            resolve(mut c, a, init)
+            resolve(mut c, a, cond)
+            resolve(mut c, a, update)
+            resolve(mut c, a, body)
+            if lexical { c.close() }
+        }
+        .ForIn { left, right, body } | .ForOf { left, right, body, .. } => {
+            let .Declare { kind, list } = a.node(left) else {
+                resolve(mut c, a, right)
+                resolve_target(mut c, a, left)
+                resolve(mut c, a, body)
+                return
+            }
+            let .Declarator { target, value } = a.node(a.items(list)[0]) else { return }
+            if kind == .Var {
+                resolve(mut c, a, value)
+                resolve_target(mut c, a, target)
+                resolve(mut c, a, right)
+                resolve(mut c, a, body)
+                return
+            }
+            c.refs[id.i] = c.open(.Block)
+            declare_all(mut c, a, list, if kind == .Let { .Let } else { .Const })
+            resolve(mut c, a, right)
+            resolve_binding(mut c, a, target)
+            resolve(mut c, a, body)
+            c.close()
+        }
+        _ => {}
+    }
+}
+
+priv fn resolve_switch(mut c: Compiler, a: Ast, id: NodeId, value: NodeId, cases: List) {
+    resolve(mut c, a, value)
+    let s = c.open(.Block)
+    c.refs[id.i] = s
+    let n = cases.len.to_u64()
+    for i in 0..n { if a.node(a.items(cases)[i]) is .Case { body, .. } { declare_block(mut c, a, body) } }
+    for i in 0..n {
+        let .Case { cond, body } = a.node(a.items(cases)[i]) else { continue }
+        resolve(mut c, a, cond)
+        resolve_list(mut c, a, body)
+        // The next case may run without this one, and so without its declarations.
+        let v = c.scopes[s].first
+        while v != 0 {
+            if c.variables[v].kind != .Var { c.variables[v].ready = false }
+            v = c.variables[v].next
+        }
+    }
+    c.close()
+}

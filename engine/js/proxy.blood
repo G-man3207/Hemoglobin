@@ -1,25 +1,323 @@
+/// `Proxy`: what each operation on an object does when the object is one. The rules at the end of
+/// each are the standard's: a handler can't lie about what its target can't change any more.
 namespace js
 
-// Stub: what a Proxy does for each operation goes here.
+/// Who does the work of an operation on a proxy.
+@derive(Copy)
+struct Trap {
+    /// The handler's function, or `undefined` when nobody has one and the target does the work.
+    f: Value
+    handler: Value
+    target: Object
+}
 
-priv fn proxy_get(mut p: page.Page, o: Object, k: Key, this: Value) -> Value fails { Throw } { UNDEFINED }
+/// Proxies around proxies, proxies as prototypes, and arrays in arrays may nest this deep.
+const MAX_NESTING: u32 = 200
 
-priv fn proxy_get_own(mut p: page.Page, o: Object, k: Key) -> Option<Desc> fails { Throw } { .None }
+priv fn init_proxy(mut p: page.Page) {
+    let ctor = p.vm.new_native("Proxy", 2, .Core(.NewProxy))
+    p.vm.objs[ctor.id].flags |= CONSTRUCTOR
+    p.vm.define(p.vm.global, p.vm.key("Proxy"), ctor.value(), HIDDEN)
+    define_method(mut p, ctor, "revocable", 2, .Core(.RevocableProxy))
+}
 
-priv fn proxy_has(mut p: page.Page, o: Object, k: Key) -> bool fails { Throw } { false }
+/// `new Proxy(target, handler)`
+priv fn new_proxy(mut p: page.Page, a: Args) -> Object fails { Throw } {
+    let target = p.vm.arg(a, 0)
+    let handler = p.vm.arg(a, 1)
+    if !target.is_obj() || !handler.is_obj() {
+        fail type_error(mut p, "Cannot create proxy with a non-object as target or handler")
+    }
+    let kind = Kind.Proxy { target: target.as_obj(), handler: handler.as_obj() }
+    let callable: u8 = if p.vm.is_callable(target) { CALLABLE } else { 0 }
+    p.vm.add_obj(NO_OBJECT, kind, EXOTIC | callable | p.vm.objs[target.index()].flags & CONSTRUCTOR)
+}
 
-priv fn proxy_set(mut p: page.Page, o: Object, k: Key, v: Value, this: Value) -> bool fails { Throw } { false }
+/// `Proxy.revocable(target, handler)`
+priv fn revocable_proxy(mut p: page.Page, a: Args) -> Value fails { Throw } {
+    let proxy = new_proxy(mut p, a)?.value()
+    let revoke = p.vm.new_native_with("", 0, .Core(.RevokeProxy), proxy)
+    let out = p.vm.new_object()
+    p.vm.put(out, "proxy", proxy)
+    p.vm.put(out, "revoke", revoke.value())
+    out.value()
+}
 
-priv fn proxy_define(mut p: page.Page, o: Object, k: Key, d: Desc) -> bool fails { Throw } { false }
+/// Finds the function for `trap` in the handler of `o`. While a handler has none, the search goes
+/// on with its target, so that `target` is a proxy itself only when `f` is there.
+priv fn proxy_trap(mut p: page.Page, o: Object, trap: Name) -> Trap fails { Throw } {
+    if p.vm.nesting > MAX_NESTING { fail range_error(mut p, "Maximum call stack size exceeded") }
+    p.vm.nesting += 1
+    let r = try find_trap(mut p, o, trap)
+    p.vm.nesting -= 1
+    match r { .Ok(t) => t, .Err(e) => fail e }
+}
 
-priv fn proxy_delete(mut p: page.Page, o: Object, k: Key) -> bool fails { Throw } { false }
+priv fn find_trap(mut p: page.Page, o: Object, trap: Name) -> Trap fails { Throw } {
+    let at = o
+    while p.vm.objs[at.id].kind is .Proxy { target, handler } {
+        if target.is_none() {
+            let name = p.vm.key_text(trap.key())
+            fail type_error(mut p, "Cannot perform '$name' on a proxy that has been revoked")
+        }
+        let f = get_method(mut p, handler.value(), trap.key())?
+        if !f.is_undefined() { return Trap { f, handler: handler.value(), target } }
+        at = target
+    }
+    Trap { f: UNDEFINED, handler: UNDEFINED, target: at }
+}
 
-priv fn proxy_own_keys(mut p: page.Page, o: Object) -> Vec<Key> fails { Throw } { [] }
+/// Whether a quick look at `o` tells that its property `k` isn't fixed, so that a trap may say
+/// about it what it likes.
+@inline(always)
+priv fn Vm.is_loose_prop(mut vm: Vm, o: Object, k: Key) -> bool {
+    if vm.is_exotic(o) {
+        return k.is_index() && vm.objs[o.id].kind is .Array && vm.objs[o.id].flags & SEALED == 0
+    }
+    let shape = vm.objs[o.id].shape
+    let slot = vm.find_slot(shape, k)
+    slot == NO_SLOT || vm.shapes[shape].props[slot].flags & CONFIGURABLE != 0
+}
 
-priv fn proxy_get_proto(mut p: page.Page, o: Object) -> Object fails { Throw } { NO_OBJECT }
+/// For an answer of a handler that its target contradicts. `#` in `what` stands for the property.
+priv fn proxy_lie(mut p: page.Page, trap: str, k: Key, what: str) -> Throw {
+    let name = p.vm.key_text(k)
+    type_error(mut p, "'$trap' on proxy: ${what.replace("#", "'$name'")}")
+}
 
-priv fn proxy_set_proto(mut p: page.Page, o: Object, proto: Object) -> bool fails { Throw } { false }
+/// Who refused when `trap` was asked of `o`: fails if a handler did, and answers the object otherwise.
+priv fn who_refused(mut p: page.Page, o: Object, trap: Name, k: Key) -> Object fails { Throw } {
+    let at = o
+    while p.vm.objs[at.id].kind is .Proxy { target, handler } {
+        if !p.vm.peek(handler, trap.key()).is_nullish() {
+            let name = p.vm.key_text(trap.key())
+            fail proxy_lie(mut p, name, k, "trap returned falsish for property #")
+        }
+        at = target
+    }
+    at
+}
 
-priv fn proxy_is_extensible(mut p: page.Page, o: Object) -> bool fails { Throw } { false }
+priv fn proxy_get(mut p: page.Page, o: Object, k: Key, this: Value) -> Value fails { Throw } {
+    let t = proxy_trap(mut p, o, .Get)?
+    if t.f.is_undefined() {
+        p.vm.nesting += 1
+        let r = try get_with(mut p, t.target, k, this)
+        p.vm.nesting -= 1
+        return match r { .Ok(v) => v, .Err(e) => fail e }
+    }
+    let v = call(mut p, t.f, t.handler, [t.target.value(), p.vm.key_value(k), this])?
+    if p.vm.is_loose_prop(t.target, k) { return v }
+    if get_own(mut p, t.target, k)? is .Some(d) && d.flags & CONFIGURABLE == 0 {
+        if d.flags & ACCESSOR != 0 {
+            if d.get.is_undefined() && !v.is_undefined() {
+                fail proxy_lie(mut p, "get", k, "property # is a non-configurable accessor property on the proxy target and does not have a getter function, but the trap did not return 'undefined'")
+            }
+        } else if d.flags & WRITABLE == 0 && !same_value(mut p.vm, v, d.value) {
+            let (real, said) = (value_text(mut p, d.value), value_text(mut p, v))
+            fail proxy_lie(mut p, "get", k, "property # is a read-only and non-configurable data property on the proxy target but the proxy did not return its actual value (expected '$real' but got '$said')")
+        }
+    }
+    v
+}
 
-priv fn proxy_prevent_extensions(mut p: page.Page, o: Object) -> bool fails { Throw } { false }
+priv fn proxy_set(mut p: page.Page, o: Object, k: Key, v: Value, this: Value) -> bool fails { Throw } {
+    let t = proxy_trap(mut p, o, .Set)?
+    if t.f.is_undefined() {
+        p.vm.nesting += 1
+        let r = try set_with(mut p, t.target, k, v, this)
+        p.vm.nesting -= 1
+        return match r { .Ok(done) => done, .Err(e) => fail e }
+    }
+    let done = call(mut p, t.f, t.handler, [t.target.value(), p.vm.key_value(k), v, this])?
+    if !p.vm.to_bool(done) { return false }
+    if p.vm.is_loose_prop(t.target, k) { return true }
+    if get_own(mut p, t.target, k)? is .Some(d) && d.flags & CONFIGURABLE == 0 {
+        if d.flags & ACCESSOR != 0 {
+            if d.set.is_undefined() {
+                fail proxy_lie(mut p, "set", k, "trap returned truish for property # which exists in the proxy target as a non-configurable and non-writable accessor property without a setter")
+            }
+        } else if d.flags & WRITABLE == 0 && !same_value(mut p.vm, v, d.value) {
+            fail proxy_lie(mut p, "set", k, "trap returned truish for property # which exists in the proxy target as a non-configurable and non-writable data property with a different value")
+        }
+    }
+    true
+}
+
+priv fn proxy_has(mut p: page.Page, o: Object, k: Key) -> bool fails { Throw } {
+    let t = proxy_trap(mut p, o, .Has)?
+    if t.f.is_undefined() {
+        p.vm.nesting += 1
+        let r = try has(mut p, t.target, k)
+        p.vm.nesting -= 1
+        return match r { .Ok(found) => found, .Err(e) => fail e }
+    }
+    let found = call(mut p, t.f, t.handler, [t.target.value(), p.vm.key_value(k)])?
+    if p.vm.to_bool(found) { return true }
+    proxy_hides(mut p, "has", "falsish", t.target, k)?
+    false
+}
+
+/// Fails unless a trap may say that `target` has no `k`, which it did by `saying`.
+priv fn proxy_hides(mut p: page.Page, trap: str, saying: str, target: Object, k: Key) fails { Throw } {
+    let .Some(d) = get_own(mut p, target, k)? else { return }
+    if d.flags & CONFIGURABLE == 0 {
+        fail proxy_lie(mut p, trap, k, "trap returned $saying for property # which is non-configurable in the proxy target")
+    }
+    if !is_extensible(mut p, target)? {
+        fail proxy_lie(mut p, trap, k, "trap returned $saying for property # but the proxy target is not extensible")
+    }
+}
+
+priv fn proxy_delete(mut p: page.Page, o: Object, k: Key) -> bool fails { Throw } {
+    let t = proxy_trap(mut p, o, .DeleteProperty)?
+    if t.f.is_undefined() { return delete(mut p, t.target, k)? }
+    let done = call(mut p, t.f, t.handler, [t.target.value(), p.vm.key_value(k)])?
+    if !p.vm.to_bool(done) { return false }
+    proxy_hides(mut p, "deleteProperty", "truish", t.target, k)?
+    true
+}
+
+priv fn proxy_get_own(mut p: page.Page, o: Object, k: Key) -> Option<Desc> fails { Throw } {
+    let t = proxy_trap(mut p, o, .GetOwnPropertyDescriptor)?
+    if t.f.is_undefined() { return get_own(mut p, t.target, k)? }
+    let trap = "getOwnPropertyDescriptor"
+    let found = call(mut p, t.f, t.handler, [t.target.value(), p.vm.key_value(k)])?
+    if found.is_undefined() {
+        proxy_hides(mut p, trap, "undefined", t.target, k)?
+        return .None
+    }
+    if !found.is_obj() { fail proxy_lie(mut p, trap, k, "trap returned neither object nor undefined for property #") }
+    let was = get_own(mut p, t.target, k)?
+    let extensible = is_extensible(mut p, t.target)?
+    let d = to_descriptor(mut p, found)?
+    d.has = ENUMERABLE | CONFIGURABLE | if d.flags & ACCESSOR != 0 { HAS_GET | HAS_SET } else { HAS_VALUE | WRITABLE }
+    let fits = match was { .Some(was) => fits_over(mut p.vm, d, was), .None => extensible }
+    if !fits { fail proxy_lie(mut p, trap, k, "trap returned descriptor for property # that is incompatible with the existing property in the proxy target") }
+    if d.flags & CONFIGURABLE == 0 {
+        let real = was ?? Desc { flags: CONFIGURABLE }
+        if real.flags & CONFIGURABLE != 0 || d.flags & (WRITABLE | ACCESSOR) == 0 && real.flags & WRITABLE != 0 {
+            fail proxy_lie(mut p, trap, k, "trap reported non-configurability for property # which is either non-existent or configurable in the proxy target")
+        }
+    }
+    .Some(d)
+}
+
+priv fn proxy_define(mut p: page.Page, o: Object, k: Key, d: Desc) -> bool fails { Throw } {
+    let t = proxy_trap(mut p, o, .DefineProperty)?
+    if t.f.is_undefined() { return define_own(mut p, t.target, k, d)? }
+    let trap = "defineProperty"
+    let given = p.vm.from_descriptor(d).value()
+    let done = call(mut p, t.f, t.handler, [t.target.value(), p.vm.key_value(k), given])?
+    if !p.vm.to_bool(done) { return false }
+    let was = get_own(mut p, t.target, k)?
+    let extensible = is_extensible(mut p, t.target)?
+    let fixes = d.has & CONFIGURABLE != 0 && d.flags & CONFIGURABLE == 0
+    let fits = match was { .Some(was) => fits_over(mut p.vm, d, was), .None => extensible }
+    if !fits { fail proxy_lie(mut p, trap, k, "trap returned truish for defining property # that is incompatible with the proxy target") }
+    let real = was ?? Desc { flags: CONFIGURABLE }
+    let locks = d.has & WRITABLE != 0 && d.flags & WRITABLE == 0
+    if fixes && real.flags & CONFIGURABLE != 0 || locks && real.flags & (CONFIGURABLE | WRITABLE) == WRITABLE {
+        fail proxy_lie(mut p, trap, k, "trap returned truish for defining non-configurable property # which is either non-existent or configurable in the proxy target")
+    }
+    true
+}
+
+priv fn proxy_own_keys(mut p: page.Page, o: Object) -> Vec<Key> fails { Throw } {
+    let t = proxy_trap(mut p, o, .OwnKeys)?
+    if t.f.is_undefined() { return own_keys(mut p, t.target)? }
+    let listed = call(mut p, t.f, t.handler, [t.target.value()])?
+    let keys: Vec<Key> = []
+    let left: Set<u32> = Set.new()
+    for v in list_like(mut p, listed)? {
+        if !v.is_str() && !v.is_symbol() {
+            let what = value_text(mut p, v)
+            fail type_error(mut p, "$what is not a valid property name")
+        }
+        let k = to_key(mut p, v)?
+        if !left.insert(k.bits) { fail proxy_lie(mut p, "ownKeys", k, "trap returned duplicate entries for #") }
+        keys.push(k)
+    }
+    let extensible = is_extensible(mut p, t.target)?
+    if extensible && !p.vm.is_exotic(t.target) {
+        let shape = p.vm.objs[t.target.id].shape
+        if p.vm.shapes[shape].props.all({ x => x.flags & CONFIGURABLE != 0 }) { return keys }
+    }
+    for k in own_keys(mut p, t.target)? {
+        let d = get_own(mut p, t.target, k)? ?? Desc { flags: CONFIGURABLE }
+        if extensible && d.flags & CONFIGURABLE != 0 { continue }
+        if !left.remove(k.bits) { fail proxy_lie(mut p, "ownKeys", k, "trap result did not include #") }
+    }
+    if !extensible && left.len() != 0 {
+        fail type_error(mut p, "'ownKeys' on proxy: trap returned extra keys but proxy target is non-extensible")
+    }
+    keys
+}
+
+priv fn proxy_get_proto(mut p: page.Page, o: Object) -> Object fails { Throw } {
+    let t = proxy_trap(mut p, o, .GetPrototypeOf)?
+    if t.f.is_undefined() { return get_proto(mut p, t.target)? }
+    let proto = call(mut p, t.f, t.handler, [t.target.value()])?
+    if !proto.is_obj() && proto != NULL {
+        fail type_error(mut p, "'getPrototypeOf' on proxy: trap returned neither object nor null")
+    }
+    if !is_extensible(mut p, t.target)? && get_proto(mut p, t.target)? != proto.obj_or_none() {
+        fail type_error(mut p, "'getPrototypeOf' on proxy: proxy target is non-extensible but the trap did not return its actual prototype")
+    }
+    proto.obj_or_none()
+}
+
+priv fn proxy_set_proto(mut p: page.Page, o: Object, proto: Object) -> bool fails { Throw } {
+    let t = proxy_trap(mut p, o, .SetPrototypeOf)?
+    if t.f.is_undefined() { return set_proto(mut p, t.target, proto)? }
+    let done = call(mut p, t.f, t.handler, [t.target.value(), Value.obj_or_null(proto)])?
+    if !p.vm.to_bool(done) { return false }
+    if !is_extensible(mut p, t.target)? && get_proto(mut p, t.target)? != proto {
+        fail type_error(mut p, "'setPrototypeOf' on proxy: trap returned truish for setting a new prototype on the non-extensible proxy target")
+    }
+    true
+}
+
+priv fn proxy_is_extensible(mut p: page.Page, o: Object) -> bool fails { Throw } {
+    let t = proxy_trap(mut p, o, .IsExtensible)?
+    if t.f.is_undefined() { return is_extensible(mut p, t.target)? }
+    let said = call(mut p, t.f, t.handler, [t.target.value()])?
+    let real = is_extensible(mut p, t.target)?
+    if p.vm.to_bool(said) != real {
+        fail type_error(mut p, "'isExtensible' on proxy: trap result does not reflect extensibility of proxy target (which is '$real')")
+    }
+    real
+}
+
+priv fn proxy_prevent_extensions(mut p: page.Page, o: Object) -> bool fails { Throw } {
+    let t = proxy_trap(mut p, o, .PreventExtensions)?
+    if t.f.is_undefined() { return prevent_extensions(mut p, t.target)? }
+    let done = call(mut p, t.f, t.handler, [t.target.value()])?
+    if !p.vm.to_bool(done) { return false }
+    if is_extensible(mut p, t.target)? {
+        fail type_error(mut p, "'preventExtensions' on proxy: trap returned truish but the proxy target is extensible")
+    }
+    true
+}
+
+/// `proxy(...args)`
+pub fn proxy_call(mut p: page.Page, o: Object, this: Value, args: [Value]) -> Value fails { Throw } {
+    if p.vm.objs[o.id].flags & CALLABLE == 0 { fail not_callable(mut p, o.value()) }
+    let t = proxy_trap(mut p, o, .Apply)?
+    if t.f.is_undefined() { return call(mut p, t.target.value(), this, args)? }
+    let list = p.vm.new_array(args.to_vec())
+    call(mut p, t.f, t.handler, [t.target.value(), this, list.value()])?
+}
+
+/// `new proxy(...args)`, for a proxy that is a constructor.
+pub fn proxy_construct(mut p: page.Page, o: Object, args: [Value], new_target: Value) -> Object fails { Throw } {
+    let t = proxy_trap(mut p, o, .Construct)?
+    if t.f.is_undefined() { return construct(mut p, t.target.value(), args, new_target)? }
+    let list = p.vm.new_array(args.to_vec())
+    let made = call(mut p, t.f, t.handler, [t.target.value(), list.value(), new_target])?
+    if !made.is_obj() {
+        let what = value_text(mut p, made)
+        fail type_error(mut p, "'construct' on proxy: trap returned non-object ('$what')")
+    }
+    made.as_obj()
+}

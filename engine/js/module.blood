@@ -1,15 +1,87 @@
 /// Modules: `import` and `export`.
+///
+/// The variables of a module live in one cell, which is there as soon as the module is linked. An
+/// import is a place in `Exec.imports` that names a cell and a slot, so reading it always gives the
+/// current value.
+///
+/// `evaluate_module` only plans. The bodies run in a job, from `script/module.blood`: there they can
+/// pause like any script, and the collector can run.
 namespace js
-
-// Stub: everything below keeps its signature and gets its real body here.
 
 pub struct Module {
     pub url: str
-    /// The specifiers of its imports, as written.
+    /// The specifiers of its imports, as written, and the module each of them means.
     pub requests: Vec<str>
+    links: Vec<u32>
+    imports: Vec<ImportEntry>
+    exports: Vec<ExportEntry>
+    /// Its first place in `Exec.imports`.
+    first_import: u32
+    /// Its body, and the code that makes its functions.
+    code: u32
+    setup: u32
+    /// Its cell: how many slots, and which `Exec.names`.
+    slots: u32
+    names: u32
+    cell: Object
+    /// A cell whose only slot holds what `import * as x` gives, and `import.meta`.
+    namespace_cell: Object
+    meta: Object
+    /// Every name it exports, in order, with cell and slot; and where each one is in the list. Known
+    /// once someone looks at the namespace.
+    exported: Vec<(Key, Object, u32)>
+    exported_at: Map<u32, u32>
+    /// Whether its body has an `await`.
+    awaits: bool
+
+    // How far it is.
+    state: ModuleState
+    /// Its body was started.
+    ran: bool
+    /// What it threw, or a module it needs; `EMPTY` for nothing.
+    error: Value
+    /// Its place in the walk through a graph, and the first place its cycle reaches.
+    place: u32
+    reaches: u32
+    /// The first module of its cycle.
+    root: u32
+    /// Its turn among the modules that wait for a promise, or for others that do; 0 when it doesn't.
+    turn: u32
+    /// How many modules it waits for, and which ones wait for it.
+    pending: u32
+    parents: Vec<u32>
+    /// What `evaluate_module` gave.
+    promise: Object
 }
 
-pub fn Module.trace(m: Module, mut marker: Marker) {}
+@derive(Copy, Eq)
+priv enum ModuleState {
+    New
+    Linked
+    /// The walk that plans its evaluation is inside it.
+    Planning
+    /// It waits, or will.
+    Waiting
+    /// It has run, or will without waiting.
+    Evaluated
+}
+
+pub fn Module.trace(m: Module, mut marker: Marker) {
+    for x in m.imports {
+        marker.key(x.name)
+        marker.key(x.local)
+    }
+    for x in m.exports {
+        marker.key(x.name)
+        marker.key(x.local)
+    }
+    for (k, cell, _) in m.exported {
+        marker.key(k)
+        marker.object(cell)
+    }
+    for o in [m.cell, m.namespace_cell, m.meta, m.promise] { marker.object(o) }
+    marker.value(m.error)
+}
 
 /// `import(specifier)` by running code: load it, then settle `promise` with `import_done`.
 pub struct ImportRequest {
@@ -19,20 +91,580 @@ pub struct ImportRequest {
     pub promise: Object
 }
 
+/// What a built-in script and promises do for modules.
+@derive(Copy)
+pub enum ModuleFn {
+    /// `$.keepRunModules(f)`: see `Exec.run_modules`.
+    Keep
+    /// `$.nextModule(run)`: the next body to run, or `undefined`.
+    Next
+    /// `$.moduleThrew(run, error)` and `$.moduleRan(run, promise)`: how that went.
+    Threw
+    Ran
+    /// A body that waited has ended.
+    Finished(u32)
+    Failed(u32)
+    /// The module of an `import()` is ready. `Args.data` is the promise.
+    Imported(u32)
+    NotImported
+}
+
 /// Parses a module. The number names it from then on.
 pub fn compile_module(mut p: page.Page, source: str, url: str) -> u32 fails { Throw } {
-    fail syntax_error(mut p, "modules are not implemented")
+    let id = p.vm.modules.len().to_u32()
+    let unit = Unit {
+        top: .Module, url: url.clone(), base: url.clone(), module: id, line: 1, around: NO_OBJECT, flags: 0, evaluated: false,
+        dynamic: false, helpers: Map.new(),
+    }
+    let code = compile_unit(mut p, source.clone(), move unit)?
+    let made = p.vm.exec.unit
+    let info = std.mem.take(mut p.vm.exec.module_info) ?? ModuleInfo { requests: [], imports: [], exports: [], awaits: false }
+    let requests: Vec<str> = []
+    for s in info.requests { requests.push(p.vm.text(s)) }
+    p.vm.modules.push(Module {
+        url: url.clone(), links: Vec.filled(requests.len(), NOWHERE), requests: move requests, imports: info.imports.clone(),
+        exports: info.exports.clone(), first_import: made.first_import, code, setup: made.setup, slots: made.slots,
+        names: made.names, cell: NO_OBJECT, namespace_cell: NO_OBJECT, meta: NO_OBJECT, exported: [], exported_at: Map.new(),
+        awaits: info.awaits, state: .New, ran: false, error: EMPTY, place: 0, reaches: 0, root: id, turn: 0, pending: 0,
+        parents: [], promise: NO_OBJECT,
+    })
+    id
 }
 
 /// Says which module the specifier `requests[request]` of `module` means.
-pub fn link_module(mut vm: Vm, module: u32, request: u64, to: u32) {}
+pub fn link_module(mut vm: Vm, module: u32, request: u64, to: u32) { vm.modules[module].links[request] = to }
+
+// --- What names mean ----------------------------------------------------------------------------
+
+/// What an imported name stands for.
+@derive(Copy, Eq)
+priv enum Resolved {
+    Slot { cell: Object, slot: u32 }
+    /// Nobody exports the name.
+    Missing
+    /// Two `export *` do.
+    Ambiguous
+}
+
+/// Finds what `module` exports as `name`. `seen` stops the search in circles.
+priv fn module_export(mut p: page.Page, module: u32, name: Key, mut seen: Vec<(u32, Key)>) -> Resolved {
+    for (m, k) in seen { if m == module && k == name { return .Missing } }
+    seen.push((module, name))
+    // Whoever is this far in goes in circles too large to be meant.
+    if seen.len() > 5000 { return .Missing }
+    for i in 0..p.vm.modules[module].exports.len() {
+        let x = p.vm.modules[module].exports[i]
+        if x.name != name { continue }
+        if x.request is .Some(r) {
+            let to = p.vm.modules[module].links[r]
+            return if x.local == NO_KEY { namespace_slot(mut p, to) } else { module_export(mut p, to, x.local, mut seen) }
+        }
+        for j in 0..p.vm.modules[module].imports.len() {
+            let y = p.vm.modules[module].imports[j]
+            if y.local != x.local { continue }
+            let to = p.vm.modules[module].links[y.request]
+            return if y.name == NO_KEY { namespace_slot(mut p, to) } else { module_export(mut p, to, y.name, mut seen) }
+        }
+        return p.vm.module_variable(module, x.local)
+    }
+    let found = Resolved.Missing
+    if name == Name.Default.key() { return found }
+    for i in 0..p.vm.modules[module].exports.len() {
+        let x = p.vm.modules[module].exports[i]
+        if x.name != NO_KEY { continue }
+        let .Some(r) = x.request else { continue }
+        let to = p.vm.modules[module].links[r]
+        let other = module_export(mut p, to, name, mut seen)
+        if other == .Ambiguous || found != .Missing && other != .Missing && other != found { return .Ambiguous }
+        if found == .Missing { found = other }
+    }
+    found
+}
+
+/// The slot of a variable at the top of a module.
+priv fn Vm.module_variable(vm: Vm, module: u32, name: Key) -> Resolved {
+    for n in vm.exec.names[vm.modules[module].names].names {
+        if n.name == name { return .Slot { cell: vm.modules[module].cell, slot: n.slot } }
+    }
+    .Missing
+}
+
+/// The slot with the namespace of a module.
+priv fn namespace_slot(mut p: page.Page, module: u32) -> Resolved {
+    if p.vm.modules[module].namespace_cell.is_none() {
+        let o = p.vm.add_obj(NO_OBJECT, .Namespace(module), EXOTIC)
+        define_tag(mut p, o, "Module")
+        let tag = p.vm.find_slot(p.vm.objs[o.id].shape, WellKnown.ToStringTag.key())
+        p.vm.set_prop_flags(o, tag, FIXED)
+        let cell = p.vm.new_scope(NO_OBJECT, 1, 1, 0)
+        p.vm.slots[p.vm.objs[cell.id].base] = o.value()
+        p.vm.modules[module].namespace_cell = cell
+    }
+    .Slot { cell: p.vm.modules[module].namespace_cell, slot: 0 }
+}
+
+/// The object `import * as x` gives.
+pub fn module_namespace(mut p: page.Page, module: u32) -> Object {
+    let _ = namespace_slot(mut p, module)
+    p.vm.slots[p.vm.objs[p.vm.modules[module].namespace_cell.id].base].as_obj()
+}
+
+/// Every name a module exports, its own and those it passes on.
+priv fn Vm.exported_names(vm: Vm, module: u32, mut seen: Set<u32>, mut out: Vec<Key>) {
+    if !seen.insert(module) { return }
+    for i in 0..vm.modules[module].exports.len() {
+        let x = vm.modules[module].exports[i]
+        if x.name != NO_KEY {
+            out.push(x.name)
+        } else if x.request is .Some(r) {
+            let theirs: Vec<Key> = []
+            vm.exported_names(vm.modules[module].links[r], mut seen, mut theirs)
+            for k in theirs { if k != Name.Default.key() { out.push(k) } }
+        }
+    }
+}
+
+/// Works out what the namespace of a module shows.
+priv fn list_exports(mut p: page.Page, module: u32) {
+    if !p.vm.modules[module].exported.is_empty() || p.vm.modules[module].exports.is_empty() { return }
+    let names: Vec<Key> = []
+    let seen: Set<u32> = Set.new()
+    p.vm.exported_names(module, mut seen, mut names)
+    let known: Set<u32> = Set.new()
+    let found: Vec<(Key, Object, u32)> = []
+    for k in names {
+        if !known.insert(k.bits) { continue }
+        let way: Vec<(u32, Key)> = []
+        if module_export(mut p, module, k, mut way) is .Slot { cell, slot } { found.push((k, cell, slot)) }
+    }
+    for (k, _, _) in found { p.vm.flatten(p.vm.key_str(k)) }
+    let vm = p.vm.key_order(move found)
+    for i in 0..vm.len() { p.vm.modules[module].exported_at.insert(vm[i].0.bits, i.to_u32()) }
+    p.vm.modules[module].exported = move vm
+}
+
+/// Sorts names as strings are.
+priv fn Vm.key_order(mut vm: Vm, move list: Vec<(Key, Object, u32)>) -> Vec<(Key, Object, u32)> {
+    let texts: Vec<(Str, u32)> = []
+    for i in 0..list.len() { texts.push((vm.key_str(list[i].0), i.to_u32())) }
+    for (s, _) in texts { vm.flatten(s) }
+    texts.sort_by { a, b => vm.compare_flat(a.0, b.0) }
+    [list[t.1] for t in texts]
+}
+
+/// The property `k` of a namespace. Its value is `EMPTY` while the variable isn't declared yet.
+pub fn namespace_prop(mut p: page.Page, module: u32, k: Key) -> Option<Desc> {
+    list_exports(mut p, module)
+    let .Some(i) = p.vm.modules[module].exported_at.get_cloned(k.bits) else { return .None }
+    let (_, cell, slot) = p.vm.modules[module].exported[i]
+    .Some(Desc.data(p.vm.slots[p.vm.objs[cell.id].base + slot], WRITABLE | ENUMERABLE))
+}
+
+pub fn namespace_keys(mut p: page.Page, module: u32, mut out: Vec<Key>) {
+    list_exports(mut p, module)
+    for (k, _, _) in p.vm.modules[module].exported { out.push(k) }
+}
+
+/// `Object.defineProperty(namespace, k, d)`, which can only say what is true already.
+pub fn namespace_define(mut p: page.Page, o: Object, k: Key, d: Desc) -> bool fails { Throw } {
+    let .Some(was) = get_own(mut p, o, k)? else { return false }
+    if d.has & CONFIGURABLE != 0 && d.flags & CONFIGURABLE != 0 { return false }
+    if d.has & (HAS_GET | HAS_SET) != 0 { return false }
+    if d.has & ENUMERABLE != 0 && (d.flags ^ was.flags) & ENUMERABLE != 0 { return false }
+    if d.has & WRITABLE != 0 && (d.flags ^ was.flags) & WRITABLE != 0 { return false }
+    d.has & HAS_VALUE == 0 || same_value(mut p.vm, d.value, was.value)
+}
+
+// --- Linking ------------------------------------------------------------------------------------
+
+/// Gives a module and everything it imports their variables, and joins imports with exports.
+priv fn link_graph(mut p: page.Page, module: u32) fails { Throw } {
+    let order: Vec<u32> = []
+    let work: Vec<(u32, u64)> = []
+    if p.vm.modules[module].state == .New { work.push((module, 0)) }
+    p.vm.modules[module].state = if p.vm.modules[module].state == .New { .Linked } else { p.vm.modules[module].state }
+    // Depth first, without recursion: a module comes after those it imports.
+    while !work.is_empty() {
+        let top = work.len() - 1
+        let (m, i) = work[top]
+        if i >= p.vm.modules[m].links.len() {
+            order.push(m)
+            work.truncate(top)
+            continue
+        }
+        work[top] = (m, i + 1)
+        let to = p.vm.modules[m].links[i]
+        if to == NOWHERE {
+            for x in order { p.vm.modules[x].state = .New }
+            for (x, _) in work { p.vm.modules[x].state = .New }
+            fail type_error(mut p, "Cannot find module '${p.vm.modules[m].requests[i]}'")
+        }
+        if p.vm.modules[to].state == .New {
+            p.vm.modules[to].state = .Linked
+            work.push((to, 0))
+        }
+    }
+    for m in order {
+        let (slots, names) = (p.vm.modules[m].slots, p.vm.modules[m].names)
+        if slots == 0 { continue }
+        let cell = p.vm.new_scope(NO_OBJECT, slots, 0, names)
+        for n in p.vm.exec.names[names].names { if n.kind == .Var { p.vm.slots[p.vm.objs[cell.id].base + n.slot] = UNDEFINED } }
+        p.vm.modules[m].cell = cell
+    }
+    for m in order {
+        let r = try join_imports(mut p, m)
+        if r is .Err(e) {
+            for x in order {
+                p.vm.modules[x].state = .New
+                p.vm.modules[x].namespace_cell = NO_OBJECT
+            }
+            fail e
+        }
+    }
+    for m in order {
+        let f = p.vm.new_function(p.vm.modules[m].setup, p.vm.modules[m].cell, NO_OBJECT)
+        let _ = call(mut p, f.value(), UNDEFINED, [])?
+    }
+}
+
+/// Finds what each name stands for that a module imports or passes on.
+priv fn join_imports(mut p: page.Page, module: u32) fails { Throw } {
+    for i in 0..p.vm.modules[module].exports.len() {
+        let x = p.vm.modules[module].exports[i]
+        if x.name == NO_KEY { continue }
+        let way: Vec<(u32, Key)> = []
+        let r = module_export(mut p, module, x.name, mut way)
+        if x.request is .Some(request) && !(r is .Slot { .. }) { fail missing_export(mut p, module, request, x.local, r) }
+    }
+    for i in 0..p.vm.modules[module].imports.len() {
+        let x = p.vm.modules[module].imports[i]
+        let to = p.vm.modules[module].links[x.request]
+        let way: Vec<(u32, Key)> = []
+        let r = if x.name == NO_KEY { namespace_slot(mut p, to) } else { module_export(mut p, to, x.name, mut way) }
+        let .Slot { cell, slot } = r else { fail missing_export(mut p, module, x.request, x.name, r) }
+        p.vm.exec.imports[p.vm.modules[module].first_import.to_u64() + i] = (cell, slot)
+    }
+}
+
+priv fn missing_export(mut p: page.Page, module: u32, request: u32, name: Key, r: Resolved) -> Throw {
+    let what = p.vm.key_text(name)
+    let from = p.vm.modules[module].requests[request].clone()
+    let message = if r == .Ambiguous {
+        "The requested module '$from' contains conflicting star exports for name '$what'"
+    } else {
+        "The requested module '$from' does not provide an export named '$what'"
+    }
+    let e = syntax_error(mut p, message)
+    let stack = p.vm.new_str("SyntaxError: $message\n    at ${p.vm.modules[module].url}:1:1")
+    p.vm.objs[e.value.index()].items = [stack.value()]
+    e
+}
+
+// --- Running ------------------------------------------------------------------------------------
 
 /// Runs a module after the ones it imports, each at most once. Every module it reaches must be
 /// linked. The promise settles when all of them are done.
-pub fn evaluate_module(mut p: page.Page, module: u32) -> Object { new_promise(mut p.vm) }
+pub fn evaluate_module(mut p: page.Page, module: u32) -> Object {
+    let linked = try link_graph(mut p, module)
+    if linked is .Err(e) {
+        let promise = new_promise(mut p.vm)
+        reject_promise(mut p, promise, e.value)
+        return promise
+    }
+    let m = module
+    if p.vm.modules[m].state == .Waiting || p.vm.modules[m].state == .Evaluated {
+        m = p.vm.modules[m].root
+        if p.vm.modules[m].promise.is_some() { return p.vm.modules[m].promise }
+    }
+    let promise = new_promise(mut p.vm)
+    p.vm.modules[m].promise = promise
+    let open: Vec<u32> = []
+    let run: Vec<Value> = [Value.int(m.to_u64()), ZERO]
+    let count: u32 = 0
+    let planned = try plan_module(mut p, m, mut open, mut run, mut count)
+    if planned is .Err(e) {
+        for x in open {
+            p.vm.modules[x].state = .Evaluated
+            p.vm.modules[x].error = e.value
+        }
+        reject_promise(mut p, promise, e.value)
+        return promise
+    }
+    let list = p.vm.new_values(move run)
+    let f = p.vm.exec.run_modules
+    queue_job(mut p.vm, f, [list.value()])
+    promise
+}
 
-/// The object `import * as x` gives.
-pub fn module_namespace(mut p: page.Page, module: u32) -> Object { p.vm.new_object() }
+/// Goes through what a module imports, and lists the modules whose bodies run now. `open` has those
+/// the walk is inside of, as far as their cycles aren't complete.
+priv fn plan_module(mut p: page.Page, m: u32, mut open: Vec<u32>, mut run: Vec<Value>, mut count: u32) fails { Throw } {
+    match p.vm.modules[m].state {
+        .Waiting | .Evaluated => {
+            let e = p.vm.modules[m].error
+            if e != EMPTY { fail Throw { value: e } }
+            return
+        }
+        .Planning => { return }
+        _ => {}
+    }
+    if open.len() > 4000 { fail overflow_error(mut p) }
+    p.vm.modules[m].state = .Planning
+    p.vm.modules[m].place = count
+    p.vm.modules[m].reaches = count
+    p.vm.modules[m].pending = 0
+    count += 1
+    open.push(m)
+    for i in 0..p.vm.modules[m].links.len() {
+        let to = p.vm.modules[m].links[i]
+        plan_module(mut p, to, mut open, mut run, mut count)?
+        if p.vm.modules[to].state == .Planning {
+            p.vm.modules[m].reaches = std.num.min(p.vm.modules[m].reaches, p.vm.modules[to].reaches)
+        } else {
+            to = p.vm.modules[to].root
+            let e = p.vm.modules[to].error
+            if e != EMPTY { fail Throw { value: e } }
+        }
+        if p.vm.modules[to].turn != 0 {
+            p.vm.modules[m].pending += 1
+            p.vm.modules[to].parents.push(m)
+        }
+    }
+    let waits = p.vm.modules[m].pending > 0
+    if waits || p.vm.modules[m].awaits {
+        p.vm.exec.module_turn += 1
+        p.vm.modules[m].turn = p.vm.exec.module_turn
+    }
+    if !waits { run.push(Value.int(m.to_u64())) }
+    if p.vm.modules[m].reaches != p.vm.modules[m].place { return }
+    while !open.is_empty() {
+        let x = open[open.len() - 1]
+        open.truncate(open.len() - 1)
+        p.vm.modules[x].root = m
+        p.vm.modules[x].state = if p.vm.modules[x].turn == 0 { .Evaluated } else { .Waiting }
+        if x == m { break }
+    }
+}
+
+priv fn module_call(mut p: page.Page, f: ModuleFn, a: Args) -> Value fails { Throw } {
+    let x = p.vm.arg(a, 0)
+    match f {
+        .Keep => { p.vm.exec.run_modules = x }
+        .Next => { return next_module(mut p, x.as_obj()) }
+        .Threw => module_threw(mut p, x.as_obj(), p.vm.arg(a, 1))
+        .Ran => {
+            let m = p.vm.running_module(x.as_obj())
+            let promise = p.vm.arg(a, 1)
+            if p.vm.modules[m].awaits && promise.is_obj() {
+                let ok = p.vm.new_native("", 1, .Run(.Module(.Finished(m))))
+                let error = p.vm.new_native("", 1, .Run(.Module(.Failed(m))))
+                promise_then(mut p, promise.as_obj(), ok.value(), error.value())
+            } else if p.vm.modules[m].turn != 0 {
+                p.vm.end_module(m)
+                let done = p.vm.modules[m].promise
+                if done.is_some() { resolve_promise(mut p, done, UNDEFINED) }
+            }
+        }
+        .Finished(m) => module_finished(mut p, m)
+        .Failed(m) => module_failed(mut p, m, x)
+        .Imported(m) => {
+            let o = module_namespace(mut p, m)
+            resolve_promise(mut p, a.data.as_obj(), o.value())
+        }
+        .NotImported => reject_promise(mut p, a.data.as_obj(), x)
+    }
+    UNDEFINED
+}
+
+/// The module a run is at. A run is a cell with the module that `evaluate_module` was asked for, or
+/// -1; how many of its modules have been started; and the modules.
+priv fn Vm.running_module(vm: Vm, run: Object) -> u32 {
+    vm.objs[run.id].items[1 + vm.objs[run.id].items[1].as_num().to_u64()].as_num().to_u32()
+}
+
+priv fn next_module(mut p: page.Page, run: Object) -> Value {
+    loop {
+        let i = p.vm.objs[run.id].items[1].as_num().to_u64()
+        let first = p.vm.objs[run.id].items[0].as_num()
+        if i + 2 >= p.vm.objs[run.id].items.len() {
+            if first >= 0.0 {
+                let m = first.to_u32()
+                let promise = p.vm.modules[m].promise
+                let e = p.vm.modules[p.vm.modules[m].root].error
+                if e != EMPTY { reject_promise(mut p, promise, e) } else if p.vm.modules[m].turn == 0 { resolve_promise(mut p, promise, UNDEFINED) }
+            }
+            return UNDEFINED
+        }
+        p.vm.objs[run.id].items[1] = Value.int(i + 1)
+        let m = p.vm.running_module(run)
+        if p.vm.modules[m].error != EMPTY || p.vm.modules[m].ran { continue }
+        // Something it needs may have failed since this run was planned.
+        let e = EMPTY
+        for to in p.vm.modules[m].links { if p.vm.modules[to].error != EMPTY { e = p.vm.modules[to].error } }
+        if e != EMPTY {
+            module_threw(mut p, run, e)
+            continue
+        }
+        p.vm.modules[m].ran = true
+        return p.vm.new_function(p.vm.modules[m].code, p.vm.modules[m].cell, NO_OBJECT).value()
+    }
+}
+
+/// The body of a module threw before it waited for anything.
+priv fn module_threw(mut p: page.Page, run: Object, e: Value) {
+    let m = p.vm.running_module(run)
+    if p.vm.objs[run.id].items[0].as_num() < 0.0 {
+        module_failed(mut p, m, e)
+        return
+    }
+    // Whatever needs it fails with it. The others that this run was about to start stay as if nobody
+    // had asked for them.
+    let needs = p.vm.modules_needing(m)
+    let first = p.vm.objs[run.id].items[0].as_num().to_u32()
+    for x in 0..p.vm.modules.len() {
+        let id = x.to_u32()
+        if needs.contains(id) && (p.vm.modules[x].state == .Waiting || p.vm.modules[x].state == .Evaluated) && (!p.vm.modules[x].ran || id == m) {
+            p.vm.modules[x].error = e
+            p.vm.end_module(id)
+        }
+    }
+    let from = p.vm.objs[run.id].items[1].as_num().to_u64() + 2
+    for i in from..p.vm.objs[run.id].items.len() {
+        let x = p.vm.objs[run.id].items[i].as_num().to_u32()
+        if p.vm.modules[x].error != EMPTY || p.vm.modules[x].ran { continue }
+        p.vm.modules[x].state = .Linked
+        p.vm.modules[x].turn = 0
+        p.vm.modules[x].parents = []
+    }
+    p.vm.objs[run.id].items = [Value.num(-1.0), ZERO]
+    reject_promise(mut p, p.vm.modules[first].promise, e)
+}
+
+/// A module and all that import it, directly or not.
+priv fn Vm.modules_needing(vm: Vm, m: u32) -> Set<u32> {
+    let out: Set<u32> = Set.new()
+    let _ = out.insert(m)
+    let news = true
+    while news {
+        news = false
+        for x in 0..vm.modules.len() {
+            if out.contains(x.to_u32()) { continue }
+            if vm.modules[x].links.any({ to => out.contains(to) }) {
+                let _ = out.insert(x.to_u32())
+                news = true
+            }
+        }
+    }
+    out
+}
+
+/// Nothing holds a module up any more, for better or worse.
+priv fn Vm.end_module(mut vm: Vm, m: u32) {
+    vm.modules[m].turn = 0
+    vm.modules[m].state = .Evaluated
+}
+
+/// The body of a module that waited has reached its end: those that waited only for it can run.
+priv fn module_finished(mut p: page.Page, m: u32) {
+    if p.vm.modules[m].state == .Evaluated { return }
+    p.vm.end_module(m)
+    let promise = p.vm.modules[m].promise
+    if promise.is_some() { resolve_promise(mut p, promise, UNDEFINED) }
+    let ready: Vec<u32> = []
+    let work: Vec<u32> = [m]
+    while work.try_pop() is .Some(x) {
+        for i in 0..p.vm.modules[x].parents.len() {
+            let up = p.vm.modules[x].parents[i]
+            if ready.contains(up) || p.vm.modules[p.vm.modules[up].root].error != EMPTY || p.vm.modules[up].pending == 0 { continue }
+            p.vm.modules[up].pending -= 1
+            if p.vm.modules[up].pending > 0 { continue }
+            ready.push(up)
+            // One without an `await` is as good as done.
+            if !p.vm.modules[up].awaits { work.push(up) }
+        }
+    }
+    if ready.is_empty() { return }
+    ready.sort_by { a, b => p.vm.modules[a].turn.cmp(p.vm.modules[b].turn) }
+    let run: Vec<Value> = [Value.num(-1.0), ZERO]
+    for x in ready { run.push(Value.int(x.to_u64())) }
+    let list = p.vm.new_values(move run)
+    p.vm.jobs.push_front(.Call { f: p.vm.exec.run_modules, args: [list.value()] })
+}
+
+/// A module failed while others waited for it. They fail with it.
+priv fn module_failed(mut p: page.Page, m: u32, e: Value) {
+    let work: Vec<u32> = [m]
+    while work.try_pop() is .Some(x) {
+        if p.vm.modules[x].error != EMPTY || p.vm.modules[x].state == .Evaluated && x != m { continue }
+        p.vm.modules[x].error = e
+        p.vm.end_module(x)
+        for i in 0..p.vm.modules[x].parents.len() { work.push(p.vm.modules[x].parents[i]) }
+        let promise = p.vm.modules[x].promise
+        if promise.is_some() { reject_promise(mut p, promise, e) }
+    }
+}
+
+// --- `import()` and `import.meta` ---------------------------------------------------------------
 
 /// Answers an `ImportRequest`: evaluates `module` and gives the promise its namespace.
-pub fn import_done(mut p: page.Page, promise: Object, module: u32) {}
+pub fn import_done(mut p: page.Page, promise: Object, module: u32) {
+    let done = evaluate_module(mut p, module)
+    let ok = p.vm.new_native_with("", 1, .Run(.Module(.Imported(module))), promise.value())
+    let error = p.vm.new_native_with("", 1, .Run(.Module(.NotImported)), promise.value())
+    promise_then(mut p, done, ok.value(), error.value())
+}
+
+/// The source of the script that runs, whatever part of the engine it called.
+pub fn Exec.running_source(x: Exec) -> Option<u32> {
+    for i in 0..x.frames.len() {
+        let c = x.codes[x.frames[x.frames.len() - 1 - i].code]
+        if c.flags & CODE_BUILTIN == 0 { return .Some(c.source) }
+    }
+    .None
+}
+
+/// `import(specifier, options)` in a script.
+priv fn import_module(mut p: page.Page, specifier: Value, options: Value) -> Value {
+    let promise = new_promise(mut p.vm)
+    let asked = try {
+        let text = to_text(mut p, specifier)?
+        check_import_options(mut p, options)?
+        text
+    }
+    match move asked {
+        .Ok(text) => {
+            let referrer = if p.vm.exec.running_source() is .Some(s) { p.vm.exec.sources[s].base.clone() } else { "" }
+            p.vm.imports.push(ImportRequest { specifier: text, referrer, promise })
+        }
+        .Err(e) => reject_promise(mut p, promise, e.value)
+    }
+    promise.value()
+}
+
+/// The attributes in `import(x, { with: { type: "json" } })` have no use yet, but have to be strings.
+priv fn check_import_options(mut p: page.Page, options: Value) fails { Throw } {
+    if options.is_undefined() { return }
+    if !options.is_obj() { fail type_error(mut p, "The second argument of import() must be an object") }
+    let attributes = get_name(mut p, options.as_obj(), .With)?
+    if attributes.is_undefined() { return }
+    if !attributes.is_obj() { fail type_error(mut p, "The 'with' option must be an object") }
+    for k in own_keys(mut p, attributes.as_obj())? {
+        if p.vm.is_symbol_key(k) { continue }
+        let .Some(d) = get_own(mut p, attributes.as_obj(), k)? else { continue }
+        if d.flags & ENUMERABLE != 0 && !get(mut p, attributes.as_obj(), k)?.is_str() { fail type_error(mut p, "Import attribute value must be a string") }
+    }
+}
+
+/// `import.meta`
+priv fn import_meta(mut p: page.Page) -> Value {
+    let .Some(s) = p.vm.exec.running_source() else { return UNDEFINED }
+    let m = p.vm.exec.sources[s].module
+    if m == NOWHERE { return UNDEFINED }
+    if p.vm.modules[m].meta.is_none() {
+        let o = p.vm.add_obj(NO_OBJECT, .Plain, EXTENSIBLE)
+        let url = p.vm.new_str(p.vm.modules[m].url.clone())
+        p.vm.put(o, "url", url.value())
+        p.vm.modules[m].meta = o
+    }
+    p.vm.modules[m].meta.value()
+}

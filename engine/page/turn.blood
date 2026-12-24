@@ -1,0 +1,205 @@
+/// The page's event loop. Whoever runs a page hands it messages with `hear`, and calls `work` over and
+/// over: each time it does one thing, runs the scripts that belong to it, and says when to come back.
+///
+/// Scripts run one after another. One that takes long is paused, so that messages get in; until it has
+/// ended, nothing else of the page runs.
+namespace page
+
+/// What follows when the script that runs now has ended.
+@derive(Copy)
+enum Then {
+    Nothing
+    /// It was this element's.
+    Script(dom.NodeId)
+    Timer
+    /// An agent's command waits for what it gives.
+    Command
+}
+
+pub enum Status {
+    /// There is more to do right now.
+    Busy
+    /// Nothing until a message comes, or until this time in milliseconds since 1970.
+    Idle(Option<f64>)
+}
+
+/// How many calls and rounds of loops a script gets until messages are looked at: a few milliseconds.
+const FUEL: u64 = 200_000
+/// A timer or a frame that is this many milliseconds late goes before everything else.
+const LATE: f64 = 50.0
+
+/// Takes a message. `now` is in milliseconds since 1970.
+pub fn Page.hear(mut p: Page, move m: In, now: f64) {
+    p.tick(now)
+    match move m {
+        .Start { view, seed, picture } => {
+            p.view = view
+            p.screen.picture = picture
+            p.started = p.now
+            web.seed(mut p, seed)
+            p.vm.seed = std.bytes.load_u64_le(web.random_bytes(mut p, 8), 0) | 1
+        }
+        .Open(o) => p.open(move o)
+        .Head(h) => {
+            if p.find_load(h.id) is .Some(i) { p.load_head(i, move h) } else { let _ = web.got_head(mut p, move h) }
+        }
+        .Body { id, data, done } => {
+            if p.find_load(id) is .Some(i) { p.load_body(i, move data, done) } else { let _ = web.got_body(mut p, id, move data, done) }
+        }
+        .Failed { id, message } => {
+            if p.find_load(id) is .Some(i) { p.load_failed(i, move message) } else { let _ = web.got_failed(mut p, id, message) }
+        }
+        .Font { id, data } => {
+            let _ = p.loader.fonts.remove(id)
+            p.fonts.loaded(id, move data)
+        }
+        .Resize(view) => {
+            p.view = view
+            p.screen.resized = true
+        }
+        .Shown(on) => {
+            if p.hidden != on { return }
+            p.hidden = !on
+            let document = web.wrap(mut p, dom.DOCUMENT)
+            web.fire_later(mut p, document, "visibilitychange", js.UNDEFINED)
+        }
+        .Traverse { url, state, scroll_y } => {
+            web.traversed(mut p, url, move state)
+            p.loader.scroll = .Some(scroll_y)
+        }
+        .Cookies(text) => { p.opening.cookies = move text }
+        .Stored { key, old, new, url } => web.stored(mut p, key, old, new, url)
+        .Answer(text) => web.got_answer(mut p, move text)
+        .SocketOpened { id, protocol } => web.socket_opened(mut p, id, protocol)
+        .SocketText { id, text } => web.socket_text(mut p, id, move text)
+        .SocketData { id, data } => web.socket_data(mut p, id, move data)
+        .SocketClosed { id, code, reason, clean } => web.socket_closed(mut p, id, code, reason, clean)
+        .Do { id, command } => p.agent.queue.push_back((id, move command))
+        // What the user does waits for its turn, in order.
+        other => p.inbox.push_back(move other)
+    }
+}
+
+priv fn Page.tick(mut p: Page, now: f64) {
+    p.now = p.now.max(now)
+    p.vm.now = p.vm.now.max(p.now)
+}
+
+/// Does the next thing there is to do.
+pub fn Page.work(mut p: Page, now: f64) -> Status {
+    p.tick(now)
+    p.vm.exec.fuel = FUEL
+    if p.paused {
+        // It waits for a dialog or an answer from the network, and the whole page with it.
+        if web.stands_still(p) { return .Idle(.None) }
+        p.ended(js.resume(mut p))
+        return .Busy
+    }
+    if !p.run_jobs() || p.next_thing() { return .Busy }
+    .Idle(p.wakes_at())
+}
+
+/// Runs microtasks. Answers `false` when some are left for the next time.
+priv fn Page.run_jobs(mut p: Page) -> bool {
+    while js.run_job(mut p) is .Some(r) {
+        p.ended(r)
+        if p.paused || p.vm.exec.fuel <= 1 { return false }
+    }
+    p.take_imports()
+    if p.vm.rejections.is_empty() { return true }
+    for promise in std.mem.take(mut p.vm.rejections) {
+        let .Promise(id) = p.vm.objs[promise.id].kind else { continue }
+        if p.vm.promises.cells[id].handled { continue }
+        p.vm.promises.cells[id].handled = true
+        web.report_rejection(mut p, promise)
+    }
+    true
+}
+
+/// Notes how a script ended, and goes on with what it was run for.
+priv fn Page.ended(mut p: Page, r: js.Outcome) {
+    p.paused = r is .Paused
+    if p.paused { return }
+    let then = p.then
+    p.then = .Nothing
+    if then is .Command {
+        p.command_ran(r)
+        return
+    }
+    if r is .Threw(e) { p.report(e) }
+    match then {
+        .Timer => web.timer_done(mut p)
+        .Script(n) => p.script_ran(n)
+        _ => {}
+    }
+}
+
+/// Tells `window.onerror` and the console about an exception, before anything else happens.
+priv fn Page.report(mut p: Page, e: js.Value) {
+    let f = p.web.hooks[web.Hook.index(.Failed)]
+    p.tasks.push_front(.Call { f, this: js.UNDEFINED, args: [e] })
+}
+
+/// Starts whatever is next. `false` when there is nothing for now.
+priv fn Page.next_thing(mut p: Page) -> bool {
+    if p.screen.step != .Rest {
+        p.frame_step()
+        return true
+    }
+    p.turns = p.turns.wrapping_add(1)
+    let due = web.next_due(p) ?? std.f64.INFINITY
+    let frame = if p.wants_frame() { p.screen.next } else { std.f64.INFINITY }
+    if frame <= p.now - LATE { return p.begin_frame() }
+    // Pages that send themselves messages all the time still get their timers.
+    if due <= p.now - LATE && p.turns % 4 == 0 { return p.fire_timer() }
+    if p.inbox.pop_front() is .Some(m) {
+        p.user_did(move m)
+        return true
+    }
+    if p.load_step() { return true }
+    if p.tasks.pop_front() is .Some(t) {
+        match t { .Call { f, this, args } => p.ended(js.run(mut p, f, this, args)) }
+        return true
+    }
+    if due <= p.now { return p.fire_timer() }
+    if frame <= p.now { return p.begin_frame() }
+    if p.agent_step() { return true }
+    if p.loader.refresh is .Some((at, _)) && at <= p.now { return p.refresh() }
+    // Nothing waits, so this is the time to clean up.
+    if p.vm.debt > p.vm.debt_limit / 2 {
+        js.collect(mut p)
+        return true
+    }
+    false
+}
+
+priv fn Page.fire_timer(mut p: Page) -> bool {
+    let .Some((f, args)) = web.take_due(mut p) else { return false }
+    p.then = .Timer
+    let window = p.vm.global.value()
+    p.ended(js.run(mut p, f, window, args))
+    true
+}
+
+/// When there will be something to do without a message.
+priv fn Page.wakes_at(p: Page) -> Option<f64> {
+    let at = web.next_due(p) ?? std.f64.INFINITY
+    if p.wants_frame() { at = at.min(p.screen.next) }
+    if p.loader.refresh is .Some((t, _)) { at = at.min(t) }
+    if p.agent.busy { at = at.min(p.now + 10.0) }
+    if at.is_finite() { .Some(at) } else { .None }
+}
+
+/// Passes on what the user did.
+priv fn Page.user_did(mut p: Page, move m: In) {
+    if web.user_did(mut p, m) is .Some(r) {
+        p.ended(r)
+        return
+    }
+    match move m {
+        .Find { text, back } => p.find(text, back)
+        .Told { id, text } => web.told(mut p, id, move text)
+        .Picked(files) => web.picked(mut p, move files)
+        _ => {}
+    }
+}

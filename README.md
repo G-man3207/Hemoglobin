@@ -1,1 +1,72 @@
 # Hemoglobin
+
+A web browser written from scratch in [Blood](https://blood-lang.org), for Linux. The command is `hemo`.
+
+Nothing in it comes from another browser: the HTML and CSS engines, layout, fonts, painting, JavaScript, the network code and the window are our own. It builds to one program of about 11 MB that needs nothing but the C library.
+
+It is made for people and for agents. People get a small, quiet window. Agents get any page as short text, and act on it with commands that say what they changed.
+
+**It is young.** Many sites work, some don't, and nobody has audited its security. Don't do your banking in it yet.
+
+## Build
+
+Needs [Blood](https://blood-lang.org) 0.0.22; `workspace.blood` picks the version.
+
+    blood build hemo.main -o ./hemo
+
+## Browse
+
+    ./hemo                          # opens a window
+    ./hemo news.ycombinator.com
+
+`Ctrl+L` address, `Ctrl+T` new tab, `Ctrl+W` close, `Ctrl+Shift+T` open it again, `Ctrl+F` find, `Ctrl` with `+` and `-` zoom, `Alt+Left` back, `F5` reload, `F11` full screen.
+
+## Test with it
+
+Every command prints what an agent, or a person at a terminal, wants to know next:
+
+    $ hemo open localhost:3000 then fill "#new" "Buy bread" then press Enter
+    > open
+    Todos  http://localhost:3000/
+
+    main:
+      heading 1 "Todos"
+      form:
+        textbox "What needs doing?" e13
+        button "Add" e14
+      2 left
+
+    > fill
+    - textbox "What needs doing?" e13
+    + textbox "What needs doing?" e13 = "Buy bread" (focused)
+
+    > press
+    - 2 left
+    + checkbox "Buy bread" e43
+    + 3 left
+
+- `e13` is a reference. Commands also take a CSS selector or `"text=Add"`.
+- Actions go the way of a real mouse and keyboard. What a person couldn't click, because it is hidden, disabled or covered, is refused with the reason.
+- Answers end with what went wrong meanwhile: errors in the console, failed requests, dialogs, crashes. The exit status is 1 when a step failed.
+- The first command starts a browser in the background, and the next ones use it. `--once` leaves nothing running, for scripts and CI. `--session NAME` keeps several apart.
+- `hemo mcp` offers the same over MCP. `hemo help` lists all commands.
+
+## Plugins
+
+A plugin is a folder in `~/.config/hemo/plugins` with a `plugin.json` that says which pages and requests it is about. `page.js` runs in those pages. `main.js` runs on its own and gets `hemo`: `hemo.command(name, help, f)` adds a command to the command line, to MCP and to the window at once, and `hemo.on('request', f)` can block or redirect requests. `plugin/plugins.blood` has the details.
+
+## How it is built
+
+- **One process per document.** A page runs in a process that can't open files, connect to anything or start programs: after it starts, the kernel refuses all of that. It only exchanges messages with the browser process, and `engine/page/protocol.blood` is all it can say. Frames and Workers get processes of their own.
+- **The browser process trusts no page.** Cookies, origins, CORS and storage are enforced there, by what it knows itself.
+- **The engine can't reach the system either.** The package `engine` has no capabilities, and the compiler checks that.
+- **No JIT**, so no memory is ever both written by a page and run as code.
+- The interface of the window is itself a page, drawn by the engine.
+
+`AGENTS.md` has the map of the code and the rules for changing it.
+
+## What it lacks
+
+- Video and audio, WebAssembly, WebGL, service workers, and extensions of other browsers.
+- TLS is version 1.3 only, in Blood's own implementation, which nobody outside the project has audited.
+- HTTP/2 and HTTP/3; requests go over HTTP/1.1.

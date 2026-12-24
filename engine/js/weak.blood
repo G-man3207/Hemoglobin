@@ -1,0 +1,133 @@
+/// `WeakRef` and `FinalizationRegistry`, and what weak collections ask the collector.
+namespace js
+
+/// What a FinalizationRegistry watches.
+@derive(Default)
+pub struct Registry {
+    pub cleanup: Value = UNDEFINED
+    pub watched: Vec<Watch> = []
+}
+
+@derive(Copy)
+pub struct Watch {
+    /// Once nobody else knows it, `cleanup` is called with `held`.
+    pub target: Value
+    pub held: Value
+    /// What `unregister` finds it by, or `undefined`. It isn't kept alive either.
+    pub token: Value
+}
+
+pub fn Registry.trace(r: Registry, mut m: Marker) {
+    m.value(r.cleanup)
+    for w in r.watched { m.value(w.held) }
+}
+
+/// Whether the collection under way has found a use for `v`.
+pub fn Vm.is_marked(vm: Vm, v: Value) -> bool {
+    if v.is_obj() { return vm.objs[v.index()].marked }
+    !v.is_symbol() || vm.atoms[v.as_key().bits].marked
+}
+
+/// Whether `v` can go away: an object, or a symbol that `Symbol.for` doesn't know.
+pub fn Vm.can_be_weak(mut vm: Vm, v: Value) -> bool { v.is_obj() || v.is_symbol() && !vm.is_shared_symbol(v.as_key()) }
+
+/// Makes everything weak in `weak` forget what is about to be freed.
+pub fn Vm.forget_dead(mut vm: Vm, weak: [Object]) {
+    for o in weak {
+        match vm.objs[o.id].kind {
+            .WeakMap(id) | .WeakSet(id) => vm.table_drop_dead(id)
+            .WeakRef { target, .. } => { if !vm.is_marked(target) { vm.objs[o.id].kind = .WeakRef { target: UNDEFINED, turn: 0 } } }
+            .Registry(id) => vm.registry_check(id)
+            _ => {}
+        }
+    }
+}
+
+/// Queues `cleanup` for every target that is gone.
+priv fn Vm.registry_check(mut vm: Vm, id: u32) {
+    let cleanup = vm.registries.cells[id].cleanup
+    let kept: Vec<Watch> = []
+    for w in std.mem.take(mut vm.registries.cells[id].watched) {
+        if vm.is_marked(w.target) {
+            kept.push(Watch { token: if vm.is_marked(w.token) { w.token } else { UNDEFINED }, ..w })
+        } else {
+            queue_job(mut vm, cleanup, [w.held])
+        }
+    }
+    vm.registries.cells[id].watched = move kept
+}
+
+// --- What scripts see ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub enum WeakFn {
+    NewRef
+    Deref
+    NewRegistry
+    Register
+    Unregister
+}
+
+priv fn init_weak(mut p: page.Page) {
+    let _ = define_class(mut p, "WeakRef", 1, .WeakRef, .Data(.Weak(.NewRef)))
+    let proto = p.vm.proto(.WeakRef)
+    define_method(mut p, proto, "deref", 0, .Data(.Weak(.Deref)))
+    define_tag(mut p, proto, "WeakRef")
+    let _ = define_class(mut p, "FinalizationRegistry", 1, .FinalizationRegistry, .Data(.Weak(.NewRegistry)))
+    let registry = p.vm.proto(.FinalizationRegistry)
+    define_method(mut p, registry, "register", 2, .Data(.Weak(.Register)))
+    define_method(mut p, registry, "unregister", 1, .Data(.Weak(.Unregister)))
+    define_tag(mut p, registry, "FinalizationRegistry")
+}
+
+priv fn weak_call(mut p: page.Page, f: WeakFn, this: Value, a: Args) -> Value fails { Throw } {
+    let x = p.vm.arg(a, 0)
+    match f {
+        .NewRef => {
+            if a.new_target.is_undefined() { fail type_error(mut p, "Constructor WeakRef requires 'new'") }
+            if !p.vm.can_be_weak(x) { fail type_error(mut p, "WeakRef: invalid target") }
+            let proto = proto_from(mut p, a.new_target, .WeakRef)?
+            p.vm.add_obj(proto, .WeakRef { target: x, turn: p.vm.turn }, EXTENSIBLE).value()
+        }
+        .Deref => {
+            let o = this.obj_or_none()
+            let .WeakRef { target, .. } = p.vm.objs[o.id].kind else { fail wrong_receiver(mut p, "WeakRef.prototype.deref", this) }
+            p.vm.objs[o.id].kind = .WeakRef { target, turn: p.vm.turn }
+            target
+        }
+        .NewRegistry => {
+            if a.new_target.is_undefined() { fail type_error(mut p, "Constructor FinalizationRegistry requires 'new'") }
+            if !p.vm.is_callable(x) { fail type_error(mut p, "FinalizationRegistry: cleanup must be callable") }
+            let proto = proto_from(mut p, a.new_target, .FinalizationRegistry)?
+            let id = p.vm.registries.add(Registry { cleanup: x })
+            p.vm.add_obj(proto, .Registry(id), EXTENSIBLE).value()
+        }
+        .Register => {
+            let .Registry(id) = p.vm.objs[this.obj_or_none().id].kind else {
+                fail wrong_receiver(mut p, "FinalizationRegistry.prototype.register", this)
+            }
+            let held = p.vm.arg(a, 1)
+            let token = p.vm.arg(a, 2)
+            if !p.vm.can_be_weak(x) { fail type_error(mut p, "FinalizationRegistry.prototype.register: invalid target") }
+            if x == held { fail type_error(mut p, "FinalizationRegistry.prototype.register: target and holdings must not be same") }
+            if !token.is_undefined() && !p.vm.can_be_weak(token) { fail bad_token(mut p, token) }
+            p.vm.debt += 24
+            p.vm.registries.cells[id].watched.push(Watch { target: x, held, token })
+            UNDEFINED
+        }
+        .Unregister => {
+            let .Registry(id) = p.vm.objs[this.obj_or_none().id].kind else {
+                fail wrong_receiver(mut p, "FinalizationRegistry.prototype.unregister", this)
+            }
+            if !p.vm.can_be_weak(x) { fail bad_token(mut p, x) }
+            // shortcut: this looks at everything the registry watches; file it by token if that gets long
+            let before = p.vm.registries.cells[id].watched.len()
+            p.vm.registries.cells[id].watched.retain { w => w.token != x }
+            Value.bool(p.vm.registries.cells[id].watched.len() != before)
+        }
+    }
+}
+
+priv fn bad_token(mut p: page.Page, token: Value) -> Throw {
+    type_error(mut p, "Invalid unregisterToken ('${value_text(mut p, token)}')")
+}

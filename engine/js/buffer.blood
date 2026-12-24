@@ -1,0 +1,430 @@
+/// `ArrayBuffer` and `DataView`, and numbers as bytes.
+namespace js
+
+/// The bytes of an ArrayBuffer.
+@derive(Default)
+pub struct Buffer {
+    pub bytes: Vec<u8> = []
+    /// How long `resize` may make it, or `FIXED_LENGTH`.
+    pub max: u64 = FIXED_LENGTH
+    /// Its bytes went to another buffer, for good.
+    pub detached: bool = false
+}
+
+pub const FIXED_LENGTH: u64 = 0xFFFF_FFFF_FFFF_FFFF
+/// No buffer gets longer than 2 GB.
+pub const MAX_BUFFER: u64 = 0x8000_0000
+
+/// A window on an ArrayBuffer: a typed array, or a DataView when `kind` is `.Data`.
+@derive(Copy)
+pub struct View {
+    pub buffer: Object
+    /// The bytes of `buffer`, in `vm.buffers`.
+    pub data: u32
+    /// Where it starts, in bytes.
+    pub offset: u32
+    /// In elements, or `REST`.
+    pub len: u32
+    pub kind: ViewKind
+}
+
+/// The length of a view that goes on to the end of its buffer, wherever that is.
+pub const REST: u32 = 0xFFFF_FFFF
+
+@derive(Copy, Eq)
+pub enum ViewKind { Data, I8, U8, U8Clamped, I16, U16, I32, U32, F16, F32, F64, I64, U64 }
+
+/// The size of an element in bytes, as a power of two.
+@inline(always)
+pub fn ViewKind.shift(k: ViewKind) -> u64 {
+    match k {
+        .Data | .I8 | .U8 | .U8Clamped => 0
+        .I16 | .U16 | .F16 => 1
+        .I32 | .U32 | .F32 => 2
+        .F64 | .I64 | .U64 => 3
+    }
+}
+
+/// Whether the elements are BigInts.
+@inline(always)
+pub fn ViewKind.is_big(k: ViewKind) -> bool { k == .I64 || k == .U64 }
+
+// --- Numbers as bytes ---------------------------------------------------------------------------
+
+/// The number at `at`, which must fit before the end. Not for BigInts.
+@inline(always)
+pub fn read_number(bytes: [u8], at: u64, kind: ViewKind) -> f64 {
+    match kind {
+        .I8 => bytes[at].to_i8().to_f64()
+        .I16 => std.bytes.load_i16_le(bytes, at).to_f64()
+        .U16 => std.bytes.load_u16_le(bytes, at).to_f64()
+        .I32 => std.bytes.load_i32_le(bytes, at).to_f64()
+        .U32 => std.bytes.load_u32_le(bytes, at).to_f64()
+        .F16 => std.f16.from_bits(std.bytes.load_u16_le(bytes, at)).to_f64()
+        .F32 => std.f32.from_bits(std.bytes.load_u32_le(bytes, at)).to_f64()
+        .F64 => std.f64.from_bits(std.bytes.load_u64_le(bytes, at))
+        _ => bytes[at].to_f64()
+    }
+}
+
+/// Writes `x` at `at` the way an element of this kind keeps it.
+@inline(always)
+pub fn write_number(mut bytes: [u8], at: u64, kind: ViewKind, x: f64) {
+    match kind {
+        .U8Clamped => { bytes[at] = x.round_ties_even().to_u8() }
+        .I16 | .U16 => std.bytes.store_u16_le_slice(mut bytes, at, wrap_int32(x).to_u16())
+        .I32 | .U32 => std.bytes.store_u32_le_slice(mut bytes, at, wrap_int32(x).to_u32())
+        .F16 => std.bytes.store_u16_le_slice(mut bytes, at, x.to_f16().to_bits())
+        .F32 => std.bytes.store_u32_le_slice(mut bytes, at, x.to_f32().to_bits())
+        .F64 => std.bytes.store_u64_le_slice(mut bytes, at, x.to_bits())
+        _ => { bytes[at] = wrap_int32(x).to_u8() }
+    }
+}
+
+/// `read_number` for any kind, as scripts see it.
+pub fn Vm.read_element(mut vm: Vm, data: u32, at: u64, kind: ViewKind) -> Value {
+    if !kind.is_big() { return Value.num(read_number(vm.buffers.cells[data].bytes, at, kind)) }
+    let bits = std.bytes.load_u64_le(vm.buffers.cells[data].bytes, at)
+    vm.new_bigint(if kind == .I64 { std.bigint.BigInt.from_i64(bits.to_i64()) } else { std.bigint.BigInt.from_u64(bits) })
+}
+
+/// `write_number` for any kind. `v` has been through `to_element`.
+pub fn Vm.write_element(mut vm: Vm, data: u32, at: u64, kind: ViewKind, v: Value) {
+    if kind.is_big() {
+        let bits = vm.bigint(v).to_u64_wrapping()
+        std.bytes.store_u64_le_slice(mut vm.buffers.cells[data].bytes, at, bits)
+    } else {
+        write_number(mut vm.buffers.cells[data].bytes, at, kind, v.as_num())
+    }
+}
+
+/// The number or the BigInt that a view of this kind makes of `v`.
+pub fn to_element(mut p: page.Page, kind: ViewKind, v: Value) -> Value fails { Throw } {
+    if kind.is_big() { to_bigint(mut p, v)? } else { Value.num(to_number(mut p, v)?) }
+}
+
+// --- Buffers for the rest of the engine ---------------------------------------------------------
+
+/// An ArrayBuffer with these bytes.
+pub fn Vm.new_buffer(mut vm: Vm, move bytes: Vec<u8>) -> Object {
+    vm.debt += bytes.len()
+    let id = vm.buffers.add(Buffer { bytes })
+    vm.new_kind(.ArrayBuffer, .Buffer(id))
+}
+
+/// A Uint8Array with these bytes.
+pub fn Vm.new_bytes(mut vm: Vm, move bytes: Vec<u8>) -> Object {
+    let len = bytes.len().to_u32()
+    let buffer = vm.new_buffer(move bytes)
+    let proto = vm.proto(.Uint8Array)
+    vm.new_view(proto, buffer, 0, len, .U8)
+}
+
+/// Which bytes an ArrayBuffer, a typed array or a DataView shows now: the number of the buffer in
+/// `vm.buffers`, and from where to where. `None` for anything else.
+pub fn Vm.bytes_of(vm: Vm, v: Value) -> Option<(u32, u64, u64)> {
+    match vm.objs[v.obj_or_none().id].kind {
+        .Buffer(id) => .Some((id, 0, vm.buffers.cells[id].bytes.len()))
+        .View(w) => {
+            let n = (vm.view_room(w) ?? 0) << w.kind.shift()
+            .Some(if n == 0 { (w.data, 0, 0) } else { (w.data, w.offset.to_u64(), w.offset.to_u64() + n) })
+        }
+        _ => .None
+    }
+}
+
+/// A view on `buffer`. The caller has checked that it fits.
+pub fn Vm.new_view(mut vm: Vm, proto: Object, buffer: Object, offset: u64, len: u32, kind: ViewKind) -> Object {
+    let data = if vm.objs[buffer.id].kind is .Buffer(id) { id } else { 0 }
+    let flags = if kind == .Data { EXTENSIBLE } else { EXTENSIBLE | EXOTIC }
+    vm.add_obj(proto, .View(View { buffer, data, offset: offset.to_u32(), len, kind }), flags)
+}
+
+/// How many elements a view shows now. `None` when its buffer is detached, or was made too short
+/// for it.
+pub fn Vm.view_room(vm: Vm, v: View) -> Option<u64> {
+    let n = vm.buffers.cells[v.data].bytes.len()
+    let from = v.offset.to_u64()
+    if vm.buffers.cells[v.data].detached || from > n { return .None }
+    let room = (n - from) >> v.kind.shift()
+    if v.len == REST { return .Some(room) }
+    if v.len <= room { .Some(v.len.to_u64()) } else { .None }
+}
+
+// --- ArrayBuffer --------------------------------------------------------------------------------
+
+@derive(Copy)
+pub enum BufferFn {
+    New
+    IsView
+    Getter(BufferGetter)
+    Method(BufferMethod)
+}
+
+@derive(Copy, Builtins)
+pub enum BufferGetter { ByteLength, Detached, MaxByteLength, Resizable }
+
+@derive(Copy, Builtins)
+pub enum BufferMethod {
+    @js.Builtins(length: 1) Resize
+    @js.Builtins(length: 2) Slice
+    Transfer
+    TransferToFixedLength
+}
+
+priv fn init_buffer(mut p: page.Page) {
+    let ctor = define_class(mut p, "ArrayBuffer", 1, .ArrayBuffer, .Data(.Buffer(.New)))
+    define_method(mut p, ctor, "isView", 1, .Data(.Buffer(.IsView)))
+    define_species(mut p, ctor)
+    let proto = p.vm.proto(.ArrayBuffer)
+    define_getters<BufferGetter>(mut p, proto, { f => .Data(.Buffer(.Getter(f))) })
+    define_methods<BufferMethod>(mut p, proto, { f => .Data(.Buffer(.Method(f))) })
+    define_tag(mut p, proto, "ArrayBuffer")
+}
+
+priv fn buffer_call(mut p: page.Page, f: BufferFn, this: Value, a: Args) -> Value fails { Throw } {
+    let x = p.vm.arg(a, 0)
+    match f {
+        .New => buffer_construct(mut p, a)?
+        .IsView => Value.bool(p.vm.objs[x.obj_or_none().id].kind is .View(_))
+        .Getter(f) => {
+            let id = this_buffer(mut p, this, "get ArrayBuffer.prototype.${BufferGetter.name(BufferGetter.index(f))}")?
+            let n = p.vm.buffers.cells[id].bytes.len()
+            let max = p.vm.buffers.cells[id].max
+            match f {
+                .ByteLength => Value.int(n)
+                .Detached => Value.bool(p.vm.buffers.cells[id].detached)
+                .MaxByteLength => Value.int(if max == FIXED_LENGTH || p.vm.buffers.cells[id].detached { n } else { max })
+                .Resizable => Value.bool(max != FIXED_LENGTH)
+            }
+        }
+        .Method(f) => {
+            let name = "ArrayBuffer.prototype.${BufferMethod.name(BufferMethod.index(f))}"
+            let id = this_buffer(mut p, this, name)?
+            match f {
+                .Resize => {
+                    let max = p.vm.buffers.cells[id].max
+                    if max == FIXED_LENGTH { fail wrong_receiver(mut p, name, this) }
+                    let n = to_index(mut p, x, "$name: Invalid length parameter")?
+                    if p.vm.buffers.cells[id].detached { fail detached(mut p, name) }
+                    if n > max { fail range_error(mut p, "$name: Invalid length parameter") }
+                    p.vm.debt += n
+                    p.vm.buffers.cells[id].bytes.resize_u8(n, 0)
+                    UNDEFINED
+                }
+                .Slice => buffer_slice(mut p, this.as_obj(), id, x, p.vm.arg(a, 1))?
+                .Transfer | .TransferToFixedLength => {
+                    let n = if x.is_undefined() { p.vm.buffers.cells[id].bytes.len() } else { to_index(mut p, x, "Invalid array buffer length")? }
+                    if p.vm.buffers.cells[id].detached { fail detached(mut p, name) }
+                    let max = if f is .Transfer { p.vm.buffers.cells[id].max } else { FIXED_LENGTH }
+                    if n > std.num.min(max, MAX_BUFFER) { fail range_error(mut p, "Invalid array buffer length") }
+                    let bytes = std.mem.take(mut p.vm.buffers.cells[id].bytes)
+                    bytes.resize_u8(n, 0)
+                    p.vm.buffers.cells[id].detached = true
+                    let made = p.vm.new_buffer(move bytes)
+                    if p.vm.objs[made.id].kind is .Buffer(to) { p.vm.buffers.cells[to].max = max }
+                    made.value()
+                }
+            }
+        }
+    }
+}
+
+priv fn this_buffer(mut p: page.Page, this: Value, method: str) -> u32 fails { Throw } {
+    let .Buffer(id) = p.vm.objs[this.obj_or_none().id].kind else { fail wrong_receiver(mut p, method, this) }
+    id
+}
+
+priv fn detached(mut p: page.Page, method: str) -> Throw {
+    type_error(mut p, "Cannot perform $method on a detached ArrayBuffer")
+}
+
+/// `new ArrayBuffer(length, { maxByteLength })`
+priv fn buffer_construct(mut p: page.Page, a: Args) -> Value fails { Throw } {
+    if a.new_target.is_undefined() { fail type_error(mut p, "Constructor ArrayBuffer requires 'new'") }
+    let n = to_index(mut p, p.vm.arg(a, 0), "Invalid array buffer length")?
+    let max = FIXED_LENGTH
+    let options = p.vm.arg(a, 1)
+    if options.is_obj() {
+        let wanted = get(mut p, options.as_obj(), p.vm.key("maxByteLength"))?
+        if !wanted.is_undefined() { max = to_index(mut p, wanted, "Invalid array buffer max length")? }
+    }
+    if n > max { fail range_error(mut p, "Invalid array buffer max length") }
+    let proto = proto_from(mut p, a.new_target, .ArrayBuffer)?
+    let o = buffer_alloc(mut p, n, max)?
+    p.vm.replace_proto(o, proto)
+    o.value()
+}
+
+/// A new buffer full of zeros.
+priv fn buffer_alloc(mut p: page.Page, n: u64, max: u64) -> Object fails { Throw } {
+    if n > MAX_BUFFER || max != FIXED_LENGTH && max > MAX_BUFFER { fail range_error(mut p, "Array buffer allocation failed") }
+    let o = p.vm.new_buffer(Vec.zeroed_u8(n))
+    if p.vm.objs[o.id].kind is .Buffer(id) { p.vm.buffers.cells[id].max = max }
+    o
+}
+
+priv fn buffer_slice(mut p: page.Page, o: Object, id: u32, start: Value, end: Value) -> Value fails { Throw } {
+    let name = "ArrayBuffer.prototype.slice"
+    if p.vm.buffers.cells[id].detached { fail detached(mut p, name) }
+    let n = p.vm.buffers.cells[id].bytes.len()
+    let from = to_position(mut p, start, n, 0)?
+    let to = to_position(mut p, end, n, n)?
+    let count = if to > from { to - from } else { 0 }
+    let plain = p.vm.ctor(.ArrayBuffer).value()
+    let c = species_constructor(mut p, o, plain)?
+    let made = if c == plain { buffer_alloc(mut p, count, FIXED_LENGTH)? } else { construct(mut p, c, [Value.int(count)], c)? }
+    let into = this_buffer(mut p, made.value(), name)?
+    if p.vm.buffers.cells[into].detached { fail detached(mut p, name) }
+    if into == id { fail type_error(mut p, "ArrayBuffer subclass returned this from species constructor") }
+    if p.vm.buffers.cells[into].bytes.len() < count { fail type_error(mut p, "Species constructor returned a too small ArrayBuffer") }
+    if p.vm.buffers.cells[id].detached { fail detached(mut p, name) }
+    // The constructor may have made this one shorter.
+    let left = std.num.min(to, p.vm.buffers.cells[id].bytes.len())
+    if from < left { p.vm.copy_bytes(into, 0, id, from, left - from) }
+    made.value()
+}
+
+/// Copies bytes from one buffer to another, or within one, where they may overlap. Both ranges
+/// must be there.
+pub fn Vm.copy_bytes(mut vm: Vm, to: u32, at: u64, from: u32, start: u64, count: u64) {
+    if to == from {
+        vm.buffers.cells[to].bytes.copy_within(at, start, count)
+        return
+    }
+    // Two cells of a pool can't be borrowed at once, so one leaves it for a moment.
+    let source = std.mem.take(mut vm.buffers.cells[from].bytes)
+    vm.buffers.cells[to].bytes.copy_from_slice(at, source, start, count)
+    vm.buffers.cells[from].bytes = move source
+}
+
+// --- DataView -----------------------------------------------------------------------------------
+
+@derive(Copy)
+pub enum DataViewFn {
+    New
+    Getter(ViewGetter)
+    Get(ViewKind)
+    Set(ViewKind)
+}
+
+@derive(Copy, Builtins)
+pub enum ViewGetter { Buffer, ByteLength, ByteOffset }
+
+/// What `getInt8`, `setInt8` and `Int8Array` call each kind.
+const VIEW_NAMES: [(ViewKind, str); 12] = [
+    (.I8, "Int8"), (.U8, "Uint8"), (.U8Clamped, "Uint8Clamped"), (.I16, "Int16"), (.U16, "Uint16"), (.I32, "Int32"),
+    (.U32, "Uint32"), (.F16, "Float16"), (.F32, "Float32"), (.F64, "Float64"), (.I64, "BigInt64"), (.U64, "BigUint64"),
+]
+
+pub fn ViewKind.name(kind: ViewKind) -> str {
+    for (k, name) in VIEW_NAMES { if k == kind { return name.clone() } }
+    ""
+}
+
+priv fn init_data_view(mut p: page.Page) {
+    let _ = define_class(mut p, "DataView", 1, .DataView, .Data(.DataView(.New)))
+    let proto = p.vm.proto(.DataView)
+    define_getters<ViewGetter>(mut p, proto, { f => .Data(.DataView(.Getter(f))) })
+    for (kind, name) in VIEW_NAMES {
+        if kind == .U8Clamped { continue }
+        define_method(mut p, proto, "get$name", 1, .Data(.DataView(.Get(kind))))
+        define_method(mut p, proto, "set$name", 2, .Data(.DataView(.Set(kind))))
+    }
+    define_tag(mut p, proto, "DataView")
+}
+
+priv fn data_view_call(mut p: page.Page, f: DataViewFn, this: Value, a: Args) -> Value fails { Throw } {
+    if f is .New { return data_view_construct(mut p, a)? }
+    let v = View { buffer: NO_OBJECT, data: 0, offset: 0, len: 0, kind: .I8 }
+    if p.vm.objs[this.obj_or_none().id].kind is .View(x) { v = x }
+    if v.kind != .Data { fail wrong_receiver(mut p, data_view_name(f), this) }
+    match f {
+        .Get(kind) => {
+            let i = to_index(mut p, p.vm.arg(a, 0), "Offset is outside the bounds of the DataView")?
+            let little = p.vm.to_bool(p.vm.arg(a, 1))
+            let at = data_view_place(mut p, f, v, i, kind)?
+            if little || kind.shift() == 0 { return p.vm.read_element(v.data, at, kind) }
+            p.vm.swap_bytes(v.data, at, kind)
+            let x = p.vm.read_element(v.data, at, kind)
+            p.vm.swap_bytes(v.data, at, kind)
+            x
+        }
+        .Set(kind) => {
+            let i = to_index(mut p, p.vm.arg(a, 0), "Offset is outside the bounds of the DataView")?
+            let x = to_element(mut p, kind, p.vm.arg(a, 1))?
+            let little = p.vm.to_bool(p.vm.arg(a, 2))
+            let at = data_view_place(mut p, f, v, i, kind)?
+            p.vm.write_element(v.data, at, kind, x)
+            if !little { p.vm.swap_bytes(v.data, at, kind) }
+            UNDEFINED
+        }
+        .Getter(.Buffer) => v.buffer.value()
+        .Getter(f) => {
+            let room = p.vm.view_room(v)
+            let .Some(n) = room else { fail out_of_bounds(mut p, data_view_name(.Getter(f))) }
+            Value.int(if f is .ByteLength { n } else { v.offset.to_u64() })
+        }
+        .New => UNDEFINED
+    }
+}
+
+priv fn data_view_name(f: DataViewFn) -> str {
+    match f {
+        .Get(kind) => "DataView.prototype.get${kind.name()}"
+        .Set(kind) => "DataView.prototype.set${kind.name()}"
+        .Getter(f) => "get DataView.prototype.${ViewGetter.name(ViewGetter.index(f))}"
+        .New => "DataView"
+    }
+}
+
+/// The view's buffer is detached, or too short for it.
+priv fn out_of_bounds(mut p: page.Page, method: str) -> Throw {
+    type_error(mut p, "Cannot perform $method on a detached or out-of-bounds ArrayBuffer")
+}
+
+/// Where in the buffer the element at byte `i` of the view is.
+priv fn data_view_place(mut p: page.Page, f: DataViewFn, v: View, i: u64, kind: ViewKind) -> u64 fails { Throw } {
+    let room = p.vm.view_room(v)
+    let .Some(n) = room else { fail out_of_bounds(mut p, data_view_name(f)) }
+    if i + (1 << kind.shift()) > n { fail range_error(mut p, "Offset is outside the bounds of the DataView") }
+    v.offset.to_u64() + i
+}
+
+/// Turns the bytes of one element around.
+priv fn Vm.swap_bytes(mut vm: Vm, data: u32, at: u64, kind: ViewKind) {
+    let size: u64 = 1 << kind.shift()
+    for i in 0..(size / 2) { vm.buffers.cells[data].bytes.swap(at + i, at + size - 1 - i) }
+}
+
+/// `new DataView(buffer, byteOffset, byteLength)`
+priv fn data_view_construct(mut p: page.Page, a: Args) -> Value fails { Throw } {
+    if a.new_target.is_undefined() { fail type_error(mut p, "Constructor DataView requires 'new'") }
+    let buffer = p.vm.arg(a, 0).obj_or_none()
+    let .Buffer(id) = p.vm.objs[buffer.id].kind else {
+        fail type_error(mut p, "First argument to DataView constructor must be an ArrayBuffer")
+    }
+    let wanted = p.vm.arg(a, 1)
+    let offset = to_index(mut p, wanted, "Start offset ${value_text(mut p, wanted)} is outside the bounds of the buffer")?
+    if p.vm.buffers.cells[id].detached { fail detached(mut p, "DataView") }
+    let is_fixed = p.vm.buffers.cells[id].max == FIXED_LENGTH
+    let n = p.vm.buffers.cells[id].bytes.len()
+    if offset > n { fail range_error(mut p, "Start offset $offset is outside the bounds of the buffer") }
+    let length = p.vm.arg(a, 2)
+    let len = if !length.is_undefined() {
+        to_index(mut p, length, "Invalid DataView length ${value_text(mut p, length)}")?
+    } else if is_fixed {
+        n - offset
+    } else {
+        0
+    }
+    if len > n - offset { fail range_error(mut p, "Invalid DataView length $len") }
+    let proto = proto_from(mut p, a.new_target, .DataView)?
+    // Finding the prototype may have run a script.
+    if p.vm.buffers.cells[id].detached { fail detached(mut p, "DataView") }
+    let now = p.vm.buffers.cells[id].bytes.len()
+    if offset > now { fail range_error(mut p, "Start offset $offset is outside the bounds of the buffer") }
+    if len > now - offset { fail range_error(mut p, "Invalid DataView length $len") }
+    let tracks = length.is_undefined() && !is_fixed
+    p.vm.new_view(proto, buffer, offset, if tracks { REST } else { len.to_u32() }, .Data).value()
+}

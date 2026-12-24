@@ -1,0 +1,679 @@
+/// From source text to tokens, one at a time and without allocating. The value of a name, a number
+/// or a string is worked out when the parser takes it.
+namespace js
+
+/// The kinds of tokens. Words that are keywords only here and there have kinds of their own, so
+/// that the parser compares no text.
+@derive(Copy, Eq)
+pub enum Tok {
+    End, Number, BigInt, String, Template, PrivateName,
+    /// DeclaredNames, wherever they stand.
+    Name, As, Async, From, Get, Of, Set,
+    /// DeclaredNames, but not in strict mode or not in every function. `Reserved` has no other use.
+    Let, Static, Reserved, Yield, Await,
+    Break, Case, Catch, Class, Const, Continue, Debugger, Default, Delete, Do, Else, Enum, Export,
+    Extends, False, Finally, For, Function, If, Import, In, InstanceOf, New, Null, Return, Super,
+    Switch, This, Throw, True, Try, Typeof, Var, Void, While, With,
+    /// A keyword with an escape in it, which only names a property.
+    Escaped,
+    LBrace, RBrace, LParen, RParen, LBracket, RBracket, Dot, Ellipsis, Semicolon, Comma, Question,
+    QuestionDot, Colon, Arrow, Tilde, Not, PlusPlus, MinusMinus,
+    Plus, Minus, Star, StarStar, Slash, Percent, And, Or, Xor, Shl, Shr, UShr, AndAnd, OrOr, Coalesce,
+    EqEq, NotEq, StrictEq, StrictNotEq, Less, Greater, LessEq, GreaterEq,
+    Assign, PlusAssign, MinusAssign, StarAssign, StarStarAssign, SlashAssign, PercentAssign, AndAssign,
+    OrAssign, XorAssign, ShlAssign, ShrAssign, UShrAssign, AndAndAssign, OrOrAssign, CoalesceAssign,
+}
+
+/// Every word that isn't a plain name, by first letter.
+priv const WORDS: [(str, Tok); 52] = [
+    ("as", .As), ("async", .Async), ("await", .Await), ("break", .Break), ("case", .Case), ("catch", .Catch),
+    ("class", .Class), ("const", .Const), ("continue", .Continue), ("debugger", .Debugger),
+    ("default", .Default), ("delete", .Delete), ("do", .Do), ("else", .Else), ("enum", .Enum),
+    ("export", .Export), ("extends", .Extends), ("false", .False), ("finally", .Finally), ("for", .For),
+    ("from", .From), ("function", .Function), ("get", .Get), ("if", .If), ("implements", .Reserved),
+    ("import", .Import), ("in", .In), ("instanceof", .InstanceOf), ("interface", .Reserved), ("let", .Let),
+    ("new", .New), ("null", .Null), ("of", .Of), ("package", .Reserved), ("private", .Reserved),
+    ("protected", .Reserved), ("public", .Reserved), ("return", .Return), ("set", .Set),
+    ("static", .Static), ("super", .Super), ("switch", .Switch), ("this", .This), ("throw", .Throw),
+    ("true", .True), ("try", .Try), ("typeof", .Typeof), ("var", .Var), ("void", .Void), ("while", .While),
+    ("with", .With), ("yield", .Yield),
+]
+
+/// Where the words with each first letter start in `WORDS`.
+priv const WORDS_BY_LETTER: [u8; 27] = words_by_letter()
+
+priv fn words_by_letter() -> [u8; 27] {
+    let end = WORDS.len().to_u8()
+    let table: [u8; 27] = [end; 27]
+    for i in 0..end {
+        let k = end - 1 - i
+        table[WORDS[k].0.byte(0) - 'a'] = k
+    }
+    // A letter without words has none before the next letter's.
+    for i in 0..26u64 { if table[25 - i] == end { table[25 - i] = table[26 - i] } }
+    table
+}
+
+priv fn word_token(text: [u8]) -> Tok {
+    if text.len() < 2 || text[0] < 'a' || text[0] > 'z' { return .Name }
+    let letter = text[0] - 'a'
+    for i in WORDS_BY_LETTER[letter]..WORDS_BY_LETTER[letter + 1] {
+        if text.eq(WORDS[i].0) { return WORDS[i].1 }
+    }
+    .Name
+}
+
+const NAME_START: u8 = 1
+const NAME_PART: u8 = 2
+
+/// What an ASCII character can be in a name.
+const CHAR_CLASSES: [u8; 256] = char_classes()
+
+priv fn char_classes() -> [u8; 256] {
+    let table: [u8; 256] = [0; 256]
+    for i in 0..128u64 {
+        let c = i.to_u8()
+        if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c == '$' { table[i] = NAME_START | NAME_PART }
+        if is_digit(c) { table[i] = NAME_PART }
+    }
+    table
+}
+
+priv const INVALID_TOKEN: str = "Invalid or unexpected token"
+priv const INVALID_UNICODE: str = "Invalid Unicode escape sequence"
+
+@inline(always)
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// The byte at `i`, or 0 behind the end.
+@inline(always)
+priv fn byte_at(b: [u8], i: u32) -> u8 { if i < b.len() { b[i] } else { 0 } }
+
+/// The code point at `i` and its length in bytes.
+priv fn utf8_at(b: [u8], i: u32) -> (u32, u32) {
+    let c = byte_at(b, i).to_u32()
+    let n: u32 = if c < 0xC0 { 1 } else if c < 0xE0 { 2 } else if c < 0xF0 { 3 } else { 4 }
+    if n == 1 { return (c, 1) }
+    let x = c & (0x7F >> n)
+    for k in 1..n { x = x << 6 | (byte_at(b, i + k) & 0x3F).to_u32() }
+    (x, n)
+}
+
+/// Whether U+2028 or U+2029 stands at `i`: they end lines too, but not strings.
+@inline(always)
+priv fn is_line_separator(b: [u8], i: u32) -> bool {
+    byte_at(b, i) == 0xE2 && byte_at(b, i + 1) == 0x80 && byte_at(b, i + 2) & 0xFE == 0xA8
+}
+
+@inline(always)
+priv fn at_line_end(b: [u8], i: u32) -> bool {
+    i >= b.len() || b[i] == '\n' || b[i] == '\r' || is_line_separator(b, i)
+}
+
+/// Where the line ends that `from` stands in.
+priv fn line_end(b: [u8], from: u32) -> u32 {
+    let i = from
+    while !at_line_end(b, i) { i += 1 }
+    i
+}
+
+/// The number behind `\u`: four hex digits, or some in braces. The length is 0 when it is
+/// malformed.
+priv fn unicode_escape(b: [u8], from: u32) -> (u32, u32) {
+    let braces = byte_at(b, from) == '{'
+    let i = if braces { from + 1 } else { from }
+    let first = i
+    let c: u32 = 0
+    while c <= 0x10FFFF && (braces || i - first < 4) {
+        let digit = std.num.digit_value(byte_at(b, i)).to_u32()
+        if digit >= 16 { break }
+        c = c * 16 + digit
+        i += 1
+    }
+    if braces {
+        if i == first || c > 0x10FFFF || byte_at(b, i) != '}' { (c, 0) } else { (c, i + 1 - from) }
+    } else {
+        (c, if i - first == 4 { 4 } else { 0 })
+    }
+}
+
+/// A character of a name at `i`, as itself or as an escape. The length is 0 for any other escape.
+priv fn name_char(b: [u8], i: u32) -> (u32, u32) {
+    if byte_at(b, i) != '\\' { return utf8_at(b, i) }
+    if byte_at(b, i + 1) != 'u' { return (0, 0) }
+    let (c, n) = unicode_escape(b, i + 2)
+    (c, if n == 0 { 0 } else { n + 2 })
+}
+
+pub fn Parser.problem(p: Parser, at: u32, message: str) -> SyntaxProblem { SyntaxProblem { message: message.clone(), at } }
+
+// --- Tokens -------------------------------------------------------------------------------------
+
+/// Moves on to the next token. A `/` is always a division and a `}` a brace: where the parser
+/// expects something else, it asks for `scan_regex` or `scan_template`.
+pub fn Parser.next(mut p: Parser) fails { SyntaxProblem } {
+    p.last_end = p.end
+    p.skip_space()?
+    let b = p.src
+    let i = p.start
+    p.escaped = false
+    if i >= b.len() {
+        p.tok = .End
+        p.end = i
+        return
+    }
+    let c = b[i]
+    if CHAR_CLASSES[c] & NAME_START != 0 { return p.scan_name(i, NAME_HASH)? }
+    let d = byte_at(b, i + 1)
+    let (tok, len): (Tok, u32) = match c {
+        '(' => (.LParen, 1)
+        ')' => (.RParen, 1)
+        '{' => (.LBrace, 1)
+        '}' => (.RBrace, 1)
+        '[' => (.LBracket, 1)
+        ']' => (.RBracket, 1)
+        ';' => (.Semicolon, 1)
+        ',' => (.Comma, 1)
+        ':' => (.Colon, 1)
+        '~' => (.Tilde, 1)
+        '.' => {
+            if is_digit(d) { return p.scan_number()? }
+            if d == '.' && byte_at(b, i + 2) == '.' { (.Ellipsis, 3) } else { (.Dot, 1) }
+        }
+        '?' => {
+            if d == '?' {
+                if byte_at(b, i + 2) == '=' { (.CoalesceAssign, 3) } else { (.Coalesce, 2) }
+            } else if d == '.' && !is_digit(byte_at(b, i + 2)) {
+                (.QuestionDot, 2)
+            } else {
+                (.Question, 1)
+            }
+        }
+        '=' => {
+            if d == '=' {
+                if byte_at(b, i + 2) == '=' { (.StrictEq, 3) } else { (.EqEq, 2) }
+            } else if d == '>' {
+                (.Arrow, 2)
+            } else {
+                (.Assign, 1)
+            }
+        }
+        '!' => {
+            if d != '=' { (.Not, 1) } else if byte_at(b, i + 2) == '=' { (.StrictNotEq, 3) } else { (.NotEq, 2) }
+        }
+        '<' => {
+            if d == '<' {
+                if byte_at(b, i + 2) == '=' { (.ShlAssign, 3) } else { (.Shl, 2) }
+            } else if d == '=' {
+                (.LessEq, 2)
+            } else {
+                (.Less, 1)
+            }
+        }
+        '>' => {
+            let e = byte_at(b, i + 2)
+            if d == '=' {
+                (.GreaterEq, 2)
+            } else if d != '>' {
+                (.Greater, 1)
+            } else if e == '>' {
+                if byte_at(b, i + 3) == '=' { (.UShrAssign, 4) } else { (.UShr, 3) }
+            } else if e == '=' {
+                (.ShrAssign, 3)
+            } else {
+                (.Shr, 2)
+            }
+        }
+        '+' => if d == '+' { (.PlusPlus, 2) } else if d == '=' { (.PlusAssign, 2) } else { (.Plus, 1) }
+        '-' => if d == '-' { (.MinusMinus, 2) } else if d == '=' { (.MinusAssign, 2) } else { (.Minus, 1) }
+        '*' => {
+            if d == '*' {
+                if byte_at(b, i + 2) == '=' { (.StarStarAssign, 3) } else { (.StarStar, 2) }
+            } else if d == '=' {
+                (.StarAssign, 2)
+            } else {
+                (.Star, 1)
+            }
+        }
+        '/' => if d == '=' { (.SlashAssign, 2) } else { (.Slash, 1) }
+        '%' => if d == '=' { (.PercentAssign, 2) } else { (.Percent, 1) }
+        '^' => if d == '=' { (.XorAssign, 2) } else { (.Xor, 1) }
+        '&' => {
+            if d == '&' {
+                if byte_at(b, i + 2) == '=' { (.AndAndAssign, 3) } else { (.AndAnd, 2) }
+            } else if d == '=' {
+                (.AndAssign, 2)
+            } else {
+                (.And, 1)
+            }
+        }
+        '|' => {
+            if d == '|' {
+                if byte_at(b, i + 2) == '=' { (.OrOrAssign, 3) } else { (.OrOr, 2) }
+            } else if d == '=' {
+                (.OrAssign, 2)
+            } else {
+                (.Or, 1)
+            }
+        }
+        '"' | '\'' => { return p.scan_string(c)? }
+        '`' => { return p.scan_template()? }
+        '#' => {
+            p.scan_name(i + 1, name_hash_step(NAME_HASH, '#'))?
+            p.tok = .PrivateName
+            return
+        }
+        _ => {
+            if is_digit(c) { return p.scan_number()? }
+            if c != '\\' && c < 0x80 { fail p.problem(i, INVALID_TOKEN) }
+            return p.scan_rare_name(i)?
+        }
+    }
+    p.tok = tok
+    p.end = i + len
+}
+
+/// The token after the current one, and whether a line ends before it.
+pub fn Parser.peek(mut p: Parser) -> (Tok, bool) fails { SyntaxProblem } {
+    let (tok, start, end, last_end, newline, escaped, hash) = (p.tok, p.start, p.end, p.last_end, p.newline, p.escaped, p.hash)
+    p.next()?
+    let found = (p.tok, p.newline)
+    p.tok = tok
+    p.start = start
+    p.end = end
+    p.last_end = last_end
+    p.newline = newline
+    p.escaped = escaped
+    p.hash = hash
+    found
+}
+
+/// Sets `start` to where the next token starts, and `newline`.
+priv fn Parser.skip_space(mut p: Parser) fails { SyntaxProblem } {
+    let b = p.src
+    let i = p.end
+    p.newline = false
+    loop {
+        let c = byte_at(b, i)
+        match c {
+            ' ' | '\t' | 11 | 12 => { i += 1 }
+            '\n' | '\r' => {
+                p.newline = true
+                i += 1
+            }
+            '/' => {
+                let d = byte_at(b, i + 1)
+                if d == '/' {
+                    i = line_end(b, i + 2)
+                } else if d == '*' {
+                    let from = i
+                    i += 2
+                    while byte_at(b, i) != '*' || byte_at(b, i + 1) != '/' {
+                        if i >= b.len() { fail p.problem(from, INVALID_TOKEN) }
+                        if b[i] == '\n' || b[i] == '\r' || is_line_separator(b, i) { p.newline = true }
+                        i += 1
+                    }
+                    i += 2
+                } else {
+                    break
+                }
+            }
+            // Comments as HTML has them, from when browsers without scripts showed the source.
+            '<' => {
+                if p.module || !b[i..].starts_with(b"<!--") { break }
+                i = line_end(b, i)
+            }
+            '-' => {
+                if p.module || !p.newline && p.end != 0 || !b[i..].starts_with(b"-->") { break }
+                i = line_end(b, i)
+            }
+            '#' => {
+                if i != 0 || byte_at(b, 1) != '!' { break }
+                i = line_end(b, i)
+            }
+            _ => {
+                if c < 0x80 { break }
+                let (x, n) = utf8_at(b, i)
+                if !is_space(x) { break }
+                if x == 0x2028 || x == 0x2029 { p.newline = true }
+                i += n
+            }
+        }
+    }
+    p.start = i
+}
+
+/// Reads a word whose first character stands at `from`. `seed` is the hash of what precedes it.
+priv fn Parser.scan_name(mut p: Parser, from: u32, seed: u32) fails { SyntaxProblem } {
+    let b = p.src
+    let i = from
+    let hash = seed
+    while i < b.len() && CHAR_CLASSES[b[i]] & NAME_PART != 0 {
+        hash = name_hash_step(hash, b[i].to_u32())
+        i += 1
+    }
+    if i < b.len() && (b[i] >= 0x80 || b[i] == '\\') || i == from || is_digit(b[from]) { return p.scan_rare_name(from)? }
+    p.end = i
+    p.hash = hash
+    p.tok = word_token(b[from..i])
+}
+
+/// Reads a word with escapes or characters beyond ASCII.
+priv fn Parser.scan_rare_name(mut p: Parser, from: u32) fails { SyntaxProblem } {
+    let b = p.src
+    let i = from
+    loop {
+        let (c, n) = name_char(b, i)
+        let fits = n > 0 && if i == from { is_name_start(c) } else { is_name_part(c) }
+        if !fits {
+            if byte_at(b, i) == '\\' { fail p.problem(i, INVALID_UNICODE) }
+            if i == from { fail p.problem(i, INVALID_TOKEN) }
+            break
+        }
+        if b[i] == '\\' { p.escaped = true }
+        i += n
+    }
+    p.end = i
+    p.hash = 0
+    let tok = word_token(spell_name(b, from, i))
+    p.tok = tok
+    if p.escaped {
+        p.tok = match tok {
+            .Name | .As | .Async | .From | .Get | .Of | .Set => .Name
+            .Let | .Static | .Reserved => .Reserved
+            .Yield | .Await => tok
+            _ => .Escaped
+        }
+    }
+}
+
+/// A word with its escapes resolved.
+priv fn spell_name(b: [u8], from: u32, to: u32) -> str {
+    let out = std.text.Builder.with_capacity((to - from).to_u64())
+    let i = from
+    while i < to {
+        let (c, n) = name_char(b, i)
+        if n == 0 { break }
+        out.push_scalar(c)
+        i += n
+    }
+    out.finish()
+}
+
+/// Reads a string. `take_string` looks at its escapes.
+priv fn Parser.scan_string(mut p: Parser, quote: u8) fails { SyntaxProblem } {
+    let b = p.src
+    let i = p.start + 1
+    loop {
+        let c = byte_at(b, i)
+        if c == quote { break }
+        if c == '\\' {
+            p.escaped = true
+            i += if byte_at(b, i + 1) == '\r' && byte_at(b, i + 2) == '\n' { 3 } else { 2 }
+            continue
+        }
+        if c == '\n' || c == '\r' || i >= b.len() { fail p.problem(p.start, INVALID_TOKEN) }
+        i += 1
+    }
+    p.tok = .String
+    p.end = i + 1
+}
+
+/// Reads a piece of a template: from the backtick, or from the `}` after an expression, up to and
+/// with the next backtick or `${`.
+pub fn Parser.scan_template(mut p: Parser) fails { SyntaxProblem } {
+    let b = p.src
+    let i = p.start + 1
+    p.escaped = false
+    loop {
+        if i >= b.len() { fail p.problem(i, "Unterminated template literal") }
+        let c = b[i]
+        if c == '`' {
+            i += 1
+            break
+        }
+        if c == '$' && byte_at(b, i + 1) == '{' {
+            i += 2
+            break
+        }
+        // A carriage return reads as a line feed.
+        if c == '\\' || c == '\r' { p.escaped = true }
+        i += if c == '\\' { 2 } else { 1 }
+    }
+    p.tok = .Template
+    p.end = i
+}
+
+/// Reads the regular expression that the current `/` or `/=` starts. The result is where its
+/// closing `/` stands; the flags run from there to the end of the token.
+pub fn Parser.scan_regex(mut p: Parser) -> u32 fails { SyntaxProblem } {
+    let b = p.src
+    let i = p.start + 1
+    let in_class = false
+    loop {
+        if byte_at(b, i) == '\\' {
+            i += 1
+        } else if byte_at(b, i) == '/' && !in_class {
+            break
+        } else if byte_at(b, i) == '[' {
+            in_class = true
+        } else if byte_at(b, i) == ']' {
+            in_class = false
+        }
+        if at_line_end(b, i) { fail p.problem(p.start, "Invalid regular expression: missing /") }
+        i += 1
+    }
+    let close = i
+    i += 1
+    while CHAR_CLASSES[byte_at(b, i)] & NAME_PART != 0 { i += 1 }
+    if byte_at(b, i) == '\\' || byte_at(b, i) >= 0x80 && is_name_part(utf8_at(b, i).0) {
+        fail p.problem(p.start, "Invalid regular expression flags")
+    }
+    p.end = i
+    close
+}
+
+/// Reads a number. `take_number` works out its value.
+priv fn Parser.scan_number(mut p: Parser) fails { SyntaxProblem } {
+    let b = p.src
+    let i = p.start
+    let d = byte_at(b, i + 1)
+    p.tok = .Number
+    let radix: u32 = if b[i] != '0' {
+        10
+    } else {
+        match d {
+            'x' | 'X' => 16
+            'o' | 'O' => 8
+            'b' | 'B' => 2
+            _ => 10
+        }
+    }
+    let whole = true
+    if radix != 10 {
+        i = p.skip_digits(i + 2, radix)?
+    } else if b[i] == '0' && d == '_' {
+        fail p.problem(i + 1, "Numeric separator can not be used after leading 0")
+    } else if b[i] == '0' && is_digit(d) {
+        // `017` is octal and `018` isn't, and only that one can have a fraction.
+        whole = false
+        let octal = true
+        while is_digit(byte_at(b, i)) {
+            if b[i] >= '8' { octal = false }
+            i += 1
+        }
+        if !octal { i = p.skip_fraction(i)? }
+    } else {
+        if b[i] != '.' { i = p.skip_digits(i, 10)? }
+        let end = p.skip_fraction(i)?
+        whole = end == i
+        i = end
+    }
+    if whole && byte_at(b, i) == 'n' {
+        p.tok = .BigInt
+        i += 1
+    }
+    if CHAR_CLASSES[byte_at(b, i)] != 0 || byte_at(b, i) == '\\' { fail p.problem(p.start, INVALID_TOKEN) }
+    p.end = i
+}
+
+/// The end of a run of digits, which may have a `_` between two of them.
+priv fn Parser.skip_digits(p: Parser, from: u32, radix: u32) -> u32 fails { SyntaxProblem } {
+    let b = p.src
+    let i = from
+    loop {
+        if std.num.digit_value(byte_at(b, i)).to_u32() >= radix {
+            if i == from { fail p.problem(p.start, INVALID_TOKEN) }
+            if byte_at(b, i) == '_' { fail p.problem(i, "Only one underscore is allowed as numeric separator") }
+            fail p.problem(i, "Numeric separators are not allowed at the end of numeric literals")
+        }
+        while std.num.digit_value(byte_at(b, i)).to_u32() < radix { i += 1 }
+        if byte_at(b, i) != '_' { return i }
+        i += 1
+    }
+}
+
+/// The end of a fraction and an exponent, both optional.
+priv fn Parser.skip_fraction(p: Parser, from: u32) -> u32 fails { SyntaxProblem } {
+    let b = p.src
+    let i = from
+    if byte_at(b, i) == '.' {
+        i += 1
+        if is_digit(byte_at(b, i)) || byte_at(b, i) == '_' { i = p.skip_digits(i, 10)? }
+    }
+    if byte_at(b, i) == 'e' || byte_at(b, i) == 'E' {
+        i += if byte_at(b, i + 1) == '+' || byte_at(b, i + 1) == '-' { 2 } else { 1 }
+        i = p.skip_digits(i, 10)?
+    }
+    i
+}
+
+// --- Values -------------------------------------------------------------------------------------
+
+/// The word at the current token, whatever it means, or a private name with its `#`. Moves on.
+pub fn Parser.take_word(mut p: Parser, mut vm: Vm) -> Key fails { SyntaxProblem } {
+    let k = NO_KEY
+    if p.hash != 0 {
+        k = vm.source_key(p.src[p.start..p.end], p.hash)
+    } else {
+        k = vm.key(spell_name(p.src, p.start, p.end))
+    }
+    p.next()?
+    k
+}
+
+/// Notes a literal that strict mode forbids, or refuses it there.
+priv fn Parser.note_octal(mut p: Parser, at: u32, message: str) fails { SyntaxProblem } {
+    if p.ctx.strict { fail p.problem(at, message) }
+    p.octal_at = at + 1
+}
+
+/// The value of the number at the current token. Moves on.
+pub fn Parser.take_number(mut p: Parser) -> f64 fails { SyntaxProblem } {
+    let text = p.src[p.start..p.end]
+    // From before `0o`: `017` is 15, but `018` is 18.
+    let old = text.len() > 1 && text[0] == '0' && is_digit(text[1])
+    let octal = old && (for c in text { if c < '0' || c > '7' { break false } } else { true })
+    let x = if octal { digits_to_number(text[1..], 8) ?? 0.0 } else { number_value(text) }
+    if octal { p.note_octal(p.start, "Octal literals are not allowed in strict mode.")? }
+    if old && !octal { p.note_octal(p.start, "Decimals with leading zeros are not allowed in strict mode.")? }
+    p.next()?
+    x
+}
+
+/// The value of a number as `scan_number` accepts them, except old octal ones.
+priv fn number_value(text: [u8]) -> f64 {
+    let small: u64 = 0
+    if text.len() < 16 && (for c in text {
+        if !is_digit(c) { break false }
+        small = small * 10 + (c - '0').to_u64()
+    } else { true }) { return small.to_f64() }
+    number_from(std.text.from_utf8_lossy(text).replace("_", ""))
+}
+
+/// The digits of the BigInt at the current token, without `_` and `n` but with its `0x`. Moves on.
+pub fn Parser.take_bigint(mut p: Parser) -> str fails { SyntaxProblem } {
+    let text = std.text.from_utf8_lossy(p.src[p.start..(p.end - 1)]).replace("_", "")
+    p.next()?
+    text
+}
+
+/// The value of the string at the current token. Moves on.
+pub fn Parser.take_string(mut p: Parser, mut vm: Vm) -> Str fails { SyntaxProblem } {
+    let s = p.cooked(mut vm, p.start + 1, p.end - 1, false)?
+    p.next()?
+    s
+}
+
+/// What the source from `from` to `to` stands for as a string, or as a piece of a template.
+pub fn Parser.cooked(mut p: Parser, mut vm: Vm, from: u32, to: u32, template: bool) -> Str fails { SyntaxProblem } {
+    if !p.escaped { return vm.new_str(std.text.from_utf8_lossy(p.src[from..to])) }
+    let b = p.src
+    let out: Vec<u16> = Vec.with_capacity((to - from).to_u64())
+    let octal_at: Option<u32> = .None
+    let i = from
+    while i < to {
+        let at = i
+        let c = b[i]
+        if c != '\\' {
+            if c == '\r' {
+                // Only templates get here: they read every line end as a line feed.
+                out.push('\n')
+                i += if byte_at(b, i + 1) == '\n' { 2 } else { 1 }
+                continue
+            }
+            let (x, n) = utf8_at(b, i)
+            push_utf16(mut out, x)
+            i += n
+            continue
+        }
+        let e = byte_at(b, i + 1)
+        i += 2
+        match e {
+            'n' => out.push('\n')
+            't' => out.push('\t')
+            'r' => out.push('\r')
+            'b' => out.push(8)
+            'v' => out.push(11)
+            'f' => out.push(12)
+            '\n' => {}
+            '\r' => { if byte_at(b, i) == '\n' { i += 1 } }
+            'x' => {
+                let high = std.num.digit_value(byte_at(b, i)).to_u16()
+                let low = std.num.digit_value(byte_at(b, i + 1)).to_u16()
+                if high >= 16 || low >= 16 { fail p.problem(at, "Invalid hexadecimal escape sequence") }
+                out.push(high * 16 + low)
+                i += 2
+            }
+            'u' => {
+                let (x, n) = unicode_escape(b, i)
+                if n == 0 { fail p.problem(at, if x > 0x10FFFF { "Undefined Unicode code-point" } else { INVALID_UNICODE }) }
+                push_utf16(mut out, x)
+                i += n
+            }
+            _ => {
+                if !is_digit(e) {
+                    let (x, n) = utf8_at(b, i - 1)
+                    if x != 0x2028 && x != 0x2029 { push_utf16(mut out, x) }
+                    i += n - 1
+                } else if e == '0' && !is_digit(byte_at(b, i)) {
+                    out.push(0)
+                } else if template {
+                    fail p.problem(at, "Octal escape sequences are not allowed in template strings")
+                } else {
+                    octal_at = .Some(at)
+                    let x = (e - '0').to_u16()
+                    // Up to three digits, as long as they make a byte.
+                    while x < 32 && e < '8' && byte_at(b, i) >= '0' && byte_at(b, i) < '8' {
+                        x = x * 8 + (b[i] - '0').to_u16()
+                        i += 1
+                        if i == at + 4 { break }
+                    }
+                    out.push(if e < '8' { x } else { e.to_u16() })
+                }
+            }
+        }
+    }
+    if octal_at is .Some(at) { p.note_octal(at, "Octal escape sequences are not allowed in strict mode.")? }
+    vm.new_wide(move out)
+}

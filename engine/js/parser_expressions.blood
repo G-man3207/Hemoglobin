@@ -1,0 +1,866 @@
+/// Expressions. What may turn out to be a pattern is read as an expression first and turned into one
+/// in place, once a `=`, `=>`, `of` or `in` follows: so nothing is read twice.
+namespace js
+
+/// What stands in the expression at hand that decides whether it can be a pattern. Positions plus
+/// 1, of the first such thing; 0 means there is none.
+@derive(Copy)
+pub struct Cover {
+    /// Something only a pattern can have: `{ a = 1 }`, or a second `__proto__: x`.
+    pub init: u32
+    /// Something nobody can assign to, as in `[a, 1]`.
+    pub no_target: u32
+    /// Something that can't be in parameters, as in `[a.b]` or `(a)`.
+    pub no_param: u32
+}
+
+pub const NO_COVER: Cover = Cover { init: 0, no_target: 0, no_param: 0 }
+
+/// The complaint about something that only makes sense in a pattern.
+pub fn Parser.cover_problem(p: Parser) -> SyntaxProblem {
+    let at = p.cover.init - 1
+    p.problem(at, if byte_at(p.src, at) == '=' {
+        "Invalid shorthand property initializer"
+    } else {
+        "Duplicate __proto__ fields are not allowed in object literals"
+    })
+}
+
+/// One or more expressions with commas between them.
+pub fn Parser.expression(mut p: Parser, mut vm: Vm) -> NodeId fails { SyntaxProblem } {
+    let first = p.assign(mut vm)?
+    p.sequence(mut vm, first)?
+}
+
+/// `first`, or the sequence it starts when a comma follows.
+pub fn Parser.sequence(mut p: Parser, mut vm: Vm, first: NodeId) -> NodeId fails { SyntaxProblem } {
+    if p.tok != .Comma { return first }
+    let base = p.pending.len()
+    p.pending.push(first)
+    while p.tok == .Comma {
+        p.next()?
+        let e = p.assign(mut vm)?
+        p.pending.push(e)
+    }
+    let list = p.take_list(base)
+    p.add(.Sequence(list), p.ast.start(first))
+}
+
+/// One expression without commas.
+pub fn Parser.assign(mut p: Parser, mut vm: Vm) -> NodeId fails { SyntaxProblem } {
+    let outer = p.cover
+    p.cover = NO_COVER
+    let e = p.assign_or_pattern(mut vm)?
+    if p.cover.init != 0 { fail p.cover_problem() }
+    p.cover = outer
+    e
+}
+
+/// A member of something that may turn out to be a pattern. `p.cover` learns what speaks against it.
+priv fn Parser.element(mut p: Parser, mut vm: Vm) -> NodeId fails { SyntaxProblem } {
+    let outer = p.cover
+    let at = p.start + 1
+    p.cover = NO_COVER
+    let e = p.assign_or_pattern(mut vm)?
+    let in_parens = p.paren == e
+    let c = p.cover
+    let is_pattern = false
+    match p.node(e) {
+        .Ident(k) => {
+            let restricted = p.ctx.strict && is_restricted_name(k)
+            c = Cover { init: c.init, no_target: if restricted { at } else { 0 }, no_param: if restricted || in_parens { at } else { 0 } }
+        }
+        .Member { .. } | .Index { .. } | .PrivateMember { .. } => { c = Cover { init: c.init, no_target: 0, no_param: at } }
+        .Array(_) | .Object(_) | .Assign { .. } if !in_parens => { is_pattern = true }
+        _ => { c = Cover { init: c.init, no_target: at, no_param: at } }
+    }
+    if c.init != 0 && !is_pattern { fail p.cover_problem() }
+    p.cover = Cover {
+        init: if outer.init != 0 { outer.init } else { c.init }
+        no_target: if outer.no_target != 0 { outer.no_target } else { c.no_target }
+        no_param: if outer.no_param != 0 { outer.no_param } else { c.no_param }
+    }
+    e
+}
+
+/// Notes that what stands at `at` can't be in a pattern.
+priv fn Parser.no_pattern(mut p: Parser, at: u32) {
+    if p.cover.no_target == 0 { p.cover.no_target = at + 1 }
+    if p.cover.no_param == 0 { p.cover.no_param = at + 1 }
+}
+
+/// One expression without commas, or something that is only right in a pattern: `p.cover`, which
+/// the caller has emptied, tells.
+///
+/// The branches of `a ? b : c ? d : ..` don't nest here, because there may be thousands.
+pub fn Parser.assign_or_pattern(mut p: Parser, mut vm: Vm) -> NodeId fails { SyntaxProblem } {
+    p.enter()?
+    let first = NO_NODE
+    let last = NO_NODE
+    let e = NO_NODE
+    loop {
+        let start = p.start
+        if p.tok == .Yield && p.ctx.yields {
+            e = p.yield_expression(mut vm)?
+            break
+        }
+        if p.tok == .LParen || p.may_be_name() {
+            e = p.primary(mut vm, true)?
+            if p.arrow == e && p.paren != e { break }
+            e = p.calls(mut vm, e, false)?
+            e = p.postfix(e, start)?
+            e = p.binary_rest(mut vm, e, 0)?
+        } else {
+            e = p.binary(mut vm, 0)?
+        }
+        if p.tok != .Question {
+            e = p.assignment(mut vm, e, start)?
+            break
+        }
+        if p.cover.init != 0 { fail p.cover_problem() }
+        let at = p.start
+        p.next()?
+        let no_in = p.ctx.no_in
+        p.ctx.no_in = false
+        let yes = p.assign(mut vm)?
+        p.ctx.no_in = no_in
+        p.expect(.Colon)?
+        let id = p.add(.Conditional { cond: e, yes, no: NO_NODE }, at)
+        if last.is_some() { p.set_no(last, id) } else { first = id }
+        last = id
+    }
+    p.depth -= 1
+    if last.is_none() { return e }
+    p.set_no(last, e)
+    first
+}
+
+priv fn Parser.yield_expression(mut p: Parser, mut vm: Vm) -> NodeId fails { SyntaxProblem } {
+    let at = p.start
+    if p.escaped { fail p.problem(at, "Keyword must not contain escaped characters") }
+    if p.ctx.in_params { fail p.problem(at, "Yield expression not allowed in formal parameter") }
+    p.ctx.run_at = at + 1
+    p.next()?
+    let delegate = p.tok == .Star && !p.newline
+    if delegate { p.next()? }
+    let ends = match p.tok {
+        .End | .RParen | .RBracket | .RBrace | .Comma | .Semicolon | .Colon | .In => true
+        _ => p.newline
+    }
+    let value = if ends && !delegate { NO_NODE } else { p.assign(mut vm)? }
+    p.add(.Yield { value, delegate }, at)
+}
+
+/// Notes that an `await` runs at the current token.
+pub fn Parser.note_await(mut p: Parser) {
+    p.ctx.run_at = p.start + 1
+    if p.ctx.scope == 0 { p.modules.info.awaits = true }
+}
+
+// --- Assignments --------------------------------------------------------------------------------
+
+/// `left`, or an assignment to it when an operator for one follows.
+priv fn Parser.assignment(mut p: Parser, mut vm: Vm, left: NodeId, start: u32) -> NodeId fails { SyntaxProblem } {
+    let logical: Option<LogicalOp> = match p.tok {
+        .AndAndAssign => .Some(.And)
+        .OrOrAssign => .Some(.Or)
+        .CoalesceAssign => .Some(.Coalesce)
+        _ => .None
+    }
+    let op = p.tok.assign_op()
+    if p.tok != .Assign && op.is_none() && logical.is_none() { return left }
+    let at = p.start
+    let in_parens = p.paren == left
+    if p.tok == .Assign {
+        p.to_target(left, start, "Invalid left-hand side in assignment")?
+    } else {
+        if logical.is_some() && p.node(left) is .Call { .. } { fail p.problem(start, "Invalid left-hand side in assignment") }
+        p.check_target(left, start, "Invalid left-hand side in assignment")?
+    }
+    p.next()?
+    let value = p.assign(mut vm)?
+    // `(x) = function() {}` doesn't name the function, and neither does a sequence of one.
+    if in_parens && p.node(left) is .Ident(_) && op.is_none() {
+        let base = p.pending.len()
+        p.pending.push(value)
+        let list = p.take_list(base)
+        value = p.add(.Sequence(list), p.ast.start(value))
+    }
+    if op is .Some(op) { return p.add(.AssignOp { op, target: left, value }, at) }
+    if logical is .Some(op) { return p.add(.AssignLogical { op, target: left, value }, at) }
+    p.add(.Assign { target: left, value }, at)
+}
+
+/// Makes `e`, which started at `start`, the target of a `=` or of a loop: a literal becomes a
+/// pattern. `p.cover` tells afterwards whether it could also be a parameter.
+pub fn Parser.to_target(mut p: Parser, e: NodeId, start: u32, message: str) fails { SyntaxProblem } {
+    if p.paren != e && (p.node(e) is .Array(_) | .Object(_)) {
+        if p.cover.no_target != 0 { fail p.pattern_problem(p.cover.no_target - 1, "Invalid destructuring assignment target") }
+        p.to_pattern(e)
+        p.cover.init = 0
+        return
+    }
+    if p.cover.init != 0 { fail p.cover_problem() }
+    p.check_target(e, start, message)?
+    p.cover = NO_COVER
+    if p.paren == e || !(p.node(e) is .Ident(_)) { p.cover.no_param = start + 1 }
+}
+
+/// Fails unless `e` can be assigned to as a whole. Sloppy mode reads `f() = 1` and throws when it
+/// gets there.
+priv fn Parser.check_target(mut p: Parser, e: NodeId, start: u32, message: str) fails { SyntaxProblem } {
+    match p.node(e) {
+        .Ident(k) => p.check_restricted(k, start)?
+        .Member { .. } | .Index { .. } | .PrivateMember { .. } => {}
+        .Call { callee, .. } if !p.ctx.strict && !(p.node(callee) is .Super) => {}
+        _ => { fail p.problem(start, message) }
+    }
+}
+
+/// The complaint about something at `at` that can't be in a pattern.
+priv fn Parser.pattern_problem(p: Parser, at: u32, message: str) -> SyntaxProblem {
+    let text = p.src[at..]
+    let restricted = p.ctx.strict && (text.starts_with(b"eval") || text.starts_with(b"arguments"))
+    if restricted { p.sloppy_problem(at) } else { p.problem(at, message) }
+}
+
+/// Turns an expression into the pattern it spells, in place. `p.cover` had nothing against it.
+pub fn Parser.to_pattern(mut p: Parser, id: NodeId) {
+    match p.node(id) {
+        .Array(list) => {
+            p.ast.nodes[id.i] = .ArrayPattern(list)
+            for i in 0..list.len { p.to_pattern(p.ast.lists[list.from + i]) }
+        }
+        .Object(list) => {
+            p.ast.nodes[id.i] = .ObjectPattern(list)
+            for i in 0..list.len { p.to_pattern(p.ast.lists[list.from + i]) }
+        }
+        .Property { key, value, computed, .. } => {
+            p.ast.nodes[id.i] = .PropertyPattern { key, target: value, computed }
+            p.to_pattern(value)
+        }
+        .Spread(x) => {
+            p.ast.nodes[id.i] = .Rest(x)
+            p.to_pattern(x)
+        }
+        // Its target is a pattern already.
+        .Assign { target, value } => { p.ast.nodes[id.i] = .Default { target, value } }
+        _ => {}
+    }
+}
+
+// --- Operators ----------------------------------------------------------------------------------
+
+/// How tightly a binary operator binds; 0 for any other token.
+priv fn Tok.precedence(tok: Tok) -> u8 {
+    match tok {
+        .Coalesce => 1
+        .OrOr => 2
+        .AndAnd => 3
+        .Or => 4
+        .Xor => 5
+        .And => 6
+        .EqEq | .NotEq | .StrictEq | .StrictNotEq => 7
+        .Less | .Greater | .LessEq | .GreaterEq | .In | .InstanceOf => RELATIONAL
+        .Shl | .Shr | .UShr => 9
+        .Plus | .Minus => 10
+        .Star | .Slash | .Percent => 11
+        .StarStar => 12
+        _ => 0
+    }
+}
+
+priv const RELATIONAL: u8 = 8
+
+priv fn Tok.binary_op(tok: Tok) -> BinaryOp {
+    match tok {
+        .Or => .BitOr
+        .Xor => .BitXor
+        .And => .BitAnd
+        .EqEq => .Eq
+        .NotEq => .NotEq
+        .StrictEq => .StrictEq
+        .StrictNotEq => .StrictNotEq
+        .Less => .Less
+        .Greater => .Greater
+        .LessEq => .LessEq
+        .GreaterEq => .GreaterEq
+        .In => .In
+        .InstanceOf => .InstanceOf
+        .Shl => .Shl
+        .Shr => .Shr
+        .UShr => .UShr
+        .Plus => .Add
+        .Minus => .Sub
+        .Star => .Mul
+        .Slash => .Div
+        .Percent => .Mod
+        _ => .Pow
+    }
+}
+
+/// The operator in `op=`.
+priv fn Tok.assign_op(tok: Tok) -> Option<BinaryOp> {
+    match tok {
+        .PlusAssign => .Some(.Add)
+        .MinusAssign => .Some(.Sub)
+        .StarAssign => .Some(.Mul)
+        .StarStarAssign => .Some(.Pow)
+        .SlashAssign => .Some(.Div)
+        .PercentAssign => .Some(.Mod)
+        .AndAssign => .Some(.BitAnd)
+        .OrAssign => .Some(.BitOr)
+        .XorAssign => .Some(.BitXor)
+        .ShlAssign => .Some(.Shl)
+        .ShrAssign => .Some(.Shr)
+        .UShrAssign => .Some(.UShr)
+        _ => .None
+    }
+}
+
+/// An expression of operators that bind tighter than `min`.
+priv fn Parser.binary(mut p: Parser, mut vm: Vm, min: u8) -> NodeId fails { SyntaxProblem } {
+    p.enter()?
+    let left = NO_NODE
+    if p.tok == .PrivateName {
+        // `#x in y`, and nothing else.
+        let at = p.start
+        let k = p.take_word(mut vm)?
+        if p.tok != .In || p.ctx.no_in || min >= RELATIONAL { fail p.unexpected() }
+        p.use_private(mut vm, k, at)?
+        left = p.add(.PrivateName(k), at)
+    } else {
+        left = p.unary(mut vm)?
+    }
+    let e = p.binary_rest(mut vm, left, min)?
+    p.depth -= 1
+    e
+}
+
+/// Goes on with an expression whose first operand is `left`.
+priv fn Parser.binary_rest(mut p: Parser, mut vm: Vm, first: NodeId, min: u8) -> NodeId fails { SyntaxProblem } {
+    let left = first
+    loop {
+        let tok = p.tok
+        let level = if tok == .In && p.ctx.no_in { 0 } else { tok.precedence() }
+        if level <= min { return left }
+        // `??` doesn't mix with `||` and `&&` unless parentheses say how.
+        if level <= 3 && p.paren != left && p.node(left) is .Logical { op, .. } && (op == .Coalesce) != (tok == .Coalesce) {
+            fail p.unexpected()
+        }
+        let at = p.start
+        p.next()?
+        let right = p.binary(mut vm, match tok { .StarStar => level - 1, .Coalesce => 3, _ => level })?
+        left = match tok {
+            .Coalesce => p.add(.Logical { op: .Coalesce, left, right }, at)
+            .OrOr => p.add(.Logical { op: .Or, left, right }, at)
+            .AndAnd => p.add(.Logical { op: .And, left, right }, at)
+            _ => p.add(.Binary { op: tok.binary_op(), left, right }, at)
+        }
+    }
+}
+
+priv fn Parser.unary(mut p: Parser, mut vm: Vm) -> NodeId fails { SyntaxProblem } {
+    let at = p.start
+    let op: Option<UnaryOp> = match p.tok {
+        .Not => .Some(.Not)
+        .Minus => .Some(.Minus)
+        .Plus => .Some(.Plus)
+        .Tilde => .Some(.BitNot)
+        .Typeof => .Some(.Typeof)
+        .Void => .Some(.Void)
+        .Delete => .Some(.Delete)
+        _ => .None
+    }
+    let is_await = p.tok == .Await && p.ctx.awaits == .Operator
+    if op.is_none() && !is_await {
+        if p.tok != .PlusPlus && p.tok != .MinusMinus {
+            let e = p.left_hand_side(mut vm)?
+            return p.postfix(e, at)?
+        }
+        let down = p.tok == .MinusMinus
+        p.next()?
+        p.enter()?
+        let start = p.start
+        let target = p.unary(mut vm)?
+        p.depth -= 1
+        p.check_target(target, start, "Invalid left-hand side expression in prefix operation")?
+        return p.add(.Update { target, prefix: true, down }, at)
+    }
+    if is_await {
+        if p.escaped { fail p.problem(at, "Keyword must not contain escaped characters") }
+        if p.ctx.in_params { fail p.problem(at, "Illegal await-expression in formal parameters of async function") }
+        p.note_await()
+    }
+    p.next()?
+    p.enter()?
+    let value = p.unary(mut vm)?
+    p.depth -= 1
+    if p.tok == .StarStar {
+        fail p.problem(p.start, "Unary operator used immediately before exponentiation expression. Parenthesis must be used to disambiguate operator precedence")
+    }
+    let .Some(op) = op else { return p.add(.Await(value), at) }
+    if op == .Delete {
+        let inner = if p.node(value) is .Chain(x) { x } else { value }
+        if p.ctx.strict && p.node(value) is .Ident(_) { fail p.problem(at, "Delete of an unqualified identifier in strict mode.") }
+        if p.node(inner) is .PrivateMember { .. } { fail p.problem(at, "Private fields can not be deleted") }
+    }
+    p.add(.Unary { op, value }, at)
+}
+
+/// `e`, or `e++` or `e--` when that is what stands here.
+priv fn Parser.postfix(mut p: Parser, e: NodeId, start: u32) -> NodeId fails { SyntaxProblem } {
+    if p.tok != .PlusPlus && p.tok != .MinusMinus || p.newline { return e }
+    p.check_target(e, start, "Invalid left-hand side expression in postfix operation")?
+    let at = p.start
+    let down = p.tok == .MinusMinus
+    p.next()?
+    p.add(.Update { target: e, prefix: false, down }, at)
+}
+
+// --- Members and calls --------------------------------------------------------------------------
+
+/// What can stand left of a `=`, and behind `extends`.
+pub fn Parser.left_hand_side(mut p: Parser, mut vm: Vm) -> NodeId fails { SyntaxProblem } {
+    let first = p.primary(mut vm, false)?
+    p.calls(mut vm, first, false)?
+}
+
+/// Goes on with the members, calls and templates that follow `first`. `for_new` leaves the arguments
+/// to a `new` in front.
+priv fn Parser.calls(mut p: Parser, mut vm: Vm, first: NodeId, for_new: bool) -> NodeId fails { SyntaxProblem } {
+    let e = first
+    let chained = false
+    loop {
+        let optional = p.tok == .QuestionDot
+        if optional {
+            if for_new { fail p.problem(p.start, "Invalid optional chain from new expression") }
+            p.next()?
+            chained = true
+        }
+        let at = p.start
+        match p.tok {
+            .LParen => {
+                if for_new { break }
+                e = p.call(mut vm, e, optional)?
+            }
+            .LBracket => {
+                p.next()?
+                let no_in = p.ctx.no_in
+                p.ctx.no_in = false
+                let index = p.expression(mut vm)?
+                p.ctx.no_in = no_in
+                p.expect(.RBracket)?
+                e = p.add(.Index { object: e, index, optional }, at)
+            }
+            .Template => {
+                if chained { fail p.problem(at, "Invalid tagged template on optional chain") }
+                let template = p.template(mut vm, true)?
+                e = p.add(.TaggedTemplate { tag: e, template }, at)
+            }
+            _ => {
+                if !optional {
+                    if p.tok != .Dot { break }
+                    p.next()?
+                }
+                let name_at = p.start
+                if p.tok == .PrivateName {
+                    if p.node(e) is .Super { fail p.problem(name_at, "Unexpected private field") }
+                    let name = p.take_word(mut vm)?
+                    p.use_private(mut vm, name, name_at)?
+                    e = p.add(.PrivateMember { object: e, name, optional }, name_at)
+                } else {
+                    if !p.is_word() { fail p.unexpected() }
+                    let name = p.take_word(mut vm)?
+                    e = p.add(.Member { object: e, name, optional }, name_at)
+                }
+            }
+        }
+    }
+    if chained { p.add(.Chain(e), p.ast.start(e)) } else { e }
+}
+
+/// A call of `callee` from its `(` on. Traces show the name that was called, or else the `(`.
+priv fn Parser.call(mut p: Parser, mut vm: Vm, callee: NodeId, optional: bool) -> NodeId fails { SyntaxProblem } {
+    let at = p.start
+    let function = p.node(callee)
+    if function is .Ident(k) && k == Name.Eval.key() && !optional { p.ctx.uses |= USES_EVAL }
+    let named = function is .Ident(_) | .Member { .. } | .PrivateMember { .. } | .Super
+    let args = p.arguments(mut vm)?
+    p.add(.Call { callee, args, optional }, if named && p.paren != callee { p.ast.start(callee) } else { at })
+}
+
+priv fn Parser.arguments(mut p: Parser, mut vm: Vm) -> List fails { SyntaxProblem } {
+    p.next()?
+    let no_in = p.ctx.no_in
+    p.ctx.no_in = false
+    let base = p.pending.len()
+    while p.tok != .RParen {
+        let at = p.start
+        let is_spread = p.tok == .Ellipsis
+        if is_spread { p.next()? }
+        let e = p.assign(mut vm)?
+        if is_spread { e = p.add(.Spread(e), at) }
+        p.pending.push(e)
+        if p.tok == .Comma { p.next()? } else if p.tok != .RParen { fail p.problem(p.start, "missing ) after argument list") }
+    }
+    p.next()?
+    p.ctx.no_in = no_in
+    p.take_list(base)
+}
+
+/// `new X(..)`, `new X` or `new.target`
+priv fn Parser.new_expression(mut p: Parser, mut vm: Vm) -> NodeId fails { SyntaxProblem } {
+    let at = p.start
+    p.next()?
+    if p.tok == .Dot {
+        p.next()?
+        if p.tok != .Name || !p.src[p.start..p.end].eq(b"target") { fail p.unexpected() }
+        if !p.ctx.new_target { fail p.problem(at, "new.target expression is not allowed here") }
+        p.ctx.uses |= USES_THIS
+        p.next()?
+        return p.add(.NewTarget, at)
+    }
+    p.enter()?
+    let start = p.start
+    let first = p.primary(mut vm, false)?
+    if p.paren != first && p.node(first) is .ImportCall { .. } { fail p.problem(start, "Cannot use new with import") }
+    let callee = p.calls(mut vm, first, true)?
+    if p.node(callee) is .Super { fail p.problem(start, "'super' keyword unexpected here") }
+    p.depth -= 1
+    let args = if p.tok == .LParen { p.arguments(mut vm)? } else { NO_LIST }
+    p.add(.New { callee, args }, at)
+}
+
+/// `import(x)` or `import.meta`
+priv fn Parser.import_expression(mut p: Parser, mut vm: Vm) -> NodeId fails { SyntaxProblem } {
+    let at = p.start
+    p.next()?
+    if p.tok == .Dot {
+        p.next()?
+        if p.tok != .Name || !p.src[p.start..p.end].eq(b"meta") { fail p.unexpected() }
+        if !p.module { fail p.problem(at, "Cannot use 'import.meta' outside a module") }
+        p.next()?
+        return p.add(.ImportMeta, at)
+    }
+    p.expect(.LParen)?
+    let no_in = p.ctx.no_in
+    p.ctx.no_in = false
+    let value = p.assign(mut vm)?
+    let options = NO_NODE
+    if p.tok == .Comma {
+        p.next()?
+        if p.tok != .RParen {
+            options = p.assign(mut vm)?
+            if p.tok == .Comma { p.next()? }
+        }
+    }
+    p.ctx.no_in = no_in
+    p.expect(.RParen)?
+    p.add(.ImportCall { value, options }, at)
+}
+
+// --- Primary expressions ------------------------------------------------------------------------
+
+/// The first part of an expression. An arrow function can only start where `arrow_ok`.
+priv fn Parser.primary(mut p: Parser, mut vm: Vm, arrow_ok: bool) -> NodeId fails { SyntaxProblem } {
+    let at = p.start
+    match p.tok {
+        .Number => {
+            let x = p.take_number()?
+            p.add(.Number(x), at)
+        }
+        .String => {
+            let s = p.take_string(mut vm)?
+            p.add(.String(s), at)
+        }
+        .BigInt => {
+            let s = vm.new_str(p.take_bigint()?)
+            p.add(.BigInt(s), at)
+        }
+        .This => {
+            p.ctx.uses |= USES_THIS
+            p.next()?
+            p.add(.This, at)
+        }
+        .Null => {
+            p.next()?
+            p.add(.Null, at)
+        }
+        .True => {
+            p.next()?
+            p.add(.True, at)
+        }
+        .False => {
+            p.next()?
+            p.add(.False, at)
+        }
+        .LParen => p.parentheses(mut vm, at, false, arrow_ok)?
+        .LBracket => p.array(mut vm)?
+        .LBrace => p.object(mut vm)?
+        .Function => p.function_expression(mut vm, at, false)?
+        .Class => {
+            let c = p.class(mut vm, false, false)?
+            p.add(.Class(c), at)
+        }
+        .Template => p.template(mut vm, false)?
+        .Slash | .SlashAssign => p.regexp(mut vm)?
+        .New => p.new_expression(mut vm)?
+        .Import => p.import_expression(mut vm)?
+        .Super => {
+            p.next()?
+            let fits = match p.tok {
+                .LParen => p.ctx.super_call
+                .Dot | .LBracket => p.ctx.super_member
+                _ => false
+            }
+            if !fits { fail p.problem(at, "'super' keyword unexpected here") }
+            p.ctx.uses |= USES_THIS
+            p.add(.Super, at)
+        }
+        _ => p.name_expression(mut vm, arrow_ok)?
+    }
+}
+
+/// A variable, or a function that starts with a name: `x => ..`, `async x => ..`, `async (x) => ..`,
+/// `async function`.
+priv fn Parser.name_expression(mut p: Parser, mut vm: Vm, arrow_ok: bool) -> NodeId fails { SyntaxProblem } {
+    let at = p.start
+    let is_async = p.tok == .Async
+    p.check_name(p.tok, at, p.end)?
+    let k = p.take_word(mut vm)?
+    let name_at = at
+    if is_async && !p.newline {
+        if p.tok == .Function { return p.function_expression(mut vm, at, true)? }
+        if p.tok == .LParen { return p.parentheses(mut vm, at, true, arrow_ok)? }
+        if arrow_ok && p.may_be_name() {
+            name_at = p.start
+            p.check_name(p.tok, name_at, p.end)?
+            k = p.take_word(mut vm)?
+            if p.tok != .Arrow { fail p.unexpected() }
+        }
+    }
+    if p.tok != .Arrow || p.newline || !arrow_ok { return p.reference(k, at) }
+    let uses = p.ctx.uses
+    p.ctx.uses = 0
+    let base = p.pending.len()
+    let param = p.add(.Ident(k), name_at)
+    p.pending.push(param)
+    let params = p.take_list(base)
+    let f = p.arrow_function(mut vm, params, at, name_at != at)?
+    p.ctx.uses |= uses
+    f
+}
+
+/// `( .. )`, or `async ( .. )` when `is_async`: parameters if a `=>` follows, or else an expression in
+/// parentheses, or a call of `async`. `start` is where all of it starts.
+priv fn Parser.parentheses(mut p: Parser, mut vm: Vm, start: u32, is_async: bool, arrow_ok: bool) -> NodeId fails { SyntaxProblem } {
+    let (outer, uses, no_in) = (p.cover, p.ctx.uses, p.ctx.no_in)
+    p.cover = NO_COVER
+    p.ctx.uses = 0
+    p.ctx.no_in = false
+    p.next()?
+    let base = p.pending.len()
+    // Where something stands that only parameters and arguments can have: `...`, or a `)` behind a
+    // comma or behind nothing. And a comma behind `...x`, which parameters can't have.
+    let not_grouping: u32 = if p.tok == .RParen { p.start + 1 } else { 0 }
+    let not_params: u32 = 0
+    while p.tok != .RParen {
+        let at = p.start
+        let is_rest = p.tok == .Ellipsis
+        if is_rest {
+            if not_grouping == 0 { not_grouping = at + 1 }
+            p.next()?
+        }
+        let e = p.element(mut vm)?
+        if is_rest {
+            if p.paren != e && p.node(e) is .Assign { .. } { not_params = at + 1 }
+            e = p.add(.Spread(e), at)
+        }
+        p.pending.push(e)
+        if p.tok != .Comma { break }
+        if is_rest && not_params == 0 { not_params = at + 1 }
+        p.next()?
+        if p.tok == .RParen && not_grouping == 0 { not_grouping = p.start + 1 }
+    }
+    if p.tok != .RParen { fail if is_async { p.problem(p.start, "missing ) after argument list") } else { p.unexpected() } }
+    let cover = p.cover
+    let close = p.start
+    p.next()?
+    p.cover = outer
+    p.ctx.no_in = no_in
+    if p.tok == .Arrow && !p.newline && arrow_ok {
+        if not_params != 0 { fail p.problem(not_params - 1, "Rest parameter must be last formal parameter") }
+        if cover.no_param != 0 { fail p.pattern_problem(cover.no_param - 1, "Invalid destructuring assignment target") }
+        let params = p.take_list(base)
+        let f = p.arrow_function(mut vm, params, start, is_async)?
+        p.ctx.uses |= uses
+        return f
+    }
+    p.ctx.uses |= uses
+    if cover.init != 0 {
+        p.cover = cover
+        fail p.cover_problem()
+    }
+    if is_async {
+        let callee = p.add(.Ident(vm.key("async")), start)
+        let args = p.take_list(base)
+        return p.add(.Call { callee, args, optional: false }, start)
+    }
+    if not_grouping != 0 {
+        if p.tok == .Arrow { fail p.unexpected() }
+        let at = not_grouping - 1
+        fail if at == close { p.unexpected_token(.RParen, at, at + 1) } else { p.unexpected_token(.Ellipsis, at, at + 3) }
+    }
+    let e = p.pending[base]
+    if p.pending.len() > base + 1 {
+        let list = p.take_list(base)
+        e = p.add(.Sequence(list), p.ast.start(e))
+    } else {
+        p.pending.truncate(base)
+    }
+    p.paren = e
+    e
+}
+
+priv fn Parser.array(mut p: Parser, mut vm: Vm) -> NodeId fails { SyntaxProblem } {
+    let at = p.start
+    let no_in = p.ctx.no_in
+    p.ctx.no_in = false
+    p.next()?
+    let base = p.pending.len()
+    while p.tok != .RBracket {
+        if p.tok == .Comma {
+            p.next()?
+            p.pending.push(NO_NODE)
+            continue
+        }
+        let e = if p.tok == .Ellipsis { p.spread(mut vm, false)? } else { p.element(mut vm)? }
+        p.pending.push(e)
+        if p.tok != .RBracket { p.expect(.Comma)? }
+    }
+    p.next()?
+    p.ctx.no_in = no_in
+    let list = p.take_list(base)
+    p.add(.Array(list), at)
+}
+
+/// `...x` in an array or an object. In a pattern it has to be the last thing there.
+priv fn Parser.spread(mut p: Parser, mut vm: Vm, in_object: bool) -> NodeId fails { SyntaxProblem } {
+    let at = p.start
+    p.next()?
+    let target = p.start
+    let e = p.element(mut vm)?
+    let nested = p.paren != e && (p.node(e) is .Array(_) | .Object(_))
+    if p.tok == .Comma || p.paren != e && p.node(e) is .Assign { .. } || in_object && nested { p.no_pattern(target) }
+    p.add(.Spread(e), at)
+}
+
+priv fn Parser.object(mut p: Parser, mut vm: Vm) -> NodeId fails { SyntaxProblem } {
+    let at = p.start
+    let no_in = p.ctx.no_in
+    p.ctx.no_in = false
+    p.next()?
+    let base = p.pending.len()
+    let has_proto = false
+    while p.tok != .RBrace {
+        let x = if p.tok == .Ellipsis { p.spread(mut vm, true)? } else { p.property(mut vm, mut has_proto)? }
+        p.pending.push(x)
+        if p.tok != .RBrace { p.expect(.Comma)? }
+    }
+    p.next()?
+    p.ctx.no_in = no_in
+    let list = p.take_list(base)
+    p.add(.Object(list), at)
+}
+
+/// A property of an object literal. `has_proto` tells whether a `__proto__: x` came before.
+priv fn Parser.property(mut p: Parser, mut vm: Vm, mut has_proto: bool) -> NodeId fails { SyntaxProblem } {
+    let head = p.member_head(mut vm, false)?
+    let (at, key) = (head.start, head.key)
+    if p.tok == .LParen || head.is_method() {
+        p.no_pattern(at)
+        let kind: PropertyKind = match head.kind {
+            .Getter => .Get
+            .Setter => .Set
+            _ => .Method
+        }
+        let value = p.method(mut vm, head, head.kind)?
+        return p.add(.Property { key: key.node, value, kind, computed: key.computed }, at)
+    }
+    if p.tok == .Colon {
+        p.next()?
+        let value = p.element(mut vm)?
+        let is_proto = !key.computed && key.name == p.proto_key
+        if is_proto && has_proto && p.cover.init == 0 { p.cover.init = at + 1 }
+        if is_proto { has_proto = true }
+        return p.add(.Property { key: key.node, value, kind: if is_proto { .Proto } else { .Value }, computed: key.computed }, at)
+    }
+    // `{ x }` or, in a pattern, `{ x = 1 }`
+    if head.word == .End { fail p.unexpected() }
+    p.check_name(head.word, at, head.word_end)?
+    if p.ctx.strict && is_restricted_name(key.name) { p.no_pattern(at) }
+    let value = p.reference(key.name, at)
+    if p.tok == .Assign {
+        let equals = p.start
+        if p.cover.init == 0 { p.cover.init = equals + 1 }
+        p.next()?
+        let default = p.assign(mut vm)?
+        value = p.add(.Assign { target: value, value: default }, equals)
+    }
+    p.add(.Property { key: key.node, value, kind: .Shorthand, computed: false }, at)
+}
+
+/// A template from its first piece on. Malformed escapes are fine in a `tagged` one.
+priv fn Parser.template(mut p: Parser, mut vm: Vm, tagged: bool) -> NodeId fails { SyntaxProblem } {
+    let at = p.start
+    let no_in = p.ctx.no_in
+    p.ctx.no_in = false
+    let base = p.pending.len()
+    loop {
+        let is_last = p.src[p.end - 1] == '`'
+        let text = p.template_text(mut vm, p.start + 1, if is_last { p.end - 1 } else { p.end - 2 }, tagged)?
+        p.pending.push(text)
+        if is_last { break }
+        p.next()?
+        let e = p.expression(mut vm)?
+        p.pending.push(e)
+        if p.tok != .RBrace { fail p.unexpected() }
+        p.scan_template()?
+    }
+    p.next()?
+    p.ctx.no_in = no_in
+    // Texts and expressions take turns.
+    let from = p.ast.lists.len().to_u32()
+    let n = (p.pending.len() - base).to_u32() / 2
+    for i in 0..=n { p.ast.lists.push(p.pending[base + i.to_u64() * 2]) }
+    for i in 0..n { p.ast.lists.push(p.pending[base + i.to_u64() * 2 + 1]) }
+    p.pending.truncate(base)
+    p.add(.Template { texts: List { from, len: n + 1 }, exprs: List { from: from + n + 1, len: n } }, at)
+}
+
+priv fn Parser.template_text(mut p: Parser, mut vm: Vm, from: u32, to: u32, tagged: bool) -> NodeId fails { SyntaxProblem } {
+    if !p.escaped {
+        let s = p.cooked(mut vm, from, to, true)?
+        return p.add(.TemplateText { cooked: s, raw: s }, from)
+    }
+    let cooked = match try p.cooked(mut vm, from, to, true) {
+        .Ok(s) => s
+        .Err(e) => {
+            if !tagged { fail e }
+            NO_STR
+        }
+    }
+    let raw = std.text.from_utf8_lossy(p.src[from..to]).replace("\r\n", "\n").replace("\r", "\n")
+    p.add(.TemplateText { cooked, raw: vm.new_str(raw) }, from)
+}
+
+priv fn Parser.regexp(mut p: Parser, mut vm: Vm) -> NodeId fails { SyntaxProblem } {
+    let at = p.start
+    let close = p.scan_regex()?
+    let pattern = vm.new_str(std.text.from_utf8_lossy(p.src[(at + 1)..close]))
+    let flags = vm.new_str(std.text.from_utf8_lossy(p.src[(close + 1)..p.end]))
+    if regexp_problem(mut vm, pattern, flags) is .Some(message) { fail p.problem(at, message) }
+    p.next()?
+    p.add(.Regex { pattern, flags }, at)
+}

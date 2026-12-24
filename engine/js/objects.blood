@@ -263,7 +263,7 @@ priv fn object_text(mut p: page.Page, v: Value) -> Value fails { Throw } {
             _ => "Object"
         }
     }
-    let tag = get_with(mut p, o, WellKnown.ToStringTag.key(), v)?
+    let tag = get(mut p, o, WellKnown.ToStringTag.key())?
     let name = if tag.is_str() { p.vm.text(tag.as_str()) } else { builtin }
     p.vm.new_str("[object $name]").value()
 }
@@ -357,30 +357,49 @@ priv fn define_properties(mut p: page.Page, o: Object, all: Value) fails { Throw
 
 // --- Whole objects ------------------------------------------------------------------------------
 
+/// An enumerable property and where its value is.
+@derive(Copy)
+struct Listed {
+    key: Key
+    slot: u32
+    flags: u8
+}
+
+/// The enumerable properties of `o` in the order scripts list them, without symbols unless asked.
+/// `None` when its shape doesn't know them all.
+priv fn Vm.listed(vm: Vm, o: Object, with_symbols: bool) -> Option<Vec<Listed>> {
+    if vm.is_exotic(o) { return .None }
+    let shape = vm.objs[o.id].shape
+    let n = vm.shapes[shape].props.len()
+    let indexes: Vec<Listed> = []
+    let names: Vec<Listed> = Vec.with_capacity(n)
+    let symbols: Vec<Listed> = []
+    for i in 0..n {
+        let x = vm.shapes[shape].props[i]
+        if x.key == NO_KEY || x.flags & ENUMERABLE == 0 { continue }
+        let one = Listed { key: x.key, slot: i.to_u32(), flags: x.flags }
+        if x.key.is_index() {
+            indexes.push(one)
+            continue
+        }
+        match vm.atoms[x.key.bits].kind {
+            .Name => names.push(one)
+            .FarIndex => indexes.push(one)
+            .Symbol if with_symbols => symbols.push(one)
+            _ => {}
+        }
+    }
+    names.append_copy(symbols)
+    if indexes.is_empty() { return .Some(names) }
+    indexes.sort_by { a, b => (vm.array_index(a.key) ?? 0).cmp(vm.array_index(b.key) ?? 0) }
+    indexes.append_copy(names)
+    .Some(indexes)
+}
+
 /// The enumerable own keys, without symbols: what `Object.keys` and `JSON.stringify` go by.
 pub fn enumerable_keys(mut p: page.Page, o: Object) -> Vec<Key> fails { Throw } {
+    if p.vm.listed(o, false) is .Some(all) { return [x.key for x in all] }
     let out: Vec<Key> = []
-    if !p.vm.is_exotic(o) {
-        // The shape knows everything there is.
-        let shape = p.vm.objs[o.id].shape
-        let last: u32 = 0
-        let sorted = true
-        for x in p.vm.shapes[shape].props {
-            if x.flags & ENUMERABLE == 0 || x.key == NO_KEY { continue }
-            if x.key.is_index() {
-                // Indexes come first, in order.
-                if out.len() != 0 && last < x.key.bits { sorted = false }
-                last = x.key.bits
-            } else if p.vm.atoms[x.key.bits].kind != .Name {
-                continue
-            } else if last == 0 {
-                last = 1
-            }
-            out.push(x.key)
-        }
-        if sorted { return out }
-    }
-    out = []
     for k in own_keys(mut p, o)? {
         if p.vm.is_symbol_key(k) { continue }
         let d = get_own(mut p, o, k)? ?? Desc {}
@@ -395,6 +414,13 @@ priv fn list_own(mut p: page.Page, v: Value, gives: Gives) -> Value fails { Thro
     let out: Vec<Value> = []
     if gives == .Keys {
         for k in enumerable_keys(mut p, o)? { out.push(p.vm.key_value(k)) }
+        return p.vm.new_array(move out).value()
+    }
+    if p.vm.listed(o, false) is .Some(all) && !all.any({ x => x.flags & ACCESSOR != 0 }) {
+        for x in all {
+            let v = p.vm.slots[p.vm.objs[o.id].base.to_u64() + x.slot.to_u64()]
+            out.push(if gives == .Values { v } else { p.vm.new_array([p.vm.key_value(x.key), v]).value() })
+        }
         return p.vm.new_array(move out).value()
     }
     for k in own_keys(mut p, o)? {
@@ -412,6 +438,20 @@ priv fn list_own(mut p: page.Page, v: Value, gives: Gives) -> Value fails { Thro
 priv fn assign_from(mut p: page.Page, to: Object, from: Value) fails { Throw } {
     if from.is_nullish() { return }
     let o = to_object(mut p, from)?
+    let shape = p.vm.objs[o.id].shape
+    if p.vm.listed(o, true) is .Some(all) && !all.any({ x => x.flags & ACCESSOR != 0 }) {
+        for x in all {
+            // Unless a setter of `to` changed `from`, everything is still in its place.
+            let v = p.vm.slots[p.vm.objs[o.id].base.to_u64() + x.slot.to_u64()]
+            if p.vm.objs[o.id].shape != shape {
+                let d = get_own(mut p, o, x.key)? ?? Desc {}
+                if d.flags & ENUMERABLE == 0 { continue }
+                v = get(mut p, o, x.key)?
+            }
+            set(mut p, to, x.key, v)?
+        }
+        return
+    }
     for k in own_keys(mut p, o)? {
         let d = get_own(mut p, o, k)? ?? Desc {}
         if d.flags & ENUMERABLE == 0 { continue }
@@ -421,17 +461,42 @@ priv fn assign_from(mut p: page.Page, to: Object, from: Value) fails { Throw } {
 }
 
 /// `{ ...from }`, and the rest in `{ a, ...rest } = from`: gives `to` copies of the enumerable
-/// properties that `from` itself has, except those in `skip`.
+/// properties that `from` itself has, except those in `skip`. `to` is an ordinary object that no
+/// script has seen yet.
 pub fn copy_data(mut p: page.Page, to: Object, from: Value, skip: [Key]) fails { Throw } {
     if from.is_nullish() { return }
     let o = to_object(mut p, from)?
+    if skip.is_empty() && p.vm.copy_whole(to, o) { return }
+    if p.vm.listed(o, true) is .Some(all) && !all.any({ x => x.flags & ACCESSOR != 0 }) {
+        for x in all {
+            if skip.any({ k => k == x.key }) { continue }
+            let v = p.vm.slots[p.vm.objs[o.id].base.to_u64() + x.slot.to_u64()]
+            p.vm.define(to, x.key, v, OPEN)
+        }
+        return
+    }
     for k in own_keys(mut p, o)? {
         if skip.any({ x => x == k }) { continue }
         let d = get_own(mut p, o, k)? ?? Desc {}
         if d.flags & ENUMERABLE == 0 { continue }
         let v = get(mut p, o, k)?
-        create_data(mut p, to, k, v)?
+        p.vm.define(to, k, v, OPEN)
     }
+}
+
+/// Makes `to`, which is empty, a copy of `from` with the same shape, if that comes to the same.
+priv fn Vm.copy_whole(mut vm: Vm, to: Object, from: Object) -> bool {
+    let empty = vm.objs[to.id].shape
+    let shape = vm.objs[from.id].shape
+    if vm.is_exotic(from) || !vm.shapes[empty].props.is_empty() || vm.shapes[shape].owned { return false }
+    if vm.shapes[empty].proto != vm.shapes[shape].proto || !vm.shapes[shape].props.all({ x => x.flags == OPEN }) { return false }
+    let n = vm.shapes[shape].props.len()
+    vm.reserve_slots(to, n)
+    vm.objs[to.id].shape = shape
+    let source = vm.objs[from.id].base.to_u64()
+    let base = vm.objs[to.id].base.to_u64()
+    for i in 0..n { vm.slots[base + i] = vm.slots[source + i] }
+    true
 }
 
 /// `Object.freeze(o)`, or `Object.seal(o)`. Answers `false` when `o` refuses.

@@ -1,0 +1,570 @@
+/// Loading: the document, and whatever it refers to. Requests go out as `Out.Fetch`; what comes back is
+/// put together here, and dealt with when no script runs.
+namespace page
+
+pub struct Loader {
+    parser: html.Parser
+    decoder: html.Decoder
+    parsing: Parsing
+    /// How the document is shown, and its bytes if it isn't read as it comes.
+    shape: Shape
+    whole: Vec<u8>
+    loads: Vec<Load>
+    /// Loads that have ended and wait for their turn.
+    arrived: std.VecDeque<Load>
+    /// What `Out.Font` asked for.
+    pub fonts: Set<u32>
+
+    // --- Scripts: `scripts.blood`
+    /// What each script element runs once it is there.
+    sources: Map<u32, Source>
+    /// The script that the parser waits for.
+    waiting: dom.NodeId
+    /// Scripts that run after parsing, in order; those that scripts put in and want in order; and those
+    /// that run as soon as they can.
+    late: Vec<dom.NodeId>
+    in_order: Vec<dom.NodeId>
+    any_order: Vec<dom.NodeId>
+    /// Modules by kind and address, what each one needs, and who waits for a whole graph of them.
+    modules: Map<str, ModuleState>
+    needs: Map<u32, Vec<str>>
+    roots: Vec<Root>
+    map: ImportMap
+
+    // --- Links and pictures: `resources.blood`
+    /// What a `<link>` loaded, and which stylesheets scripts and the picture wait for.
+    links: Map<u32, str>
+    blocking: Vec<dom.NodeId>
+    /// `@import`s on their way, by the element whose sheet needs them.
+    imports: Vec<(u32, dom.NodeId)>
+    /// The address of the picture that an element shows or waits for, and how it is with that address.
+    shown: Map<u32, str>
+    pictures: Map<str, PictureState>
+    /// `<img loading=lazy>` that nobody has come near yet.
+    lazy: Vec<dom.NodeId>
+
+    /// Where to go by itself, and when: `<meta http-equiv=refresh>`.
+    pub refresh: Option<(f64, str)>
+    /// Where the page was scrolled to when the user left it.
+    pub scroll: Option<f32>
+    /// What the browser knows of the title and the icon.
+    title: str
+    icon: str
+    stage: Phase
+    /// When the document came.
+    began: f64
+    /// Another page is on its way: nothing here matters any more.
+    pub leaving: Option<str>
+}
+
+@derive(Copy, Eq)
+enum Parsing {
+    /// The document isn't there yet.
+    Idle
+    /// It can go on.
+    Ready
+    /// It waits for more of the document.
+    Hungry
+    /// It waits for a script.
+    Blocked
+    Over
+}
+
+@derive(Copy, Eq)
+enum Shape { Html, Xml, Text, Picture }
+
+@derive(Copy, Eq, Ord)
+enum Phase {
+    Parsing
+    /// Scripts that waited for the end of the document run.
+    Late
+    /// `DOMContentLoaded` went out.
+    Parsed
+    Loaded
+}
+
+/// Something on its way.
+struct Load {
+    id: u32
+    what: What
+    /// The address asked for, and the one it came from in the end.
+    asked: str
+    url: str
+    head: Option<Head>
+    data: Vec<u8>
+    problem: Option<str>
+    /// The `load` event of the window waits for it.
+    holds: bool
+}
+
+enum What {
+    Document
+    Script(dom.NodeId)
+    /// By its place in `Loader.modules`.
+    Module(str)
+    Sheet(dom.NodeId)
+    Import(u32)
+    Picture
+    /// A file for `Fonts.wanted`, and the addresses to try when this one fails.
+    Font { id: u32, others: Vec<str> }
+    /// `<link rel=preload>`: only its `load` event matters.
+    Hint(dom.NodeId)
+}
+
+/// The element that it is for alone, if there is one.
+priv fn Load.node(l: Load) -> dom.NodeId { match l.what { .Script(n) | .Sheet(n) | .Hint(n) => n, _ => dom.NONE } }
+
+fn Loader.new() -> Loader {
+    Loader {
+        parser: html.Parser.new(), decoder: html.Decoder.new(.None), parsing: .Idle, shape: .Html, whole: [], loads: [],
+        arrived: std.VecDeque.new(), fonts: Set.new(), sources: Map.new(), waiting: dom.NONE, late: [], in_order: [],
+        any_order: [], modules: Map.new(), needs: Map.new(), roots: [], map: ImportMap { names: [], scopes: [] },
+        links: Map.new(), blocking: [], imports: [], shown: Map.new(), pictures: Map.new(), lazy: [], refresh: .None,
+        scroll: .None, title: "", icon: "", stage: .Parsing, began: 0.0, leaving: .None,
+    }
+}
+
+/// Marks the script values the loader holds on to.
+pub fn Loader.trace(l: Loader, mut m: js.Marker) {
+    for i in 0..l.roots.len() { if l.roots[i].who is .Import(promise) { m.object(promise) } }
+    l.modules.for_each { _, s => if s is .Failed(e) { m.value(e) } }
+}
+
+/// The nodes that must not be freed although they may be outside the document.
+pub fn Loader.holds(l: Loader) -> Vec<dom.NodeId> {
+    let out = l.parser.holds()
+    out.push(l.waiting)
+    out.append_copy(l.late)
+    out.append_copy(l.in_order)
+    out.append_copy(l.any_order)
+    for i in 0..l.loads.len() { out.push(l.loads[i].node()) }
+    for i in 0..l.arrived.len() { if l.arrived.get(i) is .Some(x) { out.push(x.node()) } }
+    // Someone may listen for the picture of an image that was never in the document.
+    l.shown.for_each { n, url => if l.pictures.get_cloned(url) is .Some(.Loading) { out.push(dom.NodeId { i: n }) } }
+    [n for n in out if n.is_some()]
+}
+
+/// Forgets elements that were freed, since their numbers go to others.
+pub fn Page.forget_gone(mut p: Page) {
+    let d: view dom.Dom = p.dom
+    p.loader.shown.retain { n, _ => d.kind(dom.NodeId { i: n }) != .Free }
+    p.loader.links.retain { n, _ => d.kind(dom.NodeId { i: n }) != .Free }
+    p.loader.sources.retain { n, _ => d.kind(dom.NodeId { i: n }) != .Free }
+    p.loader.lazy.retain { n => d.kind(n) != .Free }
+    p.images.nodes.retain { n, _ => d.kind(dom.NodeId { i: n }) != .Free }
+    p.images.drawn.retain { n, _ => d.kind(dom.NodeId { i: n }) != .Free }
+    p.scrolled.retain { n => d.kind(n) != .Free }
+}
+
+/// The address of the picture that an `<img>` shows or waits for.
+pub fn Page.picture_of(p: Page, n: dom.NodeId) -> Option<str> { p.loader.shown.get_cloned(n.i) }
+
+/// For so long nothing is shown because of stylesheets that are still on their way.
+const PICTURE_WAIT: f64 = 3000.0
+
+/// Nothing is shown before there is a body and the stylesheets above it, unless that takes long. Until
+/// then the browser goes on showing the page before.
+fn Page.holds_picture(p: Page) -> bool {
+    let l: view Loader = p.loader
+    if l.parsing == .Idle { return true }
+    l.stage == .Parsing && (p.dom.body().is_none() || !l.blocking.is_empty()) && p.now < l.began + PICTURE_WAIT
+}
+
+/// Whether nothing is on its way that would change the page.
+fn Loader.is_quiet(l: Loader) -> bool {
+    l.parsing == .Over && l.stage == .Loaded && l.loads.is_empty() && l.arrived.is_empty() && l.fonts.is_empty()
+        && l.any_order.is_empty() && l.in_order.is_empty()
+}
+
+// --- Requests -----------------------------------------------------------------------------------
+
+/// The browser told the page which document it is.
+fn Page.open(mut p: Page, move o: Opening) {
+    p.vm.zone_offset = o.zone_offset
+    p.vm.zone_name = o.zone_name.clone()
+    if o.languages.len() > 0 { p.vm.locale = o.languages[0].clone() }
+    p.loader.scroll = if o.scroll_y > 0.0 { .Some(o.scroll_y) } else { .None }
+    p.started = p.now
+    p.loader.loads.push(Load {
+        id: 0, what: .Document, asked: o.url.clone(), url: o.url.clone(), head: .None, data: [], problem: .None, holds: true,
+    })
+    p.opening = move o
+    web.opened(mut p)
+    for i in 0..p.opening.scripts.len() {
+        let made = try js.compile_script(mut p, p.opening.scripts[i].clone(), "plugin", 1)
+        match made {
+            .Ok(f) => p.later(.Call { f, this: js.UNDEFINED, args: [] })
+            .Err(e) => p.report(e.value)
+        }
+    }
+}
+
+fn Page.find_load(p: Page, id: u32) -> Option<u64> { p.loader.loads.find_index { l => l.id == id } }
+
+/// How a request for a file is made.
+@derive(Copy)
+struct Manner {
+    mode: RequestMode = .NoCors
+    credentials: Credentials = .Include
+    holds: bool = true
+}
+
+/// What the `crossorigin` attribute of an element says.
+fn Page.manner_of(p: Page, n: dom.NodeId) -> Manner {
+    match p.dom.attr_or_empty(n, "crossorigin") {
+        "use-credentials" => Manner { mode: .Cors, credentials: .Include }
+        _ => if p.dom.has_attr(n, "crossorigin") { Manner { mode: .Cors, credentials: .SameOrigin } } else { Manner {} }
+    }
+}
+
+/// Asks for a file. The page itself knows what is behind `data:` and `blob:`.
+fn Page.load(mut p: Page, address: str, purpose: Purpose, move what: What, how: Manner, integrity: str) {
+    let id = p.take_id()
+    let load = Load { id, what: move what, asked: address.clone(), url: address.clone(), head: .None, data: [], problem: .None, holds: how.holds }
+    if address.starts_with("data:") || address.starts_with("blob:") {
+        let found: Option<(str, Vec<u8>)> = if address.starts_with("blob:") {
+            web.blob_at(mut p, address)
+        } else {
+            try { .Some(url.data(url.parse(address, .None)?)?) } catch { url.BadUrl { .. } => .None }
+        }
+        match move found {
+            .Some((type, data)) => {
+                load.head = .Some(Head {
+                    id, url: address.clone(), redirected: false, status: 200, status_text: "OK", headers: [("content-type", type)],
+                    visibility: .Basic,
+                })
+                load.data = move data
+            }
+            .None => { load.problem = .Some("there is nothing behind this address") }
+        }
+        p.loader.arrived.push_back(move load)
+        return
+    }
+    p.loader.loads.push(move load)
+    p.out.push(.Fetch(Request {
+        id, url: address.clone(), method: "GET", headers: [], body: [], purpose, mode: how.mode, credentials: how.credentials,
+        redirect: .Follow, cache: .Default, referrer: web.own_referrer(p), referrer_policy: "", integrity: integrity.clone(),
+    }))
+}
+
+fn Page.load_head(mut p: Page, i: u64, move h: Head) {
+    if p.loader.loads[i].what is .Document { p.begin_document(h) }
+    if h.status >= 400 && !(p.loader.loads[i].what is .Document) { p.loader.loads[i].problem = .Some("the server answered ${h.status}") }
+    p.loader.loads[i].url = h.url.clone()
+    p.loader.loads[i].head = .Some(move h)
+}
+
+fn Page.load_body(mut p: Page, i: u64, move data: Vec<u8>, done: bool) {
+    if p.loader.loads[i].what is .Document { p.more_document(move data) } else { p.loader.loads[i].data.append_move(move data) }
+    if done { p.load_ended(i) }
+}
+
+fn Page.load_failed(mut p: Page, i: u64, move message: str) {
+    p.loader.loads[i].problem = .Some(move message)
+    p.load_ended(i)
+}
+
+priv fn Page.load_ended(mut p: Page, i: u64) { if p.loader.loads.try_remove(i) is .Some(l) { p.loader.arrived.push_back(move l) } }
+
+/// Deals with one thing that is there, or runs one script whose turn it is. `false` when there is nothing.
+fn Page.load_step(mut p: Page) -> bool {
+    if p.loader.arrived.pop_front() is .Some(l) {
+        p.arrive(move l)
+        return true
+    }
+    if p.run_next_script() { return true }
+    if p.loader.parsing == .Ready {
+        p.parse()
+        return true
+    }
+    p.next_phase()
+}
+
+priv fn Page.arrive(mut p: Page, move l: Load) {
+    if l.problem is .Some(why) && !(l.what is .Hint(_) | .Document) {
+        let text = "Failed to load ${shortest(l.url)}: $why"
+        p.out.push(.Console(Message { level: .Error, text: move text, url: p.opening.url.clone(), line: 0, column: 0 }))
+    }
+    match l.what {
+        .Document => p.end_document()
+        .Script(n) => p.script_came(n, l)
+        .Module(key) => p.module_came(key, l)
+        .Sheet(n) => p.sheet_came(n, l)
+        .Import(id) => p.import_came(id, l)
+        .Picture => p.picture_came(l)
+        .Font { id, others } => p.font_came(id, others, l)
+        .Hint(n) => p.tell(n, if l.problem.is_none() { "load" } else { "error" })
+    }
+}
+
+/// Fires a plain event at an element soon.
+fn Page.tell(mut p: Page, n: dom.NodeId, type: str) {
+    if p.dom.kind(n) == .Free { return }
+    let target = web.wrap(mut p, n)
+    web.fire_later(mut p, target, type, js.UNDEFINED)
+}
+
+/// An address for a message: `data:` ones can be endless.
+priv fn shortest(url: str) -> str { if url.len() > 200 { "${url[..url.floor_char_boundary(100)]}..." } else { url.clone() } }
+
+/// The text of a file, by what the server says about its encoding.
+fn Load.text(l: Load) -> str { html.decode(l.data, charset_in(l.type())) }
+
+/// The media type of a file, with its parameters.
+fn Load.type(l: Load) -> str {
+    let .Some(h) = l.head else { return "" }
+    for (name, value) in h.headers { if name == "content-type" { return value.clone() } }
+    ""
+}
+
+/// `text/html` out of `Text/HTML; charset=utf-8`.
+priv fn essence(type: str) -> str { type.split(";")[0].trim().ascii_lower_str() }
+
+priv fn charset_in(type: str) -> Option<str> { web.charset_of(type) }
+
+// --- The document -------------------------------------------------------------------------------
+
+/// The head of the document came: its type decides how it is read.
+priv fn Page.begin_document(mut p: Page, h: Head) {
+    p.loader.began = p.now
+    web.note_moment(mut p, .ResponseStart)
+    let type = ""
+    for (name, value) in h.headers { if name == "content-type" { type = value.clone() } }
+    p.loader.decoder = html.Decoder.new(charset_in(type))
+    let kind = essence(type)
+    p.loader.shape = if kind == "" || kind == "text/html" {
+        .Html
+    } else if kind.ends_with("+xml") || kind == "text/xml" || kind == "application/xml" {
+        .Xml
+    } else if kind.starts_with("image/") {
+        .Picture
+    } else {
+        .Text
+    }
+    p.loader.parsing = .Ready
+    match p.loader.shape {
+        .Text => p.loader.parser.feed(
+            "<!doctype html><meta name=\"color-scheme\" content=\"light dark\"><title></title><pre style=\"white-space: pre-wrap; overflow-wrap: anywhere\">")
+        .Picture => {
+            p.loader.parser.feed(
+                "<!doctype html><body style=\"margin: 0; height: 100vh; display: grid; place-items: center; background: #0e0e0e\"><img style=\"max-width: 100%; max-height: 100%\" src=\"${escaped(h.url)}\">")
+        }
+        _ => {}
+    }
+}
+
+priv fn escaped(text: str) -> str { text.replace("&", "&amp;").replace("<", "&lt;").replace("\"", "&quot;") }
+
+priv fn Page.more_document(mut p: Page, move data: Vec<u8>) {
+    match p.loader.shape {
+        .Html | .Text => {
+            let text = p.loader.decoder.push(data, false)
+            p.loader.parser.feed(if p.loader.shape == .Text { escaped(text) } else { text })
+            if p.loader.parsing == .Hungry { p.loader.parsing = .Ready }
+        }
+        .Xml => p.loader.whole.append_move(move data)
+        .Picture => {}
+    }
+}
+
+priv fn Page.end_document(mut p: Page) {
+    web.note_moment(mut p, .ResponseEnd)
+    if p.loader.parsing == .Idle { p.loader.parsing = .Ready }
+    if p.loader.shape == .Xml {
+        let text = html.decode(p.loader.whole, .None)
+        p.loader.whole = []
+        let ok = try { p.dom.parse_xml(dom.DOCUMENT, text)?; true } catch { dom.BadXml { .. } => false }
+        if !ok { p.loader.parser.feed("<pre>${escaped(text)}</pre>") }
+        if ok {
+            p.took_news(true)
+            // Scripts in it run in order, like those that wait for the end of a document.
+            p.loader.parsing = .Over
+            p.document_over()
+            return
+        }
+    } else {
+        let rest = p.loader.decoder.push([], true)
+        p.loader.parser.feed(if p.loader.shape == .Text { escaped(rest) } else { rest })
+    }
+    p.loader.parser.end()
+    if p.loader.parsing == .Hungry { p.loader.parsing = .Ready }
+}
+
+/// Parses until a script has to run or the input is used up.
+fn Page.parse(mut p: Page) {
+    let step = p.loader.parser.run(mut p.dom, true)
+    p.took_news(true)
+    match step {
+        .Hungry => { p.loader.parsing = .Hungry }
+        .Script(n) => p.prepare(n, true)
+        .Done => {
+            p.loader.parsing = .Over
+            p.document_over()
+        }
+    }
+}
+
+/// Hands on what the parser or a script did to the document.
+priv fn Page.took_news(mut p: Page, by_parser: bool) {
+    p.loader_parses = by_parser
+    if (try web.react(mut p)) is .Err(e) { p.report(e.value) }
+    p.loader_parses = false
+}
+
+priv fn Page.document_over(mut p: Page) {
+    p.loader.stage = .Late
+    p.ready = .Interactive
+    web.note_moment(mut p, .Interactive)
+    p.fire(dom.DOCUMENT, "readystatechange")
+}
+
+/// Fires a plain event now, as the next thing the page does.
+priv fn Page.fire(mut p: Page, n: dom.NodeId, type: str) {
+    let target = web.wrap(mut p, n)
+    p.ended(web.fire(mut p, target, type, js.UNDEFINED))
+}
+
+/// Moves on from parsing to the late scripts, `DOMContentLoaded` and `load`, when it is time.
+priv fn Page.next_phase(mut p: Page) -> bool {
+    match p.loader.stage {
+        .Late => {
+            if !p.loader.late.is_empty() { return false }
+            p.loader.stage = .Parsed
+            web.note_moment(mut p, .LoadedStart)
+            p.tell_title()
+            p.out.push(.Reached(.Parsed))
+            p.go_to_fragment()
+            p.fire(dom.DOCUMENT, "DOMContentLoaded")
+            true
+        }
+        .Parsed => {
+            if p.loader.loads.any({ l => l.holds }) || !p.loader.in_order.is_empty() || !p.loader.any_order.is_empty()
+                || !p.loader.imports.is_empty() || p.loader.roots.any({ r => r.who is .Script(_) }) { return false }
+            // What the page draws first counts as part of it.
+            if p.screen.seen.dom == std.u64.MAX && !p.hidden {
+                if p.screen.step == .Rest { let _ = p.begin_frame() }
+                return true
+            }
+            if p.loader.loads.any({ l => l.holds }) { return false }
+            p.loader.stage = .Loaded
+            p.ready = .Complete
+            web.note_moment(mut p, .Complete)
+            let window = p.vm.global.value()
+            for type in ["pageshow", "load"] {
+                let name = web.text_value(mut p, type.clone())
+                p.tasks.push_front(.Call { f: p.web.hooks[web.Hook.index(.Dispatch)], this: js.UNDEFINED, args: [window, name] })
+            }
+            p.tell_title()
+            p.out.push(.Reached(.Loaded))
+            if p.loader.icon == "" { p.find_icon() }
+            p.fire(dom.DOCUMENT, "readystatechange")
+            true
+        }
+        _ => false
+    }
+}
+
+/// Scrolls to where the user was, or to what the address names.
+priv fn Page.go_to_fragment(mut p: Page) {
+    if p.loader.scroll.is_some() { return }
+    let .Some(u) = web.resolve(p, p.opening.url) else { return }
+    if u.fragment is .Some(f) { web.scroll_to_fragment(mut p, f) }
+}
+
+/// What the page tells the browser after a frame, and what comes into sight with it.
+fn Page.look_around(mut p: Page) {
+    if p.loader.scroll is .Some(y) {
+        let room = p.tree.height - p.view.height
+        if room >= y || p.loader.stage >= .Parsed {
+            p.loader.scroll = .None
+            let top = web.page_scroller(p.dom)
+            web.scroll_to(mut p, top, 0.0, y)
+        }
+    }
+    p.tell_title()
+    p.load_images()
+}
+
+fn Page.tell_title(mut p: Page) {
+    let title = web.title_text(p.dom, dom.DOCUMENT)
+    if title == p.loader.title { return }
+    p.loader.title = title.clone()
+    p.out.push(.Title(move title))
+}
+
+// --- What `web` asks of the loader --------------------------------------------------------------
+
+/// Asks the browser for another document.
+pub fn Page.leave(mut p: Page, move n: Navigation) {
+    if !n.new_tab && n.download.is_none() { p.loader.leaving = .Some(n.url.clone()) }
+    p.out.push(.Navigate(move n))
+}
+
+/// `document.write(text)`: the parser reads it before the rest of its input.
+pub fn Page.write(mut p: Page, text: str) {
+    if p.loader.parsing == .Over {
+        // Only a document that is done starts over. Scripts that load late lose what they write.
+        if p.script.is_some() { return }
+        p.reopen()
+    }
+    p.loader.parser.write(text)
+    loop {
+        let step = p.loader.parser.run_written(mut p.dom, true)
+        p.took_news(true)
+        let .Script(n) = step else { break }
+        p.prepare(n, true)
+        if p.loader.parsing == .Blocked { break }
+    }
+}
+
+/// `document.open()`: starts over with an empty document, unless the parser is still at work.
+pub fn Page.reopen(mut p: Page) {
+    if p.loader.parsing != .Over { return }
+    p.dom.replace(dom.DOCUMENT, dom.NONE, dom.NONE)
+    p.loader.parser = html.Parser.new()
+    p.loader.parsing = .Hungry
+    p.loader.stage = .Parsing
+    p.ready = .Loading
+}
+
+/// `document.close()`
+pub fn Page.close_written(mut p: Page) {
+    if p.loader.stage != .Parsing || p.find_load(0).is_some() { return }
+    p.loader.parser.end()
+    if p.loader.parsing == .Hungry { p.loader.parsing = .Ready }
+}
+
+/// Whether the picture, script or stylesheet of `n` is still on its way.
+pub fn Page.is_loading(p: Page, n: dom.NodeId) -> bool {
+    if p.loader.shown.get_view(n.i) is .Some(url) { return p.loader.pictures.get_cloned(url) is .Some(.Loading) }
+    p.loader.loads.any { l => l.node() == n }
+}
+
+/// A script or the parser changed the document: `dom.news` lists the elements to act on. Scripts
+/// among them run before the script that put them there goes on.
+pub fn Page.react(mut p: Page) fails { js.Throw } {
+    let by_parser = p.loader_parses
+    // What runs here can cause more.
+    for n in std.mem.take(mut p.dom.news) {
+        if p.dom.kind(n) != .Element { continue }
+        let on = p.dom.is_connected(n)
+        match p.dom.nodes[n.i].tag {
+            // The parser hands its own over when they are complete.
+            .Script => { if on && !by_parser { p.prepare(n, false) } }
+            .Style => p.took_style(n, on)
+            .Link => p.took_link(n, on, by_parser)
+            .Img => p.took_picture(n)
+            .Source => {
+                let around = p.dom.nodes[n.i].parent
+                if around.is_some() && p.dom.is_tag(around, .Picture) {
+                    for x in p.dom.children(around) { if p.dom.is_tag(x, .Img) { p.took_picture(x) } }
+                }
+            }
+            .Meta => { if on { p.took_meta(n) } }
+            // shortcut: frames stay empty, give each a page process of its own when sites need them
+            .Iframe => { if on { p.took_frame(n) } }
+            _ => {}
+        }
+    }
+    p.fetch_imports()
+}

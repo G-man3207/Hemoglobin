@@ -1,0 +1,275 @@
+/// Passing on what happened to the document: to MutationObservers, to slots, and to custom elements
+/// (`custom.blood`). A builtin that changes it calls `changed` when it is done; the page calls
+/// `note_changes` after the parser did something.
+namespace web
+
+pub struct Watch {
+    watchers: Vec<Watcher>
+    /// Slots that show something else than before.
+    slots: Vec<dom.NodeId>
+    /// There are shadow trees, so slots matter.
+    has_shadows: bool
+    /// The call that tells scripts is on its way.
+    telling: bool
+}
+
+pub struct Watcher {
+    /// The MutationObserver.
+    object: js.Object
+    watched: Vec<Watched>
+    /// What it hasn't heard yet: for each change, a list of what a MutationRecord has.
+    records: Vec<js.Value>
+}
+
+/// What a MutationObserver looks at.
+pub struct Watched {
+    node: dom.NodeId
+    /// `WATCH_CHILDREN` and the other bits.
+    bits: u32
+    /// The attributes it wants, if not all.
+    only: Option<Vec<str>>
+    /// It counts only until the observer is called: the node left a tree that is watched.
+    passing: bool
+}
+
+const WATCH_CHILDREN: u32 = 1
+const WATCH_ATTRIBUTES: u32 = 2
+const WATCH_TEXT: u32 = 4
+const WATCH_INSIDE: u32 = 8
+/// The observer wants to know what the attribute or the text was.
+const WATCH_OLD_ATTRIBUTE: u32 = 16
+const WATCH_OLD_TEXT: u32 = 32
+
+@derive(Copy, js.Builtins)
+pub enum WatchHelper {
+    /// `(observer, node, bits, names)`: looks at a node. `names` has the attributes it wants, or is null.
+    Watch
+    /// `(observer)`: looks at nothing any more.
+    Unwatch
+    /// `(observer)`: what it hasn't heard yet.
+    TakeRecords
+    /// The observers that may have something to hear.
+    Watchers
+    /// The slots that show something else than before.
+    TakeSlots
+}
+
+pub fn Watch.new() -> Watch { Watch { watchers: [], slots: [], has_shadows: false, telling: false } }
+
+pub fn Watch.trace(w: Watch, mut m: js.Marker) {
+    for x in w.watchers {
+        m.values(x.records)
+        if !x.records.is_empty() { m.object(x.object) }
+    }
+}
+
+/// Marks the observers that look at something scripts can reach. Answers whether that was news.
+priv fn mark_watchers(p: page.Page, mut m: js.Marker) -> bool {
+    let news = false
+    for w in p.web.watch.watchers {
+        if p.vm.objs[w.object.id].marked || !w.watched.any({ x => is_in_use(p, x.node) }) { continue }
+        m.object(w.object)
+        news = true
+    }
+    news
+}
+
+priv fn is_in_use(p: page.Page, n: dom.NodeId) -> bool {
+    let w = p.dom.nodes[n.i].wrapper
+    w != 0 && p.vm.objs[w].marked
+}
+
+/// Drops the observers and nodes that the collector freed.
+priv fn forget_watchers(mut p: page.Page) {
+    let watchers = std.mem.take(mut p.web.watch.watchers)
+    watchers.retain { w => !(p.vm.objs[w.object.id].kind is .Free) }
+    for w in mut watchers { w.watched.retain { x => p.dom.kind(x.node) != .Free } }
+    p.web.watch.watchers = move watchers
+    let slots = std.mem.take(mut p.web.watch.slots)
+    slots.retain { n => p.dom.kind(n) != .Free }
+    p.web.watch.slots = move slots
+}
+
+/// Starts or stops writing down changes, as someone wants to hear of them or not.
+priv fn mind_changes(mut p: page.Page) {
+    p.dom.watching = p.web.watch.has_shadows || !p.web.custom.is_empty() || p.web.watch.watchers.any({ w => !w.watched.is_empty() })
+    if !p.dom.watching { p.dom.changes.clear() }
+}
+
+/// Tells everyone what changed since the last call. Custom elements react before it is done, others
+/// hear about it once the script is.
+pub fn note_changes(mut p: page.Page) fails { js.Throw } {
+    let reactions: Vec<js.Value> = []
+    for c in std.mem.take(mut p.dom.changes) {
+        if !p.web.watch.watchers.is_empty() { note_for_watchers(mut p, c) }
+        if p.web.watch.has_shadows { note_for_slots(mut p, c) }
+        if !p.web.custom.is_empty() { note_for_custom(mut p, c, mut reactions) }
+    }
+    if !reactions.is_empty() { react(mut p, move reactions)? }
+}
+
+/// Makes sure that `Hook.Changed` is called once the scripts running now are done.
+priv fn tell_soon(mut p: page.Page) {
+    if std.mem.replace(mut p.web.watch.telling, true) { return }
+    let _ = use_part(mut p, find_part("observers") ?? 0)
+    js.queue_job(mut p.vm, p.web.hooks[Hook.index(.Changed)], [])
+}
+
+// --- Observers ----------------------------------------------------------------------------------
+
+priv fn watch_help(mut p: page.Page, f: WatchHelper, a: js.Args) -> js.Value fails { js.Throw } {
+    let x = p.vm.arg(a, 0).obj_or_none()
+    match f {
+        .Watch => {
+            let node = node_of(p, p.vm.arg(a, 1))
+            let bits = js.to_uint32(mut p, p.vm.arg(a, 2))?
+            let names = p.vm.arg(a, 3)
+            let only: Option<Vec<str>> = if names.is_obj() { .Some(text_list(mut p, names)?) } else { .None }
+            let i = p.web.watch.watchers.find_index({ w => w.object == x }) ?? p.web.watch.watchers.len()
+            if i == p.web.watch.watchers.len() { p.web.watch.watchers.push(Watcher { object: x, watched: [], records: [] }) }
+            p.web.watch.watchers[i].watched.retain { w => w.node != node || w.passing }
+            p.web.watch.watchers[i].watched.push(Watched { node, bits, only: move only, passing: false })
+            mind_changes(mut p)
+        }
+        .Unwatch => {
+            p.web.watch.watchers.retain { w => w.object != x }
+            mind_changes(mut p)
+        }
+        .TakeRecords => {
+            let i = p.web.watch.watchers.find_index({ w => w.object == x }) ?? p.web.watch.watchers.len()
+            if i == p.web.watch.watchers.len() { return p.vm.new_array([]).value() }
+            return p.vm.new_array(std.mem.take(mut p.web.watch.watchers[i].records)).value()
+        }
+        .Watchers => {
+            p.web.watch.telling = false
+            let all: Vec<js.Value> = []
+            for i in 0..p.web.watch.watchers.len() {
+                p.web.watch.watchers[i].watched.retain { w => !w.passing }
+                if !p.web.watch.watchers[i].records.is_empty() { all.push(p.web.watch.watchers[i].object.value()) }
+            }
+            return p.vm.new_array(move all).value()
+        }
+        .TakeSlots => {
+            let slots = std.mem.take(mut p.web.watch.slots)
+            return p.vm.new_array([wrap(mut p, n) for n in slots]).value()
+        }
+    }
+    js.UNDEFINED
+}
+
+priv fn note_for_watchers(mut p: page.Page, c: dom.Change) {
+    let (at, bit, old_bit) = match c {
+        .Children { parent, .. } => (parent, WATCH_CHILDREN, 0u32)
+        .Attribute { node, .. } => (node, WATCH_ATTRIBUTES, WATCH_OLD_ATTRIBUTE)
+        .Text { node, .. } => (node, WATCH_TEXT, WATCH_OLD_TEXT)
+        .Adopted { .. } => { return }
+    }
+    // The record without and with the old value.
+    let made = [js.UNDEFINED, js.UNDEFINED]
+    for i in 0..p.web.watch.watchers.len() {
+        let wants = false
+        let old: u64 = 0
+        for k in 0..p.web.watch.watchers[i].watched.len() {
+            let w: view Watched = p.web.watch.watchers[i].watched[k]
+            if w.bits & bit == 0 || w.node != at && (w.bits & WATCH_INSIDE == 0 || !p.dom.is_inside(at, w.node)) { continue }
+            if c is .Attribute { node, name, .. } && w.only is .Some(names) {
+                if !names.contains(name) || attr_space(p.dom, node, name) != "" { continue }
+            }
+            wants = true
+            if w.bits & old_bit != 0 { old = 1 }
+        }
+        if c is .Children { parent, removed, .. } && !removed.is_empty() { pass_on(mut p, i, parent, removed) }
+        if !wants { continue }
+        if made[old].is_undefined() { made[old] = new_record(mut p, c, old == 1) }
+        p.web.watch.watchers[i].records.push(made[old])
+        tell_soon(mut p)
+    }
+}
+
+/// Whoever watched a tree goes on watching what left it, until it hears that it did.
+priv fn pass_on(mut p: page.Page, i: u64, parent: dom.NodeId, removed: Vec<dom.NodeId>) {
+    let more: Vec<Watched> = []
+    for w in p.web.watch.watchers[i].watched {
+        if w.bits & WATCH_INSIDE == 0 || !p.dom.is_inside(parent, w.node) { continue }
+        for n in removed { more.push(Watched { node: n, bits: w.bits, only: w.only.clone(), passing: true }) }
+    }
+    if more.is_empty() { return }
+    p.web.watch.watchers[i].watched.append_move(move more)
+    tell_soon(mut p)
+}
+
+/// What a MutationRecord has, in this order: type, target, added and removed nodes, the nodes around
+/// them, the attribute's name and namespace, and the old value.
+priv fn new_record(mut p: page.Page, c: dom.Change, with_old: bool) -> js.Value {
+    let none: Vec<dom.NodeId> = []
+    let items: Vec<js.Value> = match c {
+        .Children { parent, added, removed, prev, next } => [
+            text_value(mut p, "childList"), wrap(mut p, parent), static_list(mut p, added.clone()),
+            static_list(mut p, removed.clone()), wrap(mut p, prev), wrap(mut p, next), js.NULL, js.NULL, js.NULL,
+        ]
+        .Attribute { node, name, old } => {
+            let space = attr_space(p.dom, node, name)
+            let was = if with_old && old is .Some(text) { text_value(mut p, text.clone()) } else { js.NULL }
+            let local = if space == "" { name.clone() } else { dom.split_prefix(name).1.clone() }
+            [
+                text_value(mut p, "attributes"), wrap(mut p, node), static_list(mut p, none), static_list(mut p, []), js.NULL,
+                js.NULL, text_value(mut p, move local), if space == "" { js.NULL } else { text_value(mut p, move space) }, was,
+            ]
+        }
+        .Text { node, old } => [
+            text_value(mut p, "characterData"), wrap(mut p, node), static_list(mut p, none), static_list(mut p, []), js.NULL,
+            js.NULL, js.NULL, js.NULL, if with_old { text_value(mut p, old.clone()) } else { js.NULL },
+        ]
+        .Adopted { .. } => []
+    }
+    p.vm.new_array(move items).value()
+}
+
+/// The namespace of an attribute, or empty text.
+priv fn attr_space(d: dom.Dom, n: dom.NodeId, name: str) -> str {
+    for a in d.nodes[n.i].attrs { if a.name == name && a.space != dom.NO_WORD { return d.words.text(a.space).to_owned() } }
+    ""
+}
+
+// --- Slots --------------------------------------------------------------------------------------
+
+/// Notes the slots that show something else because of a change.
+priv fn note_for_slots(mut p: page.Page, c: dom.Change) {
+    match c {
+        .Children { parent, added, removed, .. } => {
+            let shadow = p.dom.nodes[parent.i].shadow
+            if shadow.is_some() {
+                let moved = added.clone()
+                moved.append_copy(removed)
+                for n in moved {
+                    if p.dom.kind(n) is .Element | .Text { slot_changed(mut p, p.dom.find_slot(shadow, p.dom.attr_or_empty(n, "slot"))) }
+                }
+            }
+            let is_slotted = p.dom.is_shadow(p.dom.root(parent))
+            if !is_slotted { return }
+            // What a slot shows while nothing is there for it.
+            if p.dom.is_tag(parent, .Slot) && p.dom.assigned(parent).is_empty() { slot_changed(mut p, parent) }
+            for top in added {
+                let n = top
+                while n.is_some() {
+                    if p.dom.is_tag(n, .Slot) && !p.dom.assigned(n).is_empty() { slot_changed(mut p, n) }
+                    n = p.dom.following(n, top)
+                }
+            }
+        }
+        .Attribute { node, name, old } if name == "slot" || name == "name" => {
+            let parent = p.dom.nodes[node.i].parent
+            let shadow = if name == "name" { p.dom.root(node) } else if parent.is_some() { p.dom.nodes[parent.i].shadow } else { dom.NONE }
+            if shadow.is_none() || name == "name" && !(p.dom.is_tag(node, .Slot) && p.dom.is_shadow(shadow)) { return }
+            slot_changed(mut p, p.dom.find_slot(shadow, old ?? ""))
+            slot_changed(mut p, p.dom.find_slot(shadow, p.dom.attr_or_empty(node, name)))
+        }
+        _ => {}
+    }
+}
+
+priv fn slot_changed(mut p: page.Page, slot: dom.NodeId) {
+    if slot.is_none() || p.web.watch.slots.contains(slot) { return }
+    p.web.watch.slots.push(slot)
+    tell_soon(mut p)
+}

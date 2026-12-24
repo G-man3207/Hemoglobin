@@ -1,0 +1,264 @@
+/// What pages ask the browser for. Every message is checked as if an attacker wrote it.
+namespace hemo
+
+fn Browser.obey(mut b: Browser, number: u32, move x: Letter) needs { Machine } {
+    let i = b.page(number) ?? return
+    if b.pages[i].role is .Interface { return b.serve_interface(number, move x) }
+    let .Tab(id) = b.pages[i].role else { return }
+    // A page without a document has nothing to ask for, and one that was replaced has nothing left to say.
+    let t = b.tab(id) ?? return
+    if !b.pages[i].is_open || b.tabs[t].live != number { return }
+    let Letter { message, pixels } = move x
+    match move message {
+        .Fetch(r) => b.net.fetch(number, r)
+        .Abort(request) => b.net.abort(number, request)
+        .Font { id: request, name } => {
+            let data = b.fonts.find(name)
+            b.pages[i].send(.Font { id: request, data })
+        }
+        .Navigate(n) => b.leave(id, number, n)
+        .Go(n) => b.go(id, n)
+        .History { url, state, replace } => b.move_within(id, number, url, state, replace)
+        .Title(text) => {
+            b.tabs[t].title = cut(text, MAX_TITLE)
+            let at = b.tabs[t].at
+            if at < b.tabs[t].visits.len() { b.tabs[t].visits[at].title = b.tabs[t].title.clone() }
+            b.profile.visited(b.tabs[t].url, b.tabs[t].title)
+            b.news.push(.Tabs)
+        }
+        .Icon(address) => b.tabs[t].icon_url = cut(address, MAX_ICON)
+        .Link(address) => {
+            b.tabs[t].link = cut(address, MAX_TITLE)
+            b.news.push(.Tabs)
+        }
+        .Cursor(c) => {
+            b.tabs[t].cursor = c
+            b.news.push(.Cursor { page: number, cursor: css.Cursor.at(c.to_u64()) })
+        }
+        .Console(m) => b.tabs[t].say(page.Message { text: cut(m.text, 100_000), url: cut(m.url, MAX_TITLE), ..m })
+        .Frame { x, y, width, height } => {
+            b.paint(number, x, y, width, height, pixels)
+            b.show_new(id, number)
+        }
+        .SetCookie(line) => b.net.set_page_cookie(number, line)
+        .Store { session, key, value } => b.store(id, number, session, key, value)
+        .Copy(text) => if b.is_real(number) { b.news.push(.Copy(text)) }
+        .Dialog { kind, message: text, initial } => b.ask_user(id, Dialog { kind, message: cut(text, 10_000), initial: cut(initial, 10_000) })
+        .Reached(stage) => {
+            if stage is .Loaded { b.tabs[t].loading = false }
+            b.news.push(.Tabs)
+        }
+        .Scrolled(y) => {
+            let at = b.tabs[t].at
+            if at < b.tabs[t].visits.len() { b.tabs[t].visits[at].scroll_y = y }
+        }
+        .Menu(menu) => b.news.push(.Menu { page: number, menu })
+        .Found { count, at } => b.news.push(.Found { page: number, count, at })
+        .Pick { many, accept } => {
+            // Without a window nobody can choose; agents give files with `upload`.
+            if b.options.window && b.is_real(number) { b.news.push(.Pick { page: number, many, accept: cut(accept, MAX_TITLE) }) }
+            else { b.pages[i].send(.Picked([])) }
+        }
+        // Only the interface and plugins may ask.
+        .Ask { .. } => {}
+        .Close => if b.tabs[t].from_script || b.tabs[t].visits.len() <= 1 { b.close_tab(id) }
+        .SocketOpen { id: socket, url, protocols } => b.net.open_socket(number, socket, url, protocols)
+        .SocketText { id: socket, text } => b.net.send_text(number, socket, text)
+        .SocketData { id: socket, data } => b.net.send_data(number, socket, data)
+        .SocketClose { id: socket, code, reason } => b.net.close_socket(number, socket, code, reason)
+        .Reply { id: run, reply } => b.hear_reply(number, run, reply)
+        .Gone(why) => b.lose_page(number, why)
+    }
+}
+
+/// What the interface may do: paint, show a pointer, copy, and run any command.
+priv fn Browser.serve_interface(mut b: Browser, number: u32, move x: Letter) needs { Machine } {
+    let Letter { message, pixels } = move x
+    match move message {
+        .Frame { x, y, width, height } => b.paint(number, x, y, width, height, pixels)
+        .Cursor(c) => b.news.push(.Cursor { page: number, cursor: css.Cursor.at(c.to_u64()) })
+        .Copy(text) => b.news.push(.Copy(text))
+        .Console(m) => if m.level is .Error { b.news.push(.Notice("The interface: ${cut(m.text, 2000)}")) }
+        .Ask { id, text } => {
+            let run = b.take_number()
+            b.asks.push((run, number, id))
+            let asked = std.json.Value.parse(text) ?? std.json.Value.Null
+            let name = if asked.get_view("name") is .Some(n) { n.as_str() ?? "" } else { "" }
+            let params = if asked.get_view("params") is .Some(p) { p.encode() } else { "{}" }
+            if name.starts_with("ui.") { b.news.push(.Asked { id: run, name, params }) } else { b.run_as(run, name, params) }
+        }
+        .Gone(why) => b.lose_page(number, why)
+        _ => {}
+    }
+}
+
+/// The start of a text that a page chose.
+fn cut(text: str, most: u64) -> str {
+    if text.len() <= most { text.clone() } else { text[..text.floor_char_boundary(most)].clone() }
+}
+
+/// Whether the user did something in the page a moment ago. What a page says of that doesn't count.
+priv fn Browser.is_real(b: Browser, number: u32) -> bool needs { std.sys.Clock } {
+    let i = b.page(number) ?? return false
+    b.pages[i].touched != 0 && std.sys.Clock.now() - b.pages[i].touched < ACTIVATION
+}
+
+/// A page wants to go elsewhere.
+priv fn Browser.leave(mut b: Browser, id: u32, number: u32, move n: page.Navigation) needs { Machine } {
+    let real = b.is_real(number)
+    n.by_user = n.by_user && real
+    let to = url.parse(n.url, .None) catch { url.BadUrl { .. } => return b.warn(id, "The page wanted to go to something that is no address: ${cut(n.url, 200)}") }
+    match to.scheme {
+        "http" | "https" | "file" | "data" | "about" => {}
+        "javascript" => return
+        _ => return b.warn(id, "This browser can't open ${to.scheme}: addresses: ${cut(n.url, 200)}")
+    }
+    if n.new_tab {
+        if !real { return b.warn(id, "The page wanted to open a new tab without a click, which was refused: ${cut(n.url, 200)}") }
+        let opened = b.add_tab(true)
+        if b.tab(opened) is .Some(o) { b.tabs[o].from_script = true }
+        return b.load(opened, .Some(number), move n, .Push)
+    }
+    let t = b.tab(id) ?? return
+    let how: Arrival = if n.reload { .To(b.tabs[t].at) } else if n.replace || n.url == b.tabs[t].url { .Replace } else { .Push }
+    b.load(id, .Some(number), move n, how)
+}
+
+/// `history.pushState`, or a move to another `#fragment`.
+priv fn Browser.move_within(mut b: Browser, id: u32, number: u32, address: str, state: Option<Vec<u8>>, replace: bool) needs { Machine } {
+    // Not an address of its origin: whoever wrote this isn't our page code.
+    if !b.net.move_page(number, address) { return b.lose_page(number, "it claimed an address that isn't its own") }
+    if state is .Some(s) && s.len() > MAX_STATE { return b.lose_page(number, "it wanted to keep too much with a history entry") }
+    let t = b.tab(id) ?? return
+    b.tabs[t].arrive(if replace { .Replace } else { .Push }, address, state, number)
+    let at = b.tabs[t].at
+    b.tabs[t].visits[at].title = b.tabs[t].title.clone()
+    b.tabs[t].url = address.clone()
+    if b.page(number) is .Some(i) { b.pages[i].url = address.clone() }
+    b.profile.visited(address, b.tabs[t].title)
+    b.news.push(.Tabs)
+}
+
+/// What a page keeps with one entry of the history. Pages refuse more than that themselves.
+const MAX_STATE: u64 = 32 * 1024 * 1024
+
+/// Something about a tab that whoever uses it should know.
+fn Browser.warn(mut b: Browser, id: u32, text: str) {
+    if b.tab(id) is .Some(t) { b.tabs[t].happened.push(text.clone()) }
+    b.news.push(.Notice(text.clone()))
+}
+
+/// Puts new pixels into a page's picture.
+priv fn Browser.paint(mut b: Browser, number: u32, x: u32, y: u32, width: u32, height: u32, bytes: Vec<u8>) needs { Machine } {
+    let i = b.page(number) ?? return
+    let v = b.pages[i].view
+    // As the page works it out.
+    let w = std.num.clamp((v.width * v.scale).round().to_u32(), 1, MAX_SIDE)
+    let h = std.num.clamp((v.height * v.scale).round().to_u32(), 1, MAX_SIDE)
+    if w.to_u64() * h.to_u64() > MAX_PIXELS { return }
+    if b.pages[i].picture.width != w || b.pages[i].picture.height != h {
+        // The interface lies over the pages; where it hasn't painted, they show.
+        let clear = b.pages[i].role is .Interface
+        let blank: u32 = if clear { 0 } else { 0xFFFF_FFFF }
+        b.pages[i].picture = paint.Bitmap { width: w, height: h, pixels: Vec.filled(w.to_u64() * h.to_u64(), blank), opaque: !clear }
+    }
+    // It may have painted for the size before the last one.
+    let right = std.num.min(x.to_u64() + width.to_u64(), w.to_u64())
+    let bottom = std.num.min(y.to_u64() + height.to_u64(), h.to_u64())
+    if x >= right || y >= bottom { return }
+    for row in y.to_u64()..bottom {
+        let from = (row - y.to_u64()) * width.to_u64() * 4
+        let to = row * w.to_u64()
+        for column in x.to_u64()..right {
+            b.pages[i].picture.pixels[to + column] = std.bytes.load_u32_le(bytes, from + (column - x.to_u64()) * 4)
+        }
+    }
+    b.pages[i].is_ahead = b.pages[i].role is .Interface || b.pages[i].role == .Tab(b.active)
+    b.news.push(.Frame { page: number, x, y, width: (right - x.to_u64()).to_u32(), height: (bottom - y.to_u64()).to_u32() })
+}
+
+/// The first picture of a new page is there: now the old one can go.
+priv fn Browser.show_new(mut b: Browser, id: u32, number: u32) needs { Machine } {
+    let t = b.tab(id) ?? return
+    let old = b.tabs[t].page
+    if old == number { return }
+    b.tabs[t].page = number
+    b.drop_page(old)
+    b.news.push(.Tabs)
+}
+
+/// A change to `localStorage` or `sessionStorage`, of the origin that we know the page has.
+priv fn Browser.store(mut b: Browser, id: u32, number: u32, session: bool, key: Option<str>, value: Option<str>) needs { Machine } {
+    let i = b.page(number) ?? return
+    let t = b.tab(id) ?? return
+    let origin = b.pages[i].origin.clone()
+    if origin == "null" { return }
+    if session {
+        let all = b.tabs[t].session.get_cloned(origin) ?? []
+        let _ = change_storage(mut all, key, value)
+        b.tabs[t].session.insert(move origin, move all)
+        return
+    }
+    let old = b.profile.store(origin, key, value)
+    let address = b.pages[i].url.clone()
+    for p in mut b.pages {
+        if p.number != number && p.is_open && p.origin == origin {
+            p.send(.Stored { key: key.clone(), old: old.clone(), new: value.clone(), url: address.clone() })
+        }
+    }
+}
+
+/// Answers the old value of the key.
+fn change_storage(mut all: Vec<(str, str)>, key: Option<str>, value: Option<str>) -> Option<str> {
+    let .Some(k) = key else {
+        all.clear()
+        return .None
+    }
+    let at = all.find_index({ x => x.0 == k })
+    let old: Option<str> = if at is .Some(i) { .Some(all[i].1.clone()) } else { .None }
+    match value {
+        .None => if at is .Some(i) { let _ = try all.remove(i) }
+        .Some(v) => {
+            let size: u64 = k.len() + v.len()
+            for i in 0..all.len() { if all[i].0 != k { size += all[i].0.len() + all[i].1.len() } }
+            // The page enforces this too, and tells its script.
+            if size > MAX_STORAGE { return old }
+            if at is .Some(i) { all[i].1 = v.clone() } else { all.push((k.clone(), v.clone())) }
+        }
+    }
+    old
+}
+
+/// Of one origin, in bytes.
+const MAX_STORAGE: u64 = 15 * 1024 * 1024
+
+/// The page stands still until somebody answers.
+priv fn Browser.ask_user(mut b: Browser, id: u32, move d: Dialog) {
+    let t = b.tab(id) ?? return
+    if b.options.window {
+        b.tabs[t].dialog = .Some(d)
+        b.news.push(.Tabs)
+        return
+    }
+    let given = b.answers.len() > 0
+    let reply: Option<str> = if given { (try b.answers.remove(0)).ok() ?? .None } else { .None }
+    let kind = match d.kind { .Alert => "alert", .Confirm => "confirm", .Prompt => "prompt", .Leave => "\"leave the page?\"" }
+    let done = match reply { .Some(text) if text != "" => "answered \"$text\"", .Some(_) => "accepted", .None => "dismissed" }
+    b.tabs[t].happened.push("The page showed a $kind dialog, which was $done: ${d.message}")
+    // Nobody could stop an agent's page from being left.
+    let answer: Option<str> = if d.kind is .Leave { .Some("") } else { reply }
+    if b.page(b.tabs[t].live) is .Some(i) { b.pages[i].send(.Answer(answer)) }
+}
+
+test "storage changes, and keeps within its limit" {
+    let all: Vec<(str, str)> = [("a", "1")]
+    assert change_storage(mut all, .Some("a"), .Some("2")) == .Some("1")
+    assert change_storage(mut all, .Some("b"), .Some("3")) == .None && all == [("a", "2"), ("b", "3")]
+    let long = "x"
+    while long.len() < MAX_STORAGE { long.push(long.clone()) }
+    let _ = change_storage(mut all, .Some("a"), .Some(long))
+    assert all[0].1 == "2"
+    assert change_storage(mut all, .Some("a"), .None) == .Some("2") && all.len() == 1
+    let _ = change_storage(mut all, .None, .None)
+    assert all.is_empty()
+}

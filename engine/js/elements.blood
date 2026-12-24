@@ -1,0 +1,326 @@
+/// Where arrays keep their elements.
+///
+/// An ordinary array (kind `.Array`) has all of them in `ObjCell.items`, one after the other, with
+/// `EMPTY` for a hole, and `length` is how many there are. Whoever meets one may go straight to
+/// `items`. What attributes the elements have follows from the flags of the array.
+///
+/// An array that can't be like that is a `.SlowArray`. An element that `items` lacks may then be an
+/// ordinary property under its index: one with a getter or attributes of its own, or one far away
+/// from the others. No element is in both places.
+namespace js
+
+/// What an array needs besides `items` when they aren't the whole story.
+@derive(Copy)
+pub struct SlowArray {
+    pub length: u32
+    /// Where element 0 is in `items`. `shift` on a long array moves this and nothing else.
+    pub head: u32
+    /// `length` is read-only.
+    pub fixed: bool
+}
+
+/// `items` of an array don't get longer than this.
+pub const MAX_ELEMENTS: u64 = 0x0400_0000
+pub const MAX_ARRAY_LENGTH: u64 = 0xFFFF_FFFF
+/// `new Array(n)` makes that many holes at once. Longer arrays make room when they are filled.
+const MAX_HOLES: u64 = 0x0100_0000
+/// An element this far behind the others is a property instead of the end of a row of holes.
+const MAX_GAP: u64 = 0x1_0000
+/// Moving the rest of a longer array for every `shift` would show.
+const LONG_QUEUE: u64 = 0x2000
+
+pub fn Kind.is_array(k: Kind) -> bool { k is .Array | .SlowArray(_) }
+
+/// The `length` of an array.
+@inline(always)
+pub fn Vm.array_length(vm: Vm, o: Object) -> u64 {
+    if vm.objs[o.id].kind is .SlowArray(s) { s.length.to_u64() } else { vm.objs[o.id].items.len() }
+}
+
+/// What `items` has at `i`: an element, or `EMPTY` for a hole and past the end.
+@inline(always)
+pub fn Vm.element(vm: Vm, o: Object, i: u64) -> Value {
+    let at = if vm.objs[o.id].kind is .SlowArray(s) { i + s.head.to_u64() } else { i }
+    if at < vm.objs[o.id].items.len() { vm.objs[o.id].items[at] } else { EMPTY }
+}
+
+/// Whether `o` is an ordinary array. A slow one becomes ordinary here as soon as it can.
+@inline(always)
+pub fn Vm.is_simple(mut vm: Vm, o: Object) -> bool { vm.objs[o.id].kind is .Array || vm.settle(o, MAX_GAP) }
+
+/// Makes a slow array ordinary, unless something keeps it slow or it ends in more than `holes`.
+/// Afterwards element 0 is at the front of `items` in any case.
+@inline(never)
+pub fn Vm.settle(mut vm: Vm, o: Object, holes: u64) -> bool {
+    let .SlowArray(s) = vm.objs[o.id].kind else { return false }
+    let n = vm.objs[o.id].items.len() - s.head.to_u64()
+    if s.head != 0 {
+        vm.objs[o.id].items.copy_within(0, s.head.to_u64(), n)
+        vm.objs[o.id].items.truncate(n)
+        s.head = 0
+        vm.objs[o.id].kind = .SlowArray(s)
+    }
+    let missing = s.length.to_u64() - n
+    if s.fixed || missing > holes || vm.has_elements(o) { return false }
+    vm.objs[o.id].kind = .Array
+    vm.add_holes(o, missing)
+    true
+}
+
+priv fn Vm.add_holes(mut vm: Vm, o: Object, n: u64) {
+    vm.debt += n * 8
+    vm.objs[o.id].items.reserve(n)
+    for _ in 0..n { vm.objs[o.id].items.push(EMPTY) }
+}
+
+/// Whether an array index is among the ordinary properties of `o`.
+priv fn Vm.has_elements(vm: Vm, o: Object) -> bool {
+    vm.shapes[vm.objs[o.id].shape].props.any({ x => vm.array_index(x.key).is_some() })
+}
+
+/// Whether no prototype of `o` has elements, so that a hole reads as `undefined` and can be filled
+/// without asking anyone.
+@inline(always)
+pub fn Vm.bare_protos(mut vm: Vm, o: Object) -> bool {
+    let proto = vm.proto_of(o)
+    vm.bare_proto == proto && vm.bare_epoch == vm.epoch || vm.find_bare(proto)
+}
+
+@inline(never)
+priv fn Vm.find_bare(mut vm: Vm, proto: Object) -> bool {
+    let at = proto
+    while at.is_some() {
+        let plain = !vm.is_exotic(at) || vm.objs[at.id].kind is .Array && vm.objs[at.id].items.is_empty()
+        if !plain || vm.has_elements(at) { return false }
+        at = vm.proto_of(at)
+    }
+    vm.bare_proto = proto
+    vm.bare_epoch = vm.epoch
+    true
+}
+
+/// What the array is as a slow one.
+priv fn Vm.slow_array(vm: Vm, o: Object) -> SlowArray {
+    if vm.objs[o.id].kind is .SlowArray(s) { return s }
+    SlowArray { length: vm.objs[o.id].items.len().to_u32(), head: 0, fixed: false }
+}
+
+// --- As properties ------------------------------------------------------------------------------
+
+/// Where element `i` of an array or `arguments` is in `items`, or would be. Queues are used at both
+/// ends; one that is looked at in the middle becomes an ordinary array again.
+@inline(always)
+pub fn Vm.place(mut vm: Vm, o: Object, i: u64) -> u64 {
+    let .SlowArray(s) = vm.objs[o.id].kind else { return i }
+    if s.head != 0 && i >= 8 && i + 8 < s.length.to_u64() {
+        let _ = vm.settle(o, 0)
+        return i
+    }
+    i + s.head.to_u64()
+}
+
+/// The properties of arrays and `arguments` that aren't in the shape: what is in `items`, and an
+/// array's `length`.
+pub fn Vm.array_prop(mut vm: Vm, o: Object, k: Key) -> Option<Desc> {
+    let flags = vm.objs[o.id].flags
+    if k.is_index() {
+        let at = vm.place(o, k.index().to_u64())
+        if at >= vm.objs[o.id].items.len() || vm.objs[o.id].items[at] == EMPTY { return .None }
+        let has: u8 = if flags & FROZEN != 0 { ENUMERABLE } else if flags & SEALED != 0 { WRITABLE | ENUMERABLE } else { OPEN }
+        return .Some(Desc.data(vm.objs[o.id].items[at], has))
+    }
+    if k != Name.Length.key() || !vm.objs[o.id].kind.is_array() { return .None }
+    let fixed = flags & FROZEN != 0 || vm.slow_array(o).fixed
+    .Some(Desc.data(Value.int(vm.array_length(o)), if fixed { 0 } else { WRITABLE }))
+}
+
+/// Writes one of those. `None` when `o` doesn't have it.
+priv fn set_array_prop(mut p: page.Page, o: Object, k: Key, v: Value) -> Option<bool> fails { Throw } {
+    let .Some(was) = p.vm.array_prop(o, k) else { return .None }
+    if was.flags & WRITABLE == 0 { return .Some(false) }
+    if !k.is_index() { return .Some(define_length(mut p, o, Desc { value: v, has: HAS_VALUE })?) }
+    let at = p.vm.place(o, k.index().to_u64())
+    p.vm.objs[o.id].items[at] = v
+    .Some(true)
+}
+
+/// Adds the element `k`, which an array or `arguments` doesn't have yet. `None` when it has to
+/// become a property like any other.
+priv fn add_element(mut p: page.Page, o: Object, k: Key, d: Desc) -> Option<bool> fails { Throw } {
+    let .Some(index) = p.vm.array_index(k) else { return .None }
+    let at = p.vm.place(o, index.to_u64())
+    let used = p.vm.objs[o.id].items.len()
+    let usual = k.is_index() && d.flags & OPEN == OPEN && d.has & (HAS_GET | HAS_SET) == 0
+    if p.vm.objs[o.id].kind is .Arguments {
+        if !usual || at >= used { return .None }
+        p.vm.objs[o.id].items[at] = d.value
+        return .Some(true)
+    }
+    let s = p.vm.slow_array(o)
+    if index >= s.length {
+        if s.fixed { return .Some(false) }
+        s.length = index + 1
+    }
+    p.vm.touch_proto(o)
+    if !usual || at > used + MAX_GAP {
+        p.vm.objs[o.id].kind = .SlowArray(s)
+        return .None
+    }
+    if at < used {
+        p.vm.objs[o.id].items[at] = d.value
+        return .Some(true)
+    }
+    if at >= MAX_ELEMENTS { fail range_error(mut p, "Invalid array length") }
+    p.vm.add_holes(o, at - used)
+    p.vm.push_element(o, d.value)
+    if p.vm.objs[o.id].kind is .SlowArray(_) {
+        p.vm.objs[o.id].kind = .SlowArray(s)
+        // Filled to the end.
+        if at + 1 == s.head.to_u64() + s.length.to_u64() && s.head == 0 { let _ = p.vm.settle(o, 0) }
+    }
+    .Some(true)
+}
+
+/// Takes the element `k` out of `items`: it is about to become a property like any other.
+pub fn Vm.evict_element(mut vm: Vm, o: Object, k: Key) {
+    let at = vm.place(o, k.index().to_u64())
+    vm.objs[o.id].items[at] = EMPTY
+    if vm.objs[o.id].kind is .Array { vm.objs[o.id].kind = .SlowArray(vm.slow_array(o)) }
+}
+
+/// `Object.defineProperty(array, "length", d)`
+priv fn define_length(mut p: page.Page, o: Object, d: Desc) -> bool fails { Throw } {
+    let want = p.vm.array_length(o)
+    if d.has & HAS_VALUE != 0 {
+        // The standard converts twice.
+        want = to_uint32(mut p, d.value)?.to_u64()
+        if to_number(mut p, d.value)? != want.to_f64() { fail range_error(mut p, "Invalid array length") }
+    }
+    let was = p.vm.array_prop(o, Name.Length.key()) ?? Desc {}
+    if !fits_over(mut p.vm, Desc { value: Value.int(want), ..d }, was) { return false }
+    let done = p.vm.resize_array(o, want)
+    if d.has & WRITABLE != 0 && d.flags & WRITABLE == 0 && was.flags & WRITABLE != 0 {
+        p.vm.objs[o.id].kind = .SlowArray(SlowArray { fixed: true, ..p.vm.slow_array(o) })
+    }
+    done
+}
+
+/// Makes an array longer or shorter. Answers `false` when it stays longer than `want` because of an
+/// element that can't be deleted.
+pub fn Vm.resize_array(mut vm: Vm, o: Object, want: u64) -> bool {
+    let n = vm.array_length(o)
+    if want >= n {
+        if vm.objs[o.id].kind is .Array && want - n <= MAX_HOLES && want <= MAX_ELEMENTS {
+            vm.add_holes(o, want - n)
+        } else if want > n {
+            vm.objs[o.id].kind = .SlowArray(SlowArray { length: want.to_u32(), ..vm.slow_array(o) })
+        }
+        return true
+    }
+    let end = want
+    let head = vm.slow_array(o).head.to_u64()
+    if vm.objs[o.id].flags & SEALED != 0 {
+        let at = vm.objs[o.id].items.len()
+        while at > head + end && vm.objs[o.id].items[at - 1] == EMPTY { at -= 1 }
+        end = std.num.max(end, at.saturating_sub(head))
+    }
+    if vm.objs[o.id].kind is .SlowArray(_) { end = vm.cut_elements(o, end) }
+    vm.objs[o.id].items.truncate(head + end)
+    if vm.objs[o.id].kind is .SlowArray(s) { vm.objs[o.id].kind = .SlowArray(SlowArray { length: end.to_u32(), ..s }) }
+    end == want
+}
+
+/// Deletes the elements from `end` on that are ordinary properties, and answers where the array
+/// ends then: behind the last one that has to stay.
+priv fn Vm.cut_elements(mut vm: Vm, o: Object, end: u64) -> u64 {
+    let after = end
+    let found: Vec<(Key, u64)> = []
+    for x in vm.shapes[vm.objs[o.id].shape].props {
+        let .Some(i) = vm.array_index(x.key) else { continue }
+        if i < end { continue }
+        found.push((x.key, i.to_u64()))
+        if x.flags & CONFIGURABLE == 0 { after = std.num.max(after, i.to_u64() + 1) }
+    }
+    for (k, i) in found {
+        if i < after { continue }
+        let slot = vm.find_slot(vm.objs[o.id].shape, k)
+        vm.remove_prop(o, slot)
+    }
+    after
+}
+
+// --- Directly -----------------------------------------------------------------------------------
+
+// These do what the standard's long way does, for arrays where nobody can tell the difference. For
+// others they do nothing and say so.
+
+/// `o[i] = v`
+@inline(always)
+pub fn Vm.put_element(mut vm: Vm, o: Object, i: u64, v: Value) -> bool {
+    if !(vm.objs[o.id].kind is .Array) || i >= vm.objs[o.id].items.len() { return i == vm.array_length(o) && vm.append(o, v) }
+    let flags = vm.objs[o.id].flags
+    let ok = if vm.objs[o.id].items[i] == EMPTY { flags & EXTENSIBLE != 0 && vm.bare_protos(o) } else { flags & FROZEN == 0 }
+    if !ok { return false }
+    vm.objs[o.id].items[i] = v
+    vm.touch_proto(o)
+    true
+}
+
+/// `o[o.length] = v`
+@inline(always)
+pub fn Vm.append(mut vm: Vm, o: Object, v: Value) -> bool {
+    let n = vm.objs[o.id].items.len()
+    if !(vm.objs[o.id].kind is .Array) && !vm.is_queue(o, n) { return false }
+    if vm.objs[o.id].flags & EXTENSIBLE == 0 || n >= MAX_ELEMENTS || !vm.bare_protos(o) { return false }
+    if vm.objs[o.id].kind is .SlowArray(s) { vm.objs[o.id].kind = .SlowArray(SlowArray { length: s.length + 1, ..s }) }
+    vm.push_element(o, v)
+    vm.touch_proto(o)
+    true
+}
+
+/// Whether a slow array ends where its `n` `items` do, and may do so somewhere else.
+priv fn Vm.is_queue(vm: Vm, o: Object, n: u64) -> bool {
+    if vm.objs[o.id].kind is .SlowArray(s) { !s.fixed && s.head.to_u64() + s.length.to_u64() == n } else { false }
+}
+
+pub fn Vm.push_element(mut vm: Vm, o: Object, v: Value) {
+    vm.debt += 8
+    vm.objs[o.id].items.push(v)
+}
+
+/// Removes and returns the last element.
+pub fn Vm.take_last(mut vm: Vm, o: Object) -> Option<Value> {
+    let n = vm.objs[o.id].items.len()
+    if n == 0 || vm.objs[o.id].flags & SEALED != 0 { return .None }
+    let last = vm.objs[o.id].items[n - 1]
+    if last == EMPTY { return .None }
+    if !(vm.objs[o.id].kind is .Array) && !vm.is_queue(o, n) { return .None }
+    if vm.objs[o.id].kind is .SlowArray(s) { vm.objs[o.id].kind = .SlowArray(SlowArray { length: s.length - 1, ..s }) }
+    vm.objs[o.id].items.truncate(n - 1)
+    .Some(last)
+}
+
+/// Removes and returns the first element. In a long array the others stay where they are until half
+/// of it is gone.
+pub fn Vm.take_first(mut vm: Vm, o: Object) -> Option<Value> {
+    let n = vm.objs[o.id].items.len()
+    let first = vm.element(o, 0)
+    if !(vm.objs[o.id].kind is .Array) && (!vm.is_queue(o, n) || vm.has_elements(o)) { return .None }
+    if first == EMPTY || !vm.is_loose(o) { return .None }
+    let s = vm.slow_array(o)
+    let head = s.head.to_u64()
+    if n - head <= LONG_QUEUE || head * 2 > n {
+        let _ = vm.settle(o, 0)
+        vm.objs[o.id].items.copy_within(0, 1, n - head - 1)
+        vm.objs[o.id].items.truncate(n - head - 1)
+    } else {
+        vm.objs[o.id].items[head] = EMPTY
+        vm.objs[o.id].kind = .SlowArray(SlowArray { length: s.length - 1, head: s.head + 1, fixed: false })
+    }
+    .Some(first)
+}
+
+/// Whether the elements of an array may move about without anyone else having a say.
+pub fn Vm.is_loose(mut vm: Vm, o: Object) -> bool {
+    vm.objs[o.id].flags & (EXTENSIBLE | SEALED) == EXTENSIBLE && vm.bare_protos(o)
+}

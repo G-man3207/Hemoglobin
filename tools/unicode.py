@@ -70,6 +70,47 @@ def gc_table():
         a, b, v = todo[i]; out += number(b - a - 1) + DIGITS[CATS.index(v)]; i += 1
     return out
 
+# --- Normalization --------------------------------------------------------------------------------
+classes, decompositions = [0] * TOP, {}
+for f in lines('UnicodeData'):
+    classes[int(f[0], 16)] = int(f[3])
+    if f[5]:
+        parts = f[5].split()
+        compat = parts[0].startswith('<')
+        decompositions[int(f[0], 16)] = (compat, tuple(int(x, 16) for x in parts[compat:]))
+
+def class_table():
+    out, at = '', 0
+    for a, b, v in runs(classes):
+        if v: out += number(a - at) + number(b - a - 1) + number(v); at = b
+    return out
+
+def decomposition_table():
+    """For each run of characters whose decompositions differ at most in the first character, which stays
+    or goes up by one: how many characters were left out before it; a digit that is 1 for compatibility
+    ones, plus 2 for a run where it stays or 4 where it goes up, plus 6 times the length less 1; the run's
+    length less 1, if it is a run; the length less 8, if it is 8 or more; the first character, as the
+    difference from the last first one, doubled, or doubled less 1 below zero; the places of the others in
+    `rest`."""
+    entries, items, i = [], sorted(decompositions.items()), 0
+    while i < len(items):
+        c, (compat, to) = items[i]; n, step = 1, None
+        while i + n < len(items) and items[i + n][0] == c + n:
+            k, other = items[i + n][1]; up = other[0] - items[i + n - 1][1][1][0]
+            if k != compat or other[1:] != to[1:] or up not in (0, 1) or step not in (None, up): break
+            step = up; n += 1
+        entries.append((c, n, step, compat, to)); i += n
+    rest = [x for x, _ in collections.Counter(x for e in entries for x in e[4][1:]).most_common()]
+    place = {x: i for i, x in enumerate(rest)}
+    out, at, last = '', 0, 0
+    for c, n, step, compat, to in entries:
+        d = to[0] - last; last = to[0]
+        out += number(c - at) + DIGITS[compat + (0 if n == 1 else 2 + 2 * step) + 6 * (min(len(to), 8) - 1)]
+        out += (number(n - 1) if n > 1 else '') + (number(len(to) - 8) if len(to) >= 8 else '')
+        out += number(2 * d if d >= 0 else -2 * d - 1) + ''.join(number(place[x]) for x in to[1:])
+        at = c + n
+    return ''.join(map(number, rest)), out
+
 # --- Scripts --------------------------------------------------------------------------------------
 # Runs go on over characters without a script, which the reader takes out by their category.
 values = {}
@@ -165,6 +206,14 @@ def zwj_table():
     return ';'.join(kind + firsts + ' ' + ' '.join(sorted(rests)) for (kind, firsts), rests in sorted(groups.items()))
 
 # --- Writing --------------------------------------------------------------------------------------
+def doc(text):
+    """A docstring as a comment of at most 100 columns."""
+    out, line = [], '///'
+    for w in text.split():
+        if len(line) + 1 + len(w) > 100: out.append(line); line = '///'
+        line += ' ' + w
+    return '\n'.join(out + [line])
+
 version = open(os.path.join(DIR, 'Scripts.txt')).readline().split('-')[1].rsplit('.', 1)[0]
 print('''/// Unicode %s, made by tools/unicode.py: don't edit. `unicode.blood` says how to read it.
 namespace js
@@ -203,5 +252,20 @@ priv const PROPERTY_TABLES: [str; %d] = [
 print('''/// The two letters of every flag.
 priv const EMOJI_FLAGS: str = "%s"
 
-/// %s
-priv const EMOJI_JOINED: str = "%s"''' % (flags, ' '.join(zwj_table.__doc__.split()).replace('. KIND', '.\n/// KIND').replace('all characters', 'all\n/// characters'), zwj_table()))
+%s
+priv const EMOJI_JOINED: str = "%s"
+''' % (flags, doc(zwj_table.__doc__), zwj_table()))
+rest, table = decomposition_table()
+print('''/// The canonical combining classes other than 0: characters left out, the length of the run less 1, the
+/// class.
+priv const CLASS_TABLE: str = "%s"
+
+/// Characters that decompositions have after the first one.
+priv const DECOMPOSITION_REST: str = "%s"
+
+%s
+priv const DECOMPOSITION_TABLE: str = "%s"
+
+/// Characters that composition leaves in pieces: each as the difference from the last.
+priv const COMPOSITION_EXCLUSIONS: str = "%s"''' % (
+    class_table(), rest, doc(decomposition_table.__doc__), table, deltas([int(f[0], 16) for f in lines('CompositionExclusions')])))

@@ -1,0 +1,1547 @@
+/// Builds a tree from tokens: the "tree construction" of the standard, with its names for things.
+namespace html
+
+/// The insertion modes.
+@derive(Copy, Eq)
+priv enum Mode {
+    Initial, BeforeHtml, BeforeHead, InHead, InHeadNoscript, AfterHead, InBody, Text, InTable, InTableText, InCaption,
+    InColumnGroup, InTableBody, InRow, InCell, InTemplate, AfterBody, InFrameset, AfterFrameset, AfterAfterBody,
+    AfterAfterFrameset,
+}
+
+/// An entry of the list of active formatting elements.
+struct Format {
+    /// `NONE` for a marker.
+    node: dom.NodeId
+    tag: dom.Tag
+    /// What the tag said. A script may have changed the element since.
+    attrs: Vec<dom.Attr>
+}
+
+pub struct Tree {
+    /// The document, or the fragment for `innerHTML`.
+    pub root: dom.NodeId
+    /// The element that `innerHTML` is set on, or `NONE`.
+    pub context: dom.NodeId
+    /// Whether scripts run, which decides what `<noscript>` means.
+    pub scripts: bool
+    /// A script that was just closed.
+    pub script: dom.NodeId
+    /// The open elements, `<html>` first.
+    pub open: Vec<dom.NodeId>
+    pub formats: Vec<Format>
+    pub head: dom.NodeId
+    /// The form that controls belong to, wherever they end up.
+    pub form: dom.NodeId
+    priv mode: Mode
+    /// The mode to return to from `.Text` and `.InTableText`.
+    priv back: Mode
+    /// One for each open template.
+    priv templates: Vec<Mode>
+    /// The token has to be handled again, in the new mode.
+    priv again: bool
+    priv quirks: bool
+    priv frameset_ok: bool
+    /// Whether what doesn't belong into a table goes before it.
+    priv foster: bool
+    /// Text in a table, until it is clear whether that is only spaces.
+    priv table_text: str
+    /// A line feed that comes next doesn't count, as after `<pre>`.
+    priv skip_newline: bool
+    /// The text node that the characters since the last other token went to.
+    priv text: dom.NodeId
+}
+
+/// Where a new node goes: into `parent`, before `next` if there is one.
+@derive(Copy)
+struct Place {
+    parent: dom.NodeId
+    next: dom.NodeId
+}
+
+/// Elements open at the same time. Deeper ones become siblings, so that nothing here takes long and
+/// whoever walks the tree has a limit.
+priv const MAX_OPEN: u64 = 512
+
+priv const HEADINGS: [dom.Tag; 6] = [.H1, .H2, .H3, .H4, .H5, .H6]
+priv const SECTIONS: [dom.Tag; 3] = [.Tbody, .Tfoot, .Thead]
+
+pub fn Tree.new(root: dom.NodeId) -> Tree {
+    Tree {
+        root, context: dom.NONE, scripts: false, script: dom.NONE, open: [], formats: [], head: dom.NONE, form: dom.NONE,
+        mode: .Initial, back: .Initial, templates: [], again: false, quirks: false, frameset_ok: true, foster: false,
+        table_text: "", skip_newline: false, text: dom.NONE,
+    }
+}
+
+/// Prepares for more tokens.
+pub fn Tree.begin(mut t: Tree, root: dom.NodeId, scripts: bool) {
+    t.root = root
+    t.scripts = scripts
+    t.text = dom.NONE
+}
+
+/// Prepares for what goes inside `context`.
+pub fn Tree.begin_inside(mut t: Tree, mut d: dom.Dom, context: dom.NodeId) {
+    t.context = context
+    t.quirks = d.quirks
+    t.open.push(d.new_element("html"))
+    if d.is_tag(context, .Template) { t.templates.push(.InTemplate) }
+    let n = context
+    while n.is_some() && !d.is_tag(n, .Form) { n = d.nodes[n.i].parent }
+    t.form = n
+    t.reset_mode(d)
+}
+
+// --- Tokens -------------------------------------------------------------------------------------
+
+/// Handles characters. A zero byte comes alone.
+pub fn Tree.add_text(mut t: Tree, mut d: dom.Dom, text: str) {
+    let run: view str = text
+    if t.skip_newline {
+        t.skip_newline = false
+        if run.starts_with("\n") { run = run[1..] }
+        if run.is_empty() { return }
+    }
+    let b: [u8] = run
+    let zero = b[0] == 0
+    if t.mode == .Text {
+        t.put_text(mut d, run)
+        return
+    }
+    let n = t.adjusted()
+    if d.nodes[n.i].space != .Html && !is_text_point(d, n) && !is_html_point(d, n) {
+        if zero {
+            t.put_text(mut d, "\u{FFFD}")
+        } else {
+            t.put_text(mut d, run)
+            if !is_blank(run) { t.frameset_ok = false }
+        }
+        return
+    }
+    if t.mode == .InBody {
+        t.text_in_body(mut d, run)
+        return
+    }
+    // Elsewhere spaces and other characters differ, so split them.
+    let from: u64 = 0
+    while from < b.len() {
+        let blank = is_space(b[from])
+        let to = from + 1
+        while to < b.len() && is_space(b[to]) == blank { to += 1 }
+        t.text_part(mut d, run[from..to], blank)
+        from = to
+    }
+}
+
+pub fn Tree.start_tag(mut t: Tree, mut d: dom.Dom, mut k: Tokens) {
+    t.end_text(mut d)
+    k.tag = d.tag(k.name)
+    let n = t.adjusted()
+    if d.nodes[n.i].space != .Html {
+        let html = is_html_point(d, n) || is_text_point(d, n) && k.name != "mglyph" && k.name != "malignmark"
+            || k.tag == .Svg && is_named(d, n, .Math, "annotation-xml")
+        if !html && t.start_foreign(mut d, mut k) { return }
+    }
+    loop {
+        t.again = false
+        let mode = t.mode
+        t.start_in(mut d, mut k, mode)
+        if !t.again { return }
+    }
+}
+
+pub fn Tree.end_tag(mut t: Tree, mut d: dom.Dom, mut k: Tokens) {
+    t.end_text(mut d)
+    k.tag = d.tag(k.name)
+    if d.nodes[t.adjusted().i].space != .Html && t.end_foreign(d, k) { return }
+    loop {
+        t.again = false
+        let mode = t.mode
+        t.end_in(mut d, mut k, mode)
+        if !t.again { return }
+    }
+}
+
+/// Handles a comment or processing instruction.
+pub fn Tree.add_comment(mut t: Tree, mut d: dom.Dom, n: dom.NodeId) {
+    t.end_text(mut d)
+    let foreign = d.nodes[t.adjusted().i].space != .Html
+    let place = match t.mode {
+        .Initial | .BeforeHtml | .AfterAfterBody | .AfterAfterFrameset if !foreign => Place { parent: t.root, next: dom.NONE }
+        .AfterBody if !foreign => t.place_in(d, t.open[0])
+        _ => t.place_in(d, t.current())
+    }
+    d.insert(place.parent, n, place.next)
+}
+
+pub fn Tree.add_doctype(mut t: Tree, mut d: dom.Dom, doctype: Doctype) {
+    t.end_text(mut d)
+    if t.mode != .Initial { return }
+    let n = d.new_doctype(doctype.name, doctype.public.clone() ?? "", doctype.system.clone() ?? "")
+    d.append(t.root, n)
+    if asks_for_quirks(doctype) { t.set_quirks(mut d) }
+    t.mode = .BeforeHtml
+}
+
+/// The input is over: adds what every document has and closes everything.
+pub fn Tree.finish(mut t: Tree, mut d: dom.Dom) {
+    t.end_text(mut d)
+    loop {
+        match t.mode {
+            .Initial => {
+                t.set_quirks(mut d)
+                t.mode = .BeforeHtml
+            }
+            .BeforeHtml => {
+                t.open_html(mut d, [])
+                t.mode = .BeforeHead
+            }
+            .BeforeHead => {
+                t.head = t.insert_tag(mut d, .Head)
+                t.mode = .InHead
+            }
+            .InHead => {
+                t.pop()
+                t.mode = .AfterHead
+            }
+            .InHeadNoscript => {
+                t.pop()
+                t.mode = .InHead
+            }
+            .AfterHead => {
+                let _ = t.insert_tag(mut d, .Body)
+                t.mode = .InBody
+            }
+            .Text => {
+                // A script without its end never runs.
+                t.pop()
+                t.mode = t.back
+            }
+            .AfterBody | .InFrameset | .AfterFrameset | .AfterAfterBody | .AfterAfterFrameset => break
+            _ => {
+                if t.templates.is_empty() || t.last_open(d, .Template).is_none() { break }
+                t.end_template(mut d)
+            }
+        }
+    }
+    if t.context.is_some() { d.free_tree(t.open[0]) }
+    t.open.clear()
+    t.formats.clear()
+}
+
+/// Ends a run of characters, because another token comes.
+priv fn Tree.end_text(mut t: Tree, mut d: dom.Dom) {
+    t.text = dom.NONE
+    t.skip_newline = false
+    if t.mode != .InTableText { return }
+    t.mode = t.back
+    let text = std.mem.take(mut t.table_text)
+    if is_blank(text) {
+        t.put_text(mut d, text)
+    } else {
+        t.foster = true
+        t.text_in_body(mut d, text)
+        t.foster = false
+    }
+    t.text = dom.NONE
+}
+
+/// Handles the token again with the rules of `mode`.
+priv fn Tree.redo(mut t: Tree, mode: Mode) {
+    t.mode = mode
+    t.again = true
+}
+
+// --- Characters ---------------------------------------------------------------------------------
+
+/// Handles a part of a text that is only spaces, or has none.
+priv fn Tree.text_part(mut t: Tree, mut d: dom.Dom, run: str, blank: bool) {
+    loop {
+        match t.mode {
+            .Initial => {
+                if blank { return }
+                t.set_quirks(mut d)
+                t.mode = .BeforeHtml
+            }
+            .BeforeHtml => {
+                if blank { return }
+                t.open_html(mut d, [])
+                t.mode = .BeforeHead
+            }
+            .BeforeHead => {
+                if blank { return }
+                t.head = t.insert_tag(mut d, .Head)
+                t.mode = .InHead
+            }
+            .InHead | .InHeadNoscript | .AfterHead if blank => {
+                t.put_text(mut d, run)
+                return
+            }
+            .InHead => {
+                t.pop()
+                t.mode = .AfterHead
+            }
+            .InHeadNoscript => {
+                t.pop()
+                t.mode = .InHead
+            }
+            .AfterHead => {
+                let _ = t.insert_tag(mut d, .Body)
+                t.mode = .InBody
+            }
+            .InTable | .InTableBody | .InRow => {
+                if !(d.nodes[t.current().i].tag is .Table | .Tbody | .Template | .Tfoot | .Thead | .Tr) {
+                    t.foster = true
+                    t.text_in_body(mut d, run)
+                    t.foster = false
+                    return
+                }
+                t.back = t.mode
+                t.mode = .InTableText
+            }
+            .InTableText => {
+                if run.byte(0) != 0 { t.table_text.push(run) }
+                return
+            }
+            .InColumnGroup => {
+                if blank {
+                    t.put_text(mut d, run)
+                    return
+                }
+                if !d.is_tag(t.current(), .Colgroup) { return }
+                t.pop()
+                t.mode = .InTable
+            }
+            .AfterBody | .AfterAfterBody if !blank => t.mode = .InBody
+            .InFrameset | .AfterFrameset => {
+                if blank { t.put_text(mut d, run) }
+                return
+            }
+            .AfterAfterFrameset if !blank => return
+            _ => {
+                t.text_in_body(mut d, run)
+                return
+            }
+        }
+    }
+}
+
+priv fn Tree.text_in_body(mut t: Tree, mut d: dom.Dom, run: str) {
+    if run.byte(0) == 0 { return }
+    t.reopen_formats(mut d)
+    t.put_text(mut d, run)
+    if t.frameset_ok && !is_blank(run) { t.frameset_ok = false }
+}
+
+/// Puts characters where the next node would go. They join the text that is there.
+priv fn Tree.put_text(mut t: Tree, mut d: dom.Dom, run: str) {
+    let place = t.place_in(d, t.current())
+    if d.kind(place.parent) == .Document { return }
+    let before = if place.next.is_some() { d.nodes[place.next.i].prev } else { d.nodes[place.parent.i].last }
+    if before.is_none() || d.kind(before) != .Text {
+        t.text = d.new_text(run.clone())
+        d.insert(place.parent, t.text, place.next)
+        return
+    }
+    // All characters up to the next other token are one change.
+    if d.watching && before != t.text { d.changes.push(.Text { node: before, old: d.nodes[before.i].text.clone() }) }
+    t.text = before
+    d.nodes[before.i].text.push(run)
+    d.touch(before, .Own)
+}
+
+// --- Start tags ---------------------------------------------------------------------------------
+
+priv fn Tree.start_in(mut t: Tree, mut d: dom.Dom, mut k: Tokens, mode: Mode) {
+    let tag = k.tag
+    match mode {
+        .Initial => {
+            t.set_quirks(mut d)
+            t.redo(.BeforeHtml)
+        }
+        .BeforeHtml => {
+            if tag != .Html {
+                t.open_html(mut d, [])
+                t.redo(.BeforeHead)
+                return
+            }
+            t.open_html(mut d, std.mem.take(mut k.attrs))
+            t.mode = .BeforeHead
+        }
+        .BeforeHead => match tag {
+            .Html => t.start_in(mut d, mut k, .InBody)
+            .Head => {
+                t.head = t.insert(mut d, mut k)
+                t.mode = .InHead
+            }
+            _ => {
+                t.head = t.insert_tag(mut d, .Head)
+                t.redo(.InHead)
+            }
+        }
+        .InHead => match tag {
+            .Html => t.start_in(mut d, mut k, .InBody)
+            .Base | .Basefont | .Bgsound | .Link | .Meta => { let _ = t.insert_void(mut d, mut k) }
+            .Title => t.insert_raw(mut d, mut k, .Rcdata)
+            .Noscript if !t.scripts => {
+                let _ = t.insert(mut d, mut k)
+                t.mode = .InHeadNoscript
+            }
+            .Noscript | .Noframes | .Style => t.insert_raw(mut d, mut k, .Rawtext)
+            .Script => t.insert_raw(mut d, mut k, .Script)
+            .Template => t.insert_template(mut d, mut k)
+            .Head => {}
+            _ => {
+                t.pop()
+                t.redo(.AfterHead)
+            }
+        }
+        .InHeadNoscript => match tag {
+            .Html => t.start_in(mut d, mut k, .InBody)
+            .Basefont | .Bgsound | .Link | .Meta | .Noframes | .Style => t.start_in(mut d, mut k, .InHead)
+            .Head | .Noscript => {}
+            _ => {
+                t.pop()
+                t.redo(.InHead)
+            }
+        }
+        .AfterHead => match tag {
+            .Html => t.start_in(mut d, mut k, .InBody)
+            .Body => {
+                let _ = t.insert(mut d, mut k)
+                t.frameset_ok = false
+                t.mode = .InBody
+            }
+            .Frameset => {
+                let _ = t.insert(mut d, mut k)
+                t.mode = .InFrameset
+            }
+            .Base | .Basefont | .Bgsound | .Link | .Meta | .Noframes | .Script | .Style | .Template | .Title => {
+                // These still go into the head.
+                t.open.push(t.head)
+                t.start_in(mut d, mut k, .InHead)
+                t.close(t.head)
+            }
+            .Head => {}
+            _ => {
+                let _ = t.insert_tag(mut d, .Body)
+                t.frameset_ok = true
+                t.redo(.InBody)
+            }
+        }
+        .InTable => match tag {
+            .Caption => {
+                t.pop_to(d, [.Table])
+                t.add_marker()
+                let _ = t.insert(mut d, mut k)
+                t.mode = .InCaption
+            }
+            .Colgroup => {
+                t.pop_to(d, [.Table])
+                let _ = t.insert(mut d, mut k)
+                t.mode = .InColumnGroup
+            }
+            .Col => {
+                t.pop_to(d, [.Table])
+                let _ = t.insert_tag(mut d, .Colgroup)
+                t.redo(.InColumnGroup)
+            }
+            .Tbody | .Tfoot | .Thead => {
+                t.pop_to(d, [.Table])
+                let _ = t.insert(mut d, mut k)
+                t.mode = .InTableBody
+            }
+            .Td | .Th | .Tr => {
+                t.pop_to(d, [.Table])
+                let _ = t.insert_tag(mut d, .Tbody)
+                t.redo(.InTableBody)
+            }
+            .Table => {
+                if t.pop_through(d, .Table, [.Table]) {
+                    t.reset_mode(d)
+                    t.again = true
+                }
+            }
+            .Style | .Script | .Template => t.start_in(mut d, mut k, .InHead)
+            .Input if is_hidden(k.attrs) => { let _ = t.insert_void(mut d, mut k) }
+            .Form => {
+                if t.form.is_some() && t.templates.is_empty() { return }
+                let n = t.insert_void(mut d, mut k)
+                if t.templates.is_empty() { t.form = n }
+            }
+            _ => {
+                t.foster = true
+                t.start_in(mut d, mut k, .InBody)
+                t.foster = false
+            }
+        }
+        .InCaption => match tag {
+            .Caption | .Col | .Colgroup | .Tbody | .Td | .Tfoot | .Th | .Thead | .Tr => {
+                if t.pop_through(d, .Table, [.Caption]) {
+                    t.drop_formats()
+                    t.redo(.InTable)
+                }
+            }
+            _ => t.start_in(mut d, mut k, .InBody)
+        }
+        .InColumnGroup => match tag {
+            .Html => t.start_in(mut d, mut k, .InBody)
+            .Col => { let _ = t.insert_void(mut d, mut k) }
+            .Template => t.start_in(mut d, mut k, .InHead)
+            _ => t.leave_colgroup(d)
+        }
+        .InTableBody => match tag {
+            .Tr => {
+                t.pop_to(d, SECTIONS)
+                let _ = t.insert(mut d, mut k)
+                t.mode = .InRow
+            }
+            .Th | .Td => {
+                t.pop_to(d, SECTIONS)
+                let _ = t.insert_tag(mut d, .Tr)
+                t.redo(.InRow)
+            }
+            .Caption | .Col | .Colgroup | .Tbody | .Tfoot | .Thead => {
+                if t.pop_through(d, .Table, SECTIONS) { t.redo(.InTable) }
+            }
+            _ => t.start_in(mut d, mut k, .InTable)
+        }
+        .InRow => match tag {
+            .Th | .Td => {
+                t.pop_to(d, [.Tr])
+                let _ = t.insert(mut d, mut k)
+                t.mode = .InCell
+                t.add_marker()
+            }
+            .Caption | .Col | .Colgroup | .Tbody | .Tfoot | .Thead | .Tr => {
+                if t.pop_through(d, .Table, [.Tr]) { t.redo(.InTableBody) }
+            }
+            _ => t.start_in(mut d, mut k, .InTable)
+        }
+        .InCell => match tag {
+            .Caption | .Col | .Colgroup | .Tbody | .Td | .Tfoot | .Th | .Thead | .Tr => t.leave_cell(d)
+            _ => t.start_in(mut d, mut k, .InBody)
+        }
+        .InTemplate => match tag {
+            .Base | .Basefont | .Bgsound | .Link | .Meta | .Noframes | .Script | .Style | .Template | .Title => {
+                t.start_in(mut d, mut k, .InHead)
+            }
+            .Caption | .Colgroup | .Tbody | .Tfoot | .Thead => t.fix_template(.InTable)
+            .Col => t.fix_template(.InColumnGroup)
+            .Tr => t.fix_template(.InTableBody)
+            .Td | .Th => t.fix_template(.InRow)
+            _ => t.fix_template(.InBody)
+        }
+        .AfterBody | .AfterAfterBody => if tag == .Html { t.start_in(mut d, mut k, .InBody) } else { t.redo(.InBody) }
+        .InFrameset | .AfterFrameset | .AfterAfterFrameset => match tag {
+            .Html => t.start_in(mut d, mut k, .InBody)
+            .Noframes => t.start_in(mut d, mut k, .InHead)
+            .Frameset if mode == .InFrameset => { let _ = t.insert(mut d, mut k) }
+            .Frame if mode == .InFrameset => { let _ = t.insert_void(mut d, mut k) }
+            _ => {}
+        }
+        _ => t.start_in_body(mut d, mut k)
+    }
+}
+
+priv fn Tree.start_in_body(mut t: Tree, mut d: dom.Dom, mut k: Tokens) {
+    let tag = k.tag
+    match tag {
+        .Html => if t.templates.is_empty() { add_missing(mut d, t.open[0], k.attrs) }
+        .Base | .Basefont | .Bgsound | .Link | .Meta | .Noframes | .Script | .Style | .Template | .Title => {
+            t.start_in(mut d, mut k, .InHead)
+        }
+        .Body => {
+            if t.open.len() < 2 || !d.is_tag(t.open[1], .Body) || !t.templates.is_empty() { return }
+            t.frameset_ok = false
+            add_missing(mut d, t.open[1], k.attrs)
+        }
+        .Frameset => {
+            if t.open.len() < 2 || !d.is_tag(t.open[1], .Body) || !t.frameset_ok { return }
+            d.remove(t.open[1])
+            t.open.truncate(1)
+            let _ = t.insert(mut d, mut k)
+            t.mode = .InFrameset
+        }
+        .Address | .Article | .Aside | .Blockquote | .Center | .Details | .Dialog | .Dir | .Div | .Dl | .Fieldset
+            | .Figcaption | .Figure | .Footer | .Header | .Hgroup | .Main | .Menu | .Nav | .Ol | .P | .Search | .Section
+            | .Summary | .Ul => {
+            t.close_p(d)
+            let _ = t.insert(mut d, mut k)
+        }
+        .H1 | .H2 | .H3 | .H4 | .H5 | .H6 => {
+            t.close_p(d)
+            if is_one_of(d.nodes[t.current().i].tag, HEADINGS) { t.pop() }
+            let _ = t.insert(mut d, mut k)
+        }
+        .Pre | .Listing => {
+            t.close_p(d)
+            let _ = t.insert(mut d, mut k)
+            t.skip_newline = true
+            t.frameset_ok = false
+        }
+        .Form => {
+            if t.form.is_some() && t.templates.is_empty() { return }
+            t.close_p(d)
+            let n = t.insert(mut d, mut k)
+            if t.templates.is_empty() { t.form = n }
+        }
+        .Li | .Dd | .Dt => {
+            t.frameset_ok = false
+            t.close_item(d, tag)
+            t.close_p(d)
+            let _ = t.insert(mut d, mut k)
+        }
+        .Plaintext => {
+            t.close_p(d)
+            let _ = t.insert(mut d, mut k)
+            k.state = .Plaintext
+        }
+        .Button => {
+            let _ = t.pop_through(d, .Normal, [.Button])
+            t.reopen_formats(mut d)
+            let _ = t.insert(mut d, mut k)
+            t.frameset_ok = false
+        }
+        .A => {
+            if t.last_format(.A) is .Some(i) {
+                let old = t.formats[i].node
+                t.adopt(mut d, k)
+                if t.format_of(old) is .Some(still) { let _ = t.formats.try_remove(still) }
+                t.close(old)
+            }
+            t.reopen_formats(mut d)
+            t.insert_format(mut d, mut k)
+        }
+        .B | .Big | .Code | .Em | .Font | .I | .S | .Small | .Strike | .Strong | .Tt | .U => {
+            t.reopen_formats(mut d)
+            t.insert_format(mut d, mut k)
+        }
+        .Nobr => {
+            t.reopen_formats(mut d)
+            if t.find(d, .Normal, [.Nobr]).is_some() {
+                t.adopt(mut d, k)
+                t.reopen_formats(mut d)
+            }
+            t.insert_format(mut d, mut k)
+        }
+        .Applet | .Marquee | .Object => {
+            t.reopen_formats(mut d)
+            let _ = t.insert(mut d, mut k)
+            t.add_marker()
+            t.frameset_ok = false
+        }
+        .Table => {
+            if !t.quirks { t.close_p(d) }
+            let _ = t.insert(mut d, mut k)
+            t.frameset_ok = false
+            t.mode = .InTable
+        }
+        .Area | .Br | .Embed | .Img | .Keygen | .Wbr => {
+            t.reopen_formats(mut d)
+            let _ = t.insert_void(mut d, mut k)
+            t.frameset_ok = false
+        }
+        .Input => {
+            if d.is_tag(t.context, .Select) { return }
+            let _ = t.pop_through(d, .Normal, [.Select])
+            t.reopen_formats(mut d)
+            if !is_hidden(k.attrs) { t.frameset_ok = false }
+            let _ = t.insert_void(mut d, mut k)
+        }
+        .Param | .Source | .Track => { let _ = t.insert_void(mut d, mut k) }
+        .Hr => {
+            t.close_p(d)
+            if t.find(d, .Normal, [.Select]).is_some() { t.close_implied(d, .Other) }
+            let _ = t.insert_void(mut d, mut k)
+            t.frameset_ok = false
+        }
+        .Image => {
+            // Everybody means `<img>`.
+            k.name = "img"
+            k.tag = .Img
+            t.again = true
+        }
+        .Textarea => {
+            t.insert_raw(mut d, mut k, .Rcdata)
+            t.skip_newline = true
+            t.frameset_ok = false
+        }
+        .Xmp => {
+            t.close_p(d)
+            t.reopen_formats(mut d)
+            t.frameset_ok = false
+            t.insert_raw(mut d, mut k, .Rawtext)
+        }
+        .Iframe => {
+            t.frameset_ok = false
+            t.insert_raw(mut d, mut k, .Rawtext)
+        }
+        .Noembed => t.insert_raw(mut d, mut k, .Rawtext)
+        .Noscript if t.scripts => t.insert_raw(mut d, mut k, .Rawtext)
+        .Select => {
+            if d.is_tag(t.context, .Select) || t.pop_through(d, .Normal, [.Select]) { return }
+            t.reopen_formats(mut d)
+            let _ = t.insert(mut d, mut k)
+            t.frameset_ok = false
+        }
+        .Option | .Optgroup => {
+            if t.find(d, .Normal, [.Select]).is_some() {
+                t.close_implied(d, if tag == .Option { .Optgroup } else { .Other })
+            } else if d.is_tag(t.current(), .Option) {
+                t.pop()
+            }
+            t.reopen_formats(mut d)
+            let _ = t.insert(mut d, mut k)
+        }
+        .Rb | .Rtc | .Rp | .Rt => {
+            if t.find(d, .Normal, [.Ruby]).is_some() { t.close_implied(d, if tag is .Rp | .Rt { .Rtc } else { .Other }) }
+            let _ = t.insert(mut d, mut k)
+        }
+        .Math | .Svg => {
+            t.reopen_formats(mut d)
+            t.insert_foreign(mut d, mut k, if tag == .Math { .Math } else { .Svg })
+        }
+        .Caption | .Col | .Colgroup | .Frame | .Head | .Tbody | .Td | .Tfoot | .Th | .Thead | .Tr => {}
+        _ => {
+            t.reopen_formats(mut d)
+            let _ = t.insert(mut d, mut k)
+        }
+    }
+}
+
+// --- End tags -----------------------------------------------------------------------------------
+
+priv fn Tree.end_in(mut t: Tree, mut d: dom.Dom, mut k: Tokens, mode: Mode) {
+    let tag = k.tag
+    // These ones make the elements that every document has, where others are ignored.
+    let common = tag is .Body | .Html | .Br
+    match mode {
+        .Initial => {
+            t.set_quirks(mut d)
+            t.redo(.BeforeHtml)
+        }
+        .BeforeHtml => {
+            if !common && tag != .Head { return }
+            t.open_html(mut d, [])
+            t.redo(.BeforeHead)
+        }
+        .BeforeHead => {
+            if !common && tag != .Head { return }
+            t.head = t.insert_tag(mut d, .Head)
+            t.redo(.InHead)
+        }
+        .InHead => {
+            if tag == .Template { t.end_template(mut d) }
+            if !common && tag != .Head { return }
+            t.pop()
+            t.mode = .AfterHead
+            t.again = common
+        }
+        .InHeadNoscript => {
+            if tag != .Noscript && tag != .Br { return }
+            t.pop()
+            t.mode = .InHead
+            t.again = tag == .Br
+        }
+        .AfterHead => {
+            if tag == .Template { t.end_template(mut d) }
+            if !common { return }
+            let _ = t.insert_tag(mut d, .Body)
+            t.frameset_ok = true
+            t.redo(.InBody)
+        }
+        .Text => {
+            let n = t.current()
+            t.pop()
+            t.mode = t.back
+            if d.is_tag(n, .Script) { t.script = n }
+        }
+        .InTable => match tag {
+            .Table => if t.pop_through(d, .Table, [.Table]) { t.reset_mode(d) }
+            .Body | .Caption | .Col | .Colgroup | .Html | .Tbody | .Td | .Tfoot | .Th | .Thead | .Tr => {}
+            .Template => t.end_template(mut d)
+            _ => {
+                t.foster = true
+                t.end_in_body(mut d, mut k)
+                t.foster = false
+            }
+        }
+        .InCaption => match tag {
+            .Caption | .Table => {
+                if !t.pop_through(d, .Table, [.Caption]) { return }
+                t.drop_formats()
+                t.mode = .InTable
+                t.again = tag == .Table
+            }
+            .Body | .Col | .Colgroup | .Html | .Tbody | .Td | .Tfoot | .Th | .Thead | .Tr => {}
+            _ => t.end_in_body(mut d, mut k)
+        }
+        .InColumnGroup => match tag {
+            .Col => {}
+            .Template => t.end_template(mut d)
+            _ => {
+                t.leave_colgroup(d)
+                if tag == .Colgroup { t.again = false }
+            }
+        }
+        .InTableBody => match tag {
+            .Tbody | .Tfoot | .Thead => {
+                if t.find(d, .Table, [tag]).is_some() && t.pop_through(d, .Table, SECTIONS) { t.mode = .InTable }
+            }
+            .Table => if t.pop_through(d, .Table, SECTIONS) { t.redo(.InTable) }
+            .Body | .Caption | .Col | .Colgroup | .Html | .Td | .Th | .Tr => {}
+            _ => t.end_in(mut d, mut k, .InTable)
+        }
+        .InRow => match tag {
+            .Tr => if t.pop_through(d, .Table, [.Tr]) { t.mode = .InTableBody }
+            .Table => if t.pop_through(d, .Table, [.Tr]) { t.redo(.InTableBody) }
+            .Tbody | .Tfoot | .Thead => {
+                if t.find(d, .Table, [tag]).is_some() && t.pop_through(d, .Table, [.Tr]) { t.redo(.InTableBody) }
+            }
+            .Body | .Caption | .Col | .Colgroup | .Html | .Td | .Th => {}
+            _ => t.end_in(mut d, mut k, .InTable)
+        }
+        .InCell => match tag {
+            .Td | .Th => {
+                if !t.pop_through(d, .Table, [tag]) { return }
+                t.drop_formats()
+                t.mode = .InRow
+            }
+            .Body | .Caption | .Col | .Colgroup | .Html => {}
+            .Table | .Tbody | .Tfoot | .Thead | .Tr => if t.find(d, .Table, [tag]).is_some() { t.leave_cell(d) }
+            _ => t.end_in_body(mut d, mut k)
+        }
+        .InTemplate => if tag == .Template { t.end_template(mut d) }
+        .AfterBody => {
+            if tag != .Html {
+                t.redo(.InBody)
+            } else if t.context.is_none() {
+                t.mode = .AfterAfterBody
+            }
+        }
+        .InFrameset => {
+            if tag != .Frameset || t.open.len() < 2 { return }
+            t.pop()
+            if t.context.is_none() && !d.is_tag(t.current(), .Frameset) { t.mode = .AfterFrameset }
+        }
+        .AfterFrameset => if tag == .Html { t.mode = .AfterAfterFrameset }
+        .AfterAfterBody => t.redo(.InBody)
+        .AfterAfterFrameset => {}
+        _ => t.end_in_body(mut d, mut k)
+    }
+}
+
+priv fn Tree.end_in_body(mut t: Tree, mut d: dom.Dom, mut k: Tokens) {
+    let tag = k.tag
+    match tag {
+        .Template => t.end_template(mut d)
+        .Body | .Html => {
+            if t.find(d, .Normal, [.Body]).is_none() { return }
+            t.mode = .AfterBody
+            t.again = tag == .Html
+        }
+        .Address | .Article | .Aside | .Blockquote | .Button | .Center | .Dd | .Details | .Dialog | .Dir | .Div | .Dl | .Dt
+            | .Fieldset | .Figcaption | .Figure | .Footer | .Header | .Hgroup | .Listing | .Main | .Menu | .Nav | .Ol | .Pre
+            | .Search | .Section | .Select | .Summary | .Ul => {
+            let _ = t.pop_through(d, .Normal, [tag])
+        }
+        .Form => {
+            if !t.templates.is_empty() {
+                let _ = t.pop_through(d, .Normal, [.Form])
+                return
+            }
+            let form = std.mem.replace(mut t.form, dom.NONE)
+            let .Some(i) = t.open_index(form) else { return }
+            if !t.is_in_scope(d, i) { return }
+            t.close_implied(d, .Other)
+            t.close(form)
+        }
+        .P => {
+            if t.find(d, .Button, [.P]).is_none() { let _ = t.insert_tag(mut d, .P) }
+            t.close_p(d)
+        }
+        .Li => { let _ = t.pop_through(d, .List, [.Li]) }
+        .H1 | .H2 | .H3 | .H4 | .H5 | .H6 => { let _ = t.pop_through(d, .Normal, HEADINGS) }
+        .A | .B | .Big | .Code | .Em | .Font | .I | .Nobr | .S | .Small | .Strike | .Strong | .Tt | .U => t.adopt(mut d, k)
+        .Applet | .Marquee | .Object => if t.pop_through(d, .Normal, [tag]) { t.drop_formats() }
+        .Br => {
+            k.attrs.clear()
+            t.start_in_body(mut d, mut k)
+        }
+        _ => t.end_other(d, k)
+    }
+}
+
+/// Closes the innermost element with the name of the tag, unless it is outside of a special one.
+priv fn Tree.end_other(mut t: Tree, d: dom.Dom, k: Tokens) {
+    let i = t.open.len()
+    while i > 0 {
+        i -= 1
+        let n = t.open[i]
+        if d.nodes[n.i].space == .Html && d.nodes[n.i].tag == k.tag && (k.tag != .Other || d.tag_name(n) == k.name) {
+            if i > 0 { t.open.truncate(i) }
+            return
+        }
+        if is_special(d, n) { return }
+    }
+}
+
+// --- SVG and MathML -----------------------------------------------------------------------------
+
+/// The element that decides whether the rules of HTML apply.
+@inline(always)
+priv fn Tree.adjusted(t: Tree) -> dom.NodeId { if t.open.len() == 1 && t.context.is_some() { t.context } else { t.current() } }
+
+/// Whether `<![CDATA[` starts text here.
+@inline(always)
+pub fn Tree.is_foreign(t: Tree, d: dom.Dom) -> bool { d.nodes[t.adjusted().i].space != .Html }
+
+/// Handles a start tag inside of SVG or MathML. Answers `false` when it leaves them.
+priv fn Tree.start_foreign(mut t: Tree, mut d: dom.Dom, mut k: Tokens) -> bool {
+    let leaves = match k.tag {
+        .B | .Big | .Blockquote | .Body | .Br | .Center | .Code | .Dd | .Div | .Dl | .Dt | .Em | .Embed | .H1 | .H2 | .H3
+            | .H4 | .H5 | .H6 | .Head | .Hr | .I | .Img | .Li | .Listing | .Menu | .Meta | .Nobr | .Ol | .P | .Pre | .Ruby
+            | .S | .Small | .Span | .Strong | .Strike | .Sub | .Sup | .Table | .Tt | .U | .Ul | .Var => true
+        .Font => k.attrs.any { a => a.name == "color" || a.name == "face" || a.name == "size" }
+        _ => false
+    }
+    if leaves {
+        t.leave_foreign(d)
+        return false
+    }
+    t.insert_foreign(mut d, mut k, d.nodes[t.adjusted().i].space)
+    true
+}
+
+/// Handles an end tag inside of SVG or MathML. Answers `false` when the rules of HTML apply.
+priv fn Tree.end_foreign(mut t: Tree, d: dom.Dom, k: Tokens) -> bool {
+    if k.tag is .Br | .P {
+        t.leave_foreign(d)
+        return false
+    }
+    let n = t.current()
+    if k.tag == .Script && is_named(d, n, .Svg, "script") {
+        t.pop()
+        t.script = n
+        return true
+    }
+    let i = t.open.len() - 1
+    while i > 0 {
+        if std.text.eq_ignore_ascii_case(d.tag_name(t.open[i]), k.name) {
+            t.open.truncate(i)
+            return true
+        }
+        i -= 1
+        if d.nodes[t.open[i].i].space == .Html { return false }
+    }
+    true
+}
+
+priv fn Tree.leave_foreign(mut t: Tree, d: dom.Dom) {
+    while t.open.len() > 1 {
+        let n = t.current()
+        if d.nodes[n.i].space == .Html || is_text_point(d, n) || is_html_point(d, n) { return }
+        t.pop()
+    }
+}
+
+priv fn Tree.insert_foreign(mut t: Tree, mut d: dom.Dom, mut k: Tokens, space: dom.Space) {
+    let name = std.mem.take(mut k.name)
+    let attrs = std.mem.take(mut k.attrs)
+    if space == .Svg {
+        name = as_written(SVG_TAGS, move name)
+        for a in mut attrs { a.name = as_written(SVG_ATTRS, std.mem.take(mut a.name)) }
+    }
+    if space == .Math { for a in mut attrs { if a.name == "definitionurl" { a.name = "definitionURL" } } }
+    let n = d.new_element_in(name, space)
+    set_attrs(mut d, n, move attrs)
+    t.push_new(mut d, n)
+    if !k.self_closing { return }
+    t.pop()
+    if is_named(d, n, .Svg, "script") { t.script = n }
+}
+
+/// The spelling of `name` in `known`, which ignores case; `name` itself when it isn't there.
+priv fn as_written(known: [str], move name: str) -> str {
+    for k in known { if std.text.eq_ignore_ascii_case(k, name) { return k.clone() } }
+    name
+}
+
+priv fn is_named(d: dom.Dom, n: dom.NodeId, space: dom.Space, name: str) -> bool {
+    d.nodes[n.i].space == space && d.words.text(d.nodes[n.i].name) == name
+}
+
+/// A MathML text integration point: text and most tags in it are HTML.
+priv fn is_text_point(d: dom.Dom, n: dom.NodeId) -> bool {
+    d.nodes[n.i].space == .Math && (match d.words.text(d.nodes[n.i].name) {
+        "mi" | "mo" | "mn" | "ms" | "mtext" => true
+        _ => false
+    })
+}
+
+/// An HTML integration point: what is in it is HTML.
+priv fn is_html_point(d: dom.Dom, n: dom.NodeId) -> bool {
+    match d.nodes[n.i].space {
+        .Svg => match d.words.text(d.nodes[n.i].name) {
+            "foreignObject" | "desc" | "title" => true
+            _ => false
+        }
+        .Math => {
+            if !is_named(d, n, .Math, "annotation-xml") { return false }
+            let encoding = d.attr_or_empty(n, "encoding").ascii_lower_str()
+            encoding == "text/html" || encoding == "application/xhtml+xml"
+        }
+        _ => false
+    }
+}
+
+// --- Open elements ------------------------------------------------------------------------------
+
+/// The innermost open element, or `NONE`.
+@inline(always)
+priv fn Tree.current(t: Tree) -> dom.NodeId { if t.open.len() > 0 { t.open[t.open.len() - 1] } else { dom.NONE } }
+
+/// Closes the innermost element. `<html>` stays.
+priv fn Tree.pop(mut t: Tree) { if t.open.len() > 1 { t.open.truncate(t.open.len() - 1) } }
+
+/// The place of `n` among the open elements.
+priv fn Tree.open_index(t: Tree, n: dom.NodeId) -> Option<u64> {
+    let i = t.open.len()
+    while i > 0 {
+        i -= 1
+        if t.open[i] == n { return .Some(i) }
+    }
+    .None
+}
+
+/// Takes `n` out of the open elements, with others staying open inside of it.
+priv fn Tree.close(mut t: Tree, n: dom.NodeId) { if t.open_index(n) is .Some(i) { let _ = t.open.try_remove(i) } }
+
+/// How far `find` looks: the elements it can't see out of.
+@derive(Copy, Eq)
+priv enum Scope { Normal, List, Button, Table }
+
+@inline(always)
+priv fn is_one_of(tag: dom.Tag, tags: [dom.Tag]) -> bool { tags.any { x => x == tag } }
+
+/// The innermost open element with one of these tags, if it is in scope.
+priv fn Tree.find(t: Tree, d: dom.Dom, scope: Scope, tags: [dom.Tag]) -> Option<u64> {
+    let i = t.open.len()
+    while i > 0 {
+        i -= 1
+        let n = t.open[i]
+        if is_one_of(d.nodes[n.i].tag, tags) { return .Some(i) }
+        if ends_scope(d, n, scope) { return .None }
+    }
+    .None
+}
+
+/// Whether the open element at `i` is in scope.
+priv fn Tree.is_in_scope(t: Tree, d: dom.Dom, i: u64) -> bool {
+    for at in i + 1..t.open.len() { if ends_scope(d, t.open[at], .Normal) { return false } }
+    true
+}
+
+priv fn ends_scope(d: dom.Dom, n: dom.NodeId, scope: Scope) -> bool {
+    let tag = d.nodes[n.i].tag
+    if scope == .Table { return tag is .Html | .Table | .Template }
+    match tag {
+        .Applet | .Caption | .Html | .Table | .Td | .Th | .Marquee | .Object | .Select | .Template => true
+        .Ol | .Ul => scope == .List
+        .Button => scope == .Button
+        .Other => is_special_foreign(d, n)
+        _ => false
+    }
+}
+
+priv fn is_special_foreign(d: dom.Dom, n: dom.NodeId) -> bool {
+    d.nodes[n.i].space != .Html && (is_text_point(d, n) || is_named(d, n, .Math, "annotation-xml") || is_html_point(d, n))
+}
+
+/// The category "special" of the standard.
+priv fn is_special(d: dom.Dom, n: dom.NodeId) -> bool {
+    match d.nodes[n.i].tag {
+        .Address | .Applet | .Area | .Article | .Aside | .Base | .Basefont | .Bgsound | .Blockquote | .Body | .Br | .Button
+            | .Caption | .Center | .Col | .Colgroup | .Dd | .Details | .Dir | .Div | .Dl | .Dt | .Embed | .Fieldset
+            | .Figcaption | .Figure | .Footer | .Form | .Frame | .Frameset | .H1 | .H2 | .H3 | .H4 | .H5 | .H6 | .Head
+            | .Header | .Hgroup | .Hr | .Html | .Iframe | .Img | .Input | .Keygen | .Li | .Link | .Listing | .Main | .Marquee
+            | .Menu | .Meta | .Nav | .Noembed | .Noframes | .Noscript | .Object | .Ol | .P | .Param | .Plaintext | .Pre
+            | .Script | .Search | .Section | .Select | .Source | .Style | .Summary | .Table | .Tbody | .Td | .Template
+            | .Textarea | .Tfoot | .Th | .Thead | .Title | .Tr | .Track | .Ul | .Wbr | .Xmp => true
+        .Other => is_special_foreign(d, n)
+        _ => false
+    }
+}
+
+/// Closes the innermost element with one of these tags and everything inside of it. Answers `false`
+/// when there is none in scope.
+priv fn Tree.pop_through(mut t: Tree, d: dom.Dom, scope: Scope, tags: [dom.Tag]) -> bool {
+    let .Some(i) = t.find(d, scope, tags) else { return false }
+    if i > 0 { t.open.truncate(i) }
+    true
+}
+
+/// Closes elements up to one of these, or up to a template: "clear the stack back to" of the standard.
+priv fn Tree.pop_to(mut t: Tree, d: dom.Dom, tags: [dom.Tag]) {
+    loop {
+        let tag = d.nodes[t.current().i].tag
+        if t.open.len() < 2 || tag == .Template || is_one_of(tag, tags) { return }
+        t.pop()
+    }
+}
+
+/// Closes elements whose end tag may be left out, but not `keep`: "generate implied end tags".
+priv fn Tree.close_implied(mut t: Tree, d: dom.Dom, keep: dom.Tag) {
+    loop {
+        let tag = d.nodes[t.current().i].tag
+        if tag == keep || !(tag is .Dd | .Dt | .Li | .Optgroup | .Option | .P | .Rb | .Rp | .Rt | .Rtc) { return }
+        t.pop()
+    }
+}
+
+priv fn Tree.close_p(mut t: Tree, d: dom.Dom) { let _ = t.pop_through(d, .Button, [.P]) }
+
+/// Closes the list item before a new `<li>`, `<dd>` or `<dt>`.
+priv fn Tree.close_item(mut t: Tree, d: dom.Dom, tag: dom.Tag) {
+    let i = t.open.len()
+    while i > 1 {
+        i -= 1
+        let x = d.nodes[t.open[i].i].tag
+        if x == tag || tag != .Li && x is .Dd | .Dt {
+            t.open.truncate(i)
+            return
+        }
+        if is_special(d, t.open[i]) && !(x is .Address | .Div | .P) { return }
+    }
+}
+
+priv fn Tree.leave_colgroup(mut t: Tree, d: dom.Dom) {
+    if !d.is_tag(t.current(), .Colgroup) { return }
+    t.pop()
+    t.redo(.InTable)
+}
+
+priv fn Tree.leave_cell(mut t: Tree, d: dom.Dom) {
+    let _ = t.pop_through(d, .Table, [.Td, .Th])
+    t.drop_formats()
+    t.redo(.InRow)
+}
+
+/// "Reset the insertion mode appropriately": finds the mode from the open elements.
+priv fn Tree.reset_mode(mut t: Tree, d: dom.Dom) {
+    let i = t.open.len()
+    while i > 0 {
+        i -= 1
+        let last = i == 0
+        let n = if last && t.context.is_some() { t.context } else { t.open[i] }
+        t.mode = match d.nodes[n.i].tag {
+            .Td | .Th if !last => .InCell
+            .Tr => .InRow
+            .Tbody | .Tfoot | .Thead => .InTableBody
+            .Caption => .InCaption
+            .Colgroup => .InColumnGroup
+            .Table => .InTable
+            .Template => if t.templates.is_empty() { .InBody } else { t.templates[t.templates.len() - 1] }
+            .Head if !last => .InHead
+            .Body => .InBody
+            .Frameset => .InFrameset
+            .Html => if t.head.is_none() { .BeforeHead } else { .AfterHead }
+            _ => {
+                if !last { continue }
+                .InBody
+            }
+        }
+        return
+    }
+}
+
+// --- New elements -------------------------------------------------------------------------------
+
+/// "The appropriate place for inserting a node" inside of `target`.
+priv fn Tree.place_in(t: Tree, d: dom.Dom, target: dom.NodeId) -> Place {
+    let place = Place { parent: target, next: dom.NONE }
+    if t.foster && d.nodes[target.i].tag is .Table | .Tbody | .Tfoot | .Thead | .Tr {
+        let i = t.open.len()
+        while i > 0 {
+            i -= 1
+            place.parent = t.open[i]
+            let tag = d.nodes[place.parent.i].tag
+            if tag == .Template { break }
+            if tag == .Table && i > 0 {
+                let parent = d.nodes[t.open[i].i].parent
+                place = if parent.is_some() { Place { parent, next: t.open[i] } } else { Place { parent: t.open[i - 1], next: dom.NONE } }
+                break
+            }
+        }
+    }
+    if d.is_tag(place.parent, .Template) { return Place { parent: d.nodes[place.parent.i].content, next: dom.NONE } }
+    // `innerHTML` has an `<html>` of its own that nobody sees.
+    if t.context.is_some() && place.parent == t.open[0] { place.parent = t.root }
+    place
+}
+
+priv fn has_element(d: dom.Dom, n: dom.NodeId) -> bool {
+    let c = d.nodes[n.i].first
+    while c.is_some() && !d.is_element(c) { c = d.nodes[c.i].next }
+    c.is_some()
+}
+
+priv fn insert_at(mut d: dom.Dom, place: Place, n: dom.NodeId) {
+    // A script can make a table the only element that its document may have.
+    if d.kind(place.parent) == .Document && has_element(d, place.parent) { return }
+    d.insert(place.parent, n, place.next)
+}
+
+/// Gives a new element its attributes.
+priv fn set_attrs(mut d: dom.Dom, n: dom.NodeId, move attrs: Vec<dom.Attr>) {
+    // Nobody can have an eye on it yet.
+    let watching = std.mem.replace(mut d.watching, false)
+    for a in move attrs {
+        if a.name == "id" || a.name == "class" { d.set_attr(n, a.name, a.value.clone()) } else { d.nodes[n.i].attrs.push(move a) }
+    }
+    d.watching = watching
+}
+
+priv fn add_missing(mut d: dom.Dom, n: dom.NodeId, attrs: Vec<dom.Attr>) {
+    for a in attrs { if !d.has_attr(n, a.name) { d.set_attr(n, a.name, a.value.clone()) } }
+}
+
+/// Inserts and opens the element of a start tag.
+priv fn Tree.insert(mut t: Tree, mut d: dom.Dom, mut k: Tokens) -> dom.NodeId {
+    let n = d.new_element(k.name)
+    set_attrs(mut d, n, std.mem.take(mut k.attrs))
+    t.push_new(mut d, n)
+    n
+}
+
+/// Inserts and opens an element that the document left out.
+priv fn Tree.insert_tag(mut t: Tree, mut d: dom.Dom, tag: dom.Tag) -> dom.NodeId {
+    let n = d.new_element(tag.text())
+    t.push_new(mut d, n)
+    n
+}
+
+priv fn Tree.push_new(mut t: Tree, mut d: dom.Dom, n: dom.NodeId) {
+    if t.open.len() >= MAX_OPEN { t.pop() }
+    insert_at(mut d, t.place_in(d, t.current()), n)
+    t.open.push(n)
+}
+
+/// Inserts an element that can't have anything inside.
+priv fn Tree.insert_void(mut t: Tree, mut d: dom.Dom, mut k: Tokens) -> dom.NodeId {
+    let n = d.new_element(k.name)
+    set_attrs(mut d, n, std.mem.take(mut k.attrs))
+    insert_at(mut d, t.place_in(d, t.current()), n)
+    n
+}
+
+/// Inserts an element that has only text inside, up to its end tag.
+priv fn Tree.insert_raw(mut t: Tree, mut d: dom.Dom, mut k: Tokens, state: State) {
+    let _ = t.insert(mut d, mut k)
+    k.state = state
+    k.raw_end = "</${k.name}"
+    t.back = t.mode
+    t.mode = .Text
+}
+
+priv fn Tree.open_html(mut t: Tree, mut d: dom.Dom, move attrs: Vec<dom.Attr>) {
+    let n = d.new_element("html")
+    set_attrs(mut d, n, move attrs)
+    insert_at(mut d, Place { parent: t.root, next: dom.NONE }, n)
+    t.open.push(n)
+}
+
+// --- Templates ----------------------------------------------------------------------------------
+
+/// The index of the innermost open element with this tag.
+priv fn Tree.last_open(t: Tree, d: dom.Dom, tag: dom.Tag) -> Option<u64> {
+    let i = t.open.len()
+    while i > 0 {
+        i -= 1
+        if d.is_tag(t.open[i], tag) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Tree.insert_template(mut t: Tree, mut d: dom.Dom, mut k: Tokens) {
+    t.add_marker()
+    t.frameset_ok = false
+    t.mode = .InTemplate
+    t.templates.push(.InTemplate)
+    let host = t.current()
+    // The template of a shadow root stays out of the tree, and its content becomes the shadow root.
+    // The mode, open or closed, has no place in the tree yet.
+    let shadow = t.context.is_none() && t.root == dom.DOCUMENT && t.open.len() > 1 && d.nodes[host.i].shadow.is_none()
+        && can_have_shadow(d, host) && (k.attrs.any { a =>
+            a.name == "shadowrootmode"
+                && (std.text.eq_ignore_ascii_case(a.value, "open") || std.text.eq_ignore_ascii_case(a.value, "closed"))
+        })
+    if !shadow {
+        let _ = t.insert(mut d, mut k)
+        return
+    }
+    let n = d.new_element("template")
+    let root = d.nodes[n.i].content
+    d.nodes[root.i].host = host
+    d.nodes[host.i].shadow = root
+    d.touch(host, .All)
+    // So that whoever looks for lost nodes finds where it belongs.
+    d.nodes[n.i].host = host
+    if t.open.len() >= MAX_OPEN { t.pop() }
+    t.open.push(n)
+}
+
+/// Whether the standard allows a shadow root there.
+priv fn can_have_shadow(d: dom.Dom, n: dom.NodeId) -> bool {
+    match d.nodes[n.i].tag {
+        .Article | .Aside | .Blockquote | .Body | .Div | .Footer | .H1 | .H2 | .H3 | .H4 | .H5 | .H6 | .Header | .Main | .Nav
+            | .P | .Section | .Span => true
+        .Other => d.nodes[n.i].space == .Html && d.tag_name(n).contains("-")
+        _ => false
+    }
+}
+
+priv fn Tree.end_template(mut t: Tree, mut d: dom.Dom) {
+    let .Some(i) = t.last_open(d, .Template) else { return }
+    let n = t.open[i]
+    t.open.truncate(i)
+    t.drop_formats()
+    let _ = t.templates.try_pop()
+    t.reset_mode(d)
+    if d.nodes[n.i].host.is_none() { return }
+    // It only served to open a shadow root.
+    d.nodes[n.i].content = dom.NONE
+    d.free_tree(n)
+}
+
+/// What is in the template decided how the rest of it is read.
+priv fn Tree.fix_template(mut t: Tree, mode: Mode) {
+    let _ = t.templates.try_pop()
+    t.templates.push(mode)
+    t.redo(mode)
+}
+
+// --- Formatting elements ------------------------------------------------------------------------
+
+priv fn Tree.add_marker(mut t: Tree) { t.add_format(Format { node: dom.NONE, tag: .Other, attrs: [] }) }
+
+priv fn Tree.add_format(mut t: Tree, move f: Format) {
+    if t.formats.len() >= MAX_OPEN { let _ = t.formats.try_remove(0) }
+    t.formats.push(move f)
+}
+
+/// Forgets the entries after the last marker, and the marker.
+priv fn Tree.drop_formats(mut t: Tree) {
+    while t.formats.try_pop() is .Some(f) { if f.node.is_none() { return } }
+}
+
+/// The place of the entry for `n`.
+priv fn Tree.format_of(t: Tree, n: dom.NodeId) -> Option<u64> { t.formats.find_index { f => f.node == n } }
+
+/// The last entry with this tag after the last marker.
+priv fn Tree.last_format(t: Tree, tag: dom.Tag) -> Option<u64> {
+    let i = t.formats.len()
+    while i > 0 && t.formats[i - 1].node.is_some() {
+        i -= 1
+        if t.formats[i].tag == tag { return .Some(i) }
+    }
+    .None
+}
+
+/// Inserts a formatting element and remembers it. Of those that are alike, only three count.
+priv fn Tree.insert_format(mut t: Tree, mut d: dom.Dom, mut k: Tokens) {
+    let attrs = k.attrs.clone()
+    let node = t.insert(mut d, mut k)
+    let alike: u32 = 0
+    let first: u64 = 0
+    let i = t.formats.len()
+    while i > 0 && t.formats[i - 1].node.is_some() {
+        i -= 1
+        if t.formats[i].tag == k.tag && same_attrs(t.formats[i].attrs, attrs) {
+            alike += 1
+            first = i
+        }
+    }
+    if alike >= 3 { let _ = t.formats.try_remove(first) }
+    t.add_format(Format { node, tag: k.tag, attrs: move attrs })
+}
+
+priv fn same_attrs(a: Vec<dom.Attr>, b: Vec<dom.Attr>) -> bool {
+    a.len() == b.len() && (a.all { x => b.any { y => x.name == y.name && x.value == y.value } })
+}
+
+/// A new element like the one of the entry at `i`, which it replaces there.
+priv fn Tree.renew_format(mut t: Tree, mut d: dom.Dom, i: u64) -> dom.NodeId {
+    let n = d.new_element(t.formats[i].tag.text())
+    set_attrs(mut d, n, t.formats[i].attrs.clone())
+    t.formats[i].node = n
+    n
+}
+
+/// "Reconstruct the active formatting elements": opens those again that were closed by the end of
+/// something around them.
+priv fn Tree.reopen_formats(mut t: Tree, mut d: dom.Dom) {
+    let i = t.formats.len()
+    while i > 0 && t.formats[i - 1].node.is_some() && t.open_index(t.formats[i - 1].node).is_none() { i -= 1 }
+    while i < t.formats.len() {
+        let n = t.renew_format(mut d, i)
+        t.push_new(mut d, n)
+        i += 1
+    }
+}
+
+/// The "adoption agency algorithm": closes a formatting element. What is still open inside of it gets
+/// a copy of its own.
+priv fn Tree.adopt(mut t: Tree, mut d: dom.Dom, k: Tokens) {
+    let now = t.current()
+    if d.is_tag(now, k.tag) && t.format_of(now).is_none() {
+        t.pop()
+        return
+    }
+    for _ in 0..8 {
+        let .Some(f) = t.last_format(k.tag) else {
+            t.end_other(d, k)
+            return
+        }
+        let node = t.formats[f].node
+        let .Some(at) = t.open_index(node) else {
+            let _ = t.formats.try_remove(f)
+            return
+        }
+        if at == 0 || !t.is_in_scope(d, at) { return }
+        // The furthest block is the outermost special element inside.
+        let block = at + 1
+        while block < t.open.len() && !is_special(d, t.open[block]) { block += 1 }
+        if block == t.open.len() {
+            t.open.truncate(at)
+            let _ = t.formats.try_remove(f)
+            return
+        }
+        let furthest = t.open[block]
+        let above = t.open[at - 1]
+        let last = furthest
+        // Before which entry of the list the copy goes.
+        let bookmark = f
+        let steps: u32 = 0
+        let i = block
+        while i > at + 1 {
+            i -= 1
+            steps += 1
+            let n = t.open[i]
+            let entry = t.format_of(n)
+            if entry is .Some(e) && steps > 3 {
+                let _ = t.formats.try_remove(e)
+                if e < bookmark { bookmark -= 1 }
+                entry = .None
+            }
+            let .Some(e) = entry else {
+                let _ = t.open.try_remove(i)
+                continue
+            }
+            let copy = t.renew_format(mut d, e)
+            t.open[i] = copy
+            if last == furthest { bookmark = e + 1 }
+            d.append(copy, last)
+            last = copy
+        }
+        let place = t.place_in(d, above)
+        d.remove(last)
+        // A script can have moved things so that they would end up inside of themselves.
+        if !is_around(d, last, place.parent) { insert_at(mut d, place, last) }
+        let .Some(from) = t.format_of(node) else { return }
+        let copy = t.renew_format(mut d, from)
+        while d.nodes[furthest.i].first.is_some() { d.append(copy, d.nodes[furthest.i].first) }
+        d.append(furthest, copy)
+        for x in from + 1..bookmark { t.formats.swap(x - 1, x) }
+        for x in bookmark..from { t.formats.swap(x, from) }
+        // The copy is open inside of the block.
+        t.open[at] = copy
+        for x in at..t.open_index(furthest) ?? at { t.open.swap(x, x + 1) }
+    }
+}
+
+/// Whether `n` is `at` or somewhere around it, out of templates and shadow trees too.
+priv fn is_around(d: dom.Dom, n: dom.NodeId, at: dom.NodeId) -> bool {
+    let x = at
+    while x.is_some() && x != n { x = if d.nodes[x.i].parent.is_some() { d.nodes[x.i].parent } else { d.nodes[x.i].host } }
+    x.is_some()
+}
+
+// --- Quirks -------------------------------------------------------------------------------------
+
+priv fn Tree.set_quirks(mut t: Tree, mut d: dom.Dom) {
+    t.quirks = true
+    if t.root == dom.DOCUMENT { d.quirks = true }
+}
+
+priv fn asks_for_quirks(x: Doctype) -> bool {
+    if x.broken || x.name != "html" { return true }
+    if x.system is .Some(id) && std.text.eq_ignore_ascii_case(id, "http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd") {
+        return true
+    }
+    let .Some(public) = x.public else { return false }
+    let id = public.ascii_lower_str()
+    if id == "-//w3o//dtd w3 html strict 3.0//en//" || id == "-/w3c/dtd html 4.0 transitional/en" || id == "html" { return true }
+    if (x.system ?? "") == "" && (id.starts_with("-//w3c//dtd html 4.01 frameset//") || id.starts_with("-//w3c//dtd html 4.01 transitional//")) {
+        return true
+    }
+    QUIRKY.any { start => id.starts_with(start) }
+}
+
+priv fn is_hidden(attrs: Vec<dom.Attr>) -> bool {
+    attrs.any { a => a.name == "type" && std.text.eq_ignore_ascii_case(a.value, "hidden") }
+}
+
+priv fn is_blank(text: str) -> bool {
+    let b: [u8] = text
+    b.all { c => is_space(c) }
+}
+
+/// How public identifiers start that ask for quirks, in lower case.
+priv const QUIRKY: [str; 55] = [
+    "+//silmaril//dtd html pro v0r11 19970101//", "-//as//dtd html 3.0 aswedit + extensions//",
+    "-//advasoft ltd//dtd html 3.0 aswedit + extensions//", "-//ietf//dtd html 2.0 level 1//",
+    "-//ietf//dtd html 2.0 level 2//", "-//ietf//dtd html 2.0 strict level 1//", "-//ietf//dtd html 2.0 strict level 2//",
+    "-//ietf//dtd html 2.0 strict//", "-//ietf//dtd html 2.0//", "-//ietf//dtd html 2.1e//", "-//ietf//dtd html 3.0//",
+    "-//ietf//dtd html 3.2 final//", "-//ietf//dtd html 3.2//", "-//ietf//dtd html 3//", "-//ietf//dtd html level 0//",
+    "-//ietf//dtd html level 1//", "-//ietf//dtd html level 2//", "-//ietf//dtd html level 3//",
+    "-//ietf//dtd html strict level 0//", "-//ietf//dtd html strict level 1//", "-//ietf//dtd html strict level 2//",
+    "-//ietf//dtd html strict level 3//", "-//ietf//dtd html strict//", "-//ietf//dtd html//",
+    "-//metrius//dtd metrius presentational//", "-//microsoft//dtd internet explorer 2.0 html strict//",
+    "-//microsoft//dtd internet explorer 2.0 html//", "-//microsoft//dtd internet explorer 2.0 tables//",
+    "-//microsoft//dtd internet explorer 3.0 html strict//", "-//microsoft//dtd internet explorer 3.0 html//",
+    "-//microsoft//dtd internet explorer 3.0 tables//", "-//netscape comm. corp.//dtd html//",
+    "-//netscape comm. corp.//dtd strict html//", "-//o'reilly and associates//dtd html 2.0//",
+    "-//o'reilly and associates//dtd html extended 1.0//", "-//o'reilly and associates//dtd html extended relaxed 1.0//",
+    "-//sq//dtd html 2.0 hotmetal + extensions//",
+    "-//softquad software//dtd hotmetal pro 6.0::19990601::extensions to html 4.0//",
+    "-//softquad//dtd hotmetal pro 4.0::19971010::extensions to html 4.0//", "-//spyglass//dtd html 2.0 extended//",
+    "-//sun microsystems corp.//dtd hotjava html//", "-//sun microsystems corp.//dtd hotjava strict html//",
+    "-//w3c//dtd html 3 1995-03-24//", "-//w3c//dtd html 3.2 draft//", "-//w3c//dtd html 3.2 final//",
+    "-//w3c//dtd html 3.2//", "-//w3c//dtd html 3.2s draft//", "-//w3c//dtd html 4.0 frameset//",
+    "-//w3c//dtd html 4.0 transitional//", "-//w3c//dtd html experimental 19960712//",
+    "-//w3c//dtd html experimental 970421//", "-//w3c//dtd w3 html//", "-//w3o//dtd w3 html 3.0//",
+    "-//webtechs//dtd mozilla html 2.0//", "-//webtechs//dtd mozilla html//",
+]
+
+/// The names in SVG that aren't all lower case.
+priv const SVG_TAGS: [str; 37] = [
+    "altGlyph", "altGlyphDef", "altGlyphItem", "animateColor", "animateMotion", "animateTransform", "clipPath", "feBlend",
+    "feColorMatrix", "feComponentTransfer", "feComposite", "feConvolveMatrix", "feDiffuseLighting", "feDisplacementMap",
+    "feDistantLight", "feDropShadow", "feFlood", "feFuncA", "feFuncB", "feFuncG", "feFuncR", "feGaussianBlur", "feImage",
+    "feMerge", "feMergeNode", "feMorphology", "feOffset", "fePointLight", "feSpecularLighting", "feSpotLight", "feTile",
+    "feTurbulence", "foreignObject", "glyphRef", "linearGradient", "radialGradient", "textPath",
+]
+
+priv const SVG_ATTRS: [str; 58] = [
+    "attributeName", "attributeType", "baseFrequency", "baseProfile", "calcMode", "clipPathUnits", "diffuseConstant",
+    "edgeMode", "filterUnits", "glyphRef", "gradientTransform", "gradientUnits", "kernelMatrix", "kernelUnitLength",
+    "keyPoints", "keySplines", "keyTimes", "lengthAdjust", "limitingConeAngle", "markerHeight", "markerUnits",
+    "markerWidth", "maskContentUnits", "maskUnits", "numOctaves", "pathLength", "patternContentUnits", "patternTransform",
+    "patternUnits", "pointsAtX", "pointsAtY", "pointsAtZ", "preserveAlpha", "preserveAspectRatio", "primitiveUnits", "refX",
+    "refY", "repeatCount", "repeatDur", "requiredExtensions", "requiredFeatures", "specularConstant", "specularExponent",
+    "spreadMethod", "startOffset", "stdDeviation", "stitchTiles", "surfaceScale", "systemLanguage", "tableValues", "targetX",
+    "targetY", "textLength", "viewBox", "viewTarget", "xChannelSelector", "yChannelSelector", "zoomAndPan",
+]

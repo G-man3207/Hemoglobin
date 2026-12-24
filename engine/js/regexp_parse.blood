@@ -1,0 +1,1016 @@
+/// Reads the pattern of a regular expression, with what Annex B adds when neither `u` nor `v` is set.
+namespace js
+
+/// A pattern taken apart. Nodes name each other by number.
+pub struct Pattern {
+    pub nodes: Vec<PatternNode>
+    /// Whether each node can match without taking a character.
+    pub empty: Vec<Emptiness>
+    /// The parts of rows and choices.
+    pub parts: Vec<u32>
+    pub sets: Vec<CodeSet>
+    pub root: u32
+    /// How many groups capture.
+    pub groups: u32
+    /// In the order they first appear.
+    pub names: Vec<GroupName>
+    /// The names that `\k<name>` refers to, by their place in `names`.
+    pub references: Vec<u32>
+    /// Set by `u` and `v`: characters are code points, not units.
+    pub unicode: bool
+}
+
+/// The groups that share a name, in different alternatives.
+pub struct GroupName {
+    pub name: str
+    pub groups: Vec<u32>
+}
+
+@derive(Copy, Eq)
+pub enum Emptiness { Never, Sometimes, Always }
+
+@derive(Copy)
+pub enum PatternNode {
+    Nothing
+    Char(u32)
+    /// A letter that matches either way.
+    Pair(u32, u32)
+    /// By its place in `sets`.
+    Set(u32)
+    /// Any character but the end of a line.
+    Dot
+    Any
+    Row { from: u32, len: u32 }
+    Choice { from: u32, len: u32 }
+    /// Groups count from 1.
+    Group { index: u32, body: u32 }
+    /// `max` is `NO_LIMIT` without one. The groups after `before` up to `last` are inside.
+    Repeat { body: u32, min: u32, max: u32, lazy: bool, before: u32, last: u32 }
+    Look { body: u32, behind: bool, negative: bool }
+    Backreference { group: u32, fold: bool }
+    /// By its place in `references`.
+    NamedReference { reference: u32, fold: bool }
+    At(Anchor)
+}
+
+@derive(Copy, Eq)
+pub enum Anchor {
+    Start
+    End
+    LineStart
+    LineEnd
+    /// The end, or the end of the last line before a line end.
+    LastLine
+    /// `\b` and `\B`. `long_s` when U+017F and U+212A count as letters, as they do with `u` and `i`.
+    Word { inside: bool, long_s: bool }
+}
+
+pub const NO_LIMIT: u32 = 0xFFFF_FFFF
+const NO_CHAR: u32 = 0xFFFF_FFFF
+
+/// Groups and classes may nest this deep.
+const MAX_PATTERN_DEPTH: u32 = 500
+/// Longer patterns, or ones with more groups or set members, are refused.
+const MAX_PATTERN: u64 = 4_000_000
+
+/// Why a pattern can't be used.
+pub struct PatternError {
+    pub message: str
+}
+
+pub const FLAG_INDICES: u8 = 1
+pub const FLAG_GLOBAL: u8 = 2
+pub const FLAG_IGNORE_CASE: u8 = 4
+pub const FLAG_MULTILINE: u8 = 8
+pub const FLAG_DOT_ALL: u8 = 16
+pub const FLAG_UNICODE: u8 = 32
+pub const FLAG_UNICODE_SETS: u8 = 64
+pub const FLAG_STICKY: u8 = 128
+
+/// The flags, each in the place of its bit.
+pub const FLAG_LETTERS: str = "dgimsuvy"
+
+/// The bits of `flags`, or `None` when one is unknown or there twice, or `u` and `v` are both there.
+pub fn regexp_flags(flags: str) -> Option<u8> {
+    let bits: u8 = 0
+    for c in flags.chars() {
+        let at = FLAG_LETTERS.find(std.text.from_scalar(c)) catch { NotFound => { return .None } }
+        if bits & (1 << at.to_u8()) != 0 { return .None }
+        bits |= 1 << at.to_u8()
+    }
+    if bits & FLAG_UNICODE != 0 && bits & FLAG_UNICODE_SETS != 0 { .None } else { .Some(bits) }
+}
+
+priv struct PatternParser {
+    /// Code points when `unicode`, or else units.
+    source: Vec<u32>
+    at: u64
+    unicode: bool
+    /// The `v` flag.
+    set_notation: bool
+    /// `i`, `m` and `s`, as the modifiers around this place leave them.
+    fold: bool
+    multiline: bool
+    dot_all: bool
+    /// Some group has a name, so `\k` must be a reference.
+    named: bool
+    /// How many groups the whole pattern has.
+    total: u32
+    depth: u32
+    /// Inside a lookbehind, which matches from right to left.
+    behind: bool
+    /// Which alternative this is, by its place in `branches`.
+    branch: u32
+    branches: Vec<PatternBranch>
+    /// Where each name is in `out.names`.
+    name_index: Map<str, u32>
+    /// The alternative of each group in `out.names`, in the same order.
+    name_branches: Vec<Vec<u32>>
+    /// The names that `out.references` will point to.
+    wanted: Vec<str>
+    /// What a name can start with and go on with, once one needs more than ASCII.
+    name_chars: Vec<CodeSet>
+    folding: Folding
+    out: Pattern
+}
+
+/// One alternative: which group or pattern it is an alternative of, and the alternative around that.
+@derive(Copy)
+priv struct PatternBranch {
+    choice: u32
+    parent: u32
+    depth: u32
+}
+
+/// One part of a class.
+priv struct ClassPart {
+    set: CodeSet
+    /// Sequences of no or several characters, sorted.
+    strings: Vec<Vec<u32>>
+    /// By the look of it, there can be strings.
+    may_have_strings: bool
+    /// A single character, or `NO_CHAR`.
+    char: u32
+}
+
+priv fn ClassPart.of_set(move set: CodeSet) -> ClassPart { ClassPart { set: move set, strings: [], may_have_strings: false, char: NO_CHAR } }
+
+priv fn ClassPart.of_char(c: u32) -> ClassPart {
+    ClassPart { set: CodeSet { marks: [c, c + 1] }, strings: [], may_have_strings: false, char: c }
+}
+
+/// Takes `source` apart. It holds code points when `flags` has `u` or `v`, or else units.
+pub fn parse_pattern(move source: Vec<u32>, flags: u8) -> Pattern fails { PatternError } {
+    if source.len() > MAX_PATTERN { fail PatternError { message: "Regular expression too large" } }
+    let unicode = flags & (FLAG_UNICODE | FLAG_UNICODE_SETS) != 0
+    let out = Pattern { nodes: [], empty: [], parts: [], sets: [], root: 0, groups: 0, names: [], references: [], unicode }
+    let r = PatternParser {
+        source: move source, at: 0, unicode, set_notation: flags & FLAG_UNICODE_SETS != 0,
+        fold: flags & FLAG_IGNORE_CASE != 0, multiline: flags & FLAG_MULTILINE != 0, dot_all: flags & FLAG_DOT_ALL != 0,
+        named: unicode, total: 0, depth: 0, behind: false, branch: 0, branches: [], name_index: Map.new(),
+        name_branches: [], wanted: [], name_chars: [], folding: Folding.new(unicode), out: move out,
+    }
+    r.count_groups()
+    r.branches.push(PatternBranch { choice: 0, parent: 0, depth: 0 })
+    r.out.root = r.choice()?
+    if r.peek() == ')' { fail PatternError { message: "Unmatched ')'" } }
+    for name in r.wanted {
+        let .Some(i) = r.name_index.get_cloned(name) else { fail PatternError { message: "Invalid named capture referenced" } }
+        r.out.references.push(i)
+    }
+    r.out
+}
+
+/// Counts the groups and looks for names, which decides what `\1` and `\k` mean before them.
+priv fn PatternParser.count_groups(mut r: PatternParser) {
+    let nesting: u64 = 0
+    let i: u64 = 0
+    let n = r.source.len()
+    while i < n {
+        match r.source[i] {
+            '\\' => { i += 1 }
+            '[' => { if nesting == 0 || r.set_notation { nesting += 1 } }
+            ']' => { if nesting > 0 { nesting -= 1 } }
+            '(' if nesting == 0 => {
+                if i + 1 >= n || r.source[i + 1] != '?' {
+                    r.total += 1
+                } else if i + 3 < n && r.source[i + 2] == '<' && r.source[i + 3] != '=' && r.source[i + 3] != '!' {
+                    r.total += 1
+                    r.named = true
+                }
+            }
+            _ => {}
+        }
+        i += 1
+    }
+}
+
+// --- Characters ---------------------------------------------------------------------------------
+
+priv fn PatternParser.peek(r: PatternParser) -> u32 { r.peek_at(0) }
+
+priv fn PatternParser.peek_at(r: PatternParser, ahead: u64) -> u32 {
+    if r.at + ahead < r.source.len() { r.source[r.at + ahead] } else { NO_CHAR }
+}
+
+priv fn PatternParser.eat(mut r: PatternParser, c: u32) -> bool {
+    if r.peek() != c { return false }
+    r.at += 1
+    true
+}
+
+/// Takes `text` when it comes next.
+priv fn PatternParser.eat_text(mut r: PatternParser, text: str) -> bool {
+    let b: [u8] = text
+    for i in 0..b.len() { if r.peek_at(i) != b[i] { return false } }
+    r.at += b.len()
+    true
+}
+
+/// Decimal digits as a number, at most `NO_LIMIT - 1`. `None` when there are none.
+priv fn PatternParser.decimal(mut r: PatternParser) -> Option<u32> {
+    let from = r.at
+    let n: u64 = 0
+    while r.peek() >= '0' && r.peek() <= '9' {
+        n = std.num.min(n * 10 + (r.peek() - '0').to_u64(), NO_LIMIT.to_u64() - 1)
+        r.at += 1
+    }
+    if r.at == from { .None } else { .Some(n.to_u32()) }
+}
+
+/// Exactly `count` hexadecimal digits as a number. Takes nothing when they aren't there.
+priv fn PatternParser.hex(mut r: PatternParser, count: u64) -> Option<u32> {
+    let n: u32 = 0
+    for i in 0..count {
+        let d = pattern_hex(r.peek_at(i))
+        if d == NO_CHAR { return .None }
+        n = n * 16 + d
+    }
+    r.at += count
+    .Some(n)
+}
+
+priv fn pattern_hex(c: u32) -> u32 {
+    let d: u32 = if c < 128 { std.num.digit_value(c.to_u8()).to_u32() } else { 16 }
+    if d < 16 { d } else { NO_CHAR }
+}
+
+// --- Nodes --------------------------------------------------------------------------------------
+
+priv fn PatternParser.add(mut r: PatternParser, node: PatternNode, empty: Emptiness) -> u32 {
+    r.out.nodes.push(node)
+    r.out.empty.push(empty)
+    (r.out.nodes.len() - 1).to_u32()
+}
+
+priv fn PatternParser.row(mut r: PatternParser, parts: Vec<u32>) -> u32 {
+    if parts.len() == 0 { return r.add(.Nothing, .Always) }
+    if parts.len() == 1 { return parts[0] }
+    let empty: Emptiness = .Always
+    for x in parts {
+        let e = r.out.empty[x]
+        if e == .Never || empty == .Never { empty = .Never } else if e == .Sometimes { empty = .Sometimes }
+    }
+    let from = r.out.parts.len().to_u32()
+    r.out.parts.append_copy(parts)
+    r.add(.Row { from, len: parts.len().to_u32() }, empty)
+}
+
+priv fn PatternParser.one_of(mut r: PatternParser, parts: Vec<u32>) -> u32 {
+    if parts.len() == 1 { return parts[0] }
+    let empty = r.out.empty[parts[0]]
+    for x in parts { if r.out.empty[x] != empty { empty = .Sometimes } }
+    let from = r.out.parts.len().to_u32()
+    r.out.parts.append_copy(parts)
+    r.add(.Choice { from, len: parts.len().to_u32() }, empty)
+}
+
+/// One character as it is written, or in any case.
+priv fn PatternParser.char(mut r: PatternParser, c: u32) -> u32 {
+    if !r.fold { return r.add(.Char(c), .Never) }
+    let same = r.folding.same_as(c)
+    if same.len() == 1 { return r.add(.Char(c), .Never) }
+    if same.len() == 2 { return r.add(.Pair(same[0], same[1]), .Never) }
+    r.set(CodeSet.from_ranges([CodeRange { from: x, to: x } for x in same]))
+}
+
+/// One character of `set`, as it is.
+priv fn PatternParser.set(mut r: PatternParser, move set: CodeSet) -> u32 {
+    let n = set.marks.len()
+    if n > 0 && set.marks[0] == 0 && (n == 1 || n == 2 && !r.unicode && set.marks[1] > 0xFFFF) { return r.add(.Any, .Never) }
+    if n == 2 && set.marks[1] == set.marks[0] + 1 { return r.add(.Char(set.marks[0]), .Never) }
+    r.out.sets.push(move set)
+    r.add(.Set((r.out.sets.len() - 1).to_u32()), .Never)
+}
+
+// --- Terms --------------------------------------------------------------------------------------
+
+/// Alternatives up to a `)` or the end.
+priv fn PatternParser.choice(mut r: PatternParser) -> u32 fails { PatternError } {
+    if r.depth >= MAX_PATTERN_DEPTH { fail PatternError { message: "Regular expression too large" } }
+    r.depth += 1
+    let outer = r.branch
+    let choice = r.branches.len().to_u32()
+    let depth = r.branches[outer].depth + 1
+    let parts: Vec<u32> = []
+    loop {
+        r.branch = r.branches.len().to_u32()
+        r.branches.push(PatternBranch { choice, parent: outer, depth })
+        parts.push(r.alternative()?)
+        if !r.eat('|') { break }
+        continue
+    }
+    r.branch = outer
+    r.depth -= 1
+    r.one_of(parts)
+}
+
+priv fn PatternParser.alternative(mut r: PatternParser) -> u32 fails { PatternError } {
+    let parts: Vec<u32> = []
+    loop {
+        let c = r.peek()
+        if c == NO_CHAR || c == '|' || c == ')' { break }
+        parts.push(r.term()?)
+        continue
+    }
+    r.row(parts)
+}
+
+priv fn PatternParser.term(mut r: PatternParser) -> u32 fails { PatternError } {
+    let before = r.out.groups
+    let c = r.peek()
+    if c == '*' || c == '+' || c == '?' || c == '{' && (r.unicode || r.braces().is_some()) {
+        fail PatternError { message: "Nothing to repeat" }
+    }
+    let node = match c {
+        '^' => { return r.anchor(1, if r.multiline { .LineStart } else { .Start }) }
+        '$' => { return r.anchor(1, if r.multiline { .LineEnd } else { .End }) }
+        '(' => {
+            let group = r.group()?
+            // Only a lookahead can be repeated, and only without `u`.
+            if r.out.nodes[group] is .Look { behind, .. } && (r.unicode || behind) { return group }
+            group
+        }
+        '.' => {
+            r.at += 1
+            r.add(if r.dot_all { .Any } else { .Dot }, .Never)
+        }
+        '[' => {
+            r.at += 1
+            r.class()?
+        }
+        '\\' => {
+            r.at += 1
+            if r.anchor_escape() is .Some(anchor) { return r.anchor(1, anchor) }
+            r.escape()?
+        }
+        '}' | ']' if r.unicode => { fail PatternError { message: "Lone quantifier brackets" } }
+        _ => {
+            r.at += 1
+            r.char(c)
+        }
+    }
+    r.quantified(node, before)?
+}
+
+priv fn PatternParser.anchor(mut r: PatternParser, len: u64, anchor: Anchor) -> u32 {
+    r.at += len
+    r.add(.At(anchor), .Always)
+}
+
+/// The anchor that the letter after a backslash means.
+priv fn PatternParser.anchor_escape(r: PatternParser) -> Option<Anchor> {
+    match r.peek() {
+        'b' => .Some(.Word { inside: false, long_s: r.unicode && r.fold })
+        'B' => .Some(.Word { inside: true, long_s: r.unicode && r.fold })
+        'A' if r.unicode => .Some(.Start)
+        'z' if r.unicode => .Some(.End)
+        'Z' if r.unicode => .Some(.LastLine)
+        _ => .None
+    }
+}
+
+/// `node` with the quantifier that follows it, if one does.
+priv fn PatternParser.quantified(mut r: PatternParser, node: u32, before: u32) -> u32 fails { PatternError } {
+    let (min, max): (u32, u32) = if r.eat('*') {
+        (0, NO_LIMIT)
+    } else if r.eat('+') {
+        (1, NO_LIMIT)
+    } else if r.eat('?') {
+        (0, 1)
+    } else if r.peek() == '{' {
+        let .Some(range) = r.braces() else {
+            if r.unicode { fail PatternError { message: "Incomplete quantifier" } }
+            return node
+        }
+        range
+    } else {
+        return node
+    }
+    if min > max { fail PatternError { message: "numbers out of order in {} quantifier" } }
+    let lazy = r.eat('?')
+    let inside = r.out.empty[node]
+    let empty: Emptiness = if max == 0 || inside == .Always { .Always } else if min == 0 { .Sometimes } else { inside }
+    r.add(.Repeat { body: node, min, max, lazy, before, last: r.out.groups }, empty)
+}
+
+/// `{2}`, `{2,}` or `{2,5}`. Takes nothing when it is something else.
+priv fn PatternParser.braces(mut r: PatternParser) -> Option<(u32, u32)> {
+    let from = r.at
+    r.at += 1
+    if r.decimal() is .Some(min) {
+        let max = if r.eat(',') { r.decimal() ?? NO_LIMIT } else { min }
+        if r.eat('}') { return .Some((min, max)) }
+    }
+    r.at = from
+    .None
+}
+
+// --- Groups -------------------------------------------------------------------------------------
+
+priv fn PatternParser.group(mut r: PatternParser) -> u32 fails { PatternError } {
+    r.at += 1
+    if !r.eat('?') { return r.capture()? }
+    if r.eat(':') { return r.rest_of_group()? }
+    for (start, behind, negative) in [("=", false, false), ("!", false, true), ("<=", true, false), ("<!", true, true)] {
+        if !r.eat_text(start) { continue }
+        let outside = r.behind
+        r.behind = behind
+        let body = r.rest_of_group()?
+        r.behind = outside
+        return r.add(.Look { body, behind, negative }, .Always)
+    }
+    if r.eat('<') {
+        let name = r.group_name()?
+        r.name_group(move name)?
+        return r.capture()?
+    }
+    let (fold, multiline, dot_all) = (r.fold, r.multiline, r.dot_all)
+    r.modifiers()?
+    let body = r.rest_of_group()?
+    r.fold = fold
+    r.multiline = multiline
+    r.dot_all = dot_all
+    body
+}
+
+priv fn PatternParser.capture(mut r: PatternParser) -> u32 fails { PatternError } {
+    r.out.groups += 1
+    let index = r.out.groups
+    let body = r.rest_of_group()?
+    let empty = r.out.empty[body]
+    r.add(.Group { index, body }, empty)
+}
+
+priv fn PatternParser.rest_of_group(mut r: PatternParser) -> u32 fails { PatternError } {
+    let body = r.choice()?
+    if !r.eat(')') { fail PatternError { message: "Unterminated group" } }
+    body
+}
+
+/// The `i-ms:` of `(?i-ms:...)`.
+priv fn PatternParser.modifiers(mut r: PatternParser) fails { PatternError } {
+    let seen: u8 = 0
+    let on = true
+    loop {
+        let c = r.peek()
+        r.at += 1
+        let bit: u8 = match c {
+            ':' if seen != 0 => { break }
+            '-' if on => {
+                on = false
+                continue
+            }
+            'i' => FLAG_IGNORE_CASE
+            'm' => FLAG_MULTILINE
+            's' => FLAG_DOT_ALL
+            _ => { fail PatternError { message: if seen == 0 && on { "Invalid group" } else { "Invalid flag group" } } }
+        }
+        if seen & bit != 0 { fail PatternError { message: "Repeated flag in flag group" } }
+        seen |= bit
+        match c {
+            'i' => { r.fold = on }
+            'm' => { r.multiline = on }
+            _ => { r.dot_all = on }
+        }
+        continue
+    }
+}
+
+/// A name and the `>` after it.
+priv fn PatternParser.group_name(mut r: PatternParser) -> str fails { PatternError } {
+    let name = ""
+    loop {
+        let c = r.peek()
+        r.at += 1
+        if c == '>' && name != "" { break }
+        if c == '\\' && r.eat('u') {
+            c = r.unicode_escape(true)? ?? NO_CHAR
+        } else if is_lead(c) && is_trail(r.peek()) {
+            c = join_surrogates(c, r.peek())
+            r.at += 1
+        }
+        if !r.is_name_char(c, name == "") { fail PatternError { message: "Invalid capture group name" } }
+        name.push_scalar(c)
+        continue
+    }
+    name
+}
+
+priv fn PatternParser.is_name_char(mut r: PatternParser, c: u32, first: bool) -> bool {
+    if c < 128 {
+        return c == '$' || c == '_' || std.text.is_ascii_alpha(c.to_u8()) || !first && std.text.is_ascii_digit(c.to_u8())
+    }
+    if c >= CODE_END { return false }
+    if r.name_chars.is_empty() { r.name_chars = [property_set("ID_Start"), property_set("ID_Continue")] }
+    if first { r.name_chars[0].has(c) } else { r.name_chars[1].has(c) || c == 0x200C || c == 0x200D }
+}
+
+/// Files the group that starts here under its name. Another one may have it only when the two can
+/// never both take part.
+priv fn PatternParser.name_group(mut r: PatternParser, move name: str) fails { PatternError } {
+    let index = r.out.groups + 1
+    if r.name_index.get_cloned(name) is .Some(i) {
+        for other in r.name_branches[i] {
+            if !r.are_apart(other, r.branch) { fail PatternError { message: "Duplicate capture group name" } }
+        }
+        r.name_branches[i].push(r.branch)
+        r.out.names[i].groups.push(index)
+        return
+    }
+    r.name_index.insert(name.clone(), r.out.names.len().to_u32())
+    r.name_branches.push([r.branch])
+    r.out.names.push(GroupName { name: move name, groups: [index] })
+}
+
+/// Whether two places are in different alternatives of the same choice.
+priv fn PatternParser.are_apart(r: PatternParser, x: u32, y: u32) -> bool {
+    let a = x
+    let b = y
+    while a != b {
+        let p = r.branches[a]
+        let q = r.branches[b]
+        if p.choice == q.choice { return true }
+        if p.depth >= q.depth { a = p.parent }
+        if q.depth >= p.depth { b = q.parent }
+    }
+    false
+}
+
+// --- Escapes ------------------------------------------------------------------------------------
+
+/// What follows a backslash outside of a class, when it isn't an anchor.
+priv fn PatternParser.escape(mut r: PatternParser) -> u32 fails { PatternError } {
+    let c = r.peek()
+    if c >= '1' && c <= '9' {
+        let from = r.at
+        let group = r.decimal() ?? 0
+        if group <= r.total { return r.add(.Backreference { group, fold: r.fold }, .Sometimes) }
+        if r.unicode { fail PatternError { message: "Invalid escape" } }
+        r.at = from
+    }
+    if c == 'k' && r.named {
+        r.at += 1
+        if !r.eat('<') { fail PatternError { message: "Invalid named reference" } }
+        let name = r.group_name()?
+        r.wanted.push(move name)
+        return r.add(.NamedReference { reference: (r.wanted.len() - 1).to_u32(), fold: r.fold }, .Sometimes)
+    }
+    if r.class_escape()? is .Some(part) { return r.class_node(part)? }
+    let c = r.character_escape(false)?
+    r.char(c)
+}
+
+/// The character that an escape stands for.
+priv fn PatternParser.character_escape(mut r: PatternParser, in_class: bool) -> u32 fails { PatternError } {
+    let c = r.peek()
+    if c == NO_CHAR { fail PatternError { message: "\\ at end of pattern" } }
+    r.at += 1
+    let next = r.peek()
+    match c {
+        't' => { return 9 }
+        'n' => { return 10 }
+        'v' => { return 11 }
+        'f' => { return 12 }
+        'r' => { return 13 }
+        'c' => {
+            let is_letter = next < 128 && std.text.is_ascii_alpha(next.to_u8())
+            if is_letter || in_class && !r.unicode && (next >= '0' && next <= '9' || next == '_') {
+                r.at += 1
+                return next % 32
+            }
+            if r.unicode { fail PatternError { message: "Invalid unicode escape" } }
+            // The backslash stands for itself, and the `c` comes next.
+            r.at -= 1
+            return '\\'
+        }
+        '0' if !(next >= '0' && next <= '9') => { return 0 }
+        _ if c >= '0' && c <= '7' && !r.unicode => {
+            let n = c - '0'
+            let most: u32 = if n <= 3 { 2 } else { 1 }
+            for _ in 0..most {
+                if !(r.peek() >= '0' && r.peek() <= '7') { break }
+                n = n * 8 + (r.peek() - '0')
+                r.at += 1
+            }
+            return n
+        }
+        'x' => {
+            if r.hex(2) is .Some(n) { return n }
+            if r.unicode { fail PatternError { message: "Invalid escape" } }
+        }
+        'u' => {
+            if r.unicode_escape(r.unicode)? is .Some(n) { return n }
+            if r.unicode { fail PatternError { message: "Invalid Unicode escape" } }
+        }
+        _ if r.unicode => {
+            let known = "^$$\\.*+?()[]{}|/"
+            let reserved = if !in_class { "" } else if r.set_notation { "&-!#%,:;<=>@`~" } else { "-" }
+            if c > 127 || !known.contains(std.text.from_scalar(c)) && !reserved.contains(std.text.from_scalar(c)) {
+                fail PatternError { message: "Invalid escape" }
+            }
+        }
+        'k' if r.named => { fail PatternError { message: "Invalid named reference" } }
+        _ => {}
+    }
+    c
+}
+
+/// The code point after `\u`. Takes nothing when there is none.
+priv fn PatternParser.unicode_escape(mut r: PatternParser, unicode: bool) -> Option<u32> fails { PatternError } {
+    if unicode && r.eat('{') {
+        let n: u32 = 0
+        let from = r.at
+        while pattern_hex(r.peek()) != NO_CHAR && n < CODE_END {
+            n = n * 16 + pattern_hex(r.peek())
+            r.at += 1
+        }
+        if r.at == from || n >= CODE_END || !r.eat('}') { fail PatternError { message: "Invalid Unicode escape" } }
+        return .Some(n)
+    }
+    let .Some(lead) = r.hex(4) else { return .None }
+    let after = r.at
+    if unicode && is_lead(lead) && r.eat_text("\\u") {
+        if r.hex(4) is .Some(trail) && is_trail(trail) { return .Some(join_surrogates(lead, trail)) }
+        r.at = after
+    }
+    .Some(lead)
+}
+
+priv fn is_lead(c: u32) -> bool { c >= 0xD800 && c < 0xDC00 }
+
+priv fn is_trail(c: u32) -> bool { c >= 0xDC00 && c < 0xE000 }
+
+priv fn join_surrogates(lead: u32, trail: u32) -> u32 { 0x10000 + ((lead - 0xD800) << 10) + (trail - 0xDC00) }
+
+/// The set that `\d`, `\s`, `\w`, `\p{..}` or the opposite of one stands for.
+priv fn PatternParser.class_escape(mut r: PatternParser) -> Option<ClassPart> fails { PatternError } {
+    let c = r.peek()
+    let marks: Vec<u32> = match c {
+        'd' | 'D' => ['0', '9' + 1]
+        's' | 'S' => [
+            9, 14, 32, 33, 0xA0, 0xA1, 0x1680, 0x1681, 0x2000, 0x200B, 0x2028, 0x202A, 0x202F, 0x2030, 0x205F, 0x2060, 0x3000,
+            0x3001, 0xFEFF, 0xFF00,
+        ]
+        'w' | 'W' => {
+            let word: Vec<u32> = ['0', '9' + 1, 'A', 'Z' + 1, '_', '_' + 1, 'a', 'z' + 1]
+            if r.unicode && r.fold { word.append_copy([0x17F, 0x180, 0x212A, 0x212B]) }
+            word
+        }
+        'p' | 'P' if r.unicode => { return .Some(r.property()?) }
+        _ => { return .None }
+    }
+    r.at += 1
+    let set = r.folded(CodeSet { marks })
+    .Some(ClassPart.of_set(if c < 'a' { set.invert() } else { move set }))
+}
+
+/// `p{Name}` or `p{Name=Value}`, after the backslash.
+priv fn PatternParser.property(mut r: PatternParser) -> ClassPart fails { PatternError } {
+    let opposite = r.peek() == 'P'
+    r.at += 1
+    let found: Option<UnicodeProperty> = .None
+    if r.eat('{') {
+        let name = r.property_word()
+        let value: Option<str> = if r.eat('=') { .Some(r.property_word()) } else { .None }
+        if r.eat('}') { found = unicode_property(name, value) }
+    }
+    let .Some(property) = found else { fail PatternError { message: "Invalid property name" } }
+    let part = ClassPart.of_set(r.folded(unicode_set(property)))
+    if property is .Emoji(kind) {
+        if opposite || !r.set_notation { fail PatternError { message: "Invalid property name" } }
+        part.strings = r.sorted_strings(unicode_strings(kind))
+        part.may_have_strings = true
+    }
+    if opposite { return ClassPart.of_set(part.set.invert()) }
+    part
+}
+
+priv fn PatternParser.property_word(mut r: PatternParser) -> str {
+    let word = ""
+    while r.peek() < 128 && (std.text.is_ascii_alnum(r.peek().to_u8()) || r.peek() == '_') {
+        word.push_scalar(r.peek())
+        r.at += 1
+    }
+    word
+}
+
+// --- Classes ------------------------------------------------------------------------------------
+
+/// A class, after its `[`.
+priv fn PatternParser.class(mut r: PatternParser) -> u32 fails { PatternError } {
+    if r.set_notation {
+        let part = r.class_contents()?
+        return r.class_node(part)?
+    }
+    let opposite = r.eat('^')
+    let ranges: Vec<CodeRange> = []
+    while !r.eat(']') {
+        let first = r.class_atom(mut ranges)?
+        if r.peek() != '-' || r.peek_at(1) == ']' || r.peek_at(1) == NO_CHAR {
+            if first != NO_CHAR { ranges.push(CodeRange { from: first, to: first }) }
+            continue
+        }
+        r.at += 1
+        let last = r.class_atom(mut ranges)?
+        if first == NO_CHAR || last == NO_CHAR {
+            if r.unicode { fail PatternError { message: "Invalid character class" } }
+            // `[\w-x]` is no range: each part stands for itself.
+            let dash: u32 = '-'
+            for c in [dash, first, last] { if c != NO_CHAR { ranges.push(CodeRange { from: c, to: c }) } }
+        } else if first > last {
+            fail PatternError { message: "Range out of order in character class" }
+        } else {
+            ranges.push(CodeRange { from: first, to: last })
+        }
+    }
+    let set = r.closed(CodeSet.from_ranges(move ranges))
+    r.set(if opposite { set.invert() } else { move set })
+}
+
+/// One character of a class, or `NO_CHAR` after adding a whole set to `ranges`.
+priv fn PatternParser.class_atom(mut r: PatternParser, mut ranges: Vec<CodeRange>) -> u32 fails { PatternError } {
+    let c = r.peek()
+    if c == NO_CHAR { fail PatternError { message: "Unterminated character class" } }
+    r.at += 1
+    if c != '\\' { return c }
+    if r.eat('b') { return 8 }
+    if r.class_escape()? is .Some(part) {
+        part.set.add_to(mut ranges)
+        return NO_CHAR
+    }
+    r.character_escape(true)?
+}
+
+/// What is in a class written for `v`, after its `[`.
+priv fn PatternParser.class_contents(mut r: PatternParser) -> ClassPart fails { PatternError } {
+    if r.depth >= MAX_PATTERN_DEPTH { fail PatternError { message: "Regular expression too large" } }
+    r.depth += 1
+    let opposite = r.eat('^')
+    let part = ClassPart.of_set(CodeSet { marks: [] })
+    if !r.eat(']') {
+        part = r.class_operand()?
+        if r.peek() == '&' && r.peek_at(1) == '&' || r.peek() == '-' && r.peek_at(1) == '-' {
+            part = r.class_operation(move part)?
+        } else {
+            part = r.class_union(move part)?
+        }
+    }
+    r.depth -= 1
+    if !opposite { return part }
+    if part.may_have_strings { fail PatternError { message: "Negated character class may contain strings" } }
+    ClassPart.of_set(part.set.invert())
+}
+
+/// `a&&b&&c]` or `a--b--c]`, after the `a`.
+priv fn PatternParser.class_operation(mut r: PatternParser, move first: ClassPart) -> ClassPart fails { PatternError } {
+    let part = move first
+    let both = r.peek() == '&'
+    while !r.eat(']') {
+        if !r.eat_text(if both { "&&" } else { "--" }) || both && r.peek() == '&' {
+            fail PatternError { message: if r.peek() == NO_CHAR { "Unterminated character class" } else { "Invalid set operation in character class" } }
+        }
+        let next = r.class_operand()?
+        part = ClassPart {
+            set: if both { part.set.both(next.set) } else { part.set.without(next.set) },
+            strings: part.strings.filter { s => (try next.strings.binary_search(s)).is_ok() == both },
+            may_have_strings: part.may_have_strings && (!both || next.may_have_strings), char: NO_CHAR,
+        }
+    }
+    part
+}
+
+/// Characters, ranges and other parts up to the `]`, after the first of them.
+priv fn PatternParser.class_union(mut r: PatternParser, move first: ClassPart) -> ClassPart fails { PatternError } {
+    let ranges: Vec<CodeRange> = []
+    let strings: Vec<Vec<u32>> = []
+    let may_have_strings = false
+    let part = move first
+    loop {
+        if part.char != NO_CHAR && r.eat('-') {
+            let last = r.class_operand()?
+            if last.char == NO_CHAR { fail PatternError { message: "Invalid character class" } }
+            if part.char > last.char { fail PatternError { message: "Range out of order in character class" } }
+            r.folded(CodeSet.from_ranges([CodeRange { from: part.char, to: last.char }])).add_to(mut ranges)
+        } else {
+            part.set.add_to(mut ranges)
+            may_have_strings = may_have_strings || part.may_have_strings
+            strings.append_cloned(part.strings)
+        }
+        if r.eat(']') { break }
+        part = r.class_operand()?
+        continue
+    }
+    ClassPart { set: CodeSet.from_ranges(move ranges), strings: r.sorted_strings(move strings), may_have_strings, char: NO_CHAR }
+}
+
+/// One character, class, escape or `\q{..}` of a class written for `v`.
+priv fn PatternParser.class_operand(mut r: PatternParser) -> ClassPart fails { PatternError } {
+    if r.eat('[') { return r.class_contents()? }
+    if r.peek() == '\\' {
+        r.at += 1
+        if r.eat_text("q{") { return r.class_strings()? }
+        if r.class_escape()? is .Some(part) { return part }
+        r.at -= 1
+    }
+    let c = r.class_character()?
+    ClassPart { set: r.folded(CodeSet { marks: [c, c + 1] }), strings: [], may_have_strings: false, char: c }
+}
+
+priv fn PatternParser.class_character(mut r: PatternParser) -> u32 fails { PatternError } {
+    let c = r.peek()
+    if c == NO_CHAR { fail PatternError { message: "Unterminated character class" } }
+    r.at += 1
+    if c == '\\' { return if r.eat('b') { 8 } else { r.character_escape(true)? } }
+    if c < 128 {
+        let text = std.text.from_scalar(c)
+        if r.peek() == c && "&!#$$%*+,.:;<=>?@^`~".contains(text) {
+            fail PatternError { message: "Invalid set operation in character class" }
+        }
+        if "()[]{}/-|".contains(text) { fail PatternError { message: "Invalid character in character class" } }
+    }
+    c
+}
+
+/// `abc|d|}` after `\q{`.
+priv fn PatternParser.class_strings(mut r: PatternParser) -> ClassPart fails { PatternError } {
+    let ranges: Vec<CodeRange> = []
+    let strings: Vec<Vec<u32>> = []
+    loop {
+        let s: Vec<u32> = []
+        while r.peek() != '|' && r.peek() != '}' { s.push(r.class_character()?) }
+        if s.len() == 1 { ranges.push(CodeRange { from: s[0], to: s[0] }) } else { strings.push(move s) }
+        if r.eat('}') { break }
+        r.at += 1
+        continue
+    }
+    let may_have_strings = !strings.is_empty()
+    ClassPart { set: r.folded(CodeSet.from_ranges(move ranges)), strings: r.sorted_strings(move strings), may_have_strings, char: NO_CHAR }
+}
+
+/// Sorts strings, each once, in the form that is compared.
+priv fn PatternParser.sorted_strings(r: PatternParser, move strings: Vec<Vec<u32>>) -> Vec<Vec<u32>> {
+    if r.fold { for s in mut strings { for c in mut s { c = regexp_fold(c, true) } } }
+    strings.sort_unstable()
+    strings.dedup()
+    strings
+}
+
+/// The members of a part of a class in the form that `v` compares when case doesn't count.
+priv fn PatternParser.folded(mut r: PatternParser, move set: CodeSet) -> CodeSet {
+    if r.fold && r.set_notation { r.folding.folded(set) } else { set }
+}
+
+/// All characters that match one of `set`.
+priv fn PatternParser.closed(mut r: PatternParser, move set: CodeSet) -> CodeSet {
+    if !r.fold { return set }
+    if r.set_notation { r.folding.unfolded(set) } else { r.folding.unfolded(r.folding.folded(set)) }
+}
+
+/// Matches a whole class: its strings, the longest first, then its characters, then nothing.
+priv fn PatternParser.class_node(mut r: PatternParser, part: ClassPart) -> u32 fails { PatternError } {
+    let set = r.closed(part.set.clone())
+    if part.strings.is_empty() { return r.set(move set) }
+    let choices: Vec<u32> = []
+    let first: u64 = if part.strings[0].is_empty() { 1 } else { 0 }
+    let count = part.strings.len()
+    if r.behind {
+        let order = part.strings.slice(first, count)
+        order.sort_by { a, b => b.len().cmp(a.len()) }
+        for s in order {
+            let parts = [r.char(c) for c in s]
+            choices.push(r.row(parts))
+        }
+    } else if first < count {
+        choices.push(r.string_tree(part.strings, first, count, 0)?)
+    }
+    if !set.is_empty() { choices.push(r.set(move set)) }
+    if first == 1 { choices.push(r.add(.Nothing, .Always)) }
+    r.one_of(choices)
+}
+
+/// Matches the longest of `strings[from..to]`, which are sorted and the same before `at`.
+priv fn PatternParser.string_tree(mut r: PatternParser, strings: Vec<Vec<u32>>, from: u64, to: u64, at: u64) -> u32 fails { PatternError } {
+    if r.depth >= MAX_PATTERN_DEPTH { fail PatternError { message: "Regular expression too large" } }
+    r.depth += 1
+    let choices: Vec<u32> = []
+    let ends_here = strings[from].len() == at
+    let i = if ends_here { from + 1 } else { from }
+    while i < to {
+        let last = i
+        while last + 1 < to && strings[last + 1][at] == strings[i][at] { last += 1 }
+        // What the first and the last have in common, all of them have.
+        let parts: Vec<u32> = []
+        let same = at
+        while same < strings[i].len() && strings[i][same] == strings[last][same] {
+            parts.push(r.char(strings[i][same]))
+            same += 1
+        }
+        if last > i { parts.push(r.string_tree(strings, i, last + 1, same)?) }
+        choices.push(r.row(parts))
+        i = last + 1
+    }
+    if ends_here { choices.push(r.add(.Nothing, .Always)) }
+    r.depth -= 1
+    r.one_of(choices)
+}
+
+// --- Case ---------------------------------------------------------------------------------------
+
+/// What `c` is compared as when case doesn't count: the standard's Canonicalize.
+pub fn regexp_fold(c: u32, unicode: bool) -> u32 {
+    if c < 128 { return if unicode { std.text.ascii_lower(c.to_u8()) } else { std.text.ascii_upper(c.to_u8()) }.to_u32() }
+    if c >= 0xD800 && c < 0xE000 { return c }
+    if unicode { return std.text.fold_char(std.text.Char(c)) }
+    let upper: u32 = std.text.upper_char(std.text.Char(c))
+    if upper < 128 || special_upper(c).is_some() { c } else { upper }
+}
+
+/// Which characters are the same when case doesn't count.
+priv struct Folding {
+    unicode: bool
+    /// Every character that folds to another one, in order, once a set needs more than ASCII.
+    pairs: Vec<FoldPair>
+}
+
+@derive(Copy)
+priv struct FoldPair {
+    from: u32
+    to: u32
+}
+
+priv fn Folding.new(unicode: bool) -> Folding { Folding { unicode, pairs: [] } }
+
+/// Calls `f` for the characters that matter to `set` and fold to another one, in order.
+priv fn Folding.each_pair(mut x: Folding, set: CodeSet, f: (u32, u32) -> ()) {
+    if set.beyond_ascii().is_some() {
+        // All or none of the others are in the set, so only what folds to ASCII or from it matters.
+        for i in 0..26u32 { if x.unicode { f('A' + i, 'a' + i) } else { f('a' + i, 'A' + i) } }
+        if x.unicode {
+            f(0x17F, 's')
+            f(0x212A, 'k')
+        }
+        return
+    }
+    x.fill()
+    for p in x.pairs { f(p.from, p.to) }
+}
+
+priv fn Folding.fill(mut x: Folding) {
+    if !x.pairs.is_empty() { return }
+    property_set("Changes_When_Casemapped").for_each { c =>
+        let to = regexp_fold(c, x.unicode)
+        if to != c { x.pairs.push(FoldPair { from: c, to }) }
+    }
+}
+
+/// `set` and what its characters fold to.
+priv fn Folding.folded(mut x: Folding, set: CodeSet) -> CodeSet {
+    let more: Vec<CodeRange> = []
+    x.each_pair(set) { from, to => if set.has(from) { more.push(CodeRange { from: to, to }) } }
+    set.union(CodeSet.from_ranges(move more))
+}
+
+/// The characters that fold to one of `set`.
+priv fn Folding.unfolded(mut x: Folding, set: CodeSet) -> CodeSet {
+    let wrong: Vec<u32> = []
+    x.each_pair(set) { from, to => if set.has(from) != set.has(to) { push_run(mut wrong, from, from + 1) } }
+    set.differ(CodeSet { marks: wrong })
+}
+
+/// `c` and the characters that are the same as `c`, in order.
+priv fn Folding.same_as(mut x: Folding, c: u32) -> Vec<u32> {
+    if c < 128 {
+        if !std.text.is_ascii_alpha(c.to_u8()) { return [c] }
+        let small = c | 32
+        if x.unicode && small == 's' { return ['S', 's', 0x17F] }
+        if x.unicode && small == 'k' { return ['K', 'k', 0x212A] }
+        return [small - 32, small]
+    }
+    x.fill()
+    let to = regexp_fold(c, x.unicode)
+    let same: Vec<u32> = [to]
+    for p in x.pairs { if p.to == to { same.push(p.from) } }
+    same.sort()
+    same
+}

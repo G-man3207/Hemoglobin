@@ -61,8 +61,10 @@ pub struct Node {
     pub space: Space
     /// The tag name when `tag` is `.Other`, and for elements outside HTML. An `.Attr` node's name.
     pub name: Word
+    /// A doctype has its identifiers here, as `public` and `system`.
     pub attrs: Vec<Attr>
-    /// The `id` and `class` attributes, for matching. `set_attr` keeps them up to date.
+    /// The `id` and `class` attributes, for matching. `set_attr` keeps them up to date. In an `.Attr`
+    /// node, `id` is the namespace.
     pub id: Word
     pub classes: Vec<Word>
     /// A template's content, or the shadow root of a host; the fragment's `host` points back.
@@ -95,6 +97,10 @@ pub const DELEGATES_FOCUS: u8 = 8
 pub const CLONABLE: u8 = 16
 /// `getHTML` shows this shadow root.
 pub const SERIALIZABLE: u8 = 32
+/// It is in the tree of a document, through shadow roots too.
+pub const CONNECTED: u8 = 64
+/// This script came from another script, and nobody asked for it to run in order.
+pub const FORCE_ASYNC: u8 = 128
 
 /// How much of a node's style has to be worked out again. Each step includes the ones before it.
 @derive(Copy, Eq, Ord)
@@ -111,15 +117,23 @@ pub enum Dirty {
 
 /// The state of a form control that isn't in its attributes, and of anything that scrolls.
 pub struct Control {
-    /// The text the user or a script typed. Counts once `value_set`.
+    /// The text the user or a script typed. Counts once `value_set`. For a `<select>`, `value_set`
+    /// means that a script took the choice away; for a `<dialog>`, `value` is its `returnValue`.
     pub value: str
     pub value_set: bool
+    /// The user typed it last, so it may not be valid, and limits to its length count.
+    pub typed: bool
+    /// Whether a checkbox, a radio button or an option is on. Counts once `checked_set`.
     pub checked: bool
     pub checked_set: bool
     pub indeterminate: bool
     /// The selected text, in UTF-16 units. Equal ends are the caret.
     pub from: u32
     pub to: u32
+    /// The selection was made from its end to its start.
+    pub backward: bool
+    /// What `setCustomValidity` said is wrong.
+    pub error: str
     /// Files chosen, for `<input type=file>`.
     pub files: Vec<File>
     pub scroll_x: f32
@@ -145,6 +159,13 @@ pub struct Dom {
     pub quirks: bool
     /// Goes up with every change to the tree, attributes or text.
     pub version: u64
+    /// Goes up only when nodes come, go or move.
+    pub tree_version: u64
+    /// Elements the page has to act on, because they load, run or style something: they came into the
+    /// document, left it, or changed an attribute that matters. In order; an element can be in it twice.
+    pub news: Vec<NodeId>
+    /// How many `<base>` elements are in the document.
+    pub bases: u32
     /// What the user points at, holds down and types into. They decide `:hover` and its kin.
     pub hover: NodeId
     pub active: NodeId
@@ -175,19 +196,20 @@ pub fn NodeId.is_some(n: NodeId) -> bool { n.i != 0 }
 pub fn Dom.new() -> Dom {
     let d = Dom {
         nodes: [], free: [], words: Words.new(), controls: [Control.new()], free_controls: [], tags: Map.new(),
-        ids: Map.new(), quirks: false, version: 0, hover: NONE, active: NONE, focus: NONE, focus_visible: false,
+        ids: Map.new(), quirks: false, version: 0, tree_version: 0, news: [], bases: 0, hover: NONE, active: NONE, focus: NONE, focus_visible: false,
         target: NONE, changes: [], watching: false, live: Live.new(),
     }
     for i in 1..Tag.count() { d.tags.insert(Tag.name(i), Tag.at(i)) }
     let _ = d.add(.Free)
     let _ = d.add(.Document)
+    d.nodes[DOCUMENT.i].flags = CONNECTED
     d
 }
 
 pub fn Control.new() -> Control {
     Control {
-        value: "", value_set: false, checked: false, checked_set: false, indeterminate: false, from: 0, to: 0,
-        files: [], scroll_x: 0.0, scroll_y: 0.0,
+        value: "", value_set: false, typed: false, checked: false, checked_set: false, indeterminate: false, from: 0,
+        to: 0, backward: false, error: "", files: [], scroll_x: 0.0, scroll_y: 0.0,
     }
 }
 
@@ -238,6 +260,14 @@ pub fn Dom.new_text(mut d: Dom, move text: str) -> NodeId {
 pub fn Dom.new_comment(mut d: Dom, move text: str) -> NodeId {
     let n = d.add(.Comment)
     d.nodes[n.i].text = move text
+    n
+}
+
+pub fn Dom.new_doctype(mut d: Dom, name: str, public: str, system: str) -> NodeId {
+    let n = d.add(.Doctype)
+    d.nodes[n.i].text = name.clone()
+    if public != "" { d.nodes[n.i].attrs.push(Attr { name: "public", value: public.clone() }) }
+    if system != "" { d.nodes[n.i].attrs.push(Attr { name: "system", value: system.clone() }) }
     n
 }
 
@@ -325,6 +355,13 @@ pub fn Dom.parent_element(d: Dom, n: NodeId) -> NodeId {
     if p.is_some() && d.is_element(p) { p } else { NONE }
 }
 
+/// The element around `n`; around a shadow root, that is its host.
+pub fn Dom.outer_element(d: Dom, n: NodeId) -> NodeId {
+    let p = d.nodes[n.i].parent
+    if p.is_none() || d.is_element(p) { return p }
+    if d.is_shadow(p) { d.nodes[p.i].host } else { NONE }
+}
+
 pub fn Dom.prev_element(d: Dom, n: NodeId) -> NodeId {
     let at = d.nodes[n.i].prev
     while at.is_some() && !d.is_element(at) { at = d.nodes[at.i].prev }
@@ -364,15 +401,26 @@ pub fn Dom.root(d: Dom, n: NodeId) -> NodeId {
     at
 }
 
-/// Whether `n` is part of the document, through shadow roots too.
+/// Whether `n` is part of the page's document, through shadow roots too.
+@inline(always)
 pub fn Dom.is_connected(d: Dom, n: NodeId) -> bool {
+    d.nodes[n.i].flags & CONNECTED != 0 && d.nodes[n.i].doc == DOCUMENT
+}
+
+/// The top of the tree around `n`, out of shadow trees too.
+pub fn Dom.root_through_shadows(d: Dom, n: NodeId) -> NodeId {
     let at = d.root(n)
-    while at.is_some() && at != DOCUMENT {
-        let host = d.nodes[at.i].host
-        if host.is_none() || d.nodes[host.i].shadow != at { return false }
-        at = d.root(host)
-    }
-    at == DOCUMENT
+    while d.is_shadow(at) { at = d.root(d.nodes[at.i].host) }
+    at
+}
+
+/// Whether `n` is `inner` or somewhere around it, out of shadow trees and template contents too.
+pub fn Dom.is_around(d: Dom, n: NodeId, inner: NodeId) -> bool {
+    if n == inner { return true }
+    if d.nodes[n.i].first.is_none() && d.nodes[n.i].content.is_none() && d.nodes[n.i].shadow.is_none() { return false }
+    let at = inner
+    while at.is_some() && at != n { at = if d.nodes[at.i].parent.is_some() { d.nodes[at.i].parent } else { d.nodes[at.i].host } }
+    at.is_some()
 }
 
 /// The top of everything around `n`: out of shadow trees and template contents too.
@@ -382,12 +430,14 @@ pub fn Dom.outer_root(d: Dom, n: NodeId) -> NodeId {
     at
 }
 
-/// The `<html>` element.
-pub fn Dom.html(d: Dom) -> NodeId {
-    let c = d.nodes[DOCUMENT.i].first
-    while c.is_some() && !d.is_element(c) { c = d.nodes[c.i].next }
-    c
+/// The first child of `n` that is an element.
+pub fn Dom.first_element(d: Dom, n: NodeId) -> NodeId {
+    let c = d.nodes[n.i].first
+    if c.is_none() || d.is_element(c) { c } else { d.next_element(c) }
 }
+
+/// The `<html>` element.
+pub fn Dom.html(d: Dom) -> NodeId { d.first_element(DOCUMENT) }
 
 /// The first child of `<html>` with this tag: `<head>` or `<body>`.
 pub fn Dom.child_of_html(d: Dom, tag: Tag) -> NodeId {
@@ -495,6 +545,27 @@ pub fn Dom.insert(mut d: Dom, parent: NodeId, n: NodeId, next: NodeId) {
     if d.watching { d.changes.push(.Children { parent, added: [n], removed: [], prev, next }) }
 }
 
+/// Puts `n` in the place of `old`, a child of `parent`, or of all its children when `old` is `NONE`.
+/// That is one change, not two. `n` may be `NONE`; a fragment hands over its children.
+pub fn Dom.replace(mut d: Dom, parent: NodeId, old: NodeId, n: NodeId) {
+    let removed = if old.is_some() { [old] } else { d.children(parent) }
+    let next = if old.is_some() { d.nodes[old.i].next } else { NONE }
+    if next.is_some() && next == n { next = d.nodes[n.i].next }
+    if n.is_some() && n != old { d.remove(n) }
+    let prev = if old.is_some() { d.nodes[old.i].prev } else { NONE }
+    let watching = std.mem.replace(mut d.watching, false)
+    for c in removed { d.remove(c) }
+    let from_fragment = n.is_some() && d.kind(n) == .Fragment
+    let added: Vec<NodeId> = if from_fragment { d.children(n) } else if n.is_some() { [n] } else { [] }
+    if n.is_some() { d.insert(parent, n, next) }
+    d.watching = watching
+    if !watching { return }
+    if from_fragment && !added.is_empty() {
+        d.changes.push(.Children { parent: n, added: [], removed: added.clone(), prev: NONE, next: NONE })
+    }
+    if !added.is_empty() || !removed.is_empty() { d.changes.push(.Children { parent, added, removed, prev, next }) }
+}
+
 /// Takes `n` out of its parent. It stays alive.
 pub fn Dom.remove(mut d: Dom, n: NodeId) {
     let parent = d.nodes[n.i].parent
@@ -513,6 +584,8 @@ priv fn Dom.link(mut d: Dom, parent: NodeId, n: NodeId, next: NodeId) {
     if prev.is_some() { d.nodes[prev.i].next = n } else { d.nodes[parent.i].first = n }
     if next.is_some() { d.nodes[next.i].prev = n } else { d.nodes[parent.i].last = n }
     d.nodes[n.i].dirty = .All
+    d.tree_version += 1
+    if d.nodes[parent.i].flags & CONNECTED != 0 { d.mark_connected(n, true) }
     // Selectors such as `:empty`, `:last-child` and `+` look at neighbours.
     d.touch(parent, .All)
 }
@@ -531,7 +604,34 @@ priv fn Dom.unlink(mut d: Dom, n: NodeId) {
     if d.focus.is_some() && d.is_inside(d.focus, n) { d.focus = NONE }
     if d.hover.is_some() && d.is_inside(d.hover, n) { d.hover = parent }
     if d.active.is_some() && d.is_inside(d.active, n) { d.active = NONE }
+    d.tree_version += 1
+    if d.nodes[parent.i].flags & CONNECTED != 0 { d.mark_connected(n, false) }
     d.touch(parent, .All)
+}
+
+/// Notes that `n` and everything inside came into a document or left it.
+pub fn Dom.mark_connected(mut d: Dom, n: NodeId, on: bool) {
+    let shadows: Vec<NodeId> = []
+    let top = n
+    loop {
+        let at = top
+        while at.is_some() {
+            if on { d.nodes[at.i].flags |= CONNECTED } else { d.nodes[at.i].flags &= ~CONNECTED }
+            if d.nodes[at.i].shadow.is_some() { shadows.push(d.nodes[at.i].shadow) }
+            if is_news(d.nodes[at.i].tag) && d.nodes[at.i].doc == DOCUMENT {
+                d.news.push(at)
+                if d.is_tag(at, .Base) { d.bases = if on { d.bases + 1 } else { d.bases - 1 } }
+            }
+            at = d.following(at, top)
+        }
+        if shadows.try_pop() is .Some(next) { top = next } else { break }
+    }
+}
+
+/// Whether the page has to act when such an element comes, goes or changes.
+@inline(always)
+priv fn is_news(tag: Tag) -> bool {
+    tag is .Script | .Style | .Link | .Img | .Iframe | .Video | .Audio | .Source | .Object | .Embed | .Base | .Meta
 }
 
 /// Sets an attribute, adding it if needed.
@@ -540,9 +640,13 @@ pub fn Dom.set_attr(mut d: Dom, n: NodeId, name: str, move value: str) { d.set_a
 /// Sets an attribute with a namespace. `name` includes its prefix.
 pub fn Dom.set_attr_in(mut d: Dom, n: NodeId, space: Word, name: str, move value: str) {
     let old: Option<str> = .None
-    let found = d.nodes[n.i].attrs.len()
-    for i in 0..found { if d.nodes[n.i].attrs[i].name == name { found = i } }
+    let found = d.nodes[n.i].attrs.find_index({ a => a.name == name }) ?? d.nodes[n.i].attrs.len()
     if found < d.nodes[n.i].attrs.len() {
+        if d.nodes[n.i].attrs[found].value == value {
+            // Observers hear about it, but nothing looks different.
+            if d.watching { d.changes.push(.Attribute { node: n, name: name.clone(), old: .Some(move value) }) }
+            return
+        }
         let was = std.mem.replace(mut d.nodes[n.i].attrs[found].value, move value)
         old = .Some(move was)
     } else {
@@ -568,10 +672,30 @@ pub fn Dom.attr_node(mut d: Dom, n: NodeId, i: u64) -> NodeId {
     let made = d.add(.Attr)
     d.nodes[made.i].name = d.words.word(d.nodes[n.i].attrs[i].name)
     if d.nodes[n.i].attrs[i].space != NO_WORD && d.nodes[n.i].attrs[i].name.contains(":") { d.nodes[made.i].flags = PREFIXED }
+    d.nodes[made.i].id = d.nodes[n.i].attrs[i].space
     d.nodes[made.i].doc = d.nodes[n.i].doc
     d.nodes[made.i].host = n
     d.nodes[n.i].attrs[i].node = made
     made
+}
+
+/// Gives `n` the attribute that the `.Attr` node `attr` stands for, in the place of its own of that
+/// name.
+pub fn Dom.put_attr_node(mut d: Dom, n: NodeId, attr: NodeId) {
+    let name = d.words.text(d.nodes[attr.i].name).to_owned()
+    let value = std.mem.take(mut d.nodes[attr.i].text)
+    if d.nodes[n.i].attrs.find_index({ a => a.name == name }) is .Some(i) {
+        let old = d.nodes[n.i].attrs[i].node
+        if old.is_some() {
+            d.nodes[old.i].host = NONE
+            d.nodes[old.i].text = d.nodes[n.i].attrs[i].value.clone()
+        }
+        d.nodes[n.i].attrs[i].node = NONE
+    }
+    d.set_attr_in(n, d.nodes[attr.i].id, name, move value)
+    if d.nodes[n.i].attrs.find_index({ a => a.name == name }) is .Some(i) { d.nodes[n.i].attrs[i].node = attr }
+    d.adopt(attr, d.nodes[n.i].doc)
+    d.nodes[attr.i].host = n
 }
 
 priv fn Dom.attr_changed(mut d: Dom, n: NodeId, name: str, move old: Option<str>) {
@@ -585,6 +709,7 @@ priv fn Dom.attr_changed(mut d: Dom, n: NodeId, name: str, move old: Option<str>
         d.nodes[n.i].classes = move classes
     }
     if d.watching { d.changes.push(.Attribute { node: n, name: name.clone(), old: move old }) }
+    if is_news(d.nodes[n.i].tag) && d.nodes[n.i].doc == DOCUMENT { d.news.push(n) }
     // An attribute can decide styles of the element, of what is inside, and of what comes after.
     let parent = d.nodes[n.i].parent
     d.touch(if parent.is_some() { parent } else { n }, .All)
@@ -595,7 +720,15 @@ pub fn Dom.index_id(mut d: Dom, n: NodeId) {
     let id = d.nodes[n.i].id
     if id == NO_WORD { return }
     let i = d.ids.ensure(id.id, [])
-    if !(d.ids.values_view()[i].contains(n)) { d.ids.push_at(i, n) }
+    d.ids.push_at(i, n)
+    let count = d.ids.values_view()[i].len()
+    if count >= 8 && count & (count - 1) == 0 {
+        // Elements that are gone, or have another id by now, are still in the list.
+        let kept = [x for x in d.ids.values_view()[i] if d.nodes[x.i].id == id]
+        kept.sort_by { a, b => a.i.cmp(b.i) }
+        kept.dedup()
+        d.ids.insert(id.id, move kept)
+    }
 }
 
 /// Replaces the characters of a text or comment node.
@@ -605,18 +738,16 @@ pub fn Dom.set_text(mut d: Dom, n: NodeId, move text: str) {
 }
 
 pub fn Dom.change_text(mut d: Dom, n: NodeId, move text: str) {
+    let same = d.nodes[n.i].text == text
     let old = std.mem.replace(mut d.nodes[n.i].text, move text)
     if d.watching { d.changes.push(.Text { node: n, old: move old }) }
-    d.touch(n, .Own)
+    if !same { d.touch(n, .Own) }
 }
 
 /// Replaces everything inside `n` with `text`: setting `textContent`.
 pub fn Dom.replace_children_with_text(mut d: Dom, n: NodeId, move text: str) {
-    while d.nodes[n.i].first.is_some() { d.remove(d.nodes[n.i].first) }
-    if !text.is_empty() {
-        let t = d.new_text(move text)
-        d.append(n, t)
-    }
+    let t = if text.is_empty() { NONE } else { d.new_text(move text) }
+    d.replace(n, NONE, t)
 }
 
 /// The control state of `n`, made if needed.

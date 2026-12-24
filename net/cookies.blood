@@ -1,0 +1,311 @@
+namespace hemo.net
+
+/// Whether a cookie goes along when another site causes the request.
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum SameSite {
+    Strict
+    /// Only when the user goes to another page.
+    Lax
+    None
+}
+
+@derive(Eq, Show, bind.Pack)
+pub struct Cookie {
+    /// Can be empty: `Set-Cookie: x` has a value only.
+    pub name: str
+    pub value: str
+    pub domain: str
+    /// Not for what is below `domain`.
+    pub host_only: bool
+    pub path: str
+    pub secure: bool
+    /// Scripts don't see it.
+    pub http_only: bool
+    pub same_site: SameSite
+    /// Seconds since 1970. `None` for until the browser ends.
+    pub expires: Option<i64>
+}
+
+/// All cookies, as RFC 6265bis has them.
+struct Jar {
+    kept: Vec<Kept> = []
+    /// Counts up with every use, to tell old from new.
+    clock: u64 = 0
+}
+
+struct Kept {
+    cookie: Cookie
+    /// What somebody registered of its domain. All cookies of one owner share their room.
+    owner: str
+    made: u64
+    used: u64
+}
+
+const MAX_COOKIE: u64 = 4096
+const MAX_PER_SITE: u64 = 180
+const MAX_COOKIES: u64 = 3000
+const MAX_COOKIE_AGE: i64 = 400 * 86400
+
+/// Takes in a `Set-Cookie` header that came from `u`, or with `script` what a script there assigned
+/// to `document.cookie`. What the rules forbid is left out without a word.
+fn Jar.receive(mut j: Jar, u: url.Url, line: str, script: bool, now: i64) {
+    let c = parse_cookie(line, u, now) ?? return
+    if script && c.http_only { return }
+    let safe = is_safe(u)
+    if c.secure && !safe { return }
+    for k in j.kept {
+        let same = is_same_cookie(k.cookie, c)
+        if same && script && k.cookie.http_only { return }
+        // Who can tamper with `http:` must not get at what was set over `https:`.
+        if !safe && k.cookie.secure && k.cookie.name == c.name && path_covers(k.cookie.path, c.path)
+            && (is_within(k.cookie.domain, c.domain) || is_within(c.domain, k.cookie.domain)) { return }
+    }
+    j.put(move c, now)
+}
+
+/// Stores a cookie in the place of the one with the same name, domain and path. One that has
+/// expired only takes the old one away.
+fn Jar.put(mut j: Jar, move c: Cookie, now: i64) {
+    j.clock += 1
+    let made = j.clock
+    for i in 0..j.kept.len() {
+        if is_same_cookie(j.kept[i].cookie, c) {
+            made = j.kept[i].made
+            let _ = j.kept.remove(i) ?? return
+            break
+        }
+    }
+    j.expire(now)
+    if c.expires is .Some(t) && t <= now { return }
+    let owner = registered(c.domain)
+    j.kept.push(Kept { cookie: move c, owner: owner.clone(), made, used: j.clock })
+    let count: u64 = 0
+    for k in j.kept { if k.owner == owner { count += 1 } }
+    if count > MAX_PER_SITE { j.evict(owner) }
+    if j.kept.len() > MAX_COOKIES { j.evict("") }
+}
+
+/// Drops the cookie that nobody used for the longest time, of `owner` or of all.
+priv fn Jar.evict(mut j: Jar, owner: str) {
+    let oldest: Option<u64> = .None
+    for i in 0..j.kept.len() {
+        if !owner.is_empty() && j.kept[i].owner != owner { continue }
+        if oldest is .Some(o) && j.kept[o].used <= j.kept[i].used { continue }
+        oldest = .Some(i)
+    }
+    if oldest is .Some(o) { let _ = j.kept.remove(o) ?? return }
+}
+
+fn Jar.expire(mut j: Jar, now: i64) {
+    j.kept.retain({ k => !(k.cookie.expires is .Some(t) && t <= now) })
+}
+
+/// Removes the cookies of `domain` and what is below it, or all when it's empty.
+fn Jar.clear(mut j: Jar, domain: str) {
+    j.kept.retain({ k => !domain.is_empty() && !is_within(k.cookie.domain, domain) })
+}
+
+/// The `Cookie` header for a request to `u`, or `document.cookie` with `script`. `reach` is the
+/// strictest kind of cookie that may go along: `Strict` when the site itself asks, `Lax` when
+/// another site leads here, `None` when it does so with a form.
+fn Jar.header(mut j: Jar, u: url.Url, reach: SameSite, script: bool, now: i64) -> str {
+    j.expire(now)
+    j.clock += 1
+    let host = u.host ?? ""
+    let safe = is_safe(u)
+    let found: Vec<u64> = []
+    for i in 0..j.kept.len() {
+        let c = j.kept[i].cookie
+        let there = if c.host_only { c.domain == host } else { is_within(host, c.domain) }
+        let allowed = match c.same_site {
+            .Strict => reach is .Strict
+            .Lax => !(reach is .None)
+            .None => true
+        }
+        if there && allowed && path_covers(c.path, u.path) && (safe || !c.secure) && !(script && c.http_only) { found.push(i) }
+    }
+    // The longest path first, then the oldest.
+    found.sort_by({ a, b =>
+        let by_path = j.kept[b].cookie.path.len().cmp(j.kept[a].cookie.path.len())
+        if by_path is .Equal { j.kept[a].made.cmp(j.kept[b].made) } else { by_path }
+    })
+    let out = ""
+    for i in found {
+        j.kept[i].used = j.clock
+        if !out.is_empty() { out.push("; ") }
+        if !j.kept[i].cookie.name.is_empty() { out.push("${j.kept[i].cookie.name}=") }
+        out.push(j.kept[i].cookie.value)
+    }
+    out
+}
+
+/// What outlives the browser, for a file.
+fn Jar.save(j: Jar) -> Vec<u8> {
+    let lasting: Vec<Cookie> = []
+    for k in j.kept { if k.cookie.expires.is_some() { lasting.push(k.cookie.clone()) } }
+    let out: buf<u8> = std.buf.new<u8>()
+    out.push(COOKIE_FILE)
+    lasting.pack(mut out)
+    Vec { items: move out }
+}
+
+/// Changes when the layout of the file does.
+const COOKIE_FILE: u8 = 1
+
+/// Adds what `save` gave.
+fn Jar.load(mut j: Jar, bytes: [u8], now: i64) fails { std.Malformed } {
+    if bytes.len() == 0 || bytes[0] != COOKIE_FILE { fail std.Malformed { at: 0 } }
+    let body: [u8] = bytes[1..]
+    let r = bind.reader(body) catch { bind.TooLarge { .. } => fail std.Malformed { at: 0 } }
+    let cookies: Vec<Cookie> = bind.Pack.unpack(body, mut r)?
+    bind.finished(body, r)?
+    for c in move cookies { j.put(move c, now) }
+}
+
+priv fn is_same_cookie(a: Cookie, b: Cookie) -> bool {
+    a.name == b.name && a.domain == b.domain && a.host_only == b.host_only && a.path == b.path
+}
+
+/// Whether `host` is `domain` or below it.
+priv fn is_within(host: str, domain: str) -> bool {
+    host == domain || host.len() > domain.len() && host.ends_with(domain) && host.byte(host.len() - domain.len() - 1) == '.' && http.parse_ip(host).is_none()
+}
+
+priv fn path_covers(cookie: str, path: str) -> bool {
+    path.starts_with(cookie) && (path.len() == cookie.len() || cookie.ends_with("/") || path.byte(cookie.len()) == '/')
+        || cookie == "/" && path.is_empty()
+}
+
+/// `name=value`, without the space around either. No `=` means no value.
+priv fn split_pair(text: str) -> (str, str) {
+    let middle = text.find("=") ?? text.len()
+    let name: view str = text[..middle].trim_view()
+    let value: view str = if middle < text.len() { text[middle + 1..].trim_view() } else { "" };
+    (name.to_owned(), value.to_owned())
+}
+
+priv fn parse_cookie(line: str, u: url.Url, now: i64) -> Option<Cookie> {
+    let bytes: [u8] = line
+    for b in bytes { if b < ' ' && b != '\t' || b == 127 { return .None } }
+    let parts = line.split(";")
+    let (name, value) = split_pair(parts[0])
+    if !parts[0].contains("=") { std.mem.swap(mut name, mut value) }
+    if name.is_empty() && value.is_empty() || name.len() + value.len() > MAX_COOKIE { return .None }
+
+    let host = u.host ?? ""
+    let c = Cookie {
+        name: move name, value: move value, domain: host.clone(), host_only: true, path: parent_path(u.path),
+        secure: false, http_only: false, same_site: .Lax, expires: .None,
+    }
+    let age: Option<i64> = .None
+    let from_root = false
+    let domain = ""
+    for i in 1..parts.len() {
+        let (key, value) = split_pair(parts[i])
+        if value.len() > 1024 { continue }
+        match key.ascii_lower_str() {
+            "expires" => if moment(value) is .Some(t) { c.expires = .Some(t) }
+            "max-age" => {
+                // Too long a number is as good as for ever.
+                let digits: view str = if value.starts_with("-") { value[1..] } else { value }
+                let plain: [u8] = digits
+                if digits.is_empty() || !plain.all({ b => std.text.is_ascii_digit(b) }) { continue }
+                age = .Some(if value.starts_with("-") { 0 } else { std.num.parse_i64(value) ?? MAX_COOKIE_AGE })
+            }
+            "domain" => {
+                let bare: view str = if value.starts_with(".") { value[1..] } else { value }
+                domain = std.text.lower(bare)
+            }
+            "path" => {
+                from_root = value == "/"
+                c.path = if value.starts_with("/") { value.clone() } else { parent_path(u.path) }
+            }
+            "secure" => c.secure = true
+            "httponly" => c.http_only = true
+            "samesite" => c.same_site = match value.ascii_lower_str() { "strict" => .Strict, "none" => .None, _ => .Lax }
+            _ => {}
+        }
+    }
+    if age is .Some(a) { c.expires = .Some(now + std.num.min(a, MAX_COOKIE_AGE)) }
+    if c.expires is .Some(t) { c.expires = .Some(std.num.min(t, now + MAX_COOKIE_AGE)) }
+
+    if !domain.is_empty() {
+        // Nobody may set a cookie for all of `co.uk`. On such a host itself it is for that host only.
+        if !is_within(host, domain) || is_suffix(domain) && domain != host { return .None }
+        c.host_only = is_suffix(domain)
+        c.domain = move domain
+    }
+    if c.same_site is .None && !c.secure { return .None }
+    let marked = std.text.lower(if c.name.is_empty() { c.value } else { c.name })
+    if marked.starts_with("__secure-") && (!c.secure || c.name.is_empty()) { return .None }
+    if marked.starts_with("__host-") && !(c.secure && c.host_only && from_root && !c.name.is_empty()) { return .None }
+    .Some(move c)
+}
+
+/// The folder of a path: where a cookie counts that doesn't say.
+priv fn parent_path(path: str) -> str {
+    let last: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' { last = i } }
+    if last == 0 { "/" } else { path[..last].clone() }
+}
+
+/// Reads a date the way RFC 6265 wants it, which takes all that servers send, in seconds since 1970.
+fn moment(text: str) -> Option<i64> {
+    let time: Option<(i64, i64, i64)> = .None
+    let day: Option<i64> = .None
+    let month: Option<i64> = .None
+    let year: Option<i64> = .None
+    let i: u64 = 0
+    while i < text.len() {
+        let from = i
+        while i < text.len() && (std.text.is_ascii_alnum(text.byte(i)) || text.byte(i) == ':') { i += 1 }
+        let word = text[from..i].clone()
+        i += 1
+        let (digits, n) = leading_number(word)
+        if time.is_none() && clock_time(word) is .Some(t) {
+            time = .Some(t)
+        } else if day.is_none() && (digits == 1 || digits == 2) {
+            day = .Some(n)
+        } else if month.is_none() && digits == 0 && word.len() >= 3 && month_number(word) is .Some(m) {
+            month = .Some(m)
+        } else if year.is_none() && digits >= 2 && digits <= 4 {
+            year = .Some(if n < 70 { n + 2000 } else if n < 100 { n + 1900 } else { n })
+        }
+    }
+    let (h, m, s) = time ?? return .None
+    let y = year ?? return .None
+    if h > 23 || m > 59 || s > 59 || y < 1601 { return .None }
+    let date = std.time.date(
+        y.to_i32(),
+        std.time.Month.check((month ?? return .None).to_u8()) ?? return .None,
+        std.time.Day.check((day ?? return .None).to_u8()) ?? return .None,
+    ) catch { std.Malformed { .. } => return .None }
+    .Some(std.time.days_from_civil(date) * 86400 + h * 3600 + m * 60 + s)
+}
+
+/// `08:49:37`
+priv fn clock_time(word: str) -> Option<(i64, i64, i64)> {
+    let parts = word.split(":")
+    if parts.len() != 3 { return .None }
+    let (a, h) = leading_number(parts[0])
+    let (b, m) = leading_number(parts[1])
+    let (c, s) = leading_number(parts[2])
+    if a == 0 || a > 2 || b == 0 || b > 2 || c == 0 || c > 2 { return .None }
+    .Some((h, m, s))
+}
+
+priv fn month_number(word: str) -> Option<i64> {
+    let at = "janfebmaraprmayjunjulaugsepoctnovdec".find(std.text.lower(word[..3])) ?? return .None
+    if at % 3 == 0 { .Some((at / 3).to_i64() + 1) } else { .None }
+}
+
+/// How many digits `word` starts with, and their number when there are at most four.
+priv fn leading_number(word: str) -> (u64, i64) {
+    let n: i64 = 0
+    let i: u64 = 0
+    while i < word.len() && std.text.is_ascii_digit(word.byte(i)) {
+        if i < 4 { n = n * 10 + (word.byte(i) - '0').to_i64() }
+        i += 1
+    }
+    (i, n)
+}

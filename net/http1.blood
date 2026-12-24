@@ -1,0 +1,165 @@
+namespace hemo.net
+
+/// The start of a response.
+struct Answer {
+    status: u16
+    reason: str
+    /// In the order they came, names in lower case.
+    headers: Vec<(str, str)>
+    /// The connection can carry another request afterwards.
+    keeps: bool
+}
+
+const MAX_HEAD: u64 = 256 * 1024
+
+/// Reads the start of a response once all of it is in `rx`, and takes it out. `seen` is how much
+/// of `rx` an earlier call has looked at.
+fn read_answer(mut rx: std.bytes.Bytes, mut seen: u64) -> Option<Answer> fails { Error } {
+    let bytes: [u8] = rx.view_of()
+    let end = head_end(bytes, if seen > 3 { seen - 3 } else { 0 })
+    seen = bytes.len()
+    let about = "HTTP/"
+    if !std.bytes.eq(bytes[..std.num.min(5, bytes.len())], about[..std.num.min(5, bytes.len())]) {
+        // A TLS server that doesn't understand plain text says so in TLS.
+        fail .Failed(if bytes[0] == 21 { "The server wants https:, not http:" } else { "The server doesn't speak HTTP" })
+    }
+    let stop = end ?? {
+        if bytes.len() > MAX_HEAD { fail .Failed("The server sent more than ${MAX_HEAD / 1024} KB of headers") }
+        return .None
+    }
+    let lines = latin(bytes[..stop]).split("\n")
+    rx.consume(stop)
+    seen = 0
+
+    // `HTTP/1.1 200 OK`
+    let first = lines[0].trim()
+    let words = first.splitn(" ", 3)
+    let status = if words.len() > 1 && words[1].len() == 3 { std.num.parse_u64(words[1]) ?? 0 } else { 0 }
+    if status < 100 { fail .Failed("The server doesn't speak HTTP") }
+    let a = Answer { status: status.to_u16(), reason: if words.len() > 2 { words[2].trim() } else { "" }, headers: [], keeps: true }
+    for i in 1..lines.len() {
+        let line = lines[i].clone()
+        if line.trim_view().is_empty() { continue }
+        if line.contains("\0") { fail .Failed("The server sent a header with a NUL in it") }
+        if line.starts_with(" ") || line.starts_with("\t") {
+            // An old way to go on with the line before.
+            let last = a.headers.len()
+            if last > 0 { a.headers[last - 1].1.push(" ${line.trim()}") }
+            continue
+        }
+        let colon = line.find(":") ?? continue
+        let name = std.text.lower(line[..colon])
+        if url.is_token(name) { a.headers.push((move name, line[colon + 1..].trim())) }
+    }
+    let connection = std.text.lower(header(a.headers, "connection") ?? "")
+    a.keeps = !connection.contains("close") && (words[0] != "HTTP/1.0" || connection.contains("keep-alive"))
+    .Some(move a)
+}
+
+/// Where the empty line after the headers ends.
+priv fn head_end(bytes: [u8], from: u64) -> Option<u64> {
+    let i = from
+    loop {
+        i = std.bytes.find_byte(bytes, i, bytes.len(), '\n') + 1
+        if i >= bytes.len() { return .None }
+        if bytes[i] == '\n' { return .Some(i + 1) }
+        if bytes[i] == '\r' && i + 1 < bytes.len() && bytes[i + 1] == '\n' { return .Some(i + 2) }
+    }
+}
+
+/// Bytes as text. Headers are UTF-8 nowadays, or else Latin-1.
+priv fn latin(bytes: [u8]) -> str {
+    std.bytes.to_str(bytes) ?? {
+        let out = ""
+        for b in bytes { std.text.push_scalar(mut out, b.to_u32()) }
+        out
+    }
+}
+
+/// The value of a header, all of them with commas when it's there more than once.
+fn header(headers: [(str, str)], name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for i in 0..headers.len() {
+        if headers[i].0 != name { continue }
+        found = .Some(if found is .Some(before) { "$before, ${headers[i].1}" } else { headers[i].1.clone() })
+    }
+    found
+}
+
+/// Where the body of a response ends, and how much of it is still to come.
+struct Body {
+    ends: Ends
+    left: u64 = 0
+    chunks: http.ChunkedDecoder = http.ChunkedDecoder.new()
+    done: bool = false
+}
+
+@derive(Copy, Eq, Show)
+enum Ends { Nowhere, AfterLength, AfterChunks, WithConnection }
+
+/// How the body of `a` is sent, when it answers a request with `method`.
+fn Body.of(a: Answer, method: str) -> Body fails { Error } {
+    if method == "HEAD" || a.status < 200 || a.status == 204 || a.status == 304 { return Body { ends: .Nowhere, done: true } }
+    if header(a.headers, "transfer-encoding") is .Some(coding) && std.text.lower(coding) != "identity" {
+        if std.text.lower(coding) != "chunked" { fail .Failed("The server sent its answer in an unknown way: $coding") }
+        return Body { ends: .AfterChunks }
+    }
+    let length = header(a.headers, "content-length") ?? return Body { ends: .WithConnection }
+    // The same length twice is fine. Two lengths are an attempt to fool somebody.
+    let parts = length.split(",")
+    for p in parts { if p.trim() != parts[0].trim() { fail .Failed("The server gave two lengths for its answer") } }
+    let left = std.num.parse_u64(parts[0].trim()) ?? fail .Failed("The server gave a wrong length for its answer: $length")
+    Body { ends: .AfterLength, left, done: left == 0 }
+}
+
+/// Moves what belongs to the body from `rx` to `out`.
+fn Body.take(mut b: Body, mut rx: std.bytes.Bytes, mut out: std.bytes.Bytes) fails { Error } {
+    if b.done { return }
+    match b.ends {
+        .Nowhere => {}
+        .AfterLength => {
+            let n = std.num.min(b.left, rx.len())
+            out.push_bytes(rx.view_range(0, n))
+            rx.consume(n)
+            b.left -= n
+            b.done = b.left == 0
+        }
+        .AfterChunks => {
+            let used = b.chunks.feed(rx.view_of(), mut out) catch {
+                http.BadReply { .. } => fail .Failed("The server sent a broken answer")
+            }
+            rx.consume(used)
+            b.done = b.chunks.is_done()
+        }
+        .WithConnection => {
+            out.push_bytes(rx.view_of())
+            rx.clear()
+        }
+    }
+}
+
+/// The server closed the connection.
+fn Body.end(mut b: Body) fails { Error } {
+    if !b.done && !(b.ends is .WithConnection) { fail .Failed("The connection broke off in the middle of the answer") }
+    b.done = true
+}
+
+/// The start of a request. The caller has checked all names and values.
+fn write_request(method: str, u: url.Url, headers: [(str, str)]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let target = if u.path.is_empty() { "/" } else { u.path.clone() }
+    if u.query is .Some(q) { target.push("?$q") }
+    out.push_str("$method $target HTTP/1.1\r\nHost: ${u.authority()}\r\n")
+    for i in 0..headers.len() {
+        out.push_str("${headers[i].0}: ")
+        if headers[i].0 == "Cookie" || headers[i].1.is_ascii() {
+            out.push_str(headers[i].1)
+        } else {
+            // What scripts set is one byte per character.
+            for c in headers[i].1.chars() { out.push_byte(c.to_u8()) }
+        }
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    out
+}

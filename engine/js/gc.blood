@@ -9,6 +9,19 @@ pub struct Marker {
     strs: Vec<Str>
     atoms: Vec<Key>
     shapes: Vec<u32>
+    /// Weak collections and references in use, and how many of them `drain` has dealt with.
+    weak: Vec<Object>
+    weak_done: u64
+    /// Values in WeakMaps whose keys nobody was seen to use yet: by the bits of the key, where the
+    /// chain starts in `later`.
+    waiting: Map<u64, u32>
+    later: Vec<Later>
+}
+
+priv struct Later {
+    value: Value
+    /// The next one for this key, plus one.
+    next: u32
 }
 
 pub fn Marker.value(mut m: Marker, v: Value) {
@@ -29,23 +42,35 @@ pub fn Marker.key(mut m: Marker, k: Key) { if k != NO_KEY && !k.is_index() { m.a
 
 pub fn Marker.values(mut m: Marker, vs: [Value]) { for v in vs { m.value(v) } }
 
+/// `key` turned out to be in use, and with it what WeakMaps have for it.
+priv fn Marker.wake(mut m: Marker, key: Value) {
+    if m.waiting.is_empty() { return }
+    let at = m.waiting.remove(key.bits) ?? 0
+    while at != 0 {
+        m.value(m.later[at - 1].value)
+        at = m.later[at - 1].next
+    }
+}
+
 /// Frees everything no script, call or part of the page can reach any more.
 ///
 /// Builtins keep values in Blood locals, which the collector can't see. So it runs only when no
 /// builtin is waiting for a script to return: `run` checks that before it calls.
 pub fn collect(mut p: page.Page) {
-    let m = Marker { objs: [], strs: [], atoms: [], shapes: [] }
+    let m = Marker { objs: [], strs: [], atoms: [], shapes: [], weak: [], weak_done: 0, waiting: Map.new(), later: [] }
     mark_roots(p.vm, mut m)
     web.trace(p, mut m)
     drain(mut p.vm, mut m)
     let trees: Set<u32> = Set.new()
     while web.trace_detached(p, mut trees, mut m) { drain(mut p.vm, mut m) }
+    p.vm.forget_dead(m.weak)
     sweep(mut p)
     web.free_nodes(mut p)
 }
 
 priv fn mark_roots(vm: Vm, mut m: Marker) {
     m.object(vm.global)
+    m.object(vm.shared_symbols)
     m.str(vm.empty)
     for o in vm.protos { m.object(o) }
     for o in vm.ctors { m.object(o) }
@@ -66,6 +91,7 @@ priv fn drain(mut vm: Vm, mut m: Marker) {
             if vm.objs[o.id].marked || vm.objs[o.id].kind is .Free { continue }
             vm.objs[o.id].marked = true
             trace_object(vm, o, mut m)
+            m.wake(o.value())
             continue
         }
         if m.shapes.try_pop() is .Some(s) {
@@ -88,9 +114,29 @@ priv fn drain(mut vm: Vm, mut m: Marker) {
             if vm.atoms[k.bits].marked { continue }
             vm.atoms[k.bits].marked = true
             m.str(vm.atoms[k.bits].text)
+            m.wake(Value.symbol(k))
+            continue
+        }
+        // Whatever is in use without the help of WeakMaps is marked now, so few of their values wait.
+        if m.weak_done < m.weak.len() {
+            let o = m.weak[m.weak_done]
+            m.weak_done += 1
+            if vm.objs[o.id].kind is .WeakMap(id) { trace_weak(vm, id, mut m) }
             continue
         }
         break
+    }
+}
+
+/// A value in a WeakMap counts only while its key is in use for another reason.
+priv fn trace_weak(vm: Vm, id: u32, mut m: Marker) {
+    for e in vm.tables.cells[id].entries {
+        if vm.is_marked(e.key) {
+            m.value(e.value)
+        } else {
+            m.later.push(Later { value: e.value, next: m.waiting.get_cloned(e.key.bits) ?? 0 })
+            m.waiting.insert(e.key.bits, m.later.len().to_u32())
+        }
     }
 }
 
@@ -111,9 +157,12 @@ priv fn trace_object(vm: Vm, o: Object, mut m: Marker) {
         .Symbol(k) => m.key(k)
         .BigIntObject(big) => m.object(big)
         .Map(id) | .Set(id) => vm.tables.cells[id].trace(mut m)
-        // shortcut: weak references hold on to their targets, trace them last if pages leak
-        .WeakMap(id) | .WeakSet(id) => vm.tables.cells[id].trace(mut m)
-        .WeakRef(v) => m.value(v)
+        .WeakMap(_) | .WeakSet(_) => m.weak.push(o)
+        .WeakRef { target, turn } => if turn == vm.turn { m.value(target) } else { m.weak.push(o) }
+        .Registry(id) => {
+            vm.registries.cells[id].trace(mut m)
+            m.weak.push(o)
+        }
         .Iterator(id) => vm.iters.cells[id].trace(mut m)
         .Promise(id) => vm.promises.cells[id].trace(mut m)
         .Proxy { target, handler } => {
@@ -138,6 +187,11 @@ priv fn sweep(mut p: page.Page) {
         if p.vm.objs[i].marked {
             p.vm.objs[i].marked = false
             live += 64 + p.vm.objs[i].items.len() * 8 + slot_room(p.vm.objs[i].class) * 8
+            match p.vm.objs[i].kind {
+                .Map(id) | .Set(id) | .WeakMap(id) | .WeakSet(id) => { live += p.vm.tables.cells[id].size() }
+                .Buffer(id) => { live += p.vm.buffers.cells[id].bytes.len() }
+                _ => {}
+            }
         } else if !(p.vm.objs[i].kind is .Free) {
             free_object(mut p, Object { id: i.to_u32() })
         }
@@ -171,6 +225,7 @@ priv fn free_object(mut p: page.Page, o: Object) {
         .Map(id) | .Set(id) | .WeakMap(id) | .WeakSet(id) => p.vm.tables.remove(id)
         .Iterator(id) => p.vm.iters.remove(id)
         .Promise(id) => p.vm.promises.remove(id)
+        .Registry(id) => p.vm.registries.remove(id)
         .RegExp(id) => p.vm.regexps.remove(id)
         .Buffer(id) => p.vm.buffers.remove(id)
         .BigInt(id) => p.vm.bigints.remove(id)
@@ -197,12 +252,13 @@ priv fn sweep_shapes(mut vm: Vm) {
     for i in 1..vm.shapes.len() {
         if vm.shapes[i].marked {
             vm.shapes[i].marked = false
-        } else if vm.shapes[i].props.cap() != 0 || vm.shapes[i].proto.is_some() {
+        } else if vm.shapes[i].props.cap() != 0 || vm.shapes[i].proto.is_some() || vm.shapes[i].owned {
             vm.shapes[i] = Shape { proto: NO_OBJECT, props: [], index: Map.new(), steps: [], owned: false, marked: false }
             vm.free_shapes.push(i.to_u32())
         }
     }
     for i in 0..vm.lookups.len() { vm.lookups[i] = Lookup { shape: 0, key: NO_KEY, slot: NO_SLOT } }
+    vm.bare_proto = NO_OBJECT
     vm.exec.forget_shapes()
 }
 

@@ -1,0 +1,545 @@
+/// Runs the program of a regular expression on a text. Instead of calling itself it keeps the ways
+/// it hasn't tried on a stack of its own.
+namespace js
+
+/// Text as the matcher reads it. The three kinds each get their own copy of it.
+priv trait MatchText {
+    /// In units.
+    fn size(s: Self) -> u64
+    fn unit(s: Self, i: u64) -> u32
+    /// The character that starts at `i`, and how many units it takes.
+    fn char(s: Self, i: u64) -> (u32, u64)
+    /// Where the character before `i` starts.
+    fn before(s: Self, i: u64) -> u64
+    /// Whether `i` is in the middle of a character.
+    fn splits(s: Self, i: u64) -> bool
+    /// The first place from `from` on where a match can start, or `NO_PLACE`.
+    fn seek(s: Self, g: Program, from: u64) -> u64
+}
+
+@derive(Copy)
+priv struct AsciiText { bytes: [u8] }
+
+/// UTF-16 where each unit is a character.
+@derive(Copy)
+priv struct UnitText { units: [u16] }
+
+/// UTF-16 where surrogate pairs are one character, for `u` and `v`.
+@derive(Copy)
+priv struct PointText { units: [u16] }
+
+const NO_PLACE: u64 = 0xFFFF_FFFF
+
+impl MatchText for AsciiText {
+    @inline(always)
+    fn size(s: Self) -> u64 { s.bytes.len() }
+    @inline(always)
+    fn unit(s: Self, i: u64) -> u32 { s.bytes[i].to_u32() }
+    @inline(always)
+    fn char(s: Self, i: u64) -> (u32, u64) { (s.bytes[i].to_u32(), 1) }
+    @inline(always)
+    fn before(s: Self, i: u64) -> u64 { i - 1 }
+    @inline(always)
+    fn splits(s: Self, i: u64) -> bool { false }
+    fn seek(s: Self, g: Program, from: u64) -> u64 {
+        let n = s.bytes.len()
+        if !g.prefix.is_empty() {
+            let at = std.bytes.find(s.bytes, from, n, g.prefix)
+            return if at < n { at } else { NO_PLACE }
+        }
+        regexp_seek(g, s, from)
+    }
+}
+
+impl MatchText for UnitText {
+    @inline(always)
+    fn size(s: Self) -> u64 { s.units.len() }
+    @inline(always)
+    fn unit(s: Self, i: u64) -> u32 { s.units[i].to_u32() }
+    @inline(always)
+    fn char(s: Self, i: u64) -> (u32, u64) { (s.units[i].to_u32(), 1) }
+    @inline(always)
+    fn before(s: Self, i: u64) -> u64 { i - 1 }
+    @inline(always)
+    fn splits(s: Self, i: u64) -> bool { false }
+    fn seek(s: Self, g: Program, from: u64) -> u64 { regexp_seek(g, s, from) }
+}
+
+impl MatchText for PointText {
+    @inline(always)
+    fn size(s: Self) -> u64 { s.units.len() }
+    @inline(always)
+    fn unit(s: Self, i: u64) -> u32 { s.units[i].to_u32() }
+    @inline(always)
+    fn char(s: Self, i: u64) -> (u32, u64) { unit_scalar(s.units, i) }
+    @inline(always)
+    fn before(s: Self, i: u64) -> u64 { if s.splits(i - 1) { i - 2 } else { i - 1 } }
+    @inline(always)
+    fn splits(s: Self, i: u64) -> bool {
+        i > 0 && i < s.units.len() && is_trail(s.units[i].to_u32()) && is_lead(s.units[i - 1].to_u32())
+    }
+    fn seek(s: Self, g: Program, from: u64) -> u64 { regexp_seek(g, s, from) }
+}
+
+/// `MatchText.seek` by the program's hint.
+priv fn regexp_seek<T: MatchText>(g: Program, s: T, from: u64) -> u64 {
+    if g.begins == NO_HINT { return from }
+    let n = s.size()
+    let at = from
+    while !hint_allows(g, g.begins, s, at) {
+        if at >= n { return NO_PLACE }
+        at += 1
+        // Half a pair can't be the start: the hint sees one unit at a time.
+        if s.splits(at) { at += 1 }
+    }
+    at
+}
+
+/// A way that wasn't tried yet, or what to undo on the way back to one.
+@derive(Copy)
+priv struct RegexpChoice {
+    /// Where to go on in the program. With `UNDO`, the register that gets `place` back; with `SHIFT`,
+    /// the `Many` or `Few` that should try one character less or more.
+    op: u32
+    place: u32
+    /// The last place `SHIFT` may go to.
+    last: u32
+}
+
+const UNDO: u32 = 0x8000_0000
+const SHIFT: u32 = 0x4000_0000
+
+/// More choices than this end in an error: 60 MB.
+const MAX_CHOICES: u64 = 5_000_000
+
+/// What a run works with. It is kept from one run to the next.
+@derive(Default)
+pub struct RegexpRun {
+    /// Two for each group, where it starts and ends, or `NO_REGISTER`; then what loops need.
+    pub registers: Vec<u32>
+    choices: Vec<RegexpChoice>
+    /// Where the match starts and ends.
+    pub start: u64
+    pub end: u64
+}
+
+@derive(Copy, Eq)
+pub enum RegexpEnd {
+    Matched
+    Failed
+    /// There were too many choices.
+    TooMuch
+}
+
+/// Sets a register so that going back to the last choice restores it.
+@inline(always)
+priv fn RegexpRun.set(mut m: RegexpRun, register: u32, value: u32) {
+    let old = m.registers[register]
+    if old == value { return }
+    if m.choices.len() > 0 { m.choices.push(RegexpChoice { op: UNDO | register, place: old, last: 0 }) }
+    m.registers[register] = value
+}
+
+@inline(always)
+priv fn RegexpRun.choose(mut m: RegexpRun, op: u64, place: u64, last: u64) {
+    m.choices.push(RegexpChoice { op: op.to_u32(), place: place.to_u32(), last: last.to_u32() })
+}
+
+/// The place in a hint for what comes at `at`.
+@inline(always)
+priv fn hint_place<T: MatchText>(s: T, at: u64) -> u64 {
+    if at < s.size() { std.num.min(s.unit(at), 128).to_u64() } else { 129 }
+}
+
+@inline(always)
+priv fn hint_allows<T: MatchText>(g: Program, hint: u32, s: T, at: u64) -> bool {
+    hint == NO_HINT || g.hints[hint.to_u64() + hint_place(s, at)] & 1 != 0
+}
+
+priv fn is_line_end(c: u32) -> bool { c == 10 || c == 13 || c == 0x2028 || c == 0x2029 }
+
+/// Finds the first match that starts at `from` or later; only there when `sticky`.
+priv fn regexp_search<T: MatchText>(g: Program, s: T, from: u64, sticky: bool, mut m: RegexpRun) -> RegexpEnd {
+    let n = s.size()
+    let at = if s.splits(from) { from - 1 } else { from }
+    loop {
+        if !sticky {
+            if g.anchored && at > 0 { return .Failed }
+            at = s.seek(g, at)
+            if at == NO_PLACE { return .Failed }
+        }
+        m.registers.clear()
+        for _ in 0..g.registers { m.registers.push(NO_REGISTER) }
+        m.choices.clear()
+        let end = regexp_match(g, s, at, mut m)
+        m.start = at
+        if end != .Failed || sticky || at >= n { return end }
+        at += s.char(at).1
+        continue
+    }
+}
+
+/// Matches at `from` and nowhere else.
+@inline(never)
+@overflow(wrap)
+priv fn regexp_match<T: MatchText>(g: Program, s: T, from: u64, mut m: RegexpRun) -> RegexpEnd {
+    let n = s.size()
+    let pc: u64 = 1
+    let at = from
+    loop {
+        match g.code[pc] {
+            .Fail => {}
+            .Done => {
+                m.end = at
+                return .Matched
+            }
+            .Unit(c) => {
+                if at < n && s.unit(at) == c {
+                    at += 1
+                    pc += 1
+                    continue
+                }
+            }
+            .Either(x, y) => {
+                if at < n && (s.unit(at) == x || s.unit(at) == y) {
+                    at += 1
+                    pc += 1
+                    continue
+                }
+            }
+            .Set(i) => {
+                if at < n {
+                    let (c, len) = s.char(at)
+                    if g.sets[i].has(c) {
+                        at += len
+                        pc += 1
+                        continue
+                    }
+                }
+            }
+            .Dot => {
+                if at < n && !is_line_end(s.unit(at)) {
+                    at += s.char(at).1
+                    pc += 1
+                    continue
+                }
+            }
+            .Any => {
+                if at < n {
+                    at += s.char(at).1
+                    pc += 1
+                    continue
+                }
+            }
+            .Text { from: start, len } => {
+                if n - at >= len {
+                    let i: u64 = 0
+                    while i < len && s.unit(at + i) == g.text[start.to_u64() + i] { i += 1 }
+                    if i == len {
+                        at += i
+                        pc += 1
+                        continue
+                    }
+                }
+            }
+            .Back => {
+                if at > 0 {
+                    at = s.before(at)
+                    pc += 1
+                    continue
+                }
+            }
+            .Jump(to) => {
+                pc = to.to_u64()
+                continue
+            }
+            .Split { first, second, hint } => {
+                let ways: u8 = if hint == NO_HINT { 3 } else { g.hints[hint.to_u64() + hint_place(s, at)] }
+                if ways == 3 {
+                    if m.choices.len() >= MAX_CHOICES { return .TooMuch }
+                    m.choose(second.to_u64(), at, 0)
+                }
+                if ways != 0 {
+                    pc = if ways == 2 { second } else { first }.to_u64()
+                    continue
+                }
+            }
+            .Many { min, max, then, only } => {
+                let low = regexp_ahead(s, at, min)
+                let end = regexp_span(g, s, g.code[pc + 1], at, std.num.min(regexp_ahead(s, at, max), n))
+                if low <= end {
+                    let fits = if only { end } else { regexp_retreat(g, s, then, low, end) }
+                    if fits != NO_PLACE {
+                        if !only && fits > low {
+                            if m.choices.len() >= MAX_CHOICES { return .TooMuch }
+                            m.choose(pc | SHIFT.to_u64(), fits, low)
+                        }
+                        at = fits
+                        pc += 2
+                        continue
+                    }
+                }
+            }
+            .Few { min, max, then, only } => {
+                let low = regexp_ahead(s, at, min)
+                let last = std.num.min(regexp_ahead(s, at, max), n)
+                if low <= n && regexp_span(g, s, g.code[pc + 1], at, low) == low {
+                    let fits = regexp_advance(g, s, g.code[pc + 1], then, low, last)
+                    if fits != NO_PLACE {
+                        if !only && fits < last {
+                            if m.choices.len() >= MAX_CHOICES { return .TooMuch }
+                            m.choose(pc | SHIFT.to_u64(), fits, last)
+                        }
+                        at = fits
+                        pc += 2
+                        continue
+                    }
+                }
+            }
+            .Save(register) => {
+                m.set(register, at.to_u32())
+                pc += 1
+                continue
+            }
+            .Clear { from: first, to } => {
+                for register in first..to { m.set(register, NO_REGISTER) }
+                pc += 1
+                continue
+            }
+            .Zero(register) => {
+                m.set(register, 0)
+                pc += 1
+                continue
+            }
+            .Moved(register) => {
+                if m.registers[register] != at {
+                    pc += 1
+                    continue
+                }
+            }
+            .Loop(id) => {
+                let l = g.loops[id]
+                let turns = m.registers[l.count]
+                let ways: u8 = if turns < l.min {
+                    1
+                } else if turns >= l.max {
+                    2
+                } else if l.hint == NO_HINT {
+                    3
+                } else {
+                    g.hints[l.hint.to_u64() + hint_place(s, at)]
+                }
+                if ways == 3 {
+                    if m.choices.len() >= MAX_CHOICES { return .TooMuch }
+                    m.choose(if l.lazy { pc + 1 } else { l.exit.to_u64() }, at, 0)
+                }
+                if ways != 0 {
+                    pc = if ways == 2 || ways == 3 && l.lazy { l.exit.to_u64() } else { pc + 1 }
+                    continue
+                }
+            }
+            .Again(id) => {
+                let l = g.loops[id]
+                let turns = m.registers[l.count]
+                if l.mark == NO_REGISTER || turns < l.min || m.registers[l.mark] != at {
+                    if m.choices.len() >= MAX_CHOICES { return .TooMuch }
+                    m.set(l.count, turns + 1)
+                    pc = l.head.to_u64()
+                    continue
+                }
+            }
+            .At(anchor) => {
+                if regexp_at(s, anchor, at) {
+                    pc += 1
+                    continue
+                }
+            }
+            .Look { other, register } => {
+                m.registers[register] = m.choices.len().to_u32()
+                m.choose(other.to_u64(), at, 0)
+                pc += 1
+                continue
+            }
+            .LookDone(register) => {
+                // Nobody goes back into it, but what it changed may have to be undone.
+                let base = m.registers[register].to_u64()
+                at = m.choices[base].place.to_u64()
+                let kept = base
+                for i in (base + 1)..m.choices.len() {
+                    if m.choices[i].op & UNDO == 0 { continue }
+                    m.choices[kept] = m.choices[i]
+                    kept += 1
+                }
+                m.choices.truncate(kept)
+                pc += 1
+                continue
+            }
+            .LookFound(register) => {
+                let base = m.registers[register].to_u64()
+                while m.choices.len() > base + 1 && m.choices.try_pop() is .Some(c) {
+                    if c.op & UNDO != 0 { m.registers[c.op & ~UNDO] = c.place }
+                }
+                m.choices.truncate(base)
+            }
+            .Same { group, fold, back } => {
+                let start = m.registers[group * 2 - 2]
+                let end = m.registers[group * 2 - 1]
+                // A group without a match is the same as nothing.
+                let len: u64 = if start == NO_REGISTER || end == NO_REGISTER { 0 } else { (end - start).to_u64() }
+                if len <= if back { at } else { n - at } {
+                    let to = if back { at - len } else { at }
+                    if len == 0 || regexp_same(s, start.to_u64(), to, len, fold, g.unicode) {
+                        at = if back { to } else { to + len }
+                        pc += 1
+                        continue
+                    }
+                }
+            }
+        }
+        // This leads nowhere: back to the last choice.
+        loop {
+            let .Some(c) = m.choices.try_pop() else { return .Failed }
+            if c.op & UNDO != 0 {
+                m.registers[c.op & ~UNDO] = c.place
+                continue
+            }
+            at = c.place.to_u64()
+            pc = (c.op & ~SHIFT).to_u64()
+            if c.op & SHIFT == 0 { break }
+            let last = c.last.to_u64()
+            let (then, fits) = match g.code[pc] {
+                .Many { then, .. } => (then, regexp_retreat(g, s, then, last, s.before(at)))
+                .Few { then, .. } => {
+                    let next = regexp_span(g, s, g.code[pc + 1], at, at + 1)
+                    (then, if next == at { NO_PLACE } else { regexp_advance(g, s, g.code[pc + 1], then, next, last) })
+                }
+                _ => (NO_HINT, NO_PLACE)
+            }
+            if fits == NO_PLACE { continue }
+            if fits != last { m.choices.push(RegexpChoice { place: fits.to_u32(), ..c }) }
+            at = fits
+            pc += 2
+            break
+        }
+        continue
+    }
+}
+
+/// The place `count` characters after `at`, or one past the end when there are fewer.
+@inline(always)
+@overflow(wrap)
+priv fn regexp_ahead<T: MatchText>(s: T, at: u64, count: u32) -> u64 {
+    let n = s.size()
+    // A character has at least one unit.
+    if count > n - at { return n + 1 }
+    if at < n && s.char(at).1 == 1 && count <= 1 { return at + count.to_u64() }
+    let to = at
+    for _ in 0..count {
+        if to >= n { return n + 1 }
+        to += s.char(to).1
+    }
+    to
+}
+
+/// Where the characters from `from` on that `op` matches end, at `to` at the latest.
+@inline(always)
+@overflow(wrap)
+priv fn regexp_span<T: MatchText>(g: Program, s: T, op: RegexpOp, from: u64, to: u64) -> u64 {
+    let at = from
+    match op {
+        .Unit(c) => { while at < to && s.unit(at) == c { at += 1 } }
+        .Either(x, y) => { while at < to && (s.unit(at) == x || s.unit(at) == y) { at += 1 } }
+        .Set(i) => {
+            while at < to {
+                let (c, len) = s.char(at)
+                if !g.sets[i].has(c) { break }
+                at += len
+            }
+        }
+        .Dot => { while at < to && !is_line_end(s.unit(at)) { at += s.char(at).1 } }
+        .Any => { while at < to { at += s.char(at).1 } }
+        _ => {}
+    }
+    at
+}
+
+/// The last place from `from` back to `low` that the hint `then` allows, or `NO_PLACE`.
+@inline(always)
+@overflow(wrap)
+priv fn regexp_retreat<T: MatchText>(g: Program, s: T, then: u32, low: u64, from: u64) -> u64 {
+    let at = from
+    while !hint_allows(g, then, s, at) {
+        if at <= low { return NO_PLACE }
+        at = s.before(at)
+    }
+    at
+}
+
+/// The first place from `from` up to `last` that the hint `then` allows, with only characters that
+/// `op` matches on the way, or `NO_PLACE`.
+@inline(always)
+@overflow(wrap)
+priv fn regexp_advance<T: MatchText>(g: Program, s: T, op: RegexpOp, then: u32, from: u64, last: u64) -> u64 {
+    let at = from
+    while !hint_allows(g, then, s, at) {
+        if at >= last { return NO_PLACE }
+        let next = regexp_span(g, s, op, at, at + 1)
+        if next == at { return NO_PLACE }
+        at = next
+    }
+    at
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn regexp_at<T: MatchText>(s: T, anchor: Anchor, at: u64) -> bool {
+    let n = s.size()
+    match anchor {
+        .Start => at == 0
+        .End => at == n
+        .LineStart => at == 0 || is_line_end(s.unit(at - 1))
+        .LineEnd => at == n || is_line_end(s.unit(at))
+        .LastLine => at == n || at + 1 == n && is_line_end(s.unit(at)) || at + 2 == n && s.unit(at) == 13 && s.unit(at + 1) == 10
+        .Word { inside, long_s } => {
+            let before = at > 0 && is_word_unit(s.unit(at - 1), long_s)
+            let after = at < n && is_word_unit(s.unit(at), long_s)
+            (before == after) == inside
+        }
+    }
+}
+
+@inline(always)
+priv fn is_word_unit(c: u32, long_s: bool) -> bool {
+    if c < 128 { std.text.is_ascii_alnum(c.to_u8()) || c == '_' } else { long_s && (c == 0x17F || c == 0x212A) }
+}
+
+/// Whether the `len` units from `x` on match the ones from `y` on.
+@overflow(wrap)
+priv fn regexp_same<T: MatchText>(s: T, x: u64, y: u64, len: u64, fold: bool, unicode: bool) -> bool {
+    if s.splits(y) || s.splits(y + len) { return false }
+    let i: u64 = 0
+    while i < len {
+        let (a, size) = s.char(x + i)
+        let (b, _) = s.char(y + i)
+        if a != b && !(fold && regexp_fold(a, unicode) == regexp_fold(b, unicode)) { return false }
+        i += size
+    }
+    true
+}
+
+/// Runs `g` on the string `chars`, which must be flat.
+pub fn Program.run(g: Program, chars: Chars, from: u64, sticky: bool, mut m: RegexpRun) -> RegexpEnd {
+    let end = match chars {
+        .Ascii(text) => regexp_search(g, AsciiText { bytes: text }, from, sticky, mut m)
+        .Wide(units) => {
+            if g.unicode {
+                regexp_search(g, PointText { units: units.view_of() }, from, sticky, mut m)
+            } else {
+                regexp_search(g, UnitText { units: units.view_of() }, from, sticky, mut m)
+            }
+        }
+        _ => .Failed
+    }
+    if m.choices.cap() > 100_000 { m.choices = [] }
+    end
+}

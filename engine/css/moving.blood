@@ -1,0 +1,849 @@
+namespace css
+
+// What is in motion, and how it looks at `Css.now`.
+//
+// A transition mixes two styles, by number. So does an animation: each pose in its `@keyframes` gives
+// the element a style of its own, worked out by the cascade with the pose among the other rules. What
+// comes out is written into entries of the tables in `Css` that belong to the element, over and over, so
+// that nothing grows while things move.
+
+/// An element that something moves or moved, or a pseudo-element of it.
+pub struct Mover {
+    node: dom.NodeId
+    pseudo: Pseudo
+    /// Its style without motion, as of the last update.
+    base: u32
+    changes: Vec<Change>
+    runs: Vec<Run>
+    own: Own
+    /// When it looks different again, or `NEVER`.
+    due: f64
+}
+
+priv const NEVER: f64 = 1.0e300
+
+/// Entries in the tables of `Css` that one mover writes to. 0 for those it didn't need yet.
+@derive(Copy)
+priv struct Own {
+    style: u32 = 0
+    transform: u32 = 0
+    box_shadow: u32 = 0
+    text_shadow: u32 = 0
+    filter: u32 = 0
+    backdrop: u32 = 0
+    background: u32 = 0
+    mask: u32 = 0
+    clip: u32 = 0
+    rows: u32 = 0
+    columns: u32 = 0
+}
+
+/// A property on its way to another value. Times here are in milliseconds.
+@derive(Copy)
+priv struct Change {
+    prop: Prop
+    /// The property that the style names, which may be one of several that share a field.
+    name: Prop
+    /// The styles that have the values at both ends.
+    from: u32
+    to: u32
+    /// The style with the value that would make it turn back, and how much of the way that is.
+    back: u32
+    factor: f64
+    start: f64
+    delay: f64
+    duration: f64
+    easing: Easing
+    started: bool
+}
+
+/// An animation of an element.
+@derive(Copy)
+priv struct Run {
+    /// The number that `Css.animate` gave to one from a script, or 0.
+    id: u32
+    how: Animation
+    start: f64
+    rate: f64
+    /// The time in it where it stands still.
+    held: Option<f64>
+    stage: Stage
+    round: f64
+}
+
+@derive(Copy, Eq)
+priv enum Stage { Waiting, Running, Over }
+
+/// How an element looks at some point of an animation: a block of declarations in `@keyframes`.
+pub struct Pose {
+    /// From 0 to 1.
+    at: f32
+    block: Block
+    id: u32
+    /// How it goes on from here, if that is said.
+    easing: Option<Easing>
+    props: Vec<Prop>
+}
+
+/// An animation from a script.
+pub struct Scripted {
+    sheet: u32
+    poses: Vec<Pose>
+}
+
+/// Something about motion that scripts hear of.
+pub struct MotionEvent {
+    pub node: dom.NodeId
+    pub pseudo: Pseudo
+    pub kind: MotionKind
+    /// The property, or the animation.
+    pub name: str
+    /// In seconds.
+    pub elapsed: f32
+    /// The number of an animation from a script, or 0.
+    pub id: u32
+}
+
+/// The types of the events, but for capital letters.
+@derive(Copy, Eq, Show, js.Builtins)
+pub enum MotionKind {
+    TransitionRun, TransitionStart, TransitionEnd, TransitionCancel, AnimationStart, AnimationIteration, AnimationEnd,
+    AnimationCancel,
+}
+
+/// Whose style is being worked out, and what it is without motion.
+@derive(Copy)
+priv struct Spot {
+    n: dom.NodeId
+    pseudo: Pseudo
+    list: u32
+    from: u32
+    /// The style from its rules, and the same with what comes from elements around it that move.
+    base: u32
+    plain: u32
+    /// The base at the last update, or `NOTHING` if nobody knows.
+    was: u32
+    /// The style that shows so far, or 0.
+    shown: u32
+    /// It came into the document, or back.
+    fresh: bool
+    /// Something around it doesn't show.
+    hidden: bool
+}
+
+// --- What the page asks -------------------------------------------------------------------------
+
+/// When styles change again by themselves, in the time of `Css.now`. A time that has come means in every
+/// frame. `None` while nothing moves.
+pub fn Css.next_move(c: Css) -> Option<f64> {
+    let out = NEVER
+    for m in c.cascade.movers { out = out.min(m.due) }
+    if out == NEVER { .None } else { .Some(out) }
+}
+
+/// What happened to transitions and animations since the last time someone asked.
+pub fn Css.take_motion_events(mut c: Css) -> Vec<MotionEvent> { std.mem.take(mut c.cascade.events) }
+
+/// Starts an animation that a script made. Its frames are places from 0 to 1, each with a timing function
+/// or "" and with declarations. Answers the number it goes by.
+pub fn Css.animate(mut c: Css, mut d: dom.Dom, n: dom.NodeId, pseudo: Pseudo, frames: Vec<(f32, str, str)>, how: Animation) -> u32 {
+    let k = c.take_cascade()
+    let s = Sheet.new(c.base)
+    let poses: Vec<Pose> = []
+    let sheet = k.put_sheet(Sheet.new(""))
+    for (at, easing, text) in frames {
+        let decls = k.read_decls(mut c, mut s, text)
+        let block = Block { sheet, text: (s.texts.len() - 1).to_u32(), decls, flags: s.flags(c, decls) }
+        k.next_pose += 1
+        poses.push(Pose { at, block, id: k.next_pose, easing: c.easing_of(easing), props: s.posed_props(decls) })
+    }
+    k.sheets[sheet] = move s
+    k.next_run += 1
+    let id = k.next_run
+    k.scripted.insert(id, Scripted { sheet, poses: move poses })
+    let i = k.mover_of(n, pseudo)
+    k.movers[i].runs.push(Run { id, how, start: c.now, rate: 1.0, held: .None, stage: .Waiting, round: 0.0 })
+    k.stir(mut d, i)
+    c.cascade = move k
+    id
+}
+
+/// Changes how an animation from a script runs: since when, how fast, and where it stands still if it does.
+pub fn Css.steer(mut c: Css, mut d: dom.Dom, id: u32, how: Animation, start: f64, rate: f64, held: Option<f64>) {
+    let .Some((i, j)) = c.cascade.run_at(id) else { return }
+    let r = c.cascade.movers[i].runs[j]
+    c.cascade.movers[i].runs[j] = Run { how, start, rate, held, ..r }
+    c.cascade.stir(mut d, i)
+}
+
+/// Ends an animation from a script, and what it left behind.
+pub fn Css.stop(mut c: Css, mut d: dom.Dom, id: u32) {
+    if c.cascade.scripted.remove(id) is .Some(it) { c.cascade.drop_sheet(it.sheet) }
+    let .Some((i, j)) = c.cascade.run_at(id) else { return }
+    let _ = c.cascade.movers[i].runs.try_remove(j)
+    c.cascade.stir(mut d, i)
+}
+
+/// Reads a timing function from a script.
+pub fn Css.easing_of(mut c: Css, text: str) -> Option<Easing> {
+    let v = tokenize(mut c.words, text)
+    let (a, b) = trim(v, 0, v.len())
+    let x = Cx.new(Style.initial(), Viewport { width: 0.0, height: 0.0, scale: 1.0, dark: false, reduced_motion: false, touch: false, print: false })
+    let r = Reader.new(x, .TransitionTimingFunction, v.view_of()[a..b])
+    let .Ok(out) = try r.easing(mut c) else { return .None }
+    if r.done() { .Some(out) } else { .None }
+}
+
+/// Where a run of a script is: its mover, and the place there.
+priv fn Cascade.run_at(k: Cascade, id: u32) -> Option<(u64, u64)> {
+    for i in 0..k.movers.len() {
+        if k.movers[i].runs.find_index({ r => r.id == id }) is .Some(j) { return .Some((i, j)) }
+    }
+    .None
+}
+
+// --- Movers -------------------------------------------------------------------------------------
+
+priv fn mover_key(n: dom.NodeId, pseudo: Pseudo) -> (u32, u32) { (n.i, pseudo.index().to_u32()) }
+
+/// The mover for an element, made if there is none.
+priv fn Cascade.mover_of(mut k: Cascade, n: dom.NodeId, pseudo: Pseudo) -> u64 {
+    if k.mover_at.get_cloned(mover_key(n, pseudo)) is .Some(i) { return i.to_u64() }
+    let own = k.spare_entries.try_pop() ?? Own {}
+    k.movers.push(Mover { node: n, pseudo, base: NOTHING, changes: [], runs: [], own, due: NEVER })
+    k.mover_at.insert(mover_key(n, pseudo), (k.movers.len() - 1).to_u32())
+    k.movers.len() - 1
+}
+
+/// Whether something about `n` or its pseudo-elements moves or moved.
+pub fn Cascade.moves(k: Cascade, n: dom.NodeId) -> bool {
+    if k.movers.is_empty() { return false }
+    let kinds: [Pseudo; 4] = [.None, .Before, .After, .Marker]
+    kinds.any { p => k.mover_at.contains(mover_key(n, p)) }
+}
+
+/// Has the next update look at a mover.
+priv fn Cascade.stir(mut k: Cascade, mut d: dom.Dom, i: u64) {
+    k.movers[i].due = 0.0
+    d.version += 1
+}
+
+/// Takes a mover away. Its entries go to the next one.
+priv fn Cascade.let_go(mut k: Cascade, i: u64) {
+    let m = k.movers.swap_remove(i) catch { NotFound {} => return }
+    let _ = k.mover_at.remove(mover_key(m.node, m.pseudo))
+    k.spare_entries.push(m.own)
+    if i < k.movers.len() { k.mover_at.insert(mover_key(k.movers[i].node, k.movers[i].pseudo), i.to_u32()) }
+    for r in m.runs { if r.id != 0 { if k.scripted.remove(r.id) is .Some(it) { k.drop_sheet(it.sheet) } } }
+}
+
+/// Marks the elements that look different by now, so that the update comes by.
+pub fn Cascade.wake(mut k: Cascade, c: Css, mut d: dom.Dom) {
+    let i: u64 = 0
+    while i < k.movers.len() {
+        let n = k.movers[i].node
+        if !d.is_element(n) || !d.is_connected(n) {
+            k.cancel(c, i)
+            if d.is_element(n) && !k.movers[i].runs.is_empty() { i += 1 } else { k.let_go(i) }
+            continue
+        }
+        if k.movers[i].due <= c.now || c.still && k.movers[i].due < NEVER { mark_as(mut d, n, .Inside) }
+        i += 1
+    }
+}
+
+/// Forgets everything that refers to tables which are about to go. Changes are over with that, and
+/// animations go on.
+pub fn Cascade.unhinge(mut k: Cascade, c: Css) {
+    for i in 0..k.movers.len() {
+        for x in std.mem.take(mut k.movers[i].changes) { k.tell(c, i, .TransitionEnd, x.name, x.duration) }
+        k.movers[i].base = NOTHING
+        k.movers[i].own = Own {}
+        k.movers[i].due = 0.0
+    }
+    k.spare_entries = []
+}
+
+// --- Events -------------------------------------------------------------------------------------
+
+/// `time` is in milliseconds.
+priv fn Cascade.tell(mut k: Cascade, c: Css, i: u64, kind: MotionKind, p: Prop, time: f64) {
+    let m: view Mover = k.movers[i]
+    let e = MotionEvent { node: m.node, pseudo: m.pseudo, kind, name: kebab(Prop.name(Prop.index(p))), elapsed: (time / 1000.0).to_f32(), id: 0 }
+    k.events.push(move e)
+}
+
+priv fn Cascade.tell_run(mut k: Cascade, c: Css, i: u64, kind: MotionKind, r: Run, time: f64) {
+    let m: view Mover = k.movers[i]
+    let e = MotionEvent { node: m.node, pseudo: m.pseudo, kind, name: c.words.text(r.how.name).to_owned(), elapsed: (time / 1000.0).to_f32(), id: r.id }
+    k.events.push(move e)
+}
+
+/// Ends what styles made a mover do, before its time. Animations of scripts are up to those.
+priv fn Cascade.cancel(mut k: Cascade, c: Css, i: u64) {
+    for x in std.mem.take(mut k.movers[i].changes) { k.tell(c, i, .TransitionCancel, x.name, (c.now - x.start - x.delay).max(0.0)) }
+    let kept: Vec<Run> = []
+    for r in std.mem.take(mut k.movers[i].runs) {
+        if r.id != 0 { kept.push(r) } else if r.stage != .Over { k.tell_run(c, i, .AnimationCancel, r, (c.now - r.start - r.delay()).max(0.0)) }
+    }
+    k.movers[i].runs = move kept
+}
+
+// --- One element --------------------------------------------------------------------------------
+
+/// Answers the number of the style that shows at `x` now. Sets `k.stirred` when that has another content
+/// than before under the same number.
+pub fn Cascade.move_on(mut k: Cascade, mut c: Css, d: dom.Dom, mut fonts: font.Fonts, x: Spot) -> u32 {
+    let found = k.mover_at.get_cloned(mover_key(x.n, x.pseudo))
+    let (transition, animation) = (c.styles[x.base].transition, c.styles[x.base].animation)
+    if found is .None && transition == 0 && animation == 0 { return x.plain }
+    let was = if x.was != NOTHING { x.was } else if found is .Some(i) { k.movers[i].base } else { x.shown }
+    let gone = x.hidden || c.styles[x.base].display == .None
+    let starts = transition != 0 && !gone && !x.fresh && x.shown != 0 && was != x.base && was != NOTHING && was != 0
+        && c.styles[was].display != .None
+    if found is .None && (gone || animation == 0 && !starts) { return x.plain }
+    let i = k.mover_of(x.n, x.pseudo)
+    if gone || x.fresh { k.cancel(c, i) }
+    if !gone {
+        k.match_runs(c, i, animation)
+        if starts || !k.movers[i].changes.is_empty() && was != x.base { k.match_changes(mut c, i, x) }
+    }
+    k.movers[i].base = x.base
+    k.movers[i].due = NEVER
+    let shown = if gone { x.plain } else { k.show(mut c, d, mut fonts, i, x) }
+    if k.movers[i].runs.is_empty() && k.movers[i].changes.is_empty() { k.let_go(i) }
+    shown
+}
+
+/// Starts, keeps and ends animations so that they are the ones in the style.
+priv fn Cascade.match_runs(mut k: Cascade, c: Css, i: u64, list: u32) {
+    let old = std.mem.take(mut k.movers[i].runs)
+    let runs: Vec<Run> = []
+    for a in c.animations[list] {
+        if !k.poses.contains(a.name) { continue }
+        if old.find_index({ r => r.id == 0 && r.how.name == a.name }) is .Some(j) {
+            let r = old[j]
+            let _ = old.try_remove(j)
+            if a.paused && r.held is .None {
+                r.held = .Some(c.now - r.start)
+            } else if !a.paused && r.held is .Some(time) {
+                r.held = .None
+                r.start = c.now - time
+            }
+            r.how = a
+            runs.push(r)
+        } else {
+            let held: Option<f64> = if a.paused { .Some(0.0) } else { .None }
+            runs.push(Run { id: 0, how: a, start: c.now, rate: 1.0, held, stage: .Waiting, round: 0.0 })
+        }
+    }
+    for r in old {
+        if r.id != 0 { runs.push(r) } else if r.stage != .Over { k.tell_run(c, i, .AnimationCancel, r, (c.now - r.start - r.delay()).max(0.0)) }
+    }
+    k.movers[i].runs = move runs
+}
+
+/// Sets off, turns around and ends transitions, now that the style without motion is another.
+priv fn Cascade.match_changes(mut k: Cascade, mut c: Css, i: u64, x: Spot) {
+    let items = c.transitions[c.styles[x.base].transition].clone()
+    let goal = c.styles[x.base]
+    // What shows, in entries that stay as they are.
+    let before = x.shown
+    if before == k.movers[i].own.style {
+        let s = c.settled(k.movers[i].own, c.styles[before])
+        before = k.number(mut c, s)
+    }
+    let start = c.styles[before]
+    let seen = Vec.filled<bool>(Prop.count(), false)
+    let animated: Vec<Prop> = []
+    for r in k.movers[i].runs { animated.append_move(k.posed_by(r)) }
+    // The last item that names a property is the one that counts.
+    for j in 0..items.len() {
+        let item = items[items.len() - 1 - j]
+        for p in item.prop.moving_parts(goal.direction) {
+            let at = Prop.index(p)
+            if seen[at] { continue }
+            seen[at] = true
+            if animated.contains(p) { continue }
+            let old = k.movers[i].changes.find_index({ y => y.prop == p })
+            if old is .Some(o) && same_prop(p, c.styles[k.movers[i].changes[o].to], goal) { continue }
+            let lasts = item.duration.to_f64() + item.delay.to_f64() > 0.0
+            let goes = lasts && !same_prop(p, start, goal) && (item.discrete || c.can_mix(p, start, goal))
+            let named = item.prop != .All && item.prop.longhands().len() == 1
+            let y = Change {
+                prop: p, name: if named { item.prop } else { p }, from: before, to: x.base, back: before, factor: 1.0, start: c.now, delay: item.delay.to_f64() * 1000.0,
+                duration: item.duration.to_f64() * 1000.0, easing: item.easing, started: false,
+            }
+            if old is .Some(o) {
+                let z = k.movers[i].changes[o]
+                if goes && same_prop(p, c.styles[z.back], goal) {
+                    // Turned around halfway, it takes as long as it took to come here.
+                    y.back = z.to
+                    y.factor = (z.way(c) * z.factor + 1.0 - z.factor).abs().clamp(0.0, 1.0)
+                    y.duration *= y.factor
+                    if y.delay < 0.0 { y.delay *= y.factor }
+                }
+                k.tell(c, i, .TransitionCancel, z.name, (c.now - z.start - z.delay).max(0.0))
+                let _ = k.movers[i].changes.try_remove(o)
+            }
+            if !goes { continue }
+            k.movers[i].changes.push(y)
+            k.tell(c, i, .TransitionRun, y.name, (-y.delay).clamp(0.0, y.duration))
+        }
+    }
+    // Nothing says any more that these take their time.
+    let j: u64 = 0
+    while j < k.movers[i].changes.len() {
+        let y = k.movers[i].changes[j]
+        if seen[Prop.index(y.prop)] {
+            j += 1
+            continue
+        }
+        let _ = k.movers[i].changes.try_remove(j)
+        k.tell(c, i, .TransitionCancel, y.name, (c.now - y.start - y.delay).max(0.0))
+    }
+}
+
+/// How far a change has come, which can be beyond its ends.
+priv fn Change.way(y: Change, c: Css) -> f64 {
+    let t = c.now - y.start - y.delay
+    if t <= 0.0 { 0.0 } else if t >= y.duration { 1.0 } else { c.ease(y.easing, t / y.duration) }
+}
+
+priv fn Run.delay(r: Run) -> f64 { r.how.delay.to_f64() * 1000.0 }
+
+/// Where a run stands: its stage, the round it is in, and how far it is through its poses, unless it has
+/// no effect now.
+priv fn Run.place(r: Run, c: Css) -> (Stage, f64, Option<f64>) {
+    let a = r.how
+    let once = a.duration.to_f64() * 1000.0
+    let rounds = a.rounds.to_f64()
+    let whole = if once == 0.0 || rounds == 0.0 { 0.0 } else { once * rounds }
+    let time = (r.held ?? (c.now - r.start) * r.rate) - r.delay()
+    if c.still {
+        // One without an end doesn't even begin.
+        if whole.is_infinite() { return (.Waiting, 0.0, .None) }
+        time = whole
+    }
+    let stage: Stage = if time < 0.0 { .Waiting } else if time < whole { .Running } else { .Over }
+    let counts = match stage {
+        .Waiting => a.fill is .Backwards | .Both
+        .Running => true
+        .Over => a.fill is .Forwards | .Both
+    }
+    let all = match stage {
+        .Waiting => 0.0
+        .Running => time / once
+        .Over => if rounds.is_infinite() { 1.0 } else { rounds }
+    }
+    let round = all.floor()
+    let part = all - round
+    if stage == .Over && part == 0.0 && all > 0.0 {
+        round -= 1.0
+        part = 1.0
+    }
+    let odd = (round / 2.0).floor() * 2.0 != round
+    let back = match a.way {
+        .Normal => false
+        .Reverse => true
+        .Alternate => odd
+        .AlternateReverse => !odd
+    }
+    (stage, round, if counts { .Some(if back { 1.0 - part } else { part }) } else { .None })
+}
+
+priv fn Cascade.poses_of(k: Cascade, r: Run) -> view Vec<Pose> from { k } {
+    if r.id != 0 {
+        if k.scripted.get_view(r.id) is .Some(it) { return it.poses }
+    } else if k.poses.get_view(r.how.name) is .Some(all) {
+        return all
+    }
+    k.no_poses
+}
+
+/// The properties that a run is about.
+priv fn Cascade.posed_by(k: Cascade, r: Run) -> Vec<Prop> {
+    let out: Vec<Prop> = []
+    let poses = k.poses_of(r)
+    for i in 0..poses.len() { for p in poses[i].props { if !out.contains(p) { out.push(p) } } }
+    out
+}
+
+/// Works out how a mover looks now and answers the number of that style.
+priv fn Cascade.show(mut k: Cascade, mut c: Css, d: dom.Dom, mut fonts: font.Fonts, i: u64, x: Spot) -> u32 {
+    let s = c.styles[x.plain]
+    let own = k.movers[i].own
+    let before = own
+    let due = NEVER
+    let moved = false
+    let stirred = false
+    for j in 0..k.movers[i].runs.len() {
+        let r = k.movers[i].runs[j]
+        let (stage, round, place) = r.place(c)
+        k.tell_stage(c, i, r, stage, round)
+        k.movers[i].runs[j].stage = stage
+        k.movers[i].runs[j].round = round
+        if r.held is .None && !c.still {
+            if stage == .Running { due = c.now }
+            if stage == .Waiting { due = due.min(r.start + r.delay() / r.rate) }
+        }
+        let .Some(t) = place else { continue }
+        moved = true
+        for p in k.posed_by(r) {
+            let (low, high, share, easing) = poses_around(k.poses_of(r), p, t)
+            let a = if low is .Some(q) { k.posed(mut c, d, mut fonts, x, r, q) } else { x.plain }
+            let b = if high is .Some(q) { k.posed(mut c, d, mut fonts, x, r, q) } else { x.plain }
+            let way = c.ease(easing ?? r.how.easing, share).to_f32()
+            c.put_between(mut own, p, a, b, way, mut s, mut stirred)
+        }
+    }
+    let j: u64 = 0
+    while j < k.movers[i].changes.len() {
+        let y = k.movers[i].changes[j]
+        let t = c.now - y.start - y.delay
+        if !y.started && (t >= 0.0 || c.still) {
+            k.movers[i].changes[j].started = true
+            k.tell(c, i, .TransitionStart, y.name, (-y.delay).clamp(0.0, y.duration))
+        }
+        if t >= y.duration || c.still {
+            k.tell(c, i, .TransitionEnd, y.name, y.duration)
+            let _ = k.movers[i].changes.try_remove(j)
+            continue
+        }
+        due = due.min(if t < 0.0 { y.start + y.delay } else { c.now })
+        moved = true
+        c.put_between(mut own, y.prop, y.from, y.to, y.way(c).to_f32(), mut s, mut stirred)
+        j += 1
+    }
+    k.movers[i].due = due
+    if !moved { return x.plain }
+    s.follow_color(c.styles[x.plain])
+    if own.style == 0 {
+        own.style = c.styles.len().to_u32()
+        c.styles.push(s)
+    }
+    if before.style != 0 && x.shown == before.style {
+        // Same number as before, so nobody else can tell that it changed.
+        let old = c.styles[own.style]
+        if stirred || old != s {
+            k.stirred = true
+            k.effect = std.num.max(k.effect, if looks_only(old, s) && own.rows == before.rows && own.columns == before.columns { Effect.Paint } else { Effect.Layout })
+        }
+    }
+    c.styles[own.style] = s
+    if own.style < k.seen.len() { k.seen[own.style] = NOTHING }
+    k.movers[i].own = own
+    own.style
+}
+
+/// Tells scripts what an animation went through since the last time.
+priv fn Cascade.tell_stage(mut k: Cascade, c: Css, i: u64, r: Run, stage: Stage, round: f64) {
+    let once = r.how.duration.to_f64() * 1000.0
+    let whole = if once == 0.0 { 0.0 } else { once * r.how.rounds.to_f64() }
+    if r.stage == .Waiting && stage != .Waiting { k.tell_run(c, i, .AnimationStart, r, (-r.delay()).clamp(0.0, whole)) }
+    if r.stage == .Running && stage == .Running && round > r.round { k.tell_run(c, i, .AnimationIteration, r, round * once) }
+    if r.stage != .Over && stage == .Over { k.tell_run(c, i, .AnimationEnd, r, whole) }
+}
+
+/// The poses around the point `t` that say something about `p`, how far `t` is between them, and how
+/// things go on from the first. `None` stands for the element as it is without the animation.
+priv fn poses_around(poses: Vec<Pose>, p: Prop, t: f64) -> (Option<u64>, Option<u64>, f64, Option<Easing>) {
+    let low: Option<u64> = .None
+    let high: Option<u64> = .None
+    let (from, to) = (0.0f64, 1.0f64)
+    for i in 0..poses.len() {
+        if !poses[i].props.contains(p) { continue }
+        let at = poses[i].at.to_f64()
+        if at <= t {
+            low = .Some(i)
+            from = at
+        } else if high is .None || at == to {
+            high = .Some(i)
+            to = at
+        }
+    }
+    // Nothing comes after the end.
+    if high is .None && from >= 1.0 { return (low, low, 0.0, .None) }
+    let easing = if low is .Some(i) { poses[i].easing } else { Option<Easing>.None }
+    (low, high, if to > from { (t - from) / (to - from) } else { 0.0 }, easing)
+}
+
+/// The number of the style that `x` has in a pose of a run.
+priv fn Cascade.posed(mut k: Cascade, mut c: Css, d: dom.Dom, mut fonts: font.Fonts, x: Spot, r: Run, pose: u64) -> u32 {
+    let (block, id) = (k.poses_of(r)[pose].block, k.poses_of(r)[pose].id)
+    let hinted = x.pseudo == .None && may_have_hints(d, x.n)
+    let key = (x.from.to_u64() << 32 | x.list.to_u64() << 3 | x.pseudo.index(), id)
+    if !hinted && k.made_poses.get_cloned(key) is .Some(i) { return i }
+    k.pose = .Some(block)
+    let m = k.lists[x.list]
+    let ranks = Span { from: m.at[x.pseudo.index()], to: m.at[x.pseudo.index() + 1] }
+    let s = k.compute(mut c, d, mut fonts, if hinted { x.n } else { dom.NONE }, ranks, c.styles[x.from], x.pseudo, x.n == d.html())
+    k.pose = .None
+    let i = k.number(mut c, s)
+    if !hinted { k.made_poses.insert(key, i) }
+    i
+}
+
+// --- Properties ---------------------------------------------------------------------------------
+
+/// The property that holds the value of this one in a `Style`, since some share a field.
+priv fn Prop.carrier(p: Prop) -> Prop {
+    match p {
+        .Translate | .Rotate | .Scale => .Transform
+        .BackgroundPositionX | .BackgroundPositionY | .BackgroundSize | .BackgroundRepeat | .BackgroundOrigin
+            | .BackgroundClip | .BackgroundAttachment => .BackgroundImage
+        .MaskPosition | .MaskSize | .MaskRepeat | .MaskOrigin | .MaskClip | .MaskMode | .MaskComposite => .MaskImage
+        _ => p
+    }
+}
+
+/// The properties that `transition-property` means by this one, as fields of a style go.
+priv fn Prop.moving_parts(p: Prop, d: Direction) -> Vec<Prop> {
+    let all = if p == .All { [Prop.at(i) for i in Prop.index(.Color)..Prop.index(.InsetInlineStart)] } else { p.longhands() }
+    let out: Vec<Prop> = []
+    for q in all {
+        let r = q.physical(d).carrier()
+        // These say how others move, or would change what a style is made of.
+        if r is .Custom | .Direction | .ColorScheme | .Display | .WillChange || Prop.index(r) >= Prop.index(.TransitionProperty) && Prop.index(r) <= Prop.index(.AnimationPlayState) { continue }
+        if !out.contains(r) { out.push(r) }
+    }
+    out
+}
+
+/// The properties that a pose is about.
+pub fn Sheet.posed_props(s: Sheet, decls: Span) -> Vec<Prop> {
+    let out: Vec<Prop> = []
+    for i in decls.from..decls.to {
+        // shortcut: sides named by the direction of the text count as if it ran from left to right
+        for p in s.decls[i].prop.moving_parts(.Ltr) { if !out.contains(p) { out.push(p) } }
+    }
+    out
+}
+
+/// Whether two styles have the same value for `p`.
+priv fn same_prop(p: Prop, a: Style, b: Style) -> bool {
+    let x = a
+    copy_prop(p, b, mut x)
+    x == a
+}
+
+/// Makes the colours that follow the text do so when that changes colour.
+priv fn Style.follow_color(mut s: Style, plain: Style) {
+    if s.color == plain.color { return }
+    for i in 0..4 { if s.border_color.at(i) == plain.color && plain.border_color.at(i) == plain.color { s.border_color.put(i, s.color) } }
+    if s.outline_color == plain.color && plain.outline_color == plain.color { s.outline_color = s.color }
+    if s.decoration_color == plain.color && plain.decoration_color == plain.color { s.decoration_color = s.color }
+}
+
+/// Whether there is anything between the values of `p` in two styles.
+priv fn Css.can_mix(c: Css, p: Prop, a: Style, b: Style) -> bool {
+    match p {
+        .Visibility | .Transform => true
+        .BoxShadow => mix_shadows(c.shadows[a.box_shadow], c.shadows[b.box_shadow], 0.5).is_some()
+        .TextShadow => mix_shadows(c.shadows[a.text_shadow], c.shadows[b.text_shadow], 0.5).is_some()
+        .Filter => mix_filters(c.filters[a.filter], c.filters[b.filter], 0.5).is_some()
+        .BackdropFilter => mix_filters(c.filters[a.backdrop_filter], c.filters[b.backdrop_filter], 0.5).is_some()
+        .BackgroundImage => mix_backgrounds(c.backgrounds[a.background], c.backgrounds[b.background], 0.5).is_some()
+        .MaskImage => mix_backgrounds(c.backgrounds[a.mask], c.backgrounds[b.mask], 0.5).is_some()
+        .ClipPath => a.clip_path != 0 && b.clip_path != 0 && mix_clips(c.clips[a.clip_path], c.clips[b.clip_path], 0.5).is_some()
+        .GridTemplateRows => mix_tracks(c.tracks[a.grid_rows], c.tracks[b.grid_rows], 0.5).is_some()
+        .GridTemplateColumns => mix_tracks(c.tracks[a.grid_columns], c.tracks[b.grid_columns], 0.5).is_some()
+        _ => !same_prop(p, css.Mix.mix(a, b, 0.25), a)
+    }
+}
+
+/// Puts the value of `p` between those of the styles `from` and `to` into `s`, with lists in the entries of
+/// `own`. Sets `stirred` when one of those has another content now.
+priv fn Css.put_between(mut c: Css, mut own: Own, p: Prop, from: u32, to: u32, t: f32, mut s: Style, mut stirred: bool) {
+    let a = c.styles[from]
+    let b = c.styles[to]
+    match p {
+        .Transform => {
+            s.transform = if a.transform == b.transform { a.transform } else {
+                let list = mix_transforms(c.transforms[a.transform], c.transforms[b.transform], t)
+                rewrite(mut c.transforms, mut own.transform, move list, mut stirred)
+            }
+        }
+        .BoxShadow => {
+            s.box_shadow = if a.box_shadow != b.box_shadow && mix_shadows(c.shadows[a.box_shadow], c.shadows[b.box_shadow], t) is .Some(list) {
+                rewrite(mut c.shadows, mut own.box_shadow, list.clone(), mut stirred)
+            } else { half(a.box_shadow, b.box_shadow, t) }
+        }
+        .TextShadow => {
+            s.text_shadow = if a.text_shadow != b.text_shadow && mix_shadows(c.shadows[a.text_shadow], c.shadows[b.text_shadow], t) is .Some(list) {
+                rewrite(mut c.shadows, mut own.text_shadow, list.clone(), mut stirred)
+            } else { half(a.text_shadow, b.text_shadow, t) }
+        }
+        .Filter => {
+            s.filter = if a.filter != b.filter && mix_filters(c.filters[a.filter], c.filters[b.filter], t) is .Some(list) {
+                rewrite(mut c.filters, mut own.filter, list.clone(), mut stirred)
+            } else { half(a.filter, b.filter, t) }
+        }
+        .BackdropFilter => {
+            s.backdrop_filter = if a.backdrop_filter != b.backdrop_filter && mix_filters(c.filters[a.backdrop_filter], c.filters[b.backdrop_filter], t) is .Some(list) {
+                rewrite(mut c.filters, mut own.backdrop, list.clone(), mut stirred)
+            } else { half(a.backdrop_filter, b.backdrop_filter, t) }
+        }
+        .BackgroundImage => {
+            s.background = if a.background != b.background && mix_backgrounds(c.backgrounds[a.background], c.backgrounds[b.background], t) is .Some(list) {
+                rewrite(mut c.backgrounds, mut own.background, list.clone(), mut stirred)
+            } else { half(a.background, b.background, t) }
+        }
+        .MaskImage => {
+            s.mask = if a.mask != b.mask && mix_backgrounds(c.backgrounds[a.mask], c.backgrounds[b.mask], t) is .Some(list) {
+                rewrite(mut c.backgrounds, mut own.mask, list.clone(), mut stirred)
+            } else { half(a.mask, b.mask, t) }
+        }
+        .ClipPath => {
+            s.clip_path = if a.clip_path != 0 && b.clip_path != 0 && a.clip_path != b.clip_path && mix_clips(c.clips[a.clip_path], c.clips[b.clip_path], t) is .Some(clip) {
+                rewrite(mut c.clips, mut own.clip, clip.clone(), mut stirred)
+            } else { half(a.clip_path, b.clip_path, t) }
+        }
+        .GridTemplateRows => {
+            s.grid_rows = if a.grid_rows != b.grid_rows && mix_tracks(c.tracks[a.grid_rows], c.tracks[b.grid_rows], t) is .Some(list) {
+                rewrite(mut c.tracks, mut own.rows, list.clone(), mut stirred)
+            } else { half(a.grid_rows, b.grid_rows, t) }
+        }
+        .GridTemplateColumns => {
+            s.grid_columns = if a.grid_columns != b.grid_columns && mix_tracks(c.tracks[a.grid_columns], c.tracks[b.grid_columns], t) is .Some(list) {
+                rewrite(mut c.tracks, mut own.columns, list.clone(), mut stirred)
+            } else { half(a.grid_columns, b.grid_columns, t) }
+        }
+        _ => copy_prop(p, css.Mix.mix(a, b, t), mut s)
+    }
+}
+
+/// Writes a value into an entry of a table that belongs to a mover, and answers its number.
+priv fn rewrite<T: Eq>(mut table: Vec<T>, mut slot: u32, move value: T, mut stirred: bool) -> u32 {
+    if slot == 0 {
+        slot = table.len().to_u32()
+        table.push(move value)
+        stirred = true
+    } else if table[slot] != value {
+        table[slot] = move value
+        stirred = true
+    }
+    slot
+}
+
+/// A style of a mover with entries that nobody writes over.
+priv fn Css.settled(mut c: Css, own: Own, s: Style) -> Style {
+    let out = s
+    if s.transform == own.transform { out.transform = intern(mut c.transforms, mut c.known, 6, c.transforms[s.transform].clone()) }
+    if s.box_shadow == own.box_shadow { out.box_shadow = intern(mut c.shadows, mut c.known, 5, c.shadows[s.box_shadow].clone()) }
+    if s.text_shadow == own.text_shadow { out.text_shadow = intern(mut c.shadows, mut c.known, 5, c.shadows[s.text_shadow].clone()) }
+    if s.filter == own.filter { out.filter = intern(mut c.filters, mut c.known, 7, c.filters[s.filter].clone()) }
+    if s.backdrop_filter == own.backdrop { out.backdrop_filter = intern(mut c.filters, mut c.known, 7, c.filters[s.backdrop_filter].clone()) }
+    if s.background == own.background { out.background = intern(mut c.backgrounds, mut c.known, 4, c.backgrounds[s.background].clone()) }
+    if s.mask == own.mask { out.mask = intern(mut c.backgrounds, mut c.known, 4, c.backgrounds[s.mask].clone()) }
+    if s.clip_path == own.clip { out.clip_path = intern(mut c.clips, mut c.known, 15, c.clips[s.clip_path].clone()) }
+    if s.grid_rows == own.rows { out.grid_rows = intern(mut c.tracks, mut c.known, 10, c.tracks[s.grid_rows].clone()) }
+    if s.grid_columns == own.columns { out.grid_columns = intern(mut c.tracks, mut c.known, 10, c.tracks[s.grid_columns].clone()) }
+    out
+}
+
+// --- Lists --------------------------------------------------------------------------------------
+
+/// The same kind of function that does nothing.
+priv fn Transform.idle(t: Transform) -> Transform {
+    match t {
+        .Translate { .. } => .Translate { x: px(0.0), y: px(0.0) }
+        .Scale { .. } => .Scale { x: 1.0, y: 1.0 }
+        .Rotate(_) => .Rotate(0.0)
+        .Skew { .. } => .Skew { x: 0.0, y: 0.0 }
+        .Matrix { .. } => .Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 }
+    }
+}
+
+priv fn Transform.is_like(a: Transform, b: Transform) -> bool {
+    match a {
+        .Translate { .. } => b is .Translate { .. }
+        .Scale { .. } => b is .Scale { .. }
+        .Rotate(_) => b is .Rotate(_)
+        .Skew { .. } => b is .Skew { .. }
+        .Matrix { .. } => b is .Matrix { .. }
+    }
+}
+
+/// Functions of the same kind meet in pairs.
+// shortcut: from the first pair that doesn't match, one list fades out while the other fades in, instead of
+// both meeting as matrices, which takes the size of the box
+priv fn mix_transforms(a: Vec<Transform>, b: Vec<Transform>, t: f32) -> Vec<Transform> {
+    let out: Vec<Transform> = []
+    let i: u64 = 0
+    while i < a.len() && i < b.len() && a[i].is_like(b[i]) {
+        out.push(css.Mix.mix(a[i], b[i], t))
+        i += 1
+    }
+    for j in i..a.len() { out.push(css.Mix.mix(a[j], a[j].idle(), t)) }
+    for j in i..b.len() { out.push(css.Mix.mix(b[j].idle(), b[j], t)) }
+    out
+}
+
+priv fn mix_shadows(a: Vec<Shadow>, b: Vec<Shadow>, t: f32) -> Option<Vec<Shadow>> {
+    let out: Vec<Shadow> = []
+    for i in 0..std.num.max(a.len(), b.len()) {
+        // The shorter list goes on with shadows that nobody sees.
+        let x = if i < a.len() { a[i] } else { Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.0, color: TRANSPARENT, inset: b[i].inset } }
+        let y = if i < b.len() { b[i] } else { Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.0, color: TRANSPARENT, inset: x.inset } }
+        if x.inset != y.inset { return .None }
+        let s = css.Mix.mix(x, y, t)
+        s.blur = s.blur.max(0.0)
+        out.push(s)
+    }
+    .Some(out)
+}
+
+/// The filter of the same kind that does nothing.
+priv fn Filter.idle(f: Filter) -> Filter {
+    match f {
+        .Blur(_) => .Blur(0.0)
+        .Brightness(_) => .Brightness(1.0)
+        .Contrast(_) => .Contrast(1.0)
+        .Grayscale(_) => .Grayscale(0.0)
+        .HueRotate(_) => .HueRotate(0.0)
+        .Invert(_) => .Invert(0.0)
+        .Opacity(_) => .Opacity(1.0)
+        .Saturate(_) => .Saturate(1.0)
+        .Sepia(_) => .Sepia(0.0)
+        .DropShadow(_) => .DropShadow(Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.0, color: TRANSPARENT, inset: false })
+    }
+}
+
+priv fn mix_filters(a: Vec<Filter>, b: Vec<Filter>, t: f32) -> Option<Vec<Filter>> {
+    let out: Vec<Filter> = []
+    for i in 0..std.num.max(a.len(), b.len()) {
+        let x = if i < a.len() { a[i] } else { b[i].idle() }
+        let y = if i < b.len() { b[i] } else { a[i].idle() }
+        if x.idle() != y.idle() { return .None }
+        out.push(css.Mix.mix(x, y, t))
+    }
+    .Some(out)
+}
+
+/// Layers with the same images move and change size.
+priv fn mix_backgrounds(a: Vec<Background>, b: Vec<Background>, t: f32) -> Option<Vec<Background>> {
+    if a.len() != b.len() { return .None }
+    let out: Vec<Background> = []
+    for i in 0..a.len() {
+        if a[i].image != b[i].image { return .None }
+        out.push(css.Mix.mix(a[i], b[i], t))
+    }
+    .Some(out)
+}
+
+priv fn mix_tracks(a: Tracks, b: Tracks, t: f32) -> Option<Tracks> {
+    if a.list != b.list || a.sizes.len() != b.sizes.len() || a.auto_repeat != b.auto_repeat || a.subgrid || b.subgrid { return .None }
+    let out = a.clone()
+    for i in 0..a.sizes.len() {
+        let like = match a.sizes[i] {
+            .Length(_) => b.sizes[i] is .Length(_)
+            .Fr(_) => b.sizes[i] is .Fr(_)
+            .FitContent(_) => b.sizes[i] is .FitContent(_)
+            _ => a.sizes[i] == b.sizes[i]
+        }
+        if !like { return .None }
+        out.sizes[i] = css.Mix.mix(a.sizes[i], b.sizes[i], t)
+    }
+    .Some(out)
+}

@@ -1,0 +1,366 @@
+/// `Map`, `Set`, `WeakMap` and `WeakSet`, and the hash table under them.
+namespace js
+
+/// Entries in the order they were added, and chains of them by hash.
+@derive(Default)
+pub struct Table {
+    pub entries: Vec<Entry> = []
+    /// Where each chain starts: a place in `entries` plus one. None at all, or a power of two.
+    pub heads: Vec<u32> = []
+    /// How many entries there are, without the deleted ones.
+    pub live: u32 = 0
+    /// Every entry before this place is deleted.
+    pub first: u32 = 0
+    /// The number of the next entry.
+    pub added: u32 = 0
+}
+
+@derive(Copy)
+pub struct Entry {
+    /// `EMPTY` once deleted.
+    pub key: Value
+    /// The key itself in a Set.
+    pub value: Value
+    /// The next place in the chain plus one, or 0.
+    pub next: u32
+    /// Goes up from entry to entry. An iteration remembers it, because places change when the table
+    /// drops its deleted entries.
+    pub number: u32
+}
+
+const NO_ENTRY: u32 = 0xFFFF_FFFF
+const MAX_ENTRIES: u64 = 0x0400_0000
+
+pub fn Table.trace(t: Table, mut m: Marker) {
+    for e in t.entries {
+        m.value(e.key)
+        if e.value != e.key { m.value(e.value) }
+    }
+}
+
+/// The bytes it takes, roughly.
+pub fn Table.size(t: Table) -> u64 { t.entries.len() * 24 + t.heads.len() * 4 }
+
+priv fn Table.push(mut t: Table, key: Value, value: Value, hash: u64) {
+    let chain = hash & (t.heads.len() - 1)
+    t.entries.push(Entry { key, value, next: t.heads[chain], number: t.added })
+    t.heads[chain] = t.entries.len().to_u32()
+    t.live += 1
+    t.added += 1
+}
+
+/// Deletes the entry at `place`.
+priv fn Table.drop(mut t: Table, place: u32, hash: u64) {
+    let next = t.entries[place].next
+    let chain = hash & (t.heads.len() - 1)
+    let at = t.heads[chain]
+    if at == place + 1 {
+        t.heads[chain] = next
+    } else {
+        while t.entries[at - 1].next != place + 1 { at = t.entries[at - 1].next }
+        t.entries[at - 1].next = next
+    }
+    t.entries[place].key = EMPTY
+    t.entries[place].value = UNDEFINED
+    t.live -= 1
+    if t.live == 0 {
+        t.entries.clear()
+        t.first = 0
+    }
+    while t.first < t.entries.len() && t.entries[t.first].key == EMPTY { t.first += 1 }
+}
+
+priv fn Table.clear(mut t: Table) { t = Table { added: t.added } }
+
+/// The place where an iteration goes on that stopped at `at`: the number of the entry it wants
+/// next, and above that the place where this one was. Past the end when there is nothing left.
+pub fn Table.seek(t: Table, at: u64) -> u64 {
+    let number = at.to_u32()
+    let i = at >> 32
+    let n = t.entries.len()
+    let is_there = i <= n && (i == n || t.entries[i].number >= number) && (i == 0 || t.entries[i - 1].number < number)
+    if !is_there { i = t.entries.view_of().partition_point { e => e.number < number } }
+    if i < t.first { i = t.first.to_u64() }
+    while i < n && t.entries[i].key == EMPTY { i += 1 }
+    i
+}
+
+/// Where an iteration stops that has just been at `place`.
+priv fn Table.after(t: Table, place: u64) -> u64 { ((place + 1) << 32) | (t.entries[place].number + 1).to_u64() }
+
+/// `-0` counts as 0.
+@inline(always)
+priv fn table_key(k: Value) -> Value { if k.bits == 0x8000_0000_0000_0000 { ZERO } else { k } }
+
+@inline(always)
+@overflow(wrap)
+priv fn Vm.table_hash(mut vm: Vm, k: Value) -> u64 {
+    if k.is_str() { return vm.str_hash(k.as_str()).to_u64() }
+    let x = if k.is_bigint() { vm.bigint(k).to_u64_wrapping() } else { k.bits }
+    ((x ^ (x >> 32)) * 0x9E37_79B9_7F4A_7C15) >> 32
+}
+
+/// Whether two keys are the same. Numbers are when their bits are: there is one NaN, and no -0.
+@inline(always)
+priv fn Vm.table_same(mut vm: Vm, a: Value, b: Value) -> bool {
+    if a.bits == b.bits { return true }
+    if a.is_str() && b.is_str() { return vm.str_hash(a.as_str()) == vm.str_hash(b.as_str()) && vm.str_eq(a.as_str(), b.as_str()) }
+    a.is_bigint() && b.is_bigint() && vm.bigint(a) == vm.bigint(b)
+}
+
+/// The place of the entry for `key`, or `NO_ENTRY`.
+pub fn Vm.table_find(mut vm: Vm, id: u32, key: Value) -> u32 {
+    let width = vm.tables.cells[id].heads.len()
+    if width == 0 { return NO_ENTRY }
+    let k = table_key(key)
+    let at = vm.tables.cells[id].heads[vm.table_hash(k) & (width - 1)]
+    while at != 0 {
+        let e = vm.tables.cells[id].entries[at - 1]
+        if vm.table_same(e.key, k) { return at - 1 }
+        at = e.next
+    }
+    NO_ENTRY
+}
+
+/// The value for `key`, or `undefined`.
+pub fn Vm.table_get(mut vm: Vm, id: u32, key: Value) -> Value {
+    let place = vm.table_find(id, key)
+    if place == NO_ENTRY { UNDEFINED } else { vm.tables.cells[id].entries[place].value }
+}
+
+/// Adds or replaces an entry. Answers `false` when the table is full.
+pub fn Vm.table_set(mut vm: Vm, id: u32, key: Value, value: Value) -> bool {
+    let place = vm.table_find(id, key)
+    if place != NO_ENTRY {
+        vm.tables.cells[id].entries[place].value = value
+        return true
+    }
+    if vm.tables.cells[id].entries.len() == vm.tables.cells[id].heads.len() {
+        if vm.tables.cells[id].live.to_u64() >= MAX_ENTRIES { return false }
+        vm.table_pack(id)
+    }
+    let k = table_key(key)
+    let hash = vm.table_hash(k)
+    vm.tables.cells[id].push(k, value, hash)
+    true
+}
+
+/// Answers whether there was an entry for `key`.
+pub fn Vm.table_delete(mut vm: Vm, id: u32, key: Value) -> bool {
+    let place = vm.table_find(id, key)
+    if place == NO_ENTRY { return false }
+    let hash = vm.table_hash(table_key(key))
+    vm.tables.cells[id].drop(place, hash)
+    let width = vm.tables.cells[id].heads.len()
+    if width > 8 && vm.tables.cells[id].live.to_u64() * 4 < width { vm.table_pack(id) }
+    true
+}
+
+/// Files the live entries again, with room for as many more.
+priv fn Vm.table_pack(mut vm: Vm, id: u32) {
+    let live = vm.tables.cells[id].live.to_u64()
+    let width: u64 = 8
+    while width < live * 2 { width *= 2 }
+    vm.debt += width * 28
+    let old = std.mem.take(mut vm.tables.cells[id])
+    let t = Table { entries: Vec.with_capacity(live + 1), heads: Vec.filled<u32>(width, 0), added: old.added }
+    for e in old.entries {
+        if e.key == EMPTY { continue }
+        t.added = e.number
+        t.push(e.key, e.value, vm.table_hash(e.key))
+    }
+    t.added = old.added
+    // shortcut: after 2^31 additions the numbers start over, and an iteration under way ends early;
+    // give them 64 bits if a page gets there
+    if t.added >= 0x8000_0000 {
+        for i in 0..t.entries.len() { t.entries[i].number = i.to_u32() }
+        t.added = t.live
+    }
+    vm.tables.cells[id] = move t
+}
+
+/// Deletes the entries of a weak table whose key only it still knows. The collector calls it once
+/// everything is marked.
+pub fn Vm.table_drop_dead(mut vm: Vm, id: u32) {
+    let dead: u32 = 0
+    for i in 0..vm.tables.cells[id].entries.len() {
+        let k = vm.tables.cells[id].entries[i].key
+        if k == EMPTY || vm.is_marked(k) { continue }
+        vm.tables.cells[id].entries[i].key = EMPTY
+        dead += 1
+    }
+    if dead == 0 { return }
+    vm.tables.cells[id].live -= dead
+    vm.table_pack(id)
+}
+
+// --- What scripts see ---------------------------------------------------------------------------
+
+/// The methods of all four classes. Each has some of them.
+@derive(Copy, Builtins)
+@js.Builtins(length: 1)
+pub enum TableFn {
+    Add
+    @js.Builtins(length: 0) Clear
+    Delete
+    @js.Builtins(length: 0) Entries
+    Get
+    @js.Builtins(length: 2) GetOrInsert
+    Has
+    @js.Builtins(length: 0) Keys
+    @js.Builtins(length: 2) Set
+    @js.Builtins(length: 0) Size
+    @js.Builtins(length: 0) Values
+}
+
+priv fn init_tables(mut p: page.Page) {
+    init_table(mut p, "Map", .Map, { f => .Data(.Map(f)) }, [
+        .Clear, .Delete, .Entries, .Get, .GetOrInsert, .Has, .Keys, .Set, .Values,
+    ])
+    init_table(mut p, "Set", .Set, { f => .Data(.Set(f)) }, [.Add, .Clear, .Delete, .Entries, .Has, .Values])
+    init_table(mut p, "WeakMap", .WeakMap, { f => .Data(.WeakMap(f)) }, [.Delete, .Get, .GetOrInsert, .Has, .Set])
+    init_table(mut p, "WeakSet", .WeakSet, { f => .Data(.WeakSet(f)) }, [.Add, .Delete, .Has])
+    let map = p.vm.proto(.Map)
+    let set = p.vm.proto(.Set)
+    define_getter(mut p, map, "size", .Data(.Map(.Size)))
+    define_getter(mut p, set, "size", .Data(.Set(.Size)))
+    let entries = p.vm.peek(map, Name.Entries.key())
+    p.vm.define(map, WellKnown.Iterator.key(), entries, HIDDEN)
+    let values = p.vm.peek(set, Name.Values.key())
+    p.vm.define(set, Name.Keys.key(), values, HIDDEN)
+    p.vm.define(set, WellKnown.Iterator.key(), values, HIDDEN)
+    define_species(mut p, p.vm.ctor(.Map))
+    define_species(mut p, p.vm.ctor(.Set))
+}
+
+priv fn init_table(mut p: page.Page, name: str, class: Proto, call: TableFn -> Native, methods: [TableFn]) {
+    let _ = define_class(mut p, name, 0, class, .Data(.NewTable(class)))
+    let proto = p.vm.proto(class)
+    for f in methods {
+        let i = TableFn.index(f)
+        define_method(mut p, proto, TableFn.name(i), TableFn.length(i), call(f))
+    }
+    define_tag(mut p, proto, name)
+}
+
+/// The table of an object that is a `class`, or `NO_ENTRY`.
+@inline(always)
+pub fn Vm.table_of(vm: Vm, o: Object, class: Proto) -> u32 {
+    match vm.objs[o.id].kind {
+        .Map(id) if class == .Map => id
+        .Set(id) if class == .Set => id
+        .WeakMap(id) if class == .WeakMap => id
+        .WeakSet(id) if class == .WeakSet => id
+        _ => NO_ENTRY
+    }
+}
+
+priv fn table_call(mut p: page.Page, class: Proto, f: TableFn, this: Value, a: Args) -> Value fails { Throw } {
+    let id = p.vm.table_of(this.obj_or_none(), class)
+    if id == NO_ENTRY {
+        let name = TableFn.name(TableFn.index(f))
+        let title = Proto.title(class)
+        fail wrong_receiver(mut p, "${if f is .Size { "get " } else { "" }}$title.prototype.$name", this)
+    }
+    let k = p.vm.arg(a, 0)
+    match f {
+        .Get => p.vm.table_get(id, k)
+        .Has => Value.bool(p.vm.table_find(id, k) != NO_ENTRY)
+        .Set => {
+            table_put(mut p, class, id, k, p.vm.arg(a, 1))?
+            this
+        }
+        .Add => {
+            table_put(mut p, class, id, k, table_key(k))?
+            this
+        }
+        .GetOrInsert => {
+            if p.vm.table_find(id, k) == NO_ENTRY { table_put(mut p, class, id, k, p.vm.arg(a, 1))? }
+            p.vm.table_get(id, k)
+        }
+        .Delete => Value.bool(p.vm.table_delete(id, k))
+        .Clear => {
+            p.vm.tables.cells[id].clear()
+            UNDEFINED
+        }
+        .Size => Value.int(p.vm.tables.cells[id].live.to_u64())
+        .Entries => p.vm.new_iterator(if class == .Map { .Map } else { .Set }, .Entries, this)
+        .Keys => p.vm.new_iterator(.Map, .Keys, this)
+        .Values => p.vm.new_iterator(if class == .Map { .Map } else { .Set }, .Values, this)
+    }
+}
+
+/// `table_set` with the errors scripts get.
+priv fn table_put(mut p: page.Page, class: Proto, id: u32, k: Value, v: Value) fails { Throw } {
+    if class == .WeakMap && !p.vm.can_be_weak(k) { fail type_error(mut p, "Invalid value used as weak map key") }
+    if class == .WeakSet && !p.vm.can_be_weak(k) { fail type_error(mut p, "Invalid value used in weak set") }
+    if !p.vm.table_set(id, k, v) { fail range_error(mut p, "${Proto.title(class)} maximum size exceeded") }
+}
+
+/// `new Map(entries)` and its kin.
+priv fn table_construct(mut p: page.Page, class: Proto, a: Args) -> Value fails { Throw } {
+    if a.new_target.is_undefined() { fail type_error(mut p, "Constructor ${Proto.title(class)} requires 'new'") }
+    let proto = proto_from(mut p, a.new_target, class)?
+    let id = p.vm.tables.add(Table {})
+    let kind: Kind = match class {
+        .Map => .Map(id)
+        .Set => .Set(id)
+        .WeakMap => .WeakMap(id)
+        _ => .WeakSet(id)
+    }
+    let o = p.vm.add_obj(proto, kind, EXTENSIBLE)
+    let items = p.vm.arg(a, 0)
+    if !items.is_nullish() { table_fill(mut p, class, o, id, items)? }
+    o.value()
+}
+
+/// Adds everything `items` gives, with the method `set` or `add` that `o` has.
+priv fn table_fill(mut p: page.Page, class: Proto, o: Object, id: u32, items: Value) fails { Throw } {
+    let has_pairs = class == .Map || class == .WeakMap
+    let name: Name = if has_pairs { .Set } else { .Add }
+    let add = get_name(mut p, o, name)?
+    if !p.vm.is_callable(add) {
+        let what = value_text(mut p, add)
+        fail type_error(mut p, "'$what' returned for property '${Name.name(Name.index(name))}' of object '#<${Proto.title(class)}>' is not a function")
+    }
+    let is_ours = if p.vm.objs[add.index()].kind is .Native(f) {
+        f.call is .Data(.Map(.Set) | .Set(.Add) | .WeakMap(.Set) | .WeakSet(.Add))
+    } else {
+        false
+    }
+    let it = iterate(mut p, items)?
+    while step(mut p, it)? is .Some(x) {
+        let r = try {
+            let k = x
+            let v = x
+            if has_pairs {
+                if !x.is_obj() { fail type_error(mut p, "Iterator value ${value_text(mut p, x)} is not an entry object") }
+                k = get(mut p, x.as_obj(), Key.from_index(0))?
+                v = get(mut p, x.as_obj(), Key.from_index(1))?
+            }
+            if is_ours {
+                table_put(mut p, class, id, k, if has_pairs { v } else { table_key(k) })?
+            } else if has_pairs {
+                let _ = call(mut p, add, o.value(), [k, v])?
+            } else {
+                let _ = call(mut p, add, o.value(), [k])?
+            }
+        }
+        if r is .Err(e) { fail close(mut p, it, e) }
+    }
+}
+
+/// `next` of the iterators of Map and Set.
+priv fn table_step(mut p: page.Page, id: u32) -> Option<Value> fails { Throw } {
+    let o = p.vm.iters.cells[id].source.as_obj()
+    let table = match p.vm.objs[o.id].kind { .Map(x) | .Set(x) => x, _ => { return .None } }
+    let at = p.vm.tables.cells[table].seek(p.vm.iters.cells[id].at)
+    if at >= p.vm.tables.cells[table].entries.len() { return .None }
+    p.vm.iters.cells[id].at = p.vm.tables.cells[table].after(at)
+    let e = p.vm.tables.cells[table].entries[at]
+    .Some(match p.vm.iters.cells[id].gives {
+        .Keys => e.key
+        .Values => e.value
+        .Entries => p.vm.new_array([e.key, e.value]).value()
+    })
+}

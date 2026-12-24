@@ -1,8 +1,6 @@
 /// Promises, and the queue of jobs that run once a script is done.
 namespace js
 
-// Stub: Promise goes here, as part of `DataFn`.
-
 @derive(Default)
 pub struct PromiseState {
     pub status: PromiseStatus = .Pending
@@ -10,17 +8,50 @@ pub struct PromiseState {
     pub result: Value = UNDEFINED
     /// Someone listens for the rejection.
     pub handled: bool = false
+    /// Goes up when one of the functions that settle it is used. They remember what it was.
+    pub turn: u32 = 0
+    /// What waits for it while it is pending.
+    pub reactions: Vec<Reaction> = []
 }
 
 @derive(Copy, Eq)
 pub enum PromiseStatus { Pending, Fulfilled, Rejected }
 
-pub fn PromiseState.trace(s: PromiseState, mut m: Marker) { m.value(s.result) }
+/// What happens once a promise is settled.
+@derive(Copy)
+pub enum Reaction {
+    /// Calls `ok` or `error`, and settles `next` with what comes out. Without a function, `next`
+    /// gets what the promise got.
+    Then { ok: Value, error: Value, next: Object }
+    /// Goes on with a call that waits.
+    Resume(Object)
+}
+
+pub fn PromiseState.trace(s: PromiseState, mut m: Marker) {
+    m.value(s.result)
+    for r in s.reactions { r.trace(mut m) }
+}
+
+pub fn Reaction.trace(r: Reaction, mut m: Marker) {
+    match r {
+        .Then { ok, error, next } => {
+            m.values([ok, error])
+            m.object(next)
+        }
+        .Resume(waiter) => m.object(waiter)
+    }
+}
 
 /// Something to do once the running script is done.
 pub enum Job {
     /// `f(...args)`
     Call { f: Value, args: Vec<Value> }
+    /// A promise was settled with `value`.
+    React { reaction: Reaction, value: Value, threw: bool }
+    /// `promise` was resolved with `thenable`, and becomes what `thenable` becomes.
+    Adopt { promise: Object, thenable: Value, then: Value }
+    /// Reports an exception that no script could catch.
+    Throw(Value)
 }
 
 pub fn Job.trace(j: Job, mut m: Marker) {
@@ -29,18 +60,66 @@ pub fn Job.trace(j: Job, mut m: Marker) {
             m.value(f)
             m.values(args)
         }
+        .React { reaction, value, .. } => {
+            reaction.trace(mut m)
+            m.value(value)
+        }
+        .Adopt { promise, thenable, then } => {
+            m.object(promise)
+            m.values([thenable, then])
+        }
+        .Throw(e) => m.value(e)
     }
 }
 
 /// `queueMicrotask(() => f(...args))`
 pub fn queue_job(mut vm: Vm, f: Value, args: [Value]) { vm.jobs.push_back(.Call { f, args: args.to_vec() }) }
 
-/// Runs the oldest job. `None` when there is none.
+/// Runs the oldest job. `None` when there is none. `.Threw` is an exception to report.
 pub fn run_job(mut p: page.Page) -> Option<Outcome> {
     let .Some(job) = p.vm.jobs.pop_front() else { return .None }
-    match job {
-        .Call { f, args } => .Some(run(mut p, f, UNDEFINED, args))
+    let outcome: Outcome = match job {
+        .Call { f, args } => run(mut p, f, UNDEFINED, args)
+        .React { reaction, value, threw } => promise_react(mut p, reaction, value, threw)
+        .Adopt { promise, thenable, then } => promise_adopt(mut p, promise, thenable, then)
+        .Throw(e) => .Threw(e)
     }
+    .Some(outcome)
+}
+
+priv fn promise_react(mut p: page.Page, r: Reaction, value: Value, threw: bool) -> Outcome {
+    match r {
+        .Resume(waiter) => resume_waiter(mut p, waiter, value, threw)
+        .Then { ok, error, next } => {
+            let f = if threw { error } else { ok }
+            if !f.is_undefined() {
+                return if next.is_none() { run(mut p, f, UNDEFINED, [value]) } else { promise_run(mut p, f, UNDEFINED, [value], next) }
+            }
+            if threw { reject_promise(mut p, next, value) } else { resolve_promise(mut p, next, value) }
+            .Done(UNDEFINED)
+        }
+    }
+}
+
+/// `run_settling` for a job: what the function throws goes to `next`, so nobody has to report it.
+priv fn promise_run(mut p: page.Page, f: Value, this: Value, args: [Value], next: Object) -> Outcome {
+    match run_settling(mut p, f, this, args, next) {
+        .Paused => .Paused
+        _ => .Done(UNDEFINED)
+    }
+}
+
+priv fn promise_adopt(mut p: page.Page, promise: Object, thenable: Value, then: Value) -> Outcome {
+    if p.vm.objs[then.index()].kind is .Native(f) && f.call is .Data(.Promise(.Method(.Then))) {
+        if p.vm.is_plain(thenable.as_obj(), .Promise) {
+            // Nobody could see the functions `then` gets, nor the promise it makes.
+            p.vm.promise_listen(thenable.as_obj(), .Then { ok: UNDEFINED, error: UNDEFINED, next: promise })
+            return .Done(UNDEFINED)
+        }
+    }
+    let (resolve, reject) = p.vm.promise_functions(promise)
+    let next = p.vm.new_values([UNDEFINED, reject])
+    promise_run(mut p, then, thenable, [resolve, reject], next)
 }
 
 /// A pending promise.
@@ -50,13 +129,250 @@ pub fn new_promise(mut vm: Vm) -> Object {
 }
 
 /// What the `resolve` function of a promise does: `value` may itself be a promise to wait for.
-pub fn resolve_promise(mut p: page.Page, promise: Object, value: Value) {}
+pub fn resolve_promise(mut p: page.Page, promise: Object, value: Value) {
+    if !value.is_obj() || p.vm.objs[promise.id].kind is .Values {
+        promise_settle(mut p, promise, value, false)
+        return
+    }
+    if value.as_obj() == promise {
+        let e = type_error(mut p, "Chaining cycle detected for promise #<Promise>")
+        promise_settle(mut p, promise, e.value, true)
+        return
+    }
+    let then = try get_name(mut p, value.as_obj(), .Then)
+    match then {
+        .Ok(f) => {
+            if p.vm.is_callable(f) {
+                p.vm.jobs.push_back(.Adopt { promise, thenable: value, then: f })
+            } else {
+                promise_settle(mut p, promise, value, false)
+            }
+        }
+        .Err(e) => promise_settle(mut p, promise, e.value, true)
+    }
+}
 
-pub fn reject_promise(mut p: page.Page, promise: Object, reason: Value) {}
+pub fn reject_promise(mut p: page.Page, promise: Object, reason: Value) { promise_settle(mut p, promise, reason, true) }
+
+/// Settles a promise for good. A `.Values` cell stands for one of another class: it holds the
+/// functions that settle that.
+priv fn promise_settle(mut p: page.Page, promise: Object, value: Value, threw: bool) {
+    let .Promise(id) = p.vm.objs[promise.id].kind else {
+        let f = p.vm.element(promise, if threw { 1 } else { 0 })
+        if !p.vm.is_callable(f) { return }
+        let r = try call(mut p, f, UNDEFINED, [value])
+        if r is .Err(e) { p.vm.jobs.push_front(.Throw(e.value)) }
+        return
+    }
+    if p.vm.promises.cells[id].status != .Pending { return }
+    p.vm.promises.cells[id].status = if threw { .Rejected } else { .Fulfilled }
+    p.vm.promises.cells[id].result = value
+    if threw && !p.vm.promises.cells[id].handled { p.vm.rejections.push(promise) }
+    let waiting = std.mem.take(mut p.vm.promises.cells[id].reactions)
+    for reaction in waiting { p.vm.jobs.push_back(.React { reaction, value, threw }) }
+}
+
+/// Has `reaction` happen once `promise` is settled.
+priv fn Vm.promise_listen(mut vm: Vm, promise: Object, reaction: Reaction) {
+    let .Promise(id) = vm.objs[promise.id].kind else { return }
+    vm.promises.cells[id].handled = true
+    let status = vm.promises.cells[id].status
+    if status == .Pending {
+        vm.debt += 32
+        vm.promises.cells[id].reactions.push(reaction)
+    } else {
+        vm.jobs.push_back(.React { reaction, value: vm.promises.cells[id].result, threw: status == .Rejected })
+    }
+}
 
 /// `promise.then(on_ok, on_error)` for a promise the engine made, without a new promise for what
 /// comes after. `undefined` for a function that isn't needed.
-pub fn promise_then(mut p: page.Page, promise: Object, on_ok: Value, on_error: Value) {}
+pub fn promise_then(mut p: page.Page, promise: Object, on_ok: Value, on_error: Value) {
+    p.vm.promise_listen(promise, .Then { ok: on_ok, error: on_error, next: NO_OBJECT })
+}
 
 /// `await v`: once `v` is settled, `resume_waiter` goes on with the suspended call `waiter`.
-pub fn wait_for(mut p: page.Page, v: Value, waiter: Object) fails { Throw } {}
+pub fn wait_for(mut p: page.Page, v: Value, waiter: Object) fails { Throw } {
+    if !v.is_obj() {
+        p.vm.jobs.push_back(.React { reaction: .Resume(waiter), value: v, threw: false })
+        return
+    }
+    let promise = promise_from(mut p, v, p.vm.ctor(.Promise).value())?
+    p.vm.promise_listen(promise.as_obj(), .Resume(waiter))
+}
+
+/// `v` when it is a promise that `c` made, or else a new one that `c` makes and `v` resolves.
+priv fn promise_from(mut p: page.Page, v: Value, c: Value) -> Value fails { Throw } {
+    if v.is_obj() && p.vm.objs[v.index()].kind is .Promise(_) {
+        if get_name(mut p, v.as_obj(), .Constructor)? == c { return v }
+    }
+    if c == p.vm.ctor(.Promise).value() {
+        let promise = new_promise(mut p.vm)
+        resolve_promise(mut p, promise, v)
+        return promise.value()
+    }
+    let made = promise_capability(mut p, c)?
+    let _ = call(mut p, made.resolve, UNDEFINED, [v])?
+    made.promise
+}
+
+/// A promise and the functions that settle it.
+@derive(Copy)
+priv struct Capability {
+    promise: Value
+    resolve: Value
+    reject: Value
+}
+
+/// `Promise.withResolvers.call(c)`
+priv fn promise_capability(mut p: page.Page, c: Value) -> Capability fails { Throw } {
+    if c == p.vm.ctor(.Promise).value() {
+        let promise = new_promise(mut p.vm)
+        let (resolve, reject) = p.vm.promise_functions(promise)
+        return Capability { promise: promise.value(), resolve, reject }
+    }
+    if !p.vm.is_constructor(c) { fail type_error(mut p, "Promise capability needs a constructor") }
+    let given = p.vm.new_values([UNDEFINED, UNDEFINED])
+    let executor = p.vm.new_native_with("", 2, .Data(.Promise(.Executor)), given.value())
+    let promise = construct(mut p, c, [executor.value()], c)?
+    let resolve = p.vm.element(given, 0)
+    let reject = p.vm.element(given, 1)
+    if !p.vm.is_callable(resolve) || !p.vm.is_callable(reject) {
+        fail type_error(mut p, "Promise resolve or reject function is not callable")
+    }
+    Capability { promise: promise.value(), resolve, reject }
+}
+
+/// The functions that resolve and reject a promise. Using one makes both useless.
+priv fn Vm.promise_functions(mut vm: Vm, promise: Object) -> (Value, Value) {
+    let .Promise(id) = vm.objs[promise.id].kind else { return (UNDEFINED, UNDEFINED) }
+    let turn = vm.promises.cells[id].turn
+    let resolve = vm.new_native_with("", 1, .Data(.Promise(.Resolve(turn))), promise.value())
+    let reject = vm.new_native_with("", 1, .Data(.Promise(.Reject(turn))), promise.value())
+    (resolve.value(), reject.value())
+}
+
+// --- What scripts see ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub enum PromiseFn {
+    New
+    Method(PromiseMethod)
+    Static(PromiseStatic)
+    /// Settle the promise in `Args.data` while its `turn` is still this one.
+    Resolve(u32)
+    Reject(u32)
+    /// Takes the functions that settle a promise of another class.
+    Executor
+}
+
+@derive(Copy, Builtins)
+pub enum PromiseMethod {
+    @js.Builtins(length: 2) Then
+    @js.Builtins(length: 1) Catch
+}
+
+@derive(Copy, Builtins)
+@js.Builtins(length: 1)
+pub enum PromiseStatic {
+    Resolve
+    Reject
+    @js.Builtins(length: 0) WithResolvers
+}
+
+priv fn init_promise(mut p: page.Page) {
+    let ctor = define_class(mut p, "Promise", 1, .Promise, .Data(.Promise(.New)))
+    define_species(mut p, ctor)
+    define_methods<PromiseStatic>(mut p, ctor, { x => .Data(.Promise(.Static(x))) })
+    let proto = p.vm.proto(.Promise)
+    define_methods<PromiseMethod>(mut p, proto, { x => .Data(.Promise(.Method(x))) })
+    define_tag(mut p, proto, "Promise")
+}
+
+priv fn promise_call(mut p: page.Page, f: PromiseFn, this: Value, a: Args) -> Value fails { Throw } {
+    let x = p.vm.arg(a, 0)
+    match f {
+        .New => promise_construct(mut p, x, a.new_target)?
+        .Method(.Then) => promise_chain(mut p, this, x, p.vm.arg(a, 1))?
+        .Method(.Catch) => invoke(mut p, this, Name.Then.key(), [UNDEFINED, x])?
+        .Static(f) => {
+            if !this.is_obj() { fail type_error(mut p, "PromiseResolve called on non-object") }
+            match f {
+                .Resolve => promise_from(mut p, x, this)?
+                .Reject => {
+                    let made = promise_capability(mut p, this)?
+                    let _ = call(mut p, made.reject, UNDEFINED, [x])?
+                    made.promise
+                }
+                .WithResolvers => {
+                    let made = promise_capability(mut p, this)?
+                    let o = p.vm.new_object()
+                    p.vm.define(o, Name.Promise.key(), made.promise, OPEN)
+                    p.vm.define(o, Name.Resolve.key(), made.resolve, OPEN)
+                    p.vm.define(o, Name.Reject.key(), made.reject, OPEN)
+                    o.value()
+                }
+            }
+        }
+        .Resolve(turn) => {
+            if p.vm.promise_use(a.data.as_obj(), turn) { resolve_promise(mut p, a.data.as_obj(), x) }
+            UNDEFINED
+        }
+        .Reject(turn) => {
+            if p.vm.promise_use(a.data.as_obj(), turn) { reject_promise(mut p, a.data.as_obj(), x) }
+            UNDEFINED
+        }
+        .Executor => {
+            let given = a.data.as_obj()
+            for i in 0..2u32 {
+                if !p.vm.element(given, i.to_u64()).is_undefined() {
+                    fail type_error(mut p, "Promise executor has already been invoked with non-undefined arguments")
+                }
+            }
+            p.vm.objs[given.id].items = [x, p.vm.arg(a, 1)]
+            UNDEFINED
+        }
+    }
+}
+
+/// Whether the functions made in this turn still count. They don't after this.
+priv fn Vm.promise_use(mut vm: Vm, promise: Object, turn: u32) -> bool {
+    let .Promise(id) = vm.objs[promise.id].kind else { return false }
+    if vm.promises.cells[id].turn != turn { return false }
+    vm.promises.cells[id].turn = turn.wrapping_add(1)
+    true
+}
+
+priv fn promise_construct(mut p: page.Page, executor: Value, new_target: Value) -> Value fails { Throw } {
+    if new_target.is_undefined() { fail type_error(mut p, "Promise constructor cannot be invoked without 'new'") }
+    if !p.vm.is_callable(executor) { fail type_error(mut p, "Promise resolver is not a function") }
+    let proto = proto_from(mut p, new_target, .Promise)?
+    let promise = new_promise(mut p.vm)
+    p.vm.replace_proto(promise, proto)
+    let (resolve, reject) = p.vm.promise_functions(promise)
+    let r = try call(mut p, executor, UNDEFINED, [resolve, reject])
+    if r is .Err(e) { let _ = call(mut p, reject, UNDEFINED, [e.value])? }
+    promise.value()
+}
+
+/// `promise.then(ok, error)`
+priv fn promise_chain(mut p: page.Page, this: Value, ok: Value, error: Value) -> Value fails { Throw } {
+    let o = this.obj_or_none()
+    if !(p.vm.objs[o.id].kind is .Promise(_)) { fail type_error(mut p, "Method Promise.prototype.then called on incompatible receiver") }
+    let plain = p.vm.ctor(.Promise).value()
+    let c = if p.vm.is_plain(o, .Promise) { plain } else { species_constructor(mut p, o, plain)? }
+    let promise = UNDEFINED
+    let next = NO_OBJECT
+    if c == plain {
+        next = new_promise(mut p.vm)
+        promise = next.value()
+    } else {
+        let made = promise_capability(mut p, c)?
+        promise = made.promise
+        next = p.vm.new_values([made.resolve, made.reject])
+    }
+    let on_ok = if p.vm.is_callable(ok) { ok } else { UNDEFINED }
+    let on_error = if p.vm.is_callable(error) { error } else { UNDEFINED }
+    p.vm.promise_listen(o, .Then { ok: on_ok, error: on_error, next })
+    promise
+}

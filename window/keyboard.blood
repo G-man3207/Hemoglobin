@@ -1,0 +1,314 @@
+/// From the server's key codes to key presses as the web sees them.
+namespace hemo.window
+
+/// The keyboard that sends key events, as opposed to one particular device.
+const CORE_KEYBOARD: u32 = 0x100
+
+/// What we know of a keymap: the types, the symbols and the modifiers.
+const KEYMAP_PARTS: u16 = 1 | 2 | 4
+
+/// Bits of a key event's state. What the other five modifiers mean is up to the keyboard.
+const SHIFT_BIT: u32 = 1
+const LOCK_BIT: u32 = 2
+const CONTROL_BIT: u32 = 4
+
+struct Keyboard {
+    map: Keymap
+    down: [bool; 256]
+    pending: Pending
+}
+
+/// What waits for another key.
+@derive(Copy)
+priv enum Pending {
+    Nothing
+    /// A dead key, by its place in `ACCENTS`.
+    Accent(u64)
+    /// The Compose key, and the character that followed.
+    Compose(Option<std.text.Char>)
+}
+
+/// What the keys mean, in the terms of the X Keyboard Extension: a key has up to four groups,
+/// which are the user's layouts. A group has levels, and its type says which modifiers pick which.
+///
+/// The core protocol has a simpler list, but it leaves open how many levels each layout has. With
+/// a German layout after an American one, AltGr+Q can't be found in it.
+struct Keymap {
+    types: Vec<KeyType>
+    /// By key code.
+    keys: Vec<Key>
+    syms: Vec<u32>
+    /// The bits of the state that are Alt, and those of the key that the web calls Meta.
+    alt: u32
+    meta: u32
+}
+
+priv struct KeyType {
+    /// The modifiers it looks at. Combinations that aren't in `levels` give the first level.
+    mods: u8
+    levels: Vec<Level>
+}
+
+@derive(Copy)
+priv struct Level {
+    mods: u8
+    level: u8
+    /// Modifiers that still count after they picked the level.
+    kept: u8
+}
+
+@derive(Copy)
+priv struct Key {
+    /// Its symbols start here in `syms`: `width` for each group.
+    first: u64
+    width: u8
+    /// How many groups, and in the top bits what to do in a group it doesn't have.
+    groups: u8
+    types: [u8; 4]
+    /// The modifiers it is.
+    mods: u8
+}
+
+fn Keyboard.new() -> Keyboard { Keyboard { map: Keymap.new(), down: [false; 256], pending: .Nothing } }
+
+fn Keymap.new() -> Keymap {
+    let none = Key { first: 0, width: 0, groups: 0, types: [0; 4], mods: 0 }
+    Keymap { types: [], keys: Vec.filled<Key>(256, none), syms: [], alt: 0, meta: 0 }
+}
+
+/// Asks for what the keys mean now. The answer replaces what we knew.
+priv fn ask_keymap(mut d: Display) {
+    let xkb = extension(d, "XKEYBOARD").opcode
+    ask(mut d, .Keymap, xkb, KEYBOARD_GET_MAP, [pair(CORE_KEYBOARD.to_u16(), KEYMAP_PARTS), 0, 0, 0, 0, 0], [])
+}
+
+/// Reads the answer to XkbGetMap.
+priv fn parse_keymap(m: [u8]) -> Keymap {
+    let map = Keymap.new()
+    let at: u64 = 40
+    for _ in 0..byte_at(m, 15) {
+        let count = byte_at(m, at + 5).to_u64()
+        let keeps = byte_at(m, at + 6) != 0
+        let t = KeyType { mods: byte_at(m, at), levels: [] }
+        at += 8
+        for i in 0..count {
+            let entry = at + i * 8
+            let active = byte_at(m, entry) != 0
+            let kept = if keeps { byte_at(m, at + count * 8 + i * 4) } else { 0 }
+            if active { t.levels.push(Level { mods: byte_at(m, entry + 1), level: byte_at(m, entry + 2), kept }) }
+        }
+        at += count * if keeps { 12 } else { 8 }
+        map.types.push(move t)
+    }
+    let first_code = byte_at(m, 17).to_u64()
+    for code in first_code..first_code + byte_at(m, 20).to_u64() {
+        let count = half_at(m, at + 6).to_u64()
+        if code < 256 {
+            map.keys[code] = Key {
+                first: map.syms.len(), width: byte_at(m, at + 5), groups: byte_at(m, at + 4),
+                types: [byte_at(m, at), byte_at(m, at + 1), byte_at(m, at + 2), byte_at(m, at + 3)], mods: 0,
+            }
+        }
+        at += 8
+        for i in 0..count {
+            if at + i * 4 >= m.len() { break }
+            map.syms.push(word_at(m, at + i * 4))
+        }
+        at += count * 4
+    }
+    for i in 0..byte_at(m, 33).to_u64() {
+        map.keys[byte_at(m, at + i * 2).to_u64()].mods = byte_at(m, at + i * 2 + 1)
+    }
+    for key in map.keys {
+        for i in key.first..key.first + key.width.to_u64() {
+            match map.syms.get_cloned(i) ?? 0 {
+                0xFFE9 | 0xFFEA => map.alt |= key.mods.to_u32()
+                0xFFEB | 0xFFEC => map.meta |= key.mods.to_u32()
+                _ => {}
+            }
+        }
+    }
+    map.alt &= ~(SHIFT_BIT | LOCK_BIT | CONTROL_BIT)
+    map.meta &= ~(SHIFT_BIT | LOCK_BIT | CONTROL_BIT | map.alt)
+    map
+}
+
+/// The symbol a key gives in this state, and whether Caps Lock has yet to make it a capital.
+fn Keymap.look_up(map: Keymap, code: u8, state: u32) -> (u32, bool) {
+    let key = map.keys[code.to_u64()]
+    let count = (key.groups & 0x0F).to_u64()
+    if count == 0 { return (0, false) }
+    let group = ((state >> 13) & 3).to_u64()
+    if group >= count {
+        group = match key.groups & 0xC0 {
+            0x80 => ((key.groups >> 4) & 3).to_u64()
+            0x40 => count - 1
+            _ => group % count
+        }
+        if group >= count { group = 0 }
+    }
+    let level: u8 = 0
+    let used: u32 = 0
+    if group < 4 && map.types.get_view(key.types[group].to_u64()) is .Some(t) {
+        used = t.mods.to_u32()
+        for l in t.levels {
+            if l.mods.to_u32() == state & used {
+                level = l.level
+                used &= ~l.kept.to_u32()
+                break
+            }
+        }
+    }
+    if level >= key.width { return (0, false) }
+    let sym = map.syms.get_cloned(key.first + group * key.width.to_u64() + level.to_u64()) ?? 0
+    (sym, state & LOCK_BIT & ~used != 0)
+}
+
+/// The modifiers as `page.KeyPress` and `page.Mouse` have them.
+fn Keymap.mods(map: Keymap, state: u32) -> u8 {
+    let mods: u8 = 0
+    if state & SHIFT_BIT != 0 { mods |= page.SHIFT }
+    if state & CONTROL_BIT != 0 { mods |= page.CONTROL }
+    if state & map.alt != 0 { mods |= page.ALT }
+    if state & map.meta != 0 { mods |= page.META }
+    mods
+}
+
+/// What pressing or releasing a key means. `state` is from just before, as the server sends it.
+fn Keyboard.turn(mut k: Keyboard, code: u8, state: u32, down: bool) -> page.KeyPress {
+    let repeat = down && k.down[code.to_u64()]
+    k.down[code.to_u64()] = down
+    // On the web, a modifier counts in its own event.
+    let own = k.map.keys[code.to_u64()].mods.to_u32()
+    let after = state | own
+    if !down {
+        let held: u32 = 0
+        for i in 0..256 {
+            if k.down[i] { held |= k.map.keys[i].mods.to_u32() }
+        }
+        after = state & ~(own & ~held)
+    }
+    let mods = k.map.mods(after)
+
+    let (sym, capital) = k.map.look_up(code, state)
+    let c = character(sym)
+    if capital && c is .Some(small) { c = .Some(std.text.upper_char(small)) }
+    let key = if accent_of(sym) is .Some(_) || (sym >= 0xFE50 && sym <= 0xFE93) {
+        "Dead"
+    } else if c is .Some(c) {
+        text_of(c)
+    } else {
+        name_of(sym) ?? "Unidentified"
+    }
+    let press = page.KeyPress { down, key, code: place_of(code), text: "", mods, repeat }
+    let shortcut = mods & (page.CONTROL | page.ALT | page.META) != 0
+    if down && !shortcut && !is_modifier(sym) { k.type_into(mut press, sym, c) }
+    press
+}
+
+/// The keys go to another window from now on. Which ones are let go there, we won't hear.
+fn Keyboard.let_go(mut k: Keyboard) {
+    k.down = [false; 256]
+    k.pending = .Nothing
+}
+
+/// Fills in what a key types, given what was waiting for it.
+priv fn Keyboard.type_into(mut k: Keyboard, mut press: page.KeyPress, sym: u32, c: Option<std.text.Char>) {
+    let compose_key: u32 = 0xFF20
+    let accent = accent_of(sym)
+    let pending = k.pending
+    if press.repeat && (accent.is_some() || sym == compose_key) { return }
+    k.pending = if accent is .Some(row) {
+        .Accent(row)
+    } else if sym == compose_key {
+        .Compose(.None)
+    } else {
+        .Nothing
+    }
+    match pending {
+        .Nothing => if c is .Some(c) { press.text = text_of(c) }
+        .Accent(row) => {
+            // An accent that no letter takes comes out by itself, and nothing gets lost.
+            let alone = ACCENTS[row].1
+            if accent is .Some(next) {
+                press.text = alone.clone()
+                if next == row { k.pending = .Nothing }
+            } else if c is .Some(c) {
+                press.key = text_of(c)
+                press.text = "$alone${press.key}"
+                if c == ' ' { press.text = alone.clone() }
+                if put_accent(row, c) is .Some(both) { press.text = text_of(both) }
+                if press.text.char_count() == 1 { press.key = press.text.clone() }
+            }
+        }
+        .Compose(first) => {
+            let .Some(c) = c else { return }
+            press.key = "Dead"
+            let .Some(first) = first else {
+                k.pending = .Compose(.Some(c))
+                return
+            }
+            let .Some(both) = compose(first, c) else { return }
+            if both == TWO_HYPHENS {
+                k.pending = .Compose(.Some(both))
+                return
+            }
+            press.text = text_of(both)
+            press.key = press.text.clone()
+        }
+    }
+}
+
+priv fn text_of(c: std.text.Char) -> str {
+    let s: str = ""
+    std.text.push_char(mut s, c)
+    s
+}
+
+/// The place of a dead key in `ACCENTS`.
+priv fn accent_of(sym: u32) -> Option<u64> {
+    for i in 0..ACCENTS.len() {
+        if ACCENTS[i].0 == sym { return .Some(i) }
+    }
+    .None
+}
+
+/// A letter with an accent on it, if there is such a letter.
+priv fn put_accent(row: u64, c: std.text.Char) -> Option<std.text.Char> {
+    let letters = ACCENTS[row].3
+    if partner(letters, c) is .Some(both) { return .Some(both) }
+    let small = std.text.lower_char(c)
+    let both = partner(letters, small)?
+    let big = std.text.upper_char(both)
+    if small == c || big == both { .None } else { .Some(big) }
+}
+
+/// The character after `c` in a list of pairs.
+priv fn partner(pairs: str, c: std.text.Char) -> Option<std.text.Char> {
+    let first = true
+    let found = false
+    for x in pairs.chars() {
+        if found { return .Some(x) }
+        found = first && x == c
+        first = !first
+    }
+    .None
+}
+
+const TWO_HYPHENS: u32 = 0x2010
+
+/// What two keys make after the Compose key.
+priv fn compose(a: std.text.Char, b: std.text.Char) -> Option<std.text.Char> {
+    let typed = "${text_of(a)}${text_of(b)}"
+    for p in PAIRS.split_whitespace() {
+        if p.starts_with(typed) { return .Some(std.text.decode_char(p, typed.len()).c) }
+    }
+    // An accent may come before or after its letter.
+    for (sign, letter) in [(a, b), (b, a)] {
+        let sign = text_of(sign)
+        for row in 0..ACCENTS.len() {
+            if ACCENTS[row].2.contains(sign) && put_accent(row, letter) is .Some(both) { return .Some(both) }
+        }
+    }
+    .None
+}

@@ -8,12 +8,15 @@ pub struct Input {
     priv link: str
     /// What the field with the focus held when it got it, or when `change` came last.
     priv before: str
-    /// Where the mouse is in the view, and when the user last pressed a button or a key.
+    /// Where the mouse is in the view, if it is there, and when the user last pressed a button or a key.
     pub x: f32
     pub y: f32
+    priv inside: bool
+    /// The user last used the keyboard and not the mouse, so what gets the focus shows that it has it.
+    priv by_key: bool
+    /// `autofocus` had its chance.
+    priv autofocused: bool
     pub pressed: f64
-    /// Where the user clicked last. Tab goes on from there when nothing has the focus.
-    priv start: dom.NodeId
     /// Text that is being selected with the mouse, and what it is counted in.
     priv picking: Picking
     /// Where the caret wants to be across lines of different lengths, while it moves up and down.
@@ -41,7 +44,7 @@ pub struct Input {
 
 pub fn Input.new() -> Input {
     Input {
-        cursor: 0, link: "", before: "", x: 0.0, y: 0.0, pressed: std.f64.NEG_INFINITY, start: dom.NONE,
+        cursor: 0, link: "", before: "", x: 0.0, y: 0.0, inside: false, by_key: true, autofocused: false, pressed: std.f64.NEG_INFINITY,
         picking: Picking {}, goal: .None, menu: Menu {}, typed: "", typed_at: 0.0,
         backs: Map.new(), closers: [], chosen: js.NO_KEY, undo: Map.new(), copied: "", uploads: [], note: "",
     }
@@ -63,8 +66,8 @@ priv fn is_gone(d: dom.Dom, n: dom.NodeId) -> bool { n.is_some() && d.kind(n) ==
 
 /// Forgets nodes that are gone, since their numbers go to others.
 priv fn forget_nodes(mut p: page.Page) {
+    if is_gone(p.dom, p.dom.start) { p.dom.start = dom.NONE }
     let d: view dom.Dom = p.dom
-    if is_gone(d, p.web.input.start) { p.web.input.start = dom.NONE }
     if is_gone(d, p.web.input.picking.from.node) || is_gone(d, p.web.input.picking.to.node) { p.web.input.picking = Picking {} }
     p.web.input.closers = [n for n in p.web.input.closers if !is_gone(d, n)]
     p.web.input.backs = p.web.input.backs.filter { k, n => !is_gone(d, dom.NodeId { i: k }) && !is_gone(d, n) }
@@ -73,7 +76,7 @@ priv fn forget_nodes(mut p: page.Page) {
 
 @derive(Copy, js.Builtins)
 pub enum InputHelper {
-    /// The user pressed a button or a key.
+    /// `(isKey)`: the user pressed a key or a button.
     Pressed
     // The mouse.
     /// `(x, y)`: the element at a point of the view.
@@ -100,7 +103,10 @@ pub enum InputHelper {
     CheckPointer
     // The focus.
     Focused
-    /// `(element, visible)`
+    /// What `autofocus` gives the focus to, once.
+    TakeAutofocus
+    /// `(element, visible)`: whether `:focus-visible` matches. Without a word on that, it does when the
+    /// user is at the keyboard, and for whatever takes text.
     SetFocus
     CanFocus
     /// `(element)`: what gets the focus when the user clicks on it.
@@ -143,6 +149,7 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
     match f {
         .Pressed => {
             p.web.input.pressed = p.vm.now
+            p.web.input.by_key = p.vm.to_bool(p.vm.arg(a, 0))
             js.UNDEFINED
         }
         .Hit => {
@@ -190,8 +197,10 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
             js.UNDEFINED
         }
         .Focused => wrap(mut p, p.dom.focus)
+        .TakeAutofocus => wrap(mut p, take_autofocus(mut p))
         .SetFocus => {
-            set_focus(mut p, n, p.vm.to_bool(p.vm.arg(a, 1)))
+            let v = p.vm.arg(a, 1)
+            set_focus(mut p, n, if v.is_undefined() { p.web.input.by_key || takes_text(p.dom, n) || is_editable(p, n) } else { p.vm.to_bool(v) })
             js.UNDEFINED
         }
         .CanFocus => {
@@ -200,7 +209,8 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
         }
         .FocusTarget => {
             p.update_layout()
-            p.web.input.start = n
+            p.dom.start = n
+            p.dom.start_gone = false
             wrap(mut p, focus_target(p, n))
         }
         .FocusInside => {
@@ -290,6 +300,17 @@ pub fn run_hook(mut p: page.Page, h: Hook, args: [js.Value]) -> js.Outcome {
     js.run(mut p, f, js.UNDEFINED, args)
 }
 
+/// What follows when the page looks different though the user did nothing: something else may be under
+/// the mouse, and what has the focus may not be able to have it any more. The page calls it after each
+/// layout for a frame.
+pub fn page_moved(mut p: page.Page) -> js.Outcome {
+    if p.dom.focus.is_some() && !can_focus(p, p.dom.focus) { set_focus(mut p, dom.NONE, false) }
+    let asks = !p.web.input.autofocused && !p.dom.autofocus.is_empty()
+    if !p.web.input.inside && !asks { return .Done(js.UNDEFINED) }
+    let (x, y) = (js.Value.num(p.web.input.x.to_f64()), js.Value.num(p.web.input.y.to_f64()))
+    run_hook(mut p, .Mouse, [js.Value.int(4), x, y, js.Value.bool(p.web.input.inside)])
+}
+
 /// Fires an event of the engine's own at an object, such as `load` at the window.
 pub fn fire(mut p: page.Page, target: js.Value, type: str, init: js.Value) -> js.Outcome {
     let name = text_value(mut p, type.clone())
@@ -300,13 +321,17 @@ pub fn fire(mut p: page.Page, target: js.Value, type: str, init: js.Value) -> js
 pub fn user_did(mut p: page.Page, m: page.In) -> Option<js.Outcome> {
     .Some(match m {
         .Mouse(e) => {
+            p.web.input.inside = true
             let kind = page.MouseKind.index(e.kind)
             run_hook(mut p, .Mouse, [
                 js.Value.int(kind), js.Value.num(e.x.to_f64()), js.Value.num(e.y.to_f64()), js.Value.int(e.button.to_u64()),
                 js.Value.int(e.buttons.to_u64()), js.Value.int(e.clicks.to_u64()), js.Value.int(e.mods.to_u64()),
             ])
         }
-        .MouseLeft => run_hook(mut p, .Mouse, [js.Value.int(3), js.ZERO, js.ZERO, js.ZERO, js.ZERO, js.ZERO, js.ZERO])
+        .MouseLeft => {
+            p.web.input.inside = false
+            run_hook(mut p, .Mouse, [js.Value.int(3), js.ZERO, js.ZERO, js.ZERO, js.ZERO, js.ZERO, js.ZERO])
+        }
         .Wheel { x, y, dx, dy, mods } => {
             run_hook(mut p, .Wheel, [
                 js.Value.num(x.to_f64()), js.Value.num(y.to_f64()), js.Value.num(dx.to_f64()), js.Value.num(dy.to_f64()),
@@ -452,7 +477,10 @@ priv fn is_inert(d: dom.Dom, n: dom.NodeId) -> bool {
 priv fn is_visible(p: page.Page, n: dom.NodeId) -> bool {
     if !p.dom.is_connected(n) { return false }
     if p.tree.boxes.is_empty() { return is_shown(p, n) }
-    box_of(p, n).is_some() && p.css.style(n).visibility == .Visible
+    let at = n
+    // A drawing has one box for all of it, and an `<area>` none at all.
+    while at.is_some() && box_of(p, at).is_none() && (p.dom.nodes[at.i].space == .Svg || p.dom.is_tag(at, .Area) || p.dom.is_tag(at, .Map)) { at = p.dom.outer_element(at) }
+    at.is_some() && box_of(p, at).is_some() && p.css.style(n).visibility == .Visible
 }
 
 // --- The mouse ----------------------------------------------------------------------------------
@@ -464,10 +492,53 @@ priv fn hit_at(mut p: page.Page, x: f32, y: f32) -> layout.Hit {
     let (left, top) = scroll_of(p.dom, p.dom.html())
     let found = p.tree.hit(p.dom, p.css, x + left, y + top)
     let n = if found.node.is_some() { found.node } else { p.dom.html() }
+    if n.is_some() && p.dom.is_tag(n, .Img) && p.dom.has_attr(n, "usemap") {
+        let area = area_at(p, n, x + left, y + top)
+        if area.is_some() { n = area }
+    }
     if n.is_none() || !is_inert(p.dom, n) { return layout.Hit { node: n, ..found } }
     let modal = p.dom.modal()
     let around = chain(p.dom, n).find({ q => !is_inert(p.dom, q) }) ?? (if modal.is_some() { modal } else { p.dom.html() })
     layout.Hit { node: around, text: dom.NONE, offset: 0 }
+}
+
+/// The `<area>` that the map of an image has at a point of the page, or `NONE`.
+priv fn area_at(p: page.Page, img: dom.NodeId, x: f32, y: f32) -> dom.NodeId {
+    let name = p.dom.attr_or_empty(img, "usemap")
+    let map = p.dom.html()
+    while map.is_some() && !(p.dom.is_tag(map, .Map) && "#${p.dom.attr_or_empty(map, "name")}" == name) { map = p.dom.following(map, dom.DOCUMENT) }
+    let b = box_of(p, img)
+    if name.len() < 2 || map.is_none() || b.is_none() { return dom.NONE }
+    let r = bounds(p, img)
+    let (border, padding) = (p.tree.boxes[b.i].border, p.tree.boxes[b.i].padding)
+    let (px, py) = (x - r.x - border.left - padding.left, y - r.y - border.top - padding.top)
+    let at = p.dom.following(map, map)
+    while at.is_some() {
+        if p.dom.is_tag(at, .Area) {
+            let c: Vec<f32> = [(std.num.parse_f64(t.trim()) ?? 0.0).to_f32() for t in p.dom.attr_or_empty(at, "coords").split(",")]
+            let is_in = match p.dom.attr_or_empty(at, "shape").ascii_lower_str() {
+                "default" => true
+                "circle" | "circ" => c.len() > 2 && (px - c[0]) * (px - c[0]) + (py - c[1]) * (py - c[1]) <= c[2] * c[2]
+                "poly" | "polygon" => is_in_polygon(c, px, py)
+                _ => c.len() > 3 && px >= c[0].min(c[2]) && px < c[0].max(c[2]) && py >= c[1].min(c[3]) && py < c[1].max(c[3])
+            }
+            if is_in { return at }
+        }
+        at = p.dom.following(at, map)
+    }
+    dom.NONE
+}
+
+/// Whether a point is inside of a polygon with these corners, as `x, y, x, y, ...`.
+priv fn is_in_polygon(c: Vec<f32>, x: f32, y: f32) -> bool {
+    let n = c.len() / 2
+    let is_in = false
+    for i in 0..n {
+        let k = (i + 1) % n
+        let (ax, ay, bx, by) = (c[i * 2], c[i * 2 + 1], c[k * 2], c[k * 2 + 1])
+        if (ay > y) != (by > y) && x < (bx - ax) * (y - ay) / (by - ay) + ax { is_in = !is_in }
+    }
+    is_in
 }
 
 /// The mouse, a button or the focus went from one element to another. `css` compares what `dom.Dom` says
@@ -501,17 +572,45 @@ priv fn show_cursor(mut p: page.Page, look: css.Cursor) {
 
 priv fn set_focus(mut p: page.Page, n: dom.NodeId, visible: bool) {
     let old = std.mem.replace(mut p.dom.focus, n)
-    // A field always shows that it has the focus.
-    p.dom.focus_visible = visible || n.is_some() && (p.dom.is_text_field(n) || is_editable(p, n))
+    p.dom.focus_visible = visible
     p.web.input.goal = .None
     if p.web.input.menu.select != n { close_menu(mut p) }
     // The text of a field shows from its start again once the user is done with it.
     if old.is_some() && p.dom.is_tag(old, .Input) && scroll_of(p.dom, old).0 != 0.0 { scroll_to(mut p, old, 0.0, 0.0) }
     if n.is_some() {
-        p.web.input.start = n
+        p.dom.start = n
+        p.dom.start_gone = false
         p.web.input.before = p.dom.typed_value(n)
+        if takes_text(p.dom, n) {
+            // What was selected on the page isn't any more, now that the caret is here.
+            let at = dom.Point { node: p.dom.nodes[n.i].parent, at: p.dom.index_of(n) }
+            select_span(mut p, at, at)
+        } else if is_editable(p, n) && !has_selection_in(p, n) {
+            let first = p.dom.following(n, n)
+            while first.is_some() && p.dom.kind(first) != .Text { first = p.dom.following(first, n) }
+            let at = dom.Point { node: if first.is_some() { first } else { n }, at: 0 }
+            select_span(mut p, at, at)
+        }
     }
     state_changed(mut p, old, n)
+}
+
+priv fn has_selection_in(p: page.Page, n: dom.NodeId) -> bool {
+    if selected(p) is .Some(s) { p.dom.is_inside(s.from.node, n) && p.dom.is_inside(s.to.node, n) } else { false }
+}
+
+/// The first element that asked for the focus with `autofocus` and can have it. Only the first time that
+/// there is one, and never when something else has the focus or the address leads to a place on the page.
+priv fn take_autofocus(mut p: page.Page) -> dom.NodeId {
+    let found = dom.NONE
+    let is_free = p.dom.focus.is_none() && p.dom.target.is_none()
+    for n in std.mem.take(mut p.dom.autofocus) {
+        if !p.dom.is_connected(n) || p.dom.nodes[n.i].doc != dom.DOCUMENT { p.dom.autofocus.push(n) } else if is_free && found.is_none() && p.dom.has_attr(n, "autofocus") {
+            found = focus_inside(p, n)
+        }
+    }
+    p.web.input.autofocused = !is_free || found.is_some()
+    found
 }
 
 priv fn take_edited(mut p: page.Page, n: dom.NodeId) -> bool {
@@ -596,8 +695,8 @@ priv fn next_focus(p: page.Page, back: bool) -> dom.NodeId {
     collect_stops(p, [p.dom.html()], back, 0, mut stops)
     if stops.is_empty() { return dom.NONE }
     let last = stops.len() - 1
-    let from = if p.dom.focus.is_some() { p.dom.focus } else { p.web.input.start }
-    if stops.find_index({ n => n == from }) is .Some(i) { return stops[if back { if i == 0 { last } else { i - 1 } } else if i == last { 0 } else { i + 1 }] }
+    let from = if p.dom.focus.is_some() { p.dom.focus } else { p.dom.start }
+    if !p.dom.start_gone && stops.find_index({ n => n == from }) is .Some(i) { return stops[if back { if i == 0 { last } else { i - 1 } } else if i == last { 0 } else { i + 1 }] }
     // From anywhere else it goes to what is nearest in the document.
     let all = shown_elements(p.dom, p.dom.html())
     let around = chain(p.dom, from)
@@ -608,7 +707,8 @@ priv fn next_focus(p: page.Page, back: bool) -> dom.NodeId {
     let best: Option<(u64, dom.NodeId)> = .None
     for n in stops {
         let place = places.get_cloned(n.i) ?? continue
-        if if back { place >= at } else { place <= at } { continue }
+        // Where something is gone, the place is behind what came before it.
+        if if back { place > at || place == at && !p.dom.start_gone } else { place <= at } { continue }
         let is_nearer = if best is .Some(b) { if back { place > b.0 } else { place < b.0 } } else { true }
         if is_nearer { best = .Some((place, n)) }
     }
@@ -744,7 +844,7 @@ priv fn scroll_by_key(mut p: page.Page, n: dom.NodeId, key: str, mods: u8) {
         "End" => (0.0, everything)
         _ => { return }
     }
-    let from = if p.dom.focus.is_some() || p.web.input.start.is_none() || !p.dom.is_connected(p.web.input.start) { n } else { p.web.input.start }
+    let from = if p.dom.focus.is_some() || p.dom.start.is_none() || !p.dom.is_connected(p.dom.start) { n } else { p.dom.start }
     scroll_from(mut p, from, dx, dy, key is "PageUp" | "PageDown" | " ")
 }
 

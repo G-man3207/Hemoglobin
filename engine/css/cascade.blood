@@ -1,0 +1,733 @@
+namespace css
+
+/// The rules that apply, and what came out for whom. `Css.update` takes it out of `Css` while it
+/// works, since `apply` needs the rest.
+///
+/// What an element matched becomes a list of ranks: numbers that sort the way the cascade does, and
+/// that name a block of declarations. Equal lists share a number, and so do equal styles, which is
+/// why a list and the parent's style are all it takes to find a style that was worked out before.
+pub struct Cascade {
+    /// Sheets by number. The browser's own comes first, then the one for quirks mode, and one that
+    /// holds the declarations of `style` attributes.
+    pub sheets: Vec<Sheet>
+    /// Whose sheets they are.
+    pub owned: Vec<Owned>
+    pub sel: Selectors
+    /// Declarations are tried on this as they are read.
+    pub scratch: Cx
+    /// Sheets came, went or changed.
+    pub changed: bool
+
+    // The rules, sorted for matching.
+    priv slots: Vec<Slot>
+    /// Which slots an element with some name, id or class has to try. See `bucket`.
+    priv buckets: Map<u64, Span>
+    /// By the order that is part of a rank.
+    priv blocks: Vec<Block>
+    /// The same for `style` attributes, and which text gave which.
+    priv attr_blocks: Vec<Block>
+    priv known_attrs: Map<str, u32>
+
+    // What matched. `lists[0]` is empty.
+    priv ranks: Vec<u64>
+    priv lists: Vec<Matched>
+    priv known_lists: Map<u64, u32>
+    /// Styles by their hash, by the style of the parent and the list, and what children see of each.
+    priv known_styles: Map<u64, u32>
+    priv made: Map<u64, u32>
+    priv seen: Vec<u32>
+    /// For each node, the list and the parent's style that gave its style.
+    priv rows: Vec<Row>
+
+    // Of the root element.
+    priv root_size: f32
+    priv root_line: f32
+    priv view: Option<Viewport>
+
+    // Room to work.
+    priv m: Matcher
+    priv found: [Vec<u64>; 5]
+}
+
+/// A sheet and the node that brought it.
+@derive(Copy)
+pub struct Owned {
+    pub node: dom.NodeId
+    pub sheet: u32
+}
+
+/// A selector of a rule, in the bucket where elements look for it.
+@derive(Copy)
+priv struct Slot {
+    parts: Span
+    rank: u64
+    pseudo: Pseudo
+    /// Names that have to be around the element, as four bits of an `Around`.
+    around: u32
+}
+
+/// A block of declarations of a sheet.
+@derive(Copy)
+priv struct Block {
+    sheet: u32
+    decls: Span
+    flags: u8
+}
+
+// Bits of `Block.flags`.
+priv const NORMAL: u8 = 1
+priv const IMPORTANT: u8 = 2
+/// It sets `content`, without which there is no `::before` or `::after`.
+priv const CONTENT: u8 = 4
+/// It inherits what isn't inherited by itself, so the parent's whole style matters.
+priv const PEEKS: u8 = 8
+
+/// The ranks that an element and its pseudo-elements matched.
+@derive(Copy, Eq)
+priv struct Matched {
+    /// Where the ranks for each `Pseudo` start in `Cascade.ranks`, and where the last end.
+    at: [u32; 6]
+    flags: u8
+}
+
+@derive(Copy)
+priv struct Row {
+    list: u32
+    from: u32
+}
+
+priv const NOTHING: u32 = 0xFFFF_FFFF
+
+/// The sheet for `style` attributes.
+priv const ATTRS: u32 = 2
+
+// A rank, from the highest bits down: the level, the tree, whether it is a `style` attribute, the
+// layer, the specificity, the order.
+priv const LEVEL: u64 = 61
+priv const TREE: u64 = 58
+priv const ATTRIBUTE: u64 = 57
+priv const LAYER: u64 = 45
+priv const WEIGHT: u64 = 21
+priv const ORDER_MASK: u64 = 0x1F_FFFF
+priv const LAYER_MASK: u64 = 0xFFF
+/// The tree that the element itself is in. Shadow trees inside of it have lower numbers.
+priv const OWN_TREE: u64 = 3
+
+priv const BROWSER: u64 = 0
+priv const PAGE: u64 = 1
+priv const PAGE_IMPORTANT: u64 = 3
+priv const BROWSER_IMPORTANT: u64 = 4
+
+/// The block that a rank stands for.
+@inline
+priv fn Cascade.block(k: Cascade, r: u64) -> Block {
+    let i = r & ORDER_MASK
+    if r >> ATTRIBUTE & 1 == 0 { k.blocks[i] } else { k.attr_blocks[i] }
+}
+
+/// The rank of the important declarations in a block: trees and layers count the other way.
+@inline
+priv fn important_rank(r: u64) -> u64 {
+    let level = if r >> LEVEL == BROWSER { BROWSER_IMPORTANT } else { PAGE_IMPORTANT }
+    let turned = r ^ (7 << TREE | LAYER_MASK << LAYER)
+    turned & ~(7 << LEVEL) | level << LEVEL
+}
+
+pub fn Cascade.new() -> Cascade {
+    let view = Viewport { width: 0.0, height: 0.0, scale: 1.0, dark: false, reduced_motion: false, touch: false, print: false }
+    Cascade {
+        sheets: [], owned: [], sel: Selectors.new(), scratch: Cx.new(Style.initial(), view), changed: false,
+        slots: [], buckets: Map.new(), blocks: [], attr_blocks: [], known_attrs: Map.new(), ranks: [], lists: [], known_lists: Map.new(),
+        known_styles: Map.new(), made: Map.new(), seen: [], rows: [], root_size: 16.0, root_line: 19.2, view: .None,
+        m: Matcher.new(), found: [[], [], [], [], []],
+    }
+}
+
+// --- Sheets -------------------------------------------------------------------------------------
+
+/// Reads the browser's own sheets, which need the words of a document.
+priv fn Cascade.start(mut k: Cascade, mut c: Css, mut d: dom.Dom) {
+    if !k.sheets.is_empty() { return }
+    let own = k.read_sheet(mut c, mut d, DEFAULT_SHEET, "")
+    k.sheets.push(move own)
+    let quirks = k.read_sheet(mut c, mut d, QUIRKS_SHEET, "")
+    k.sheets.push(move quirks)
+    k.sheets.push(Sheet.new(c.base))
+    k.changed = true
+}
+
+pub fn Cascade.add(mut k: Cascade, mut c: Css, mut d: dom.Dom, node: dom.NodeId, source: str, base: str) {
+    k.start(mut c, mut d)
+    let s = k.read_sheet(mut c, mut d, source, base)
+    k.changed = true
+    for o in k.owned {
+        if o.node == node {
+            k.sheets[o.sheet] = move s
+            return
+        }
+    }
+    k.sheets.push(move s)
+    k.owned.push(Owned { node, sheet: (k.sheets.len() - 1).to_u32() })
+}
+
+pub fn Cascade.remove(mut k: Cascade, node: dom.NodeId) {
+    let .Some(i) = k.owned.find_index({ o => o.node == node }) else { return }
+    let sheet = k.owned[i].sheet
+    let _ = k.owned.try_remove(i)
+    k.sheets[sheet] = Sheet.new("")
+    k.changed = true
+}
+
+// --- The index ----------------------------------------------------------------------------------
+
+/// The key of the slots for elements with a name.
+@inline
+priv fn bucket(kind: u32, word: dom.Word) -> u64 { kind.to_u64() << 32 | word.id.to_u64() }
+
+priv const ANY_ELEMENT: u32 = 0
+priv const WITH_NAME: u32 = 1
+priv const WITH_ID: u32 = 2
+priv const WITH_CLASS: u32 = 3
+
+/// Sorts the rules of all sheets into buckets.
+priv fn Cascade.build(mut k: Cascade, d: dom.Dom) {
+    k.blocks = []
+    // Slots with the bucket they belong in.
+    let all: Vec<(u64, Slot)> = []
+    k.gather(0, BROWSER, mut all)
+    if d.quirks { k.gather(1, BROWSER, mut all) }
+    k.owned.sort_by { a, b => if a.node == b.node { .Equal } else if d.is_before(a.node, b.node) { .Less } else { .Greater } }
+    for i in 0..k.owned.len() {
+        let sheet = k.owned[i].sheet
+        k.gather(sheet, PAGE, mut all)
+    }
+    all.sort_by { a, b => a.0.cmp(b.0) }
+    k.buckets = Map.new()
+    k.slots = Vec.with_capacity(all.len())
+    let i: u64 = 0
+    while i < all.len() {
+        let from = i
+        while i < all.len() && all[i].0 == all[from].0 {
+            k.slots.push(all[i].1)
+            i += 1
+        }
+        k.buckets.insert(all[from].0, span(from, i))
+    }
+}
+
+/// Collects the rules of a sheet.
+priv fn Cascade.gather(mut k: Cascade, sheet: u32, level: u64, mut all: Vec<(u64, Slot)>) {
+    for i in 0..k.sheets[sheet].top.len() {
+        let r = k.sheets[sheet].top[i]
+        k.gather_rule(sheet, r, level, mut all)
+    }
+}
+
+priv fn Cascade.gather_rule(mut k: Cascade, sheet: u32, r: u32, level: u64, mut all: Vec<(u64, Slot)>) {
+    let list = k.sheets[sheet].rules[r].list
+    let decls = k.sheets[sheet].rules[r].decls
+    if list != NO_LIST && decls.from < decls.to && k.blocks.len() < ORDER_MASK {
+        let order = k.blocks.len()
+        k.blocks.push(Block { sheet, decls, flags: k.sheets[sheet].flags(decls) })
+        let chains = k.sel.lists[list]
+        for i in chains.from..chains.to {
+            let chain = k.sel.chains[i]
+            let slot = Slot {
+                parts: chain.parts, pseudo: chain.pseudo, around: k.sel.around(chain.parts),
+                rank: level << LEVEL | LAYER_MASK << LAYER | chain.weight.to_u64() << WEIGHT | order,
+            }
+            let keys: Vec<u64> = []
+            if !k.sel.keys(chain.parts, mut keys) { keys = [bucket(ANY_ELEMENT, dom.NO_WORD)] }
+            for key in keys { all.push((key, slot)) }
+        }
+    }
+    for i in 0..k.sheets[sheet].rules[r].rules.len() {
+        let child = k.sheets[sheet].rules[r].rules[i]
+        k.gather_rule(sheet, child, level, mut all)
+    }
+}
+
+/// What a block of declarations has in it.
+priv fn Sheet.flags(s: Sheet, decls: Span) -> u8 {
+    let flags: u8 = 0
+    for i in decls.from..decls.to {
+        let decl = s.decls[i]
+        flags |= if decl.important { IMPORTANT } else { NORMAL }
+        if decl.prop is .Content | .All { flags |= CONTENT }
+        if decl.value is .Common(word) {
+            if word == .Inherit && !decl.prop.is_inherited() { flags |= PEEKS }
+        }
+    }
+    flags
+}
+
+/// The buckets where an element that matches `p` would look: those of its id, a class or a name.
+/// Answers `false` when `p` asks for none of these.
+priv fn Selectors.keys(s: Selectors, p: Span, mut out: Vec<u64>) -> bool {
+    let best: Option<Part> = .None
+    let strength: u32 = 0
+    let end = p.from
+    while end < p.to && !(s.parts[end] is .Join(_)) {
+        let now: u32 = match s.parts[end] {
+            .Id(_) => 3
+            .Class(_) => 2
+            .Type { .. } => 1
+            .Never => return true
+            _ => 0
+        }
+        if now > strength {
+            strength = now
+            best = .Some(s.parts[end])
+        }
+        end += 1
+    }
+    if strength < 2 {
+        // `:is(.a, .b)` and `&` ask for one of several.
+        for i in p.from..end {
+            let .Is(list) = s.parts[i] else { continue }
+            let before = out.len()
+            let l = s.lists[list]
+            let all = true
+            for j in l.from..l.to { all = all && (s.chains[j].pseudo != .None || s.keys(s.chains[j].parts, mut out)) }
+            if all { return true }
+            out.truncate(before)
+        }
+    }
+    match best {
+        .Some(.Id(w)) => out.push(bucket(WITH_ID, w))
+        .Some(.Class(w)) => out.push(bucket(WITH_CLASS, w))
+        .Some(.Type { name, lower }) => {
+            out.push(bucket(WITH_NAME, lower))
+            if name != lower { out.push(bucket(WITH_NAME, name)) }
+        }
+        _ => return false
+    }
+    true
+}
+
+/// Up to four names that have to be on elements around one that matches `p`, for an `Around`.
+priv fn Selectors.around(s: Selectors, p: Span) -> u32 {
+    let out: u32 = 0
+    let is_around = false
+    for i in p.from..p.to {
+        let bit: u32 = match s.parts[i] {
+            .Join(j) => {
+                // Elements before one that is around are not around themselves, but have the same parents.
+                if j is .Slot | .Shadow { return out }
+                is_around = j is .Inside | .Child
+                0
+            }
+            .Id(w) => name_bit(WITH_ID, w)
+            .Class(w) => name_bit(WITH_CLASS, w)
+            .Type { name, lower } => if name == lower { name_bit(WITH_NAME, name) } else { 0 }
+            .Host(_) | .HostContext(_) => return out
+            _ => 0
+        }
+        if is_around && bit != 0 && out >> 24 == 0 { out = out << 8 | bit }
+    }
+    out
+}
+
+/// Which names are on the elements around some place. It may say yes when the answer is no.
+@derive(Copy)
+priv struct Around {
+    bits: [u64; 4]
+}
+
+/// The bit for a name in an `Around`, from 1 to 255.
+@overflow(wrap)
+@inline
+priv fn name_bit(kind: u32, w: dom.Word) -> u32 { ((w.id * 4 + kind) * 0x9E37_79B1 >> 16) % 255 + 1 }
+
+@inline
+priv fn Around.add(mut f: Around, bit: u32) { f.bits[bit >> 6] |= 1u64 << (bit & 63) }
+
+@inline
+priv fn Around.has_all(f: Around, around: u32) -> bool {
+    let left = around
+    while left != 0 {
+        let bit = left & 255
+        if f.bits[bit >> 6] >> (bit & 63) & 1 == 0 { return false }
+        left >>= 8
+    }
+    true
+}
+
+// --- Matching -----------------------------------------------------------------------------------
+
+/// Tries the slots of a bucket on `n`, for rules of a tree.
+priv fn Cascade.probe(mut k: Cascade, d: dom.Dom, n: dom.NodeId, names: Around, key: u64, tree: u64) {
+    let .Some(s) = k.buckets.get_cloned(key) else { return }
+    for i in s.from..s.to {
+        let slot = k.slots[i]
+        if !names.has_all(slot.around) || !k.sel.matches(d, mut k.m, slot.parts, n) { continue }
+        k.found[slot.pseudo.index()].push(slot.rank | tree << TREE)
+    }
+}
+
+pub fn Pseudo.index(p: Pseudo) -> u64 {
+    match p {
+        .None => 0
+        .Before => 1
+        .After => 2
+        .Marker => 3
+        .Placeholder => 4
+    }
+}
+
+/// Finds everything that matches `n` and answers the number of the list.
+priv fn Cascade.match_node(mut k: Cascade, mut c: Css, d: dom.Dom, n: dom.NodeId, names: Around) -> u32 {
+    for i in 0..5 { k.found[i].clear() }
+    let e: view dom.Node = d.nodes[n.i]
+    k.probe(d, n, names, bucket(ANY_ELEMENT, dom.NO_WORD), OWN_TREE)
+    k.probe(d, n, names, bucket(WITH_NAME, k.sel.name_of(e)), OWN_TREE)
+    if e.id != dom.NO_WORD { k.probe(d, n, names, bucket(WITH_ID, k.sel.folded(e.id)), OWN_TREE) }
+    for i in 0..e.classes.len() { k.probe(d, n, names, bucket(WITH_CLASS, k.sel.folded(e.classes[i])), OWN_TREE) }
+    if d.has_attr(n, "style") {
+        let i = k.attr_block(mut c, d.attr_or_empty(n, "style"))
+        if i < ORDER_MASK { k.found[0].push(PAGE << LEVEL | OWN_TREE << TREE | 1 << ATTRIBUTE | i.to_u64()) }
+    }
+    k.keep_list()
+}
+
+/// The number of the block for a `style` attribute, read if it is new.
+priv fn Cascade.attr_block(mut k: Cascade, mut c: Css, text: str) -> u32 {
+    if k.known_attrs.get_cloned_str(text) is .Some(i) { return i }
+    let s = std.mem.replace(mut k.sheets[ATTRS], Sheet.new(c.base))
+    let decls = k.read_decls(mut c, mut s, text)
+    let i = k.attr_blocks.len().to_u32()
+    k.attr_blocks.push(Block { sheet: ATTRS, decls, flags: s.flags(decls) })
+    k.sheets[ATTRS] = move s
+    k.known_attrs.insert(text.clone(), i)
+    i
+}
+
+/// Sorts what was found, and answers the number of the list.
+priv fn Cascade.keep_list(mut k: Cascade) -> u32 {
+    let start = k.ranks.len()
+    let made = Matched { at: [start.to_u32(); 6], flags: 0 }
+    for i in 0..5 {
+        let flags: u8 = 0
+        let from = k.ranks.len()
+        for r in k.found[i] {
+            let f = k.block(r).flags
+            flags |= f
+            if f & NORMAL != 0 { k.ranks.push(r) }
+            if f & IMPORTANT != 0 { k.ranks.push(important_rank(r)) }
+        }
+        // These don't exist without `content`.
+        if (i == 1 || i == 2) && flags & CONTENT == 0 { k.ranks.truncate(from) } else { made.flags |= flags }
+        sort_ranks(mut k.ranks, from)
+        made.at[i + 1] = k.ranks.len().to_u32()
+    }
+    let hash = list_hash(k.ranks.view_of()[start..], made, start.to_u32())
+    if k.known_lists.get_cloned(hash) is .Some(i) && k.is_same_list(k.lists[i], made) {
+        k.ranks.truncate(start)
+        return i
+    }
+    k.lists.push(made)
+    k.known_lists.insert(hash, (k.lists.len() - 1).to_u32())
+    (k.lists.len() - 1).to_u32()
+}
+
+priv fn Cascade.is_same_list(k: Cascade, a: Matched, b: Matched) -> bool {
+    for i in 1..6 { if a.at[i] - a.at[0] != b.at[i] - b.at[0] { return false } }
+    for i in 0..a.at[5] - a.at[0] { if k.ranks[a.at[0] + i] != k.ranks[b.at[0] + i] { return false } }
+    true
+}
+
+@overflow(wrap)
+priv fn list_hash(ranks: [u64], m: Matched, start: u32) -> u64 {
+    let h: u64 = 0
+    for i in 1..6 { h = h << 8 ^ (m.at[i] - start).to_u64() }
+    for r in ranks { h = (h ^ r).rotate_left(23) * 0x9E37_79B9_7F4A_7C15 }
+    h ^ h >> 32
+}
+
+/// Sorts the ranks from `from` on. They mostly are already, bucket by bucket.
+priv fn sort_ranks(mut ranks: Vec<u64>, from: u64) {
+    if ranks.len() - from > 64 {
+        let some: [u64] = ranks.slice_mut(from, ranks.len())
+        some.sort_unstable()
+        return
+    }
+    for i in from + 1..ranks.len() {
+        let r = ranks[i]
+        let j = i
+        while j > from && ranks[j - 1] > r {
+            ranks[j] = ranks[j - 1]
+            j -= 1
+        }
+        ranks[j] = r
+    }
+}
+
+// --- One style ----------------------------------------------------------------------------------
+
+/// The number of a style. Equal styles have the same.
+priv fn Cascade.number(mut k: Cascade, mut c: Css, s: Style) -> u32 {
+    let hash = s.hash()
+    if k.known_styles.get_cloned(hash) is .Some(i) && c.styles[i] == s { return i }
+    let i = c.styles.len().to_u32()
+    c.styles.push(s)
+    k.known_styles.insert(hash, i)
+    i
+}
+
+/// The part of a style that children see, unless a rule says `inherit` for more. It is a style of its
+/// own, with everything else at its initial value.
+priv fn Cascade.seen_by_children(mut k: Cascade, mut c: Css, style: u32) -> u32 {
+    while k.seen.len() < c.styles.len() { k.seen.push(NOTHING) }
+    if k.seen[style] != NOTHING { return k.seen[style] }
+    let s = Style.inherit(c.styles[style])
+    // Items of a flex or grid container turn into blocks.
+    let display = c.styles[style].display
+    if display is .Flex | .InlineFlex | .Grid | .InlineGrid { s.display = .Flex }
+    let i = k.number(mut c, s)
+    k.seen[style] = i
+    i
+}
+
+/// The style of `n`, or of a pseudo-element of it, from the list of what matched and the style around.
+priv fn Cascade.style_for(
+    mut k: Cascade, mut c: Css, d: dom.Dom, mut fonts: font.Fonts, n: dom.NodeId, list: u32, pseudo: Pseudo, from: u32,
+) -> u32 {
+    let hinted = pseudo == .None && may_have_hints(d, n)
+    let key = from.to_u64() << 32 | list.to_u64() << 3 | pseudo.index()
+    if !hinted && k.made.get_cloned(key) is .Some(i) { return i }
+    let m = k.lists[list]
+    let ranks = Span { from: m.at[pseudo.index()], to: m.at[pseudo.index() + 1] }
+    let s = k.compute(mut c, d, mut fonts, if hinted { n } else { dom.NONE }, ranks, c.styles[from], pseudo, n == d.html())
+    let i = k.number(mut c, s)
+    if !hinted { k.made.insert(key, i) }
+    i
+}
+
+/// Works out a style. `hinted` is the element whose attributes count, or `NONE`.
+priv fn Cascade.compute(
+    mut k: Cascade, mut c: Css, d: dom.Dom, mut fonts: font.Fonts, hinted: dom.NodeId, ranks: Span, parent: Style, pseudo: Pseudo, root: bool,
+) -> Style {
+    let view = k.view ?? k.scratch.view
+    let x = Cx.new(parent, view)
+    x.quirks = d.quirks
+    x.root = root
+    x.root_size = if root { 16.0 } else { k.root_size }
+    x.root_line = if root { 19.2 } else { k.root_line }
+    // What `revert` and `revert-layer` go back to.
+    let browser = x.s
+    let below = x.s
+    for step in 0..3 {
+        let phase: u8 = step.to_u8()
+        let level = BROWSER
+        let layer: u64 = 0
+        browser = x.s
+        below = x.s
+        for i in ranks.from..ranks.to {
+            let rank = k.ranks[i]
+            if rank >> LEVEL != level && level == BROWSER {
+                browser = x.s
+                if hinted.is_some() { hints(mut c, d, hinted, mut x, phase) }
+            }
+            if rank >> LAYER != layer { below = x.s }
+            level = rank >> LEVEL
+            layer = rank >> LAYER
+            let block = k.block(rank)
+            let important = level >= PAGE_IMPORTANT
+            for j in block.decls.from..block.decls.to {
+                let decl = k.sheets[block.sheet].decls[j]
+                if decl.important != important || decl.prop != .All && decl.prop.phase() != phase { continue }
+                match decl.value {
+                    .Plain => {
+                        let v: [Token] = k.sheets[block.sheet].tokens.view_of()[decl.tokens.from..decl.tokens.to]
+                        let _ = apply(mut c, mut x, decl.prop, v)
+                        // For these it means that there is nothing, which isn't the same as an empty text.
+                        if decl.prop == .Content && pseudo is .Before | .After && v[0].kind == .Name && c.words.text(v[0].word) == "none" {
+                            x.s.content = .None
+                        }
+                    }
+                    .Open => {}
+                    .Common(word) => put_common(mut x, decl.prop, word, phase, browser, below)
+                }
+            }
+        }
+        if level == BROWSER {
+            browser = x.s
+            if hinted.is_some() { hints(mut c, d, hinted, mut x, phase) }
+        }
+        if phase == 0 {
+            if x.family != 0 { x.s.font_family = fonts.family_list(c.families[x.family]) }
+            let italic = x.s.font_style != .Normal
+            x.metrics = fonts.metrics(font.Query { families: x.s.font_family, weight: x.s.font_weight, italic }, x.s.font_size)
+            if root { x.root_size = x.s.font_size }
+        } else if phase == 1 {
+            // These start as `currentcolor`.
+            x.s.border_color = all_edges(x.s.color)
+            x.s.outline_color = x.s.color
+            x.s.decoration_color = x.s.color
+        }
+    }
+    finish(mut c, mut x)
+    if root {
+        k.root_size = x.s.font_size
+        k.root_line = match x.s.line_height {
+            .Px(px) => px
+            .Number(n) => n * x.s.font_size
+            .Normal => x.metrics.ascent + x.metrics.descent + x.metrics.line_gap
+        }
+    }
+    x.s
+}
+
+/// Puts a keyword that every property takes into effect.
+priv fn put_common(mut x: Cx, p: Prop, word: Common, phase: u8, browser: Style, below: Style) {
+    let all = p == .All
+    let parts: Vec<Prop> = if all { [Prop.at(i) for i in 0..Prop.index(.InsetInlineStart)] } else { p.longhands() }
+    for q in parts {
+        if all && (q is .All | .Custom | .Direction || q.phase() != phase) { continue }
+        let inherit = word == .Inherit || word == .Unset && q.is_inherited()
+        if q == .FontFamily { x.family = 0 }
+        if inherit {
+            copy_prop(q, x.parent, mut x.s)
+        } else if word == .Revert {
+            copy_prop(q, browser, mut x.s)
+        } else if word == .RevertLayer {
+            copy_prop(q, below, mut x.s)
+        } else {
+            copy_prop(q, x.initial(), mut x.s)
+        }
+    }
+}
+
+// --- Going over the document --------------------------------------------------------------------
+
+/// What has to happen to the children of an element.
+@derive(Copy, Eq, Ord)
+priv enum Force {
+    None
+    /// The style around them is another.
+    Inherit
+    /// Other rules may match.
+    Match
+}
+
+/// The children of an element, being visited.
+@derive(Copy)
+priv struct Frame {
+    next: dom.NodeId
+    /// The style around them.
+    style: u32
+    force: Force
+    names: Around
+}
+
+/// Brings the styles of the document up to date.
+pub fn Cascade.update(mut k: Cascade, mut c: Css, mut d: dom.Dom, mut fonts: font.Fonts, view: Viewport) {
+    k.start(mut c, mut d)
+    k.sel.sync(mut d)
+    k.m = Matcher.new()
+    let force = Force.None
+    if k.changed {
+        k.build(d)
+        k.changed = false
+        k.ranks = []
+        k.lists = []
+        k.known_lists = Map.new()
+        k.made = Map.new()
+        k.rows = []
+        force = .Match
+    }
+    if k.lists.is_empty() { k.lists.push(Matched { at: [0; 6], flags: 0 }) }
+    if k.known_styles.is_empty() { k.known_styles.insert(c.styles[0].hash(), 0) }
+    if k.view is .Some(old) && !(old.width == view.width && old.height == view.height && old.dark == view.dark) {
+        k.made = Map.new()
+        for row in mut k.rows { row.from = NOTHING }
+        if force == .None { force = .Inherit }
+    }
+    k.view = .Some(view)
+    while c.of_node.len() < d.nodes.len() { c.of_node.push(0) }
+    while k.rows.len() < d.nodes.len() { k.rows.push(Row { list: 0, from: NOTHING }) }
+
+    let html = d.html()
+    let frames: Vec<Frame> = []
+    frames.push(Frame { next: d.nodes[dom.DOCUMENT.i].first, style: 0, force, names: Around { bits: [0; 4] } })
+    while !frames.is_empty() {
+        let top = frames.len() - 1
+        let n = frames[top].next
+        if n.is_none() {
+            frames.truncate(top)
+            continue
+        }
+        frames[top].next = d.nodes[n.i].next
+        let outer = frames[top]
+        let dirty = d.nodes[n.i].dirty
+        if dirty == .Clean && outer.force == .None { continue }
+        d.nodes[n.i].dirty = .Clean
+        if !d.is_element(n) {
+            c.of_node[n.i] = 0
+            continue
+        }
+        let size = k.root_size
+        let line = k.root_line
+        let inner = k.visit(mut c, d, mut fonts, n, dirty, outer)
+        if n == html && (k.root_size != size || k.root_line != line) {
+            // Everything in `rem` changes.
+            k.made = Map.new()
+            for row in mut k.rows { row.from = NOTHING }
+            inner = std.num.max(inner, Force.Inherit)
+        }
+        if dirty < .Inside && inner == .None { continue }
+        let names = outer.names
+        let e: view dom.Node = d.nodes[n.i]
+        names.add(name_bit(WITH_NAME, k.sel.name_of(e)))
+        if e.id != dom.NO_WORD { names.add(name_bit(WITH_ID, k.sel.folded(e.id))) }
+        for w in e.classes { names.add(name_bit(WITH_CLASS, k.sel.folded(w))) }
+        frames.push(Frame { next: e.first, style: c.of_node[n.i], force: inner, names })
+    }
+    d.nodes[dom.DOCUMENT.i].dirty = .Clean
+}
+
+/// Works out the style of `n` where needed, and answers what that means for its children.
+priv fn Cascade.visit(mut k: Cascade, mut c: Css, d: dom.Dom, mut fonts: font.Fonts, n: dom.NodeId, dirty: dom.Dirty, outer: Frame) -> Force {
+    let row = k.rows[n.i]
+    let old = c.of_node[n.i]
+    let fresh = dirty >= .Own || outer.force == .Match || old == 0
+    let list = if fresh { k.match_node(mut c, d, n, outer.names) } else { row.list }
+    let peeks = k.lists[list].flags & PEEKS != 0
+    let from = if peeks { outer.style } else { k.seen_by_children(mut c, outer.style) }
+    let inner: Force = if dirty == .All || outer.force == .Match { .Match } else { .None }
+    // Hints aren't in the list, so a change to them shows only when the style is worked out again.
+    if list == row.list && from == row.from && !(fresh && may_have_hints(d, n)) { return inner }
+    let style = k.style_for(mut c, d, mut fonts, n, list, .None, from)
+    k.rows[n.i] = Row { list, from }
+    if style != old {
+        c.of_node[n.i] = style
+        inner = std.num.max(inner, Force.Inherit)
+    }
+    if style != old || list != row.list { k.put_pseudos(mut c, d, mut fonts, n, list, style) }
+    inner
+}
+
+/// Gives `n` the pseudo-elements that its rules make.
+priv fn Cascade.put_pseudos(mut k: Cascade, mut c: Css, d: dom.Dom, mut fonts: font.Fonts, n: dom.NodeId, list: u32, style: u32) {
+    let m = k.lists[list]
+    let around = if m.flags & PEEKS != 0 { style } else { k.seen_by_children(mut c, style) }
+    let kinds: [Pseudo; 4] = [.Before, .After, .Marker, .Placeholder]
+    for p in kinds {
+        let made: u32 = 0
+        let i = p.index()
+        let fits = match p {
+            .Marker => c.styles[style].display == .ListItem
+            .Placeholder => d.is_tag(n, .Textarea) || d.is_tag(n, .Input) && takes_text(input_type(d, n))
+            _ => true
+        }
+        if fits && m.at[i] < m.at[i + 1] {
+            made = k.style_for(mut c, d, mut fonts, n, list, p, around)
+            if p is .Before | .After && c.styles[made].content.is_none() { made = 0 }
+        }
+        if made != 0 {
+            c.of_pseudo.insert((n.i, i.to_u32()), made)
+        } else if c.of_pseudo.len() > 0 {
+            let _ = c.of_pseudo.remove((n.i, i.to_u32()))
+        }
+    }
+}

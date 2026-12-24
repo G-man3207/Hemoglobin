@@ -1,0 +1,458 @@
+/// What the server tells us, turned into events for the main loop.
+namespace hemo.window
+
+pub struct Event {
+    /// The window it is about. Its number is 0 for `Refused` and `Gone`.
+    pub window: Window
+    pub kind: EventKind
+}
+
+/// Sizes are in device pixels, places of the mouse in CSS pixels from the top left of the window.
+pub enum EventKind {
+    /// The window has this size now. What it showed stays where it was.
+    Resized { width: u32, height: u32 }
+    /// This part has to be drawn again.
+    Exposed { x: u32, y: u32, width: u32, height: u32 }
+    /// The user wants to close the window. It stays until `close_window`.
+    Close
+    Focused(bool)
+    /// `button` is also 3 for the "back" button and 4 for "forward", as on the web.
+    Mouse(page.Mouse)
+    /// Positive scrolls down and right.
+    Wheel { x: f32, y: f32, dx: f32, dy: f32, mods: u8 }
+    MouseLeft
+    Key(page.KeyPress)
+    /// The text that `paste` asked for.
+    Pasted(str)
+    /// The server turned a request down. That is a mistake in here; everything else goes on.
+    Refused(str)
+    /// The connection ended, and all windows with it.
+    Gone(str)
+}
+
+/// CSS pixels for one click of a mouse wheel.
+const WHEEL_STEP: f32 = 120.0
+
+/// Takes every complete message out of the inbox.
+priv fn digest(mut d: Display, mut events: Vec<Event>) {
+    while digest_some(mut d, mut events) {}
+}
+
+/// The same, up to a new keymap. Answers whether there was one.
+///
+/// Programs that type for the user give a key a new meaning, press it, and take the meaning back
+/// at once. So we ask for the keymap as soon as we hear that it changed, and what happened after
+/// that stays in the inbox until the answer comes.
+priv fn digest_some(mut d: Display, mut events: Vec<Event>) -> bool {
+    let inbox = std.mem.take(mut d.inbox)
+    // Starts with the news that made us wait.
+    let later = std.bytes.Bytes.new()
+    let new_keymap = false
+    let at: u64 = 0
+    while !new_keymap && at + 32 <= inbox.len() {
+        let head = inbox.view_range(at, at + 32)
+        // Answers and the events of newer extensions can be longer than the others.
+        let more = if head[0] == ANSWER || head[0] & 0x7F == 35 { word_at(head, 4).to_u64() * 4 } else { 0 }
+        if 32 + more > MAX_MESSAGE {
+            events.push(Event { window: Window { id: 0 }, kind: .Gone("The display sent nonsense.") })
+            at = inbox.len()
+            break
+        }
+        if at + 32 + more > inbox.len() { break }
+        let m = inbox.view_range(at, at + 32 + more)
+        at += 32 + more
+        if is_keymap_news(d, m) {
+            if m[1] != ASKED { ask_keymap(mut d) }
+            later.push_byte(m[0])
+            later.push_byte(ASKED)
+            later.push_bytes(m[2..])
+            continue
+        }
+        if m[0] > ANSWER {
+            if later.is_empty() { take_event(mut d, mut events, m) } else { later.push_bytes(m) }
+            continue
+        }
+        // Answers come in the order of the questions. Some requests have one that nobody needs.
+        let question: Option<Question> = .None
+        if d.asked.front() is .Some(a) && a.sequence == half_at(m, 2) { question = .Some(a.question) }
+        if question.is_some() { let _ = d.asked.pop_front() }
+        if m[0] == ANSWER {
+            if question is .Some(q) { take_answer(mut d, mut events, q, m) }
+        } else {
+            take_error(mut d, mut events, m)
+        }
+        new_keymap = question is .Some(.Keymap)
+    }
+    if new_keymap && !later.is_empty() { later.consume(32) }
+    later.push_bytes(inbox.view_range(at, inbox.len()))
+    d.inbox = move later
+    new_keymap
+}
+
+/// Marks news of a keymap that we already asked for, in the place of the kind of news.
+const ASKED: u8 = 0xFF
+
+/// NewKeyboardNotify or MapNotify.
+priv fn is_keymap_news(d: Display, m: [u8]) -> bool {
+    let xkb = extension(d, "XKEYBOARD")
+    xkb.opcode != 0 && m[0] & 0x7F == xkb.first_event && (m[1] <= 1 || m[1] == ASKED)
+}
+
+const ANSWER: u8 = 1
+
+priv fn take_answer(mut d: Display, mut events: Vec<Event>, question: Question, m: [u8]) {
+    match question {
+        .Atom(i) => d.atoms.insert(ATOMS[i].clone(), word_at(m, 8))
+        .Extension(i) => if m[8] != 0 {
+            d.extensions.insert(EXTENSIONS[i].clone(), Extension { opcode: m[9], first_event: m[10] })
+        }
+        .Resources => {
+            let resources = from_latin1(value_of(m))
+            d.scale = choose_scale(resources, d.screen.width, d.screen.width_mm)
+        }
+        .MaxRequest => d.max_request = std.num.max(d.max_request, word_at(m, 8).to_u64() * 4)
+        .InputVersion => {
+            // Scrolling came with version 2.1.
+            d.smooth = half_at(m, 8) == 2 && half_at(m, 10) >= 1
+            if d.smooth { ask_axes(mut d) }
+        }
+        .Axes => {
+            let at: u64 = 32
+            for _ in 0..half_at(m, 8) {
+                let classes = at + 12 + padded(half_at(m, at + 8).to_u64())
+                at = read_axes(mut d.axes, half_at(m, at), m, classes, half_at(m, at + 6))
+            }
+        }
+        .Keymap => {
+            let map = parse_keymap(m)
+            if !map.syms.is_empty() { d.keyboard.map = move map }
+        }
+        .Attached(id) => d.shared.check(id, word_at(m, 32))
+        .Paste => take_paste(mut d, mut events, m)
+    }
+}
+
+/// The value in an answer to GetProperty, when it is made of bytes.
+priv fn value_of(m: [u8]) -> [u8] {
+    if m[1] != 8 { return m[..0] }
+    m[32..std.num.min(32 + word_at(m, 16).to_u64(), m.len())]
+}
+
+const ERRORS: [str; 17] = [
+    "Request", "Value", "Window", "Pixmap", "Atom", "Cursor", "Font", "Match", "Drawable", "Access", "Alloc", "Colormap",
+    "GContext", "IDChoice", "Name", "Length", "Implementation",
+]
+
+priv fn take_error(mut d: Display, mut events: Vec<Event>, m: [u8]) {
+    let shm = extension(d, "MIT-SHM").opcode
+    if shm != 0 && m[10] == shm {
+        // Pictures go over the socket then.
+        d.shared.refused = true
+        return
+    }
+    let code = m[1].to_u64()
+    let name = if code >= 1 && code <= ERRORS.len() { ERRORS[code - 1] } else { "$code" }
+    let why = "X error $name in request ${m[10]}.${half_at(m, 8)}, about ${word_at(m, 4)}"
+    events.push(Event { window: Window { id: 0 }, kind: .Refused(why) })
+}
+
+/// Where the mouse was and what was held down, just before an event.
+@derive(Copy)
+priv struct Spot {
+    window: u32
+    x: f32
+    y: f32
+    time: u32
+    /// As in the core protocol: modifiers, and from bit 8 the buttons.
+    state: u32
+}
+
+priv fn take_event(mut d: Display, mut events: Vec<Event>, m: [u8]) {
+    let code = m[0] & 0x7F
+    if code >= 2 && code <= 8 { d.time = word_at(m, 4) }
+    match code {
+        2 | 3 => { // KeyPress, KeyRelease
+            let press = d.keyboard.turn(m[1], half_at(m, 28).to_u32(), code == 2)
+            add(d, mut events, word_at(m, 12), .Key(move press))
+        }
+        4 | 5 | 6 | 7 => { // ButtonPress, ButtonRelease, MotionNotify, EnterNotify
+            let spot = Spot {
+                window: word_at(m, 12), x: std.bytes.load_i16_le(m, 24).to_f32() / d.scale,
+                y: std.bytes.load_i16_le(m, 26).to_f32() / d.scale, time: d.time, state: half_at(m, 28).to_u32(),
+            }
+            match code {
+                4 => take_button(mut d, mut events, spot, m[1].to_u32(), true)
+                5 => take_button(mut d, mut events, spot, m[1].to_u32(), false)
+                _ => take_move(d, mut events, spot)
+            }
+            if code == 7 && d.smooth {
+                // Other windows may have scrolled in the meantime.
+                for a in mut d.axes { a.known = false }
+                ask_axes(mut d)
+            }
+        }
+        8 => { // LeaveNotify
+            // While a button is down the mouse is still ours, unless someone else took it. The server
+            // tells again once the button is up.
+            let held = half_at(m, 28) & 0x700 != 0
+            let grabbed = m[30] == 1
+            if !held || grabbed { add(d, mut events, word_at(m, 12), .MouseLeft) }
+        }
+        9 | 10 => { // FocusIn, FocusOut
+            // A window manager that watches for its shortcuts takes the keyboard for a moment.
+            let mode = m[8]
+            if mode == 1 || mode == 2 { return }
+            let on = code == 9
+            let .Some(i) = find(d, word_at(m, 4)) else { return }
+            if !on { d.keyboard.let_go() }
+            if d.windows[i].focused != on {
+                d.windows[i].focused = on
+                add(d, mut events, word_at(m, 4), .Focused(on))
+            }
+        }
+        12 => { // Expose
+            let width = half_at(m, 12).to_u32()
+            let height = half_at(m, 14).to_u32()
+            let area = EventKind.Exposed { x: half_at(m, 8).to_u32(), y: half_at(m, 10).to_u32(), width, height }
+            add(d, mut events, word_at(m, 4), move area)
+        }
+        22 => { // ConfigureNotify
+            let .Some(i) = find(d, word_at(m, 8)) else { return }
+            let width = half_at(m, 20).to_u32()
+            let height = half_at(m, 22).to_u32()
+            if width != d.windows[i].width || height != d.windows[i].height {
+                d.windows[i].width = width
+                d.windows[i].height = height
+                add(d, mut events, word_at(m, 8), .Resized { width, height })
+            }
+        }
+        28 => { // PropertyNotify
+            let new_value = m[16] == 0
+            if new_value && word_at(m, 8) == atom(d, "HEMO_PASTE") { next_paste(mut d) }
+        }
+        29 => { // SelectionClear
+            if word_at(m, 12) == atom(d, "PRIMARY") { d.primary = "" } else { d.clipboard = "" }
+        }
+        30 => serve_paste(mut d, m) // SelectionRequest
+        31 => start_paste(mut d, m) // SelectionNotify
+        33 => { // ClientMessage
+            let ours = word_at(m, 8) == atom(d, "WM_PROTOCOLS") && word_at(m, 12) == atom(d, "WM_DELETE_WINDOW")
+            if ours { add(d, mut events, word_at(m, 4), .Close) }
+        }
+        35 => if m[1] == extension(d, "XInputExtension").opcode { take_input(mut d, mut events, m) }
+        _ => {
+            let shm = extension(d, "MIT-SHM")
+            if shm.opcode != 0 && code == shm.first_event { d.shared.finished(word_at(m, 12)) }
+        }
+    }
+}
+
+/// The place of a window of ours in `windows`.
+priv fn find(d: Display, id: u32) -> Option<u64> { d.windows.find_index({ w => w.id == id }) }
+
+/// Adds an event about a window of ours, or puts it in the place of the last one, so that a slow
+/// main loop doesn't fall behind.
+priv fn add(d: Display, mut events: Vec<Event>, window: u32, move kind: EventKind) {
+    if find(d, window).is_none() { return }
+    let last = events.len().saturating_sub(1)
+    if last < events.len() && events[last].window.id == window && replaces(mut kind, events[last].kind) {
+        events.truncate(last)
+    }
+    events.push(Event { window: Window { id: window }, kind: move kind })
+}
+
+/// Whether nobody needs `old` any more with `new` right after it. In a row of moves or sizes only the
+/// last one counts, and scrolling adds up.
+priv fn replaces(mut new: EventKind, old: EventKind) -> bool {
+    match old {
+        .Resized { .. } => new is .Resized { .. }
+        .Mouse(o) => new is .Mouse(n) && n.kind == .Move && o.kind == .Move && n.buttons == o.buttons
+        .Wheel { dx: old_dx, dy: old_dy, mods: old_mods, .. } => {
+            let .Wheel { x, y, dx, dy, mods } = new else { return false }
+            if mods != old_mods { return false }
+            new = .Wheel { x, y, dx: dx + old_dx, dy: dy + old_dy, mods }
+            true
+        }
+        _ => false
+    }
+}
+
+/// The buttons in a state as `page.Mouse` has them: 1 left, 2 right, 4 middle.
+priv fn held_buttons(state: u32) -> u8 {
+    let buttons: u8 = 0
+    if state & 0x100 != 0 { buttons |= 1 }
+    if state & 0x200 != 0 { buttons |= 4 }
+    if state & 0x400 != 0 { buttons |= 2 }
+    buttons
+}
+
+priv fn take_move(d: Display, mut events: Vec<Event>, s: Spot) {
+    let mods = d.keyboard.map.mods(s.state)
+    let mouse = page.Mouse {
+        kind: .Move, x: s.x, y: s.y, button: 0, buttons: held_buttons(s.state), clicks: 0, mods,
+    }
+    add(d, mut events, s.window, .Mouse(mouse))
+}
+
+/// A button by the server's number: left, middle, right, four for the wheel, back, forward.
+priv fn take_button(mut d: Display, mut events: Vec<Event>, s: Spot, number: u32, down: bool) {
+    let mods = d.keyboard.map.mods(s.state)
+    if number >= 4 && number <= 7 {
+        if !down { return }
+        let (dx, dy): (f32, f32) = match number {
+            4 => (0.0, -WHEEL_STEP)
+            5 => (0.0, WHEEL_STEP)
+            6 => (-WHEEL_STEP, 0.0)
+            _ => (WHEEL_STEP, 0.0)
+        }
+        add(d, mut events, s.window, .Wheel { x: s.x, y: s.y, dx, dy, mods })
+        return
+    }
+    let (button, bit): (u8, u8) = match number {
+        1 => (0, 1)
+        2 => (1, 4)
+        3 => (2, 2)
+        8 => (3, 8)
+        9 => (4, 16)
+        _ => return
+    }
+    if down { d.clicks.press(button, s) }
+    let held = held_buttons(s.state)
+    let mouse = page.Mouse {
+        kind: if down { .Down } else { .Up }, x: s.x, y: s.y, button,
+        buttons: if down { held | bit } else { held & ~bit }, clicks: d.clicks.count, mods,
+    }
+    add(d, mut events, s.window, .Mouse(mouse))
+}
+
+/// Counts double and triple clicks.
+@derive(Copy)
+struct Clicks {
+    button: u8
+    count: u8
+    last: Spot
+}
+
+fn Clicks.new() -> Clicks {
+    Clicks { button: 0, count: 0, last: Spot { window: 0, x: 0.0, y: 0.0, time: 0, state: 0 } }
+}
+
+/// A press counts on when it comes soon after the last one, at about the same place.
+fn Clicks.press(mut c: Clicks, button: u8, s: Spot) {
+    let milliseconds: u32 = 500
+    let distance: f32 = 4.0
+    let near = (s.x - c.last.x).abs() <= distance && (s.y - c.last.y).abs() <= distance
+    let again = c.count > 0 && button == c.button && s.window == c.last.window && near
+        && s.time.wrapping_sub(c.last.time) <= milliseconds
+    c.count = if again { c.count.saturating_add(1) } else { 1 }
+    c.button = button
+    c.last = s
+}
+
+/// Something that scrolls: a wheel, or two fingers on a touchpad. It reports a position that
+/// only ever moves on, so what counts is the difference.
+@derive(Copy)
+priv struct Axis {
+    device: u16
+    number: u16
+    horizontal: bool
+    /// As far as one click of a wheel.
+    step: f64
+    value: f64
+    known: bool
+}
+
+/// Asks for the axes of the mouse and where they are now.
+priv fn ask_axes(mut d: Display) {
+    let every_master: u32 = 1
+    let input = extension(d, "XInputExtension").opcode
+    ask(mut d, .Axes, input, INPUT_QUERY_DEVICE, [every_master], [])
+}
+
+/// A 32.32 number, which the protocol sends upper half first.
+priv fn fixed_at(m: [u8], at: u64) -> f64 {
+    word_at(m, at).to_i32().to_f64() + word_at(m, at + 4).to_f64() / 4_294_967_296.0
+}
+
+/// Reads what a device can do, from `at`, and replaces what we knew of its axes. Answers where
+/// that ends.
+priv fn read_axes(mut axes: Vec<Axis>, device: u16, m: [u8], from: u64, count: u16) -> u64 {
+    let at = from
+    axes.retain({ a => a.device != device })
+    let values: Vec<(u16, f64)> = []
+    for _ in 0..count {
+        let size = half_at(m, at + 2).to_u64() * 4
+        if size == 0 || at + size > m.len() { break }
+        let number = half_at(m, at + 6)
+        match half_at(m, at) {
+            2 => values.push((number, fixed_at(m, at + 28)))
+            3 => {
+                let horizontal = half_at(m, at + 8) == 2
+                axes.push(Axis { device, number, horizontal, step: fixed_at(m, at + 16), value: 0.0, known: false })
+            }
+            _ => {}
+        }
+        at += size
+    }
+    for a in mut axes {
+        for (number, value) in values {
+            if a.device == device && a.number == number {
+                a.value = value
+                a.known = true
+            }
+        }
+    }
+    at
+}
+
+/// An event of XInput2: the mouse with fractions of a pixel, and scrolling with fractions of a
+/// click.
+priv fn take_input(mut d: Display, mut events: Vec<Event>, m: [u8]) {
+    let kind = half_at(m, 8)
+    let device = half_at(m, 10)
+    if kind == 1 { // DeviceChanged: another mouse, or a touchpad, took over
+        let _ = read_axes(mut d.axes, device, m, 32, half_at(m, 16))
+        return
+    }
+    if kind < 4 || kind > 6 || m.len() < 80 { return } // ButtonPress, ButtonRelease, Motion
+    d.time = word_at(m, 12)
+    let buttons = if half_at(m, 48) > 0 { word_at(m, 80) } else { 0 }
+    let s = Spot {
+        window: word_at(m, 24), x: word_at(m, 40).to_i32().to_f32() / 65536.0 / d.scale,
+        y: word_at(m, 44).to_i32().to_f32() / 65536.0 / d.scale, time: d.time,
+        state: (word_at(m, 72) & 0xFF) | ((buttons >> 1) & 7) << 8,
+    }
+    if kind != 6 {
+        // Scrolling comes as presses of a button, too, for programs that only know those.
+        let emulated = word_at(m, 56) & 0x1_0000 != 0
+        let number = word_at(m, 16)
+        if !(emulated && number >= 4 && number <= 7) { take_button(mut d, mut events, s, number, kind == 4) }
+        return
+    }
+    let mask = 80 + half_at(m, 48).to_u64() * 4
+    let bytes = half_at(m, 50).to_u64() * 4
+    let at = mask + bytes
+    let dx: f64 = 0.0
+    let dy: f64 = 0.0
+    for number in 0..std.num.min(bytes * 8, 512) {
+        if byte_at(m, mask + number / 8) & (1 << (number % 8).to_u8()) == 0 { continue }
+        let value = fixed_at(m, at)
+        at += 8
+        for a in mut d.axes {
+            if a.device != device || a.number != number { continue }
+            let clicks = if a.known && a.step != 0.0 { (value - a.value) / a.step } else { 0.0 }
+            a.value = value
+            a.known = true
+            // Nobody scrolls that far at once: we were wrong about where it was.
+            if clicks.abs() > 100.0 { continue }
+            if a.horizontal { dx += clicks } else { dy += clicks }
+        }
+    }
+    if dx == 0.0 && dy == 0.0 {
+        take_move(d, mut events, s)
+        return
+    }
+    let mods = d.keyboard.map.mods(s.state)
+    let wheel = EventKind.Wheel { x: s.x, y: s.y, dx: dx.to_f32() * WHEEL_STEP, dy: dy.to_f32() * WHEEL_STEP, mods }
+    add(d, mut events, s.window, move wheel)
+}

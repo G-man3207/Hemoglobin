@@ -21,6 +21,8 @@ pub struct Options {
     pub window: bool = false
     /// Where cookies, storage and history are kept. Without a name nothing is.
     pub profile: str = ""
+    /// Folders of plugins besides the user's own.
+    pub plugins: Vec<str> = []
 }
 
 pub struct Browser {
@@ -58,6 +60,9 @@ pub struct Browser {
     spares_fail: bool = false
     /// Runs that a page asked for with `hemo.run`: the run, the page, and its number for it.
     asks: Vec<(u32, u32, u32)> = []
+    plugins: Vec<Plugin> = []
+    plugin_commands: Vec<PluginCommand> = []
+    judged: Vec<Judged> = []
 }
 
 /// Something new, for whoever shows the browser or waits for it.
@@ -137,6 +142,8 @@ enum Role {
     Tab(u32)
     /// The toolbar and what belongs to it. It is ours, but it runs like any page.
     Interface
+    /// The `main.js` of a plugin.
+    Plugin
 }
 
 priv const NETWORK: std.sys.Token = std.sys.Token { raw: 1 }
@@ -192,6 +199,7 @@ pub fn with_browser(move options: Options, body: (mut Browser) -> ())
                     let _ = installed.try_send(installed_fonts(folders, list))
                     bell.wake()
                 }
+                b.start_plugins(b.options.plugins.clone())
                 body(mut b)
                 b.net.stop()
                 std.tasks.scope_token().cancel()
@@ -225,7 +233,7 @@ fn Browser.save_soon(mut b: Browser) needs { std.sys.Clock } { b.save_at = std.n
 // --- The loop -----------------------------------------------------------------------------------
 
 /// Waits until something happens, or until the clock (`std.sys.Clock.now`) reads `until`, and deals
-/// with it. Watches `also` for the caller.
+/// with it. Watches `also` for the caller, who calls `unwatch` before closing one of them.
 pub fn Browser.wait(mut b: Browser, also: [Watch], until: Option<u64>) -> Vec<News> needs { Machine } {
     b.watch(also)
     b.flush()
@@ -249,6 +257,14 @@ pub fn Browser.wait(mut b: Browser, also: [Watch], until: Option<u64>) -> Vec<Ne
     b.tick()
     b.flush()
     std.mem.take(mut b.news)
+}
+
+/// Forgets a descriptor that the caller is about to close. The next one opened can get the same number.
+pub fn Browser.unwatch(mut b: Browser, fd: i32) needs { Machine } {
+    if b.watched.find_index({ w => w.fd == fd }) is .Some(i) {
+        std.sys.Poll.deregister(mut b.poll, fd) ?? ()
+        let _ = b.watched.try_remove(i)
+    }
 }
 
 /// Tells `poll` which descriptors the caller wants to hear of now.
@@ -373,19 +389,28 @@ priv fn Browser.pictures(b: Browser) -> page.Picture { if b.options.window { .Fr
 /// Starts the page with the toolbar. It isn't in `tabs`; `picture`, `send` and `Frame` work with its
 /// number. It has nothing behind it, so that the pages show through.
 pub fn Browser.open_interface(mut b: Browser, html: str, view: page.View) -> u32 needs { Machine } {
-    let number = b.start_page(.Interface, view, .Clear) ?? return 0
+    let number = b.open_trusted(.Interface, view, "about:interface", [])
+    if b.page(number) is .Some(i) {
+        b.pages[i].send(.Body { id: 0, data: std.bytes.of_str(html), done: true })
+        b.pages[i].send(.Shown(true))
+    }
+    number
+}
+
+/// Starts a page of ours, whose scripts get `hemo`. Its document is still to come, as the body of request 0.
+/// Answers 0 when it can't start.
+fn Browser.open_trusted(mut b: Browser, role: Role, view: page.View, address: str, scripts: Vec<str>) -> u32 needs { Machine } {
+    let number = b.start_page(role, view, if role is .Interface { .Clear } else { .None }) ?? return 0
     let i = b.page(number) ?? return 0
     b.pages[i].is_open = true
-    b.pages[i].url = "about:interface"
+    b.pages[i].url = address.clone()
     b.pages[i].send(.Open(page.Opening {
-        url: "about:interface", referrer: "", cookies: "", local: [], session: [], history_length: 1, state: .None, scroll_y: 0.0,
-        user_agent: USER_AGENT, languages: b.languages.clone(), zone_offset: zone_minutes(), zone_name: b.zone_name.clone(), scripts: [], trusted: true,
+        url: address.clone(), referrer: "", cookies: "", local: [], session: [], history_length: 1, state: .None, scroll_y: 0.0,
+        user_agent: USER_AGENT, languages: b.languages.clone(), zone_offset: zone_minutes(), zone_name: b.zone_name.clone(), scripts: scripts.clone(), trusted: true,
     }))
     b.pages[i].send(.Head(page.Head {
-        id: 0, url: "about:interface", redirected: false, status: 200, status_text: "", headers: [("content-type", "text/html;charset=utf-8")], visibility: .Basic,
+        id: 0, url: address.clone(), redirected: false, status: 200, status_text: "", headers: [("content-type", "text/html;charset=utf-8")], visibility: .Basic,
     }))
-    b.pages[i].send(.Body { id: 0, data: std.bytes.of_str(html), done: true })
-    b.pages[i].send(.Shown(true))
     number
 }
 
@@ -477,6 +502,7 @@ fn Browser.lose_page(mut b: Browser, number: u32, why: str) needs { Machine } {
     b.asks.retain({ a => a.1 != number })
     if role is .Spare { b.spares_fail = true }
     if role is .Interface { b.news.push(.Notice("The interface crashed: $why")) }
+    if role is .Plugin { b.lose_plugin(number, why) }
     b.fail_runs(number, "The page crashed: $why")
     let .Tab(id) = role else {
         b.drop_page(number)
@@ -615,10 +641,14 @@ pub fn Browser.send(mut b: Browser, number: u32, message: page.In) needs { std.s
 }
 
 /// Answers the dialog of a tab; `None` cancels it.
-pub fn Browser.answer(mut b: Browser, id: u32, text: Option<str>) {
+pub fn Browser.answer(mut b: Browser, id: u32, text: Option<str>) needs { Machine } {
     let t = b.tab(id) ?? return
     if b.tabs[t].dialog.is_none() { return }
     b.tabs[t].dialog = .None
+    if b.tabs[t].again is .Some(at) {
+        if text.is_some() { b.revisit(id, at, false) } else { b.tabs[t].again = .None }
+        return b.news.push(.Tabs)
+    }
     if b.page(b.tabs[t].live) is .Some(i) { b.pages[i].send(.Answer(text.clone())) }
     b.news.push(.Tabs)
 }
@@ -631,8 +661,8 @@ fn Browser.load(mut b: Browser, id: u32, from: Option<u32>, move n: page.Navigat
     b.give_up(id)
     let view = b.view_of(id)
     let .Some(number) = b.take_page(.Tab(id), view) else { return b.stay(id, "A new page could not start", true) }
-    let url = n.url.clone()
-    b.tabs[t].going = .Some(Going { page: number, url, how, since: std.sys.Clock.now() })
+    let form: Option<(str, Vec<u8>)> = if n.method == "POST" { .Some((n.content_type.clone(), n.body.clone())) } else { .None }
+    b.tabs[t].going = .Some(Going { page: number, url: n.url.clone(), how, form })
     b.tabs[t].loading = true
     b.tabs[t].crashed = ""
     b.net.navigate(number, from, move n)
@@ -667,10 +697,26 @@ fn Browser.stay(mut b: Browser, id: u32, why: str, failed: bool) needs { Machine
     b.news.push(.Tabs)
 }
 
-pub fn Browser.reload(mut b: Browser, id: u32) needs { Machine } {
+pub fn Browser.reload(mut b: Browser, id: u32) needs { Machine } { if b.tab(id) is .Some(t) { b.revisit(id, b.tabs[t].at, true) } }
+
+/// Loads an entry of the history again. If that sends a form again, a person has to agree first.
+priv fn Browser.revisit(mut b: Browser, id: u32, at: u64, reload: bool) needs { Machine } {
     let t = b.tab(id) ?? return
-    let v = b.tabs[t].visit() ?? return
-    b.load(id, .None, page.Navigation { reload: true, ..typed(v.url) }, .To(b.tabs[t].at))
+    let v = b.tabs[t].visits.get_cloned(at) ?? return
+    let n = page.Navigation { reload, ..typed(v.url) }
+    if v.form is .Some((kind, body)) {
+        if b.options.window && b.tabs[t].again != .Some(at) {
+            b.tabs[t].again = .Some(at)
+            b.tabs[t].dialog = .Some(Dialog { kind: .Confirm, message: "This page was the answer to a form. Send the form again?", initial: "" })
+            return b.news.push(.Tabs)
+        }
+        n.method = "POST"
+        n.content_type = kind.clone()
+        n.body = body.clone()
+        b.tabs[t].note("The form was sent again")
+    }
+    b.tabs[t].again = .None
+    b.load(id, .None, move n, .To(at))
 }
 
 /// Back or forward by `n` entries.
@@ -680,7 +726,7 @@ pub fn Browser.go(mut b: Browser, id: u32, n: i32) needs { Machine } {
     if n == 0 { return b.reload(id) }
     if to < 0 || to >= b.tabs[t].visits.len().to_i64() { return }
     let (was, v) = (b.tabs[t].visits[b.tabs[t].at].document, b.tabs[t].visits[to.to_u64()].clone())
-    if v.document != was || b.tabs[t].crashed != "" { return b.load(id, .None, typed(v.url), .To(to.to_u64())) }
+    if v.document != was || b.tabs[t].crashed != "" { return b.revisit(id, to.to_u64(), false) }
     b.tabs[t].at = to.to_u64()
     b.tabs[t].url = v.url.clone()
     if b.page(b.tabs[t].live) is .Some(i) {
@@ -723,13 +769,13 @@ priv fn Browser.arrive(mut b: Browser, number: u32, move m: page.In) needs { Mac
                 b.retire(at)
                 return b.begin_download(id, number, h, "")
             }
-            b.commit(id, number, h.url, h.status)
+            b.commit(id, number, h.url, h.status, h.redirected)
             if b.page(number) is .Some(i) { b.pages[i].send(.Head(h)) }
         }
         .Failed { message, .. } => {
             let t = b.tab(id) ?? return
             let url = if b.tabs[t].going is .Some(g) { g.url.clone() } else { "" }
-            b.commit(id, number, url, 0)
+            b.commit(id, number, url, 0, false)
             let i = b.page(number) ?? return
             if b.tab(id) is .Some(t) { b.tabs[t].origin_failed = true }
             b.pages[i].origin = "null"
@@ -769,13 +815,16 @@ fn escape_html(text: str) -> str { text.replace("&", "&amp;").replace("<", "&lt;
 
 /// A document begins to arrive: from now on the tab is about it. The old page's process ends; its
 /// picture stays until the new page has painted.
-priv fn Browser.commit(mut b: Browser, id: u32, number: u32, address: str, status: u16) needs { Machine } {
+priv fn Browser.commit(mut b: Browser, id: u32, number: u32, address: str, status: u16, redirected: bool) needs { Machine } {
     let t = b.tab(id) ?? return
     let .Some(g) = std.mem.replace(mut b.tabs[t].going, .None) else { return }
     let i = b.page(number) ?? return
     let old = b.tabs[t].live
     let origin = if (try url.parse(address, .None)) is .Ok(u) { u.origin() } else { "null" }
     b.tabs[t].arrive(g.how, address, .None, number)
+    let at = b.tabs[t].at
+    // After a redirect it is no answer to a form any more.
+    b.tabs[t].visits[at].form = if redirected { .None } else { g.form.clone() }
     b.tabs[t].live = number
     b.tabs[t].url = address.clone()
     b.tabs[t].title = ""
@@ -796,7 +845,7 @@ priv fn Browser.commit(mut b: Browser, id: u32, number: u32, address: str, statu
         local: b.profile.storage(origin), session: b.tabs[t].session.get_cloned(origin) ?? [],
         history_length: b.tabs[t].visits.len().to_u32(), state: if v is .Some(x) { x.state.clone() } else { .None },
         scroll_y: if v is .Some(x) { x.scroll_y } else { 0.0 }, user_agent: USER_AGENT, languages: b.languages.clone(),
-        zone_offset: zone_minutes(), zone_name: b.zone_name.clone(), scripts: [], trusted: false,
+        zone_offset: zone_minutes(), zone_name: b.zone_name.clone(), scripts: b.scripts_for(address), trusted: false,
     }))
     if b.active == id { b.pages[i].send(.Shown(true)) } else { b.pages[i].send(.Shown(false)) }
     if b.page(old) is .Some(o) {

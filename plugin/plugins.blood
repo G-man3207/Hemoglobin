@@ -1,0 +1,161 @@
+/// Plugins: folders in ~/.config/hemo/plugins that add commands and page scripts, and decide what pages
+/// may load. The folder has `plugin.json` with
+///
+///     { "pages": ["https://*.example.com/*"], "requests": ["*://ads.example/*"] }
+///
+/// and two files that may be missing: `page.js` runs in the pages that match `pages`, before their own
+/// scripts and with their rights. `main.js` runs in a page process of its own that nobody sees, and gets
+/// `hemo`: `hemo.command(name, help, f)` adds a command, `hemo.run(name, params)` runs one, and
+/// `hemo.on('request', f)` hears of each request that matches `requests`: `{ url, method, kind, page }`. It
+/// goes on unless `f` gives `{ block: true }` or `{ redirect: url }`.
+namespace hemo
+
+struct Plugin {
+    name: str
+    pages: Vec<str>
+    requests: Vec<str>
+    script: str
+    /// The page of its `main.js`; 0 for none, or after a crash.
+    page: u32
+}
+
+/// A command that a plugin adds.
+struct PluginCommand {
+    name: str
+    help: str
+    page: u32
+}
+
+/// A request that waits for a plugin.
+struct Judged {
+    id: u32
+    /// Who judges it, and whose it is.
+    plugin: u32
+    page: u32
+    request: page.Request
+    /// It goes on when nobody answered until then.
+    due: u64
+}
+
+const JUDGING_TIME: u64 = 5 * SECOND
+const MAX_JUDGED: u64 = 10_000
+
+/// Starts the plugins of the user, and those of the folders in `more`.
+fn Browser.start_plugins(mut b: Browser, more: [str]) needs { Machine } {
+    let home = "${std.sys.Env.var("XDG_CONFIG_HOME") ?? "${std.sys.Env.var("HOME") ?? "/"}/.config"}/hemo/plugins"
+    let folders = [("$home/${e.name}") for e in std.sys.Fs.list(home) ?? [] if e.kind is .Dir | .Symlink]
+    for f in more { folders.push(f.clone()) }
+    for f in folders { b.start_plugin(f) }
+}
+
+priv fn Browser.start_plugin(mut b: Browser, folder: str) needs { Machine } {
+    let name = std.path.file_name(folder) ?? folder.clone()
+    let text = std.sys.Fs.read_text("$folder/plugin.json") catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return b.news.push(.Notice("The plugin $name has no plugin.json that can be read"))
+    }
+    let p = Params { all: std.json.Value.parse(text) catch { std.json.Bad { .. } => return b.news.push(.Notice("The plugin.json of $name is no JSON")) } }
+    let main = std.sys.Fs.read_text("$folder/main.js") ?? ""
+    let number = if main == "" { 0 } else { b.open_trusted(.Plugin, b.options.view, "about:plugin", [main]) }
+    if b.page(number) is .Some(i) { b.pages[i].send(.Body { id: 0, data: [], done: true }) }
+    b.plugins.push(Plugin { name, pages: p.list("pages"), requests: p.list("requests"), script: std.sys.Fs.read_text("$folder/page.js") ?? "", page: number })
+}
+
+/// `hemo.command(..)`
+fn Browser.add_command(mut b: Browser, run: u32, number: u32, p: Params) needs { std.sys.Clock } {
+    let name = p.text("name") ?? ""
+    if name == "" || spec_of(name).is_some() || b.plugin_commands.any({ c => c.name == name }) { return b.told(run, "{\"error\":${quoted("There is a command \"$name\" already")}}") }
+    b.plugin_commands.push(PluginCommand { name, help: p.text("help") ?? "", page: number })
+    b.told(run, "{}")
+}
+
+/// Runs the command of a plugin. Answers false if there is no such command.
+fn Browser.run_plugin(mut b: Browser, id: u32, tab: u32, name: str, p: Params) -> bool needs { std.sys.Clock } {
+    let k = b.plugin_commands.find_index({ c => c.name == name }) ?? return false
+    let number = b.plugin_commands[k].page
+    b.runs.push(Run { id, tab, page: number, stage: .Doing, due: std.sys.Clock.now() + DOING_TIME })
+    b.tell_page(number, "{\"name\":${quoted("command $name")},\"reply\":$id,\"data\":${p.all.encode()}}")
+    true
+}
+
+/// Who a page of ours is, for people.
+fn Browser.plugin_name(b: Browser, number: u32) -> str { if b.plugins.find_index({ x => x.page == number }) is .Some(k) { "The plugin ${b.plugins[k].name}" } else { "The interface" } }
+
+/// The `main.js` of a plugin is gone, and its commands with it. Its page scripts go on.
+fn Browser.lose_plugin(mut b: Browser, number: u32, why: str) needs { Machine } {
+    b.news.push(.Notice("${b.plugin_name(number)} crashed: $why"))
+    b.plugin_commands.retain({ c => c.page != number })
+    for x in mut b.plugins { if x.page == number { x.page = 0 } }
+    b.free_judged(number)
+}
+
+/// The scripts of plugins for a page.
+fn Browser.scripts_for(b: Browser, address: str) -> Vec<str> {
+    [x.script.clone() for x in b.plugins if x.script != "" && x.pages.any({ p => matches(p, address) })]
+}
+
+/// Whether an address fits a pattern, in which `*` stands for anything.
+fn matches(pattern: str, address: str) -> bool {
+    let parts = pattern.split("*")
+    let last = parts.len() - 1
+    if last == 0 { return pattern == address }
+    if !address.starts_with(parts[0]) { return false }
+    let at = parts[0].len()
+    for i in 1..last { at = (address.find_from(parts[i], at) ?? return false) + parts[i].len() }
+    address.len() >= at + parts[last].len() && address.ends_with(parts[last])
+}
+
+/// Asks the plugin that wants to judge a request. Answers false if none does.
+fn Browser.ask_plugins(mut b: Browser, number: u32, r: page.Request) -> bool needs { Machine } {
+    let k = b.plugins.find_index({ x => x.page != 0 && x.requests.any({ p => matches(p, r.url) }) }) ?? return false
+    if b.judged.len() >= MAX_JUDGED { return false }
+    let id = b.take_number()
+    let plugin = b.plugins[k].page
+    let whose = if b.page(number) is .Some(i) { b.pages[i].url.clone() } else { "" }
+    b.judged.push(Judged { id, plugin, page: number, request: r.clone(), due: std.sys.Clock.now() + JUDGING_TIME })
+    let data = "{\"url\":${quoted(r.url)},\"method\":${quoted(r.method)},\"kind\":${quoted(std.text.lower("${r.purpose}"))},\"page\":${quoted(whose)}}"
+    b.tell_page(plugin, "{\"name\":\"request\",\"reply\":$id,\"data\":$data}")
+    true
+}
+
+fn Browser.tell_page(mut b: Browser, number: u32, text: str) { if b.page(number) is .Some(i) { b.pages[i].send(.Told { id: 0, text: text.clone() }) } }
+
+/// What a plugin answers to news that wanted an answer.
+fn Browser.hear_plugin(mut b: Browser, number: u32, answer: Params) needs { Machine } {
+    let id = std.num.parse_u64(answer.text("reply") ?? "") ?? return
+    let error = answer.text("error")
+    let result = Params { all: answer.all.get("result") ?? std.json.Value.Null }
+    if b.judged.find_index({ x => x.id.to_u64() == id && x.plugin == number }) is .Some(k) {
+        return b.judge(k, result.text("block") == .Some("true"), result.text("redirect") ?? "")
+    }
+    if b.runs.find_index({ x => x.id.to_u64() == id && x.page == number }) is .Some(r) {
+        let text = result.all.as_str() ?? if result.all.is_null() { "" } else { result.all.encode() }
+        b.finish(b.runs[r].id, b.runs[r].tab, error ?? text, [], error.is_some())
+    }
+}
+
+/// Lets a request go on, goes elsewhere with it, or ends it.
+priv fn Browser.judge(mut b: Browser, k: u64, blocks: bool, redirect: str) needs { Machine } {
+    let j = b.judged.try_remove(k) ?? return
+    let i = b.page(j.page) ?? return
+    if blocks { return b.pages[i].send(.Failed { id: j.request.id, message: "a plugin blocked it" }) }
+    if redirect != "" { j.request.url = redirect.clone() }
+    b.net.fetch(j.page, j.request.clone())
+}
+
+/// Lets go on what waited too long, or for a plugin that is gone.
+fn Browser.free_judged(mut b: Browser, gone: u32) needs { Machine } {
+    let now = std.sys.Clock.now()
+    loop {
+        let k = b.judged.find_index({ x => x.due <= now || x.plugin == gone }) ?? return
+        b.judge(k, false, "")
+    }
+}
+
+test "patterns for addresses" {
+    let cases = [
+        ("https://*.example.com/*", "https://a.example.com/x", true), ("https://*.example.com/*", "https://example.com/x", false), ("*", "about:blank", true),
+        ("*://ads.example/*", "http://ads.example/x.js", true), ("https://a.example/", "https://a.example/", true), ("https://a.example/", "https://a.example/b", false),
+        ("a*a", "a", false), ("*.js", "https://a.example/x.js", true), ("*ab*ab", "abab", true), ("*ab*ab", "ab", false),
+    ]
+    for (pattern, address, want) in cases { assert matches(pattern, address) == want }
+}

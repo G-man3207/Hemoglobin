@@ -1,0 +1,171 @@
+/// `setTimeout` and its kin, animation frames, and `queueMicrotask`. The page loop calls `next_due`,
+/// `take_due` and `take_frames`.
+namespace web
+
+@derive(Copy, js.Builtins)
+pub enum TimerFn {
+    @js.Builtins(length: 1) SetTimeout
+    @js.Builtins(length: 1) SetInterval
+    ClearTimeout
+    ClearInterval
+    @js.Builtins(length: 1) RequestAnimationFrame
+    @js.Builtins(length: 1) CancelAnimationFrame
+    @js.Builtins(length: 1) QueueMicrotask
+    @js.Builtins(length: 1) ReportError
+}
+
+/// A call that `requestAnimationFrame` asked for.
+@derive(Copy)
+pub struct Frame {
+    pub id: u32
+    pub call: js.Value
+}
+
+/// Timers that start timers get slower after this many.
+const MAX_DEPTH: u32 = 5
+
+priv fn timer_call(mut p: page.Page, f: TimerFn, a: js.Args) -> js.Value fails { js.Throw } {
+    let x = p.vm.arg(a, 0)
+    match f {
+        .SetTimeout | .SetInterval => {
+            let name = TimerFn.name(TimerFn.index(f))
+            if a.len == 0 { fail js.type_error(mut p, "Failed to execute '$name' on 'Window': 1 argument required, but only 0 present.") }
+            let call = if p.vm.is_callable(x) { x } else { js.to_str(mut p, x)?.value() }
+            let ms = js.to_int32(mut p, p.vm.arg(a, 1))?.to_f64().max(0.0)
+            let args = p.vm.args(a)
+            let more = if args.len() > 2 { args.slice(2, args.len()) } else { [] }
+            js.Value.int(add_timer(mut p, call, move more, ms, f is .SetInterval).to_u64())
+        }
+        .ClearTimeout | .ClearInterval => {
+            let id = js.to_uint32(mut p, x)?
+            drop_timer(mut p, id)
+            js.UNDEFINED
+        }
+        .RequestAnimationFrame => {
+            check_callback(mut p, x, "requestAnimationFrame")?
+            let id = p.take_id()
+            p.web.api.frames.push(Frame { id, call: x })
+            js.Value.int(id.to_u64())
+        }
+        .CancelAnimationFrame => {
+            let id = js.to_uint32(mut p, x)?
+            // One that is about to run may be in the list that `take_frames` gave out.
+            if p.web.api.frames.any({ x => x.id == id }) { p.web.api.frames.retain { x => x.id != id } } else { p.web.api.canceled.push(id) }
+            js.UNDEFINED
+        }
+        .QueueMicrotask => {
+            check_callback(mut p, x, "queueMicrotask")?
+            js.queue_job(mut p.vm, x, [])
+            js.UNDEFINED
+        }
+        .ReportError => {
+            let report = p.web.hooks[Hook.index(.Failed)]
+            js.call(mut p, report, js.UNDEFINED, [x])?
+        }
+    }
+}
+
+priv fn check_callback(mut p: page.Page, f: js.Value, name: str) fails { js.Throw } {
+    if p.vm.is_callable(f) { return }
+    fail js.type_error(mut p, "Failed to execute '$name' on 'Window': parameter 1 is not of type 'Function'.")
+}
+
+priv fn add_timer(mut p: page.Page, call: js.Value, move args: Vec<js.Value>, ms: f64, repeat: bool) -> u32 {
+    let id = p.take_id()
+    let depth = p.web.api.depth + 1
+    let wait = if depth > MAX_DEPTH { ms.max(4.0) } else { ms }
+    p.timers.push(page.Timer { id, due: p.vm.now + wait, every: if repeat { .Some(ms) } else { .None }, call, args: move args, depth })
+    id
+}
+
+priv fn drop_timer(mut p: page.Page, id: u32) { p.timers.retain { t => t.id != id } }
+
+/// When the next timer is due, in milliseconds since 1970.
+pub fn next_due(p: page.Page) -> Option<f64> {
+    if first_timer(p) is .Some(i) { .Some(p.timers[i].due) } else { .None }
+}
+
+/// The timer that comes first; of two for the same time, the older one.
+priv fn first_timer(p: page.Page) -> Option<u64> {
+    let first: Option<u64> = .None
+    for i in 0..p.timers.len() {
+        if first is .Some(j) && p.timers[j].due <= p.timers[i].due { continue }
+        first = .Some(i)
+    }
+    first
+}
+
+/// Takes the next timer whose time has come: a function for the page to call with `window` as
+/// `this`, and its arguments. An interval is set again. The page calls `timer_done` after it ran.
+pub fn take_due(mut p: page.Page) -> Option<(js.Value, Vec<js.Value>)> {
+    let i = first_timer(p) ?? return .None
+    if p.timers[i].due > p.vm.now { return .None }
+    let call = p.timers[i].call
+    let args = p.timers[i].args.clone()
+    let depth = p.timers[i].depth
+    p.web.api.depth = depth
+    if p.timers[i].every is .Some(ms) {
+        let wait = if depth >= MAX_DEPTH { ms.max(4.0) } else { ms }
+        p.timers[i].due = p.vm.now + wait
+        p.timers[i].depth = std.num.min(depth + 1, MAX_DEPTH + 1)
+        // Behind the others that are due then.
+        if p.timers.try_remove(i) is .Some(t) { p.timers.push(move t) }
+    } else {
+        let _ = p.timers.try_remove(i)
+    }
+    if call.is_str() {
+        let source = p.vm.text(call.as_str())
+        let made = try js.compile_script(mut p, source, page_address(p), 1)
+        match made {
+            .Ok(f) => { call = f }
+            .Err(e) => {
+                call = p.web.hooks[Hook.index(.Failed)]
+                args = [e.value]
+            }
+        }
+    }
+    .Some((call, move args))
+}
+
+/// Timers set from here on don't count as set by a timer.
+pub fn timer_done(mut p: page.Page) { p.web.api.depth = 0 }
+
+/// The functions waiting for the next frame. The page calls each with `performance.now()`, except
+/// those that `is_canceled` knows by then.
+pub fn take_frames(mut p: page.Page) -> Vec<Frame> {
+    p.web.api.canceled.clear()
+    std.mem.take(mut p.web.api.frames)
+}
+
+pub fn is_canceled(p: page.Page, f: Frame) -> bool { p.web.api.canceled.contains(f.id) }
+
+test "timers fire in order, and intervals again" {
+    let p = page.Page.new()
+    let f = p.vm.new_native("a", 0, .Nothing).value()
+    let g = p.vm.new_native("b", 0, .Nothing).value()
+    let set = p.vm.key("setTimeout")
+    let every = p.vm.key("setInterval")
+    let window = p.vm.global.value()
+    let _ = js.invoke(mut p, window, set, [f, js.Value.int(20), js.TRUE])?
+    let id = js.invoke(mut p, window, every, [g, js.Value.int(10)])?
+    assert take_due(mut p).is_none() && next_due(p) == .Some(10.0)
+    p.vm.now = 20.0
+    let first = take_due(mut p) ?? (js.UNDEFINED, [])
+    let second = take_due(mut p) ?? (js.UNDEFINED, [])
+    assert first.0 == g && second.0 == f && second.1 == [js.TRUE]
+    assert next_due(p) == .Some(30.0)
+    let _ = js.invoke(mut p, window, p.vm.key("clearInterval"), [id])?
+    assert next_due(p).is_none()
+}
+
+test "timers that set timers slow down" {
+    let p = page.Page.new()
+    let f = p.vm.new_native("a", 0, .Nothing).value()
+    for _ in 0..7 {
+        let _ = add_timer(mut p, f, [], 0.0, false)
+        let _ = take_due(mut p)
+    }
+    let _ = add_timer(mut p, f, [], 0.0, false)
+    assert next_due(p) == .Some(4.0)
+    timer_done(mut p)
+}

@@ -1,0 +1,156 @@
+/// Putting pixels on a window: through memory shared with the server where that works, and over
+/// the socket where it doesn't.
+namespace hemo.window
+
+/// The C library's part in sharing memory.
+extern service Memory {
+    fn shmget(key: i32, size: u64, flags: i32) -> i32 fails { std.os.Errno } = "shmget"
+    fn shmat(id: i32, at: u64, flags: i32) -> std.ffi.MutPtr<u32> = "shmat"
+    fn shmdt(memory: std.ffi.MutPtr<u32>) -> i32 = "shmdt"
+    fn shmctl(id: i32, command: i32, argument: u64) -> i32 = "shmctl"
+    fn memcpy(to: std.ffi.MutPtr<u32>, @ptr from: [u32], bytes: u64) -> std.ffi.MutPtr<u32> = "memcpy"
+}
+
+/// Memory that the server reads pictures from.
+struct Shared {
+    /// Its number on the server, or 0 for none.
+    id: u32
+    memory: std.ffi.MutPtr<u32>
+    /// In pixels, like `used`: the pictures in it that the server may still read are all before that.
+    size: u64
+    used: u64
+    /// How many pictures the server hasn't finished with.
+    waiting: u64
+    /// What we wrote in it for the server to find.
+    mark: u32
+    /// The server found it.
+    ready: bool
+    /// The server doesn't share memory with us, as in a container.
+    refused: bool
+}
+
+fn Shared.new() -> Shared {
+    Shared {
+        id: 0, memory: std.ffi.MutPtr.null<u32>(), size: 0, used: 0, waiting: 0, mark: 0, ready: false, refused: false,
+    }
+}
+
+/// The server saw this pixel at the start of the memory `id`.
+fn Shared.check(mut s: Shared, id: u32, seen: u32) {
+    // It may be about memory that was too small in the meantime.
+    if id != s.id { return }
+    s.ready = seen & 0xFF_FFFF == s.mark
+    s.refused = !s.ready
+}
+
+/// The server is done with a picture in the memory `id`.
+fn Shared.finished(mut s: Shared, id: u32) {
+    if id == s.id { s.waiting = s.waiting.saturating_sub(1) }
+    if s.waiting == 0 { s.used = 0 }
+}
+
+/// Whether the server is still working on what was drawn. Better collect changes then, and draw them
+/// together when it is done, which `fd` tells.
+pub fn Display.busy(d: Display) -> bool { d.shared.waiting > 0 || d.outbox.len() - d.sent > 256 * 1024 }
+
+/// The format of pictures: whole pixels, one after the other.
+const Z_PIXMAP: u8 = 2
+
+/// Puts pixels on a window, with their top left corner at (x, y), in device pixels. They are
+/// `0xAARRGGBB` and must be opaque. `pixels` starts with the one for (x, y), and every row starts
+/// `stride` after the one before: to draw a part of a larger picture, pass it from there on.
+pub fn Display.draw(
+    mut d: Display, w: Window, pixels: [u32], stride: u64, x: u32, y: u32, width: u32, height: u32,
+) needs { Memory, std.Unsafe } {
+    let .Some(i) = find(d, w.id) else { return }
+    // Only what is inside the window, and only rows that are there.
+    let width = std.num.min(width, d.windows[i].width.saturating_sub(x)).to_u64()
+    let height = std.num.min(height, d.windows[i].height.saturating_sub(y)).to_u64()
+    if width == 0 || stride < width || pixels.len() < width { return }
+    let rows = std.num.min(height, (pixels.len() - width) / stride + 1)
+    if rows == 0 { return }
+
+    let size = width * rows
+    if d.shared.size < size && !d.shared.refused { share(mut d, size) }
+    let place = pair(x.to_u16(), y.to_u16())
+    if d.shared.ready && !d.shared.refused && d.shared.used + size <= d.shared.size {
+        let from = d.shared.used
+        for row in 0..rows {
+            let start = row * stride
+            let _ = Memory.memcpy(d.shared.memory.add(from + row * width), pixels[start..start + width], width * 4)
+        }
+        d.shared.used += size
+        d.shared.waiting += 1
+        let area = pair(width.to_u16(), rows.to_u16())
+        let tell_when_done: u32 = 1
+        let how = d.screen.depth.to_u32() | (Z_PIXMAP.to_u32() << 8) | (tell_when_done << 16)
+        let shm = extension(d, "MIT-SHM").opcode
+        let offset = (from * 4).to_u32()
+        request(mut d, shm, SHM_PUT_IMAGE, [w.id, d.gc, area, 0, area, place, how, d.shared.id, offset], [])
+        return
+    }
+    let room = std.num.max((d.max_request - 28) / (width * 4), 1)
+    let row: u64 = 0
+    while row < rows {
+        let count = std.num.min(room, rows - row)
+        let area = pair(width.to_u16(), count.to_u16())
+        let place = pair(x.to_u16(), (y.to_u64() + row).to_u16())
+        let words = [w.id, d.gc, area, place, d.screen.depth.to_u32() << 8]
+        start_request(mut d, PUT_IMAGE, Z_PIXMAP, words, width * count * 4)
+        for r in row..row + count {
+            for p in pixels[r * stride..r * stride + width] { d.outbox.push_u32_le(p) }
+        }
+        row += count
+    }
+}
+
+/// Gets memory for at least `size` pixels and offers it to the server. Until the server has it,
+/// pictures go over the socket.
+priv fn share(mut d: Display, size: u64) needs { Memory, std.Unsafe } {
+    let shm = extension(d, "MIT-SHM").opcode
+    if d.shared.id != 0 {
+        // Requests are carried out in order, so the server has read what is in there by then.
+        request(mut d, shm, SHM_DETACH, [d.shared.id], [])
+        let _ = Memory.shmdt(d.shared.memory)
+        d.shared = Shared.new()
+    }
+    // Room to grow, so that resizing a window doesn't come back here every time.
+    let size = size + size / 2
+    let private_key: i32 = 0
+    let create_for_us_only: i32 = 0x180 | 0x200
+    let remove: i32 = 0
+    let id = try {
+        if shm == 0 || size * 4 > 0x7FFF_FFFF { fail std.os.Errno { code: std.os.ENOMEM } }
+        Memory.shmget(private_key, size * 4, create_for_us_only)?
+    } catch {
+        std.os.Errno { .. } => {
+            d.shared.refused = true
+            return
+        }
+    }
+    let memory = Memory.shmat(id, 0, 0)
+    // From here on it is gone as soon as nobody has it any more. Linux still lets the server in.
+    let _ = Memory.shmctl(id, remove, 0)
+    if memory.raw() == std.u64.MAX {
+        d.shared.refused = true
+        return
+    }
+    d.shared.id = new_id(mut d)
+    d.shared.memory = memory
+    d.shared.size = size
+    let read_only: u32 = 1
+    request(mut d, shm, SHM_ATTACH, [d.shared.id, id.to_u32(), read_only], [])
+
+    // In a container our number may be that of another program's memory. So the server copies one
+    // pixel from there and tells us which it was. Addresses differ from run to run.
+    d.shared.mark = (memory.raw() >> 12).to_u32() & 0xFF_FFFF
+    memory.write(d.shared.mark)
+    let pixmap = new_id(mut d)
+    let one = pair(1, 1)
+    request(mut d, CREATE_PIXMAP, d.screen.depth, [pixmap, d.screen.root, one], [])
+    let how = d.screen.depth.to_u32() | (Z_PIXMAP.to_u32() << 8)
+    request(mut d, shm, SHM_PUT_IMAGE, [pixmap, d.gc, one, 0, one, 0, how, d.shared.id, 0], [])
+    let every_bit: u32 = 0xFFFF_FFFF
+    ask(mut d, .Attached(d.shared.id), GET_IMAGE, Z_PIXMAP, [pixmap, 0, one, every_bit], [])
+    request(mut d, FREE_PIXMAP, 0, [pixmap], [])
+}

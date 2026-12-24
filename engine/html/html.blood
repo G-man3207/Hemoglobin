@@ -1,14 +1,27 @@
 /// Turning HTML into a document, and a document into HTML.
 namespace html
 
-// Stub: everything below keeps its signature and gets its real body here.
-
 /// A parser that takes the document piece by piece and stops wherever a script has to run.
+///
+/// `document.write(text)` is `write(text)`, then `run_written` until it stops answering `.Script`.
 pub struct Parser {
-    /// Where new nodes go.
+    /// Where new nodes go: a document, or the fragment for `innerHTML`.
     pub root: dom.NodeId
+    priv tokens: Tokens
+    priv tree: Tree
+    /// What comes after `tokens.input`, the nearest last. The first is what the network sends.
+    priv later: Vec<Source>
+    /// The scripts that run now, the innermost last. Each is the number of sources in `later` that
+    /// come after what it writes, or `None` as long as it wrote nothing.
+    priv writers: Vec<Option<u64>>
+    /// `write` was called since the last answer.
+    priv wrote: bool
+    priv paused: bool
+    priv ended: bool
+    priv done: bool
 }
 
+@derive(Copy, Eq)
 pub enum Step {
     /// All input so far is used up. Give more with `feed`, or `end`.
     Hungry
@@ -20,28 +33,163 @@ pub enum Step {
 }
 
 /// A parser for a whole document, which must be empty.
-pub fn Parser.new() -> Parser { Parser { root: dom.DOCUMENT } }
+pub fn Parser.new() -> Parser {
+    Parser {
+        root: dom.DOCUMENT, tokens: Tokens.new(), tree: Tree.new(dom.DOCUMENT), later: [], writers: [], wrote: false,
+        paused: false, ended: false, done: false,
+    }
+}
+
+/// A parser for what goes inside `context`. `root` is a fragment for it.
+pub fn Parser.inside(mut d: dom.Dom, context: dom.NodeId, scripts: bool) -> Parser {
+    let p = Parser.new()
+    p.root = d.add(.Fragment)
+    p.tree = Tree.new(p.root)
+    p.tree.begin_inside(mut d, context)
+    if d.nodes[context.i].space == .Html {
+        p.tokens.state = match d.nodes[context.i].tag {
+            .Title | .Textarea => .Rcdata
+            .Style | .Xmp | .Iframe | .Noembed | .Noframes => .Rawtext
+            .Noscript if scripts => .Rawtext
+            .Script => .Script
+            .Plaintext => .Plaintext
+            _ => .Data
+        }
+    }
+    p
+}
 
 /// More of the document, already decoded.
-pub fn Parser.feed(mut p: Parser, text: str) {}
+pub fn Parser.feed(mut p: Parser, text: str) {
+    if p.later.is_empty() { p.tokens.input.add(text) } else { p.later[0].add(text) }
+}
 
 /// No more input comes.
-pub fn Parser.end(mut p: Parser) {}
+pub fn Parser.end(mut p: Parser) { p.ended = true }
 
 /// Text from `document.write`, parsed before the rest of the input.
-pub fn Parser.write(mut p: Parser, text: str) {}
+pub fn Parser.write(mut p: Parser, text: str) {
+    p.wrote = true
+    if p.writers.is_empty() {
+        p.feed(text)
+        return
+    }
+    let script = p.writers.len() - 1
+    if p.writers[script].is_none() {
+        // What isn't read yet has to wait.
+        p.later.push(std.mem.replace(mut p.tokens.input, Source.new()))
+        p.writers[script] = .Some(p.later.len())
+    }
+    let i = p.writers[script] ?? 0
+    if i < p.later.len() { p.later[i].add(text) } else { p.tokens.input.add(text) }
+}
 
 /// Parses until something is needed. `scripts` is whether scripting is on, which decides what
-/// `<noscript>` means.
-pub fn Parser.run(mut p: Parser, mut d: dom.Dom, scripts: bool) -> Step { .Done }
+/// `<noscript>` means. Without it no `.Script` comes.
+pub fn Parser.run(mut p: Parser, mut d: dom.Dom, scripts: bool) -> Step {
+    p.writers.clear()
+    p.wrote = false
+    p.go(mut d, scripts, 0, true)
+}
+
+/// Parses only what the script that runs now has written. A `.Script` in there runs at once, and can
+/// write too. `.Hungry` means that all of it is parsed.
+pub fn Parser.run_written(mut p: Parser, mut d: dom.Dom, scripts: bool) -> Step {
+    // When nothing new was written, the script of the last answer is done, and the one that wrote it
+    // goes on.
+    if !p.wrote { let _ = p.writers.try_pop() }
+    p.wrote = false
+    let rest: u64 = 0
+    if !p.writers.is_empty() {
+        let .Some(i) = p.writers[p.writers.len() - 1] else { return .Hungry }
+        rest = i
+    }
+    p.go(mut d, scripts, rest, false)
+}
+
+/// Says that the script of the last answer can't run yet, because it has to load. Until `resume`,
+/// nothing more is parsed, and what is written comes from the script that was running before.
+pub fn Parser.pause(mut p: Parser) {
+    let _ = p.writers.try_pop()
+    p.wrote = true
+    p.paused = true
+}
+
+/// Says that the script which the parser waits for runs now. Call `run` after it.
+pub fn Parser.resume(mut p: Parser) {
+    p.writers.push(.None)
+    p.wrote = false
+    p.paused = false
+}
+
+/// The nodes that the parser still works with. A script can have taken them out of the document, but
+/// they must not be freed.
+pub fn Parser.holds(p: Parser) -> Vec<dom.NodeId> {
+    let out = p.tree.open.clone()
+    for f in p.tree.formats { out.push(f.node) }
+    out.push(p.tree.head)
+    out.push(p.tree.form)
+    out.retain { n => n.is_some() }
+    out
+}
+
+/// Parses until `rest` sources are left, or to the very end when `whole`.
+priv fn Parser.go(mut p: Parser, mut d: dom.Dom, scripts: bool, rest: u64, whole: bool) -> Step {
+    if p.done { return .Done }
+    if p.paused { return .Hungry }
+    p.tree.begin(p.root, scripts)
+    loop {
+        p.tokens.last = whole && p.ended && p.later.is_empty()
+        match p.tokens.next(p.tree.is_foreign(d)) {
+            .Text { from, to } => p.tree.add_text(mut d, p.tokens.input.text[from..to])
+            .Spelled => p.tree.add_text(mut d, p.tokens.data)
+            .Start => p.tree.start_tag(mut d, mut p.tokens)
+            .End => p.tree.end_tag(mut d, mut p.tokens)
+            .Comment => {
+                let n = d.new_comment(std.mem.take(mut p.tokens.data))
+                p.tree.add_comment(mut d, n)
+            }
+            .Instruction => {
+                let n = d.new_instruction(p.tokens.name, std.mem.take(mut p.tokens.data))
+                p.tree.add_comment(mut d, n)
+            }
+            .Doctype => p.tree.add_doctype(mut d, p.tokens.doctype)
+            .Last => {
+                p.tree.finish(mut d)
+                p.done = true
+                return .Done
+            }
+            .More => {
+                if p.later.len() <= rest { return .Hungry }
+                let .Some(next) = p.later.try_pop() else { return .Hungry }
+                // What is left here can be the start of something that goes on there.
+                let start = p.tokens.input.text[p.tokens.input.at..].clone()
+                if !start.is_empty() {
+                    next.text = "$start${next.text[next.at..]}"
+                    next.at = 0
+                }
+                p.tokens.input = move next
+            }
+        }
+        if p.tree.script.is_some() {
+            let n = std.mem.replace(mut p.tree.script, dom.NONE)
+            if scripts && p.tree.context.is_none() && d.is_connected(n) {
+                p.writers.push(.None)
+                return .Script(n)
+            }
+        }
+    }
+}
 
 /// Parses a piece of HTML as it would be parsed inside `context`: `innerHTML`. Returns a fragment
 /// that holds the nodes. Its scripts don't run.
-pub fn parse_fragment(mut d: dom.Dom, context: dom.NodeId, text: str) -> dom.NodeId { d.add(.Fragment) }
-
-/// The HTML of what is inside `n`, or of `n` itself too when `outer`.
-pub fn serialize(d: dom.Dom, n: dom.NodeId, outer: bool) -> str { "" }
-
-/// The text of a document or script, given what the server said about its encoding. Without
-/// that, a byte order mark, a `<meta charset>` near the start, and finally UTF-8 decide.
-pub fn decode(bytes: [u8], charset: Option<str>) -> str { std.text.from_utf8_lossy(bytes) }
+pub fn parse_fragment(mut d: dom.Dom, context: dom.NodeId, text: str) -> dom.NodeId {
+    // Nobody can have an eye on the nodes yet.
+    let watching = std.mem.replace(mut d.watching, false)
+    let p = Parser.inside(mut d, context, true)
+    p.feed(text)
+    p.end()
+    let _ = p.run(mut d, true)
+    d.watching = watching
+    p.root
+}

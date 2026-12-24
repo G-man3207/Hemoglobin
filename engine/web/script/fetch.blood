@@ -1,0 +1,735 @@
+namespace web
+
+/// What `fetch` and `XMLHttpRequest` share: header lists, methods, and what a body can be made of.
+pub const SOURCE_HTTP: str = r##"
+const { List, Set, TypeError, isObject, resolved } = $.use('base')
+
+const words = text => new Set(text.split(' '))
+const FORBIDDEN = words('accept-charset accept-encoding access-control-request-headers access-control-request-method connection content-length cookie cookie2 date dnt expect host keep-alive origin referer set-cookie te trailer transfer-encoding upgrade via')
+const OVERRIDES = words('x-http-method x-http-method-override x-method-override')
+const isToken = text => /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(text)
+
+// Text as HTTP carries it: every character is a byte.
+const byteText = value => {
+  value = `${value}`
+  if (/[^\0-\xFF]/.test(value)) throw new TypeError('Cannot convert argument to a ByteString because it has a character that is not in Latin-1.')
+  return value
+}
+const cleanValue = value => byteText(value).replace(/^[\t\n\r ]+|[\t\n\r ]+$/g, '')
+const isValue = value => !/[\0\r\n]/.test(value)
+
+// Whether only the browser may set a header. It checks this again.
+const isForbidden = (name, value) => {
+  name = name.toLowerCase()
+  if (FORBIDDEN.has(name) || name.startsWith('proxy-') || name.startsWith('sec-')) return true
+  if (!OVERRIDES.has(name)) return false
+  for (const method of value.split(',')) if (/^\s*(connect|trace|track)\s*$/i.test(method)) return true
+  return false
+}
+
+// A header list is names and values in turn. All values for `name`, which is in lower case, or null.
+const findHeader = (list, name) => {
+  let all = null
+  for (let i = 0; i < list.length; i += 2) {
+    if (list[i].toLowerCase() === name) all = all === null ? list[i + 1] : `${all}, ${list[i + 1]}`
+  }
+  return all
+}
+
+// The method as it goes out, or null if it isn't one, or undefined if scripts may not use it.
+const cleanMethod = method => {
+  if (!isToken(method)) return null
+  const upper = method.toUpperCase()
+  if (upper === 'CONNECT' || upper === 'TRACE' || upper === 'TRACK') return undefined
+  return /^(DELETE|GET|HEAD|OPTIONS|POST|PUT)$/.test(upper) ? upper : method
+}
+
+// Bytes that come in over time. Whoever reads them sets `tell`, which runs when there is news.
+class Flow {
+  chunks = new List
+  done = false
+  failed = false
+  error = undefined
+  tell = null
+  // What to do when nobody wants the rest.
+  drop = null
+  constructor(bytes) {
+    if (!bytes) return
+    if (bytes.length) this.chunks.push(bytes)
+    this.done = true
+  }
+  push(bytes) {
+    this.chunks.push(bytes)
+    this.tell?.()
+  }
+  end() {
+    this.done = true
+    this.tell?.()
+  }
+  fail(e) {
+    if (this.done || this.failed) return
+    this.failed = true
+    this.error = e
+    this.tell?.()
+  }
+}
+
+// A body: a flow, or a stream that a page made. `bytes` is all of it, if that is known.
+class Body {
+  used = false
+  #flow = null
+  #stream = null
+
+  constructor(from) {
+    this.bytes = from instanceof Flow || !$.isBytes(from) ? null : from
+    if (from instanceof Flow) this.#flow = from
+    else if (!this.bytes) this.#stream = from
+  }
+
+  get #s() { return this.#stream && $.use('streams').readableOf(this.#stream) }
+  get disturbed() { return this.used || !!this.#s?.disturbed }
+  get unusable() { return this.disturbed || !!this.#s?.reader }
+
+  // What pages see.
+  get stream() {
+    if (this.#stream) return this.#stream
+    const { makeReadable, readableOf, lock } = $.use('streams')
+    if (this.used) {
+      // It went another way: what is left looks like a stream that someone has read.
+      this.#stream = makeReadable({ start: s => s.close() }, 0, undefined, true)
+      const s = readableOf(this.#stream)
+      s.disturbed = true
+      lock(s)
+      return this.#stream
+    }
+    const flow = this.#flow ?? new Flow($.copyBytes(this.bytes))
+    let s
+    const feed = () => {
+      if (flow.failed) return s.fail(flow.error)
+      while (flow.chunks.length && s.waiting) s.enqueue(flow.chunks.shift())
+      if (!flow.done || flow.chunks.length || !s.open) return
+      s.close()
+      if (s.places.length) s.respond(0)
+    }
+    this.#stream = makeReadable({
+      start(own) {
+        s = own
+        flow.tell = feed
+        feed()
+      },
+      pull: feed,
+      cancel: reason => flow.drop?.(reason),
+    }, 0, undefined, true)
+    return this.#stream
+  }
+
+  // Calls `ok` with all bytes, in memory of their own, or `no` with what went wrong. No promise is
+  // in between: looking for its `then` would let a page see or change the bytes.
+  read(ok, no) {
+    if (this.unusable) return no(new TypeError('body stream already read'))
+    this.used = true
+    if (this.bytes) return ok($.copyBytes(this.bytes))
+    if (!this.#stream) {
+      const flow = this.#flow
+      flow.tell = () => {
+        if (flow.failed) no(flow.error)
+        else if (flow.done) ok($.joinBytes(flow.chunks))
+      }
+      return flow.tell()
+    }
+    const s = this.#s, chunks = new List
+    $.use('streams').lock(s)
+    const step = () => s.read({
+      chunk(chunk) {
+        if (!$.isBytes(chunk, true)) {
+          const e = new TypeError('The stream has a chunk that is not a Uint8Array')
+          $.handled(s.cancel(e))
+          return no(e)
+        }
+        chunks.push($.copyBytes(chunk))
+        $.when(resolved(), step)
+      },
+      close: () => ok($.joinBytes(chunks)),
+      error: no,
+    })
+    step()
+  }
+
+  clone() {
+    if (this.bytes) return new Body(this.bytes)
+    const { tee, readableOf } = $.use('streams')
+    const [mine, other] = tee(readableOf(this.stream), true)
+    this.#stream = mine
+    return new Body(other)
+  }
+
+  // The body moves to another request, and this one counts as read.
+  take() {
+    const body = new Body(this.bytes ?? this.#flow ?? this.#stream)
+    if (this.#stream && !this.bytes) body.#stream = $.use('streams').makeReadable(relay(this.#s), 0, undefined, false)
+    this.used = true
+    return body
+  }
+
+  cancel(reason) {
+    if (this.#flow) this.#flow.drop?.(reason)
+    else if (this.#stream && !this.#s.reader) $.handled(this.#s.cancel(reason))
+  }
+}
+
+// A source that gives what another stream has.
+const relay = from => {
+  $.use('streams').lock(from)
+  return {
+    pull(s) {
+      const p = $.promise()
+      from.read({
+        chunk(chunk) {
+          s.enqueue(chunk)
+          $.resolve(p)
+        },
+        close() {
+          s.close()
+          $.resolve(p)
+        },
+        error: e => $.reject(p, e),
+      })
+      return p
+    },
+    cancel: reason => from.cancel(reason),
+  }
+}
+
+// `[body, type]` for whatever a script gives as a body. The type may be null.
+const extract = value => {
+  if (isObject(value)) {
+    if ($.isBytes(value)) return [new Body($.copyBytes(value)), null]
+    if ($.isBlob(value)) return [new Body($.blobBytes(value)), $.blobType(value) || null]
+    const form = $.loaded('formdata')
+    if (form?.isFormData(value)) {
+      const [type, bytes] = form.encodeMultipart(form.listOf(value))
+      return [new Body(bytes), type]
+    }
+    if ($.loaded('url')?.isParams(value)) return [new Body($.encodeText(`${value}`)), 'application/x-www-form-urlencoded;charset=UTF-8']
+    const streams = $.loaded('streams')
+    if (streams?.isReadable(value)) {
+      const s = streams.readableOf(value)
+      if (s.reader || s.disturbed) throw new TypeError('The provided ReadableStream is locked or has been read from')
+      return [new Body(value), null]
+    }
+  }
+  return [new Body($.encodeText($.usv(value))), 'text/plain;charset=UTF-8']
+}
+
+$.part({ isToken, byteText, cleanValue, isValue, isForbidden, findHeader, cleanMethod, Flow, Body, extract })
+"##
+
+/// `fetch` and its classes.
+pub const SOURCE_FETCH: str = r##"
+const {
+  List, Map, Set, TypeError, RangeError, Symbol, Uint8Array, define, described, ownKeys, iterable, isObject, need, options, word, KEY,
+  rejected,
+} = $.use('base')
+const { isToken, byteText, cleanValue, isValue, isForbidden, findHeader, cleanMethod, Flow, Body, extract } = $.use('http')
+const parseJson = JSON.parse, printJson = JSON.stringify
+
+// --- Headers --------------------------------------------------------------------------------------
+
+let makeHeaders, listOf
+
+class Headers {
+  // Names and values in turn, and who may change what: 'none', 'request', 'request-no-cors',
+  // 'response' or 'immutable'.
+  #list = new List
+  #guard = 'none'
+
+  constructor(init = undefined) { if (init !== undefined) fill(this, init) }
+
+  append(name, value) {
+    need(arguments, 2, 'execute \'append\' on \'Headers\'')
+    const [n, v] = this.#check(name, value) ?? []
+    if (n === undefined) return
+    if (this.#guard === 'request-no-cors') {
+      const old = findHeader(this.#list, n.toLowerCase())
+      if (!isSafelisted(n, old === null ? v : `${old}, ${v}`)) return
+    }
+    this.#list.push(n, v)
+    if (this.#guard === 'request-no-cors') this.#remove('range')
+  }
+
+  delete(name) {
+    need(arguments, 1, 'execute \'delete\' on \'Headers\'')
+    const [n] = this.#check(name, '') ?? []
+    if (n === undefined) return
+    const lower = n.toLowerCase()
+    if (this.#guard === 'request-no-cors' && !SAFELISTED.has(lower) && lower !== 'range') return
+    this.#remove(lower)
+  }
+
+  get(name) {
+    need(arguments, 1, 'execute \'get\' on \'Headers\'')
+    return findHeader(this.#list, checkName(name).toLowerCase())
+  }
+
+  getSetCookie() {
+    const list = this.#list, out = []
+    for (let i = 0; i < list.length; i += 2) if (list[i].toLowerCase() === 'set-cookie') out[out.length] = list[i + 1]
+    return out
+  }
+
+  has(name) {
+    need(arguments, 1, 'execute \'has\' on \'Headers\'')
+    return findHeader(this.#list, checkName(name).toLowerCase()) !== null
+  }
+
+  set(name, value) {
+    need(arguments, 2, 'execute \'set\' on \'Headers\'')
+    const [n, v] = this.#check(name, value) ?? []
+    if (n === undefined || this.#guard === 'request-no-cors' && !isSafelisted(n, v)) return
+    const lower = n.toLowerCase()
+    const old = this.#list, list = this.#list = new List
+    let found = false
+    for (let i = 0; i < old.length; i += 2) {
+      if (old[i].toLowerCase() !== lower) list.push(old[i], old[i + 1])
+      else if (!found) {
+        list.push(old[i], v)
+        found = true
+      }
+    }
+    if (!found) list.push(n, v)
+    if (this.#guard === 'request-no-cors') this.#remove('range')
+  }
+
+  // A name and a value that may go in, or nothing when they have to be left out.
+  #check(name, value) {
+    name = checkName(name)
+    value = cleanValue(value)
+    if (!isValue(value)) throw new TypeError(`Failed to execute on 'Headers': Invalid value`)
+    if (this.#guard === 'immutable') throw new TypeError('Headers are immutable')
+    if (this.#guard === 'request' && isForbidden(name, value)) return
+    if (this.#guard === 'response' && /^set-cookie2?$/i.test(name)) return
+    return [name, value]
+  }
+
+  #remove(lower) {
+    const old = this.#list
+    this.#list = new List
+    for (let i = 0; i < old.length; i += 2) if (old[i].toLowerCase() !== lower) this.#list.push(old[i], old[i + 1])
+  }
+
+  // What scripts go through: in order of the names, which are in lower case and each there once.
+  static #sorted(headers) {
+    const list = headers.#list, names = new Set, out = new List
+    for (let i = 0; i < list.length; i += 2) names.add(list[i].toLowerCase())
+    const sorted = new List
+    for (const name of names) sorted.push(name)
+    sorted.sort()
+    for (const name of sorted) {
+      if (name !== 'set-cookie') out.push(name, findHeader(list, name))
+      else for (const value of headers.getSetCookie()) out.push(name, value)
+    }
+    return out
+  }
+
+  static {
+    iterable(this, headers => Headers.#sorted(headers))
+    listOf = headers => headers.#list
+    makeHeaders = (guard, list = undefined) => {
+      const headers = new Headers
+      if (list) for (let i = 0; i < list.length; i++) headers.#list.push(list[i])
+      headers.#guard = guard
+      return headers
+    }
+  }
+}
+
+const isHeaders = v => {
+  try { return !!listOf(v) } catch { return false }
+}
+
+const checkName = name => {
+  name = byteText(name)
+  if (!isToken(name)) throw new TypeError(`Failed to execute on 'Headers': Invalid name`)
+  return name
+}
+
+const fill = (headers, init) => {
+  if (!isObject(init)) throw new TypeError('Failed to construct \'Headers\': The provided value is not of type \'(record<ByteString, ByteString> or sequence<sequence<ByteString>>)\'.')
+  const make = init[Symbol.iterator]
+  if (make === undefined || make === null) {
+    const pairs = new Map
+    for (const key of ownKeys(init)) if (described(init, key)?.enumerable) pairs.set(byteText(key), byteText(init[key]))
+    for (const [name, value] of pairs) headers.append(name, value)
+    return
+  }
+  const pairs = new List
+  for (const pair of { [Symbol.iterator]: () => $.call(make, init) }) {
+    if (!isObject(pair)) throw new TypeError('Failed to construct \'Headers\': The provided value cannot be converted to a sequence.')
+    const [...both] = pair
+    if (both.length !== 2) throw new TypeError('Failed to construct \'Headers\': Invalid value')
+    pairs.push([byteText(both[0]), byteText(both[1])])
+  }
+  for (const [name, value] of pairs) headers.append(name, value)
+}
+
+// What a request without CORS may carry.
+const SAFELISTED = new Set(['accept', 'accept-language', 'content-language', 'content-type'])
+const isSafelisted = (name, value) => {
+  const lower = name.toLowerCase()
+  if (!SAFELISTED.has(lower) || value.length > 128) return false
+  if (lower === 'accept') return !UNSAFE.test(value)
+  if (lower !== 'content-type') return !/[^0-9A-Za-z *,\-.;=]/.test(value)
+  if (UNSAFE.test(value)) return false
+  const essence = $.mediaType(value)?.[0]
+  return essence === 'application/x-www-form-urlencoded' || essence === 'multipart/form-data' || essence === 'text/plain'
+}
+const UNSAFE = /[\0-\x08\x0A-\x1F"():<>?@[\\\]{}\x7F]/
+
+// --- Bodies ---------------------------------------------------------------------------------------
+
+// Gives a class what Request and Response share. `stateOf(object)` has its `body`, or null, and its
+// `headers`, a list.
+const mixin = (Class, stateOf) => {
+  const read = (object, name, convert) => {
+    const out = $.promise()
+    const no = e => $.reject(out, e)
+    try {
+      const { body, headers } = stateOf(object)
+      if (body?.unusable) throw new TypeError(`Failed to execute '${name}' on '${Class.name}': body stream already read`)
+      const ok = bytes => {
+        try { $.resolve(out, convert(bytes, () => $.mediaType(findHeader(headers(), 'content-type') ?? ''))) } catch (e) { no(e) }
+      }
+      body ? body.read(ok, no) : ok(new Uint8Array)
+    } catch (e) { no(e) }
+    return out
+  }
+  const members = {
+    get body() { return stateOf(this).body?.stream ?? null },
+    get bodyUsed() { return !!stateOf(this).body?.disturbed },
+    arrayBuffer() { return read(this, 'arrayBuffer', bytes => bytes.buffer) },
+    blob() {
+      return read(this, 'blob', (bytes, media) => $.use('blob').makeBlob(bytes, $.use('blob').cleanType(media()?.[3] ?? '')))
+    },
+    bytes() { return read(this, 'bytes', bytes => bytes) },
+    formData() { return read(this, 'formData', (bytes, media) => $.use('formdata').decodeForm(bytes, media())) },
+    json() { return read(this, 'json', bytes => parseJson($.utf8Text(bytes))) },
+    text() { return read(this, 'text', bytes => $.utf8Text(bytes)) },
+    textStream() {
+      const { body } = stateOf(this)
+      if (body?.unusable) throw new TypeError(`Failed to execute 'textStream' on '${Class.name}': body stream already read`)
+      return $.use('codecs').textOf(body?.stream ?? $.use('streams').makeReadable({ start: s => s.close() }, 0))
+    },
+  }
+  for (const name of ownKeys(members)) define(Class.prototype, name, described(members, name))
+}
+
+// --- Request --------------------------------------------------------------------------------------
+
+const POLICIES = ['', 'no-referrer', 'no-referrer-when-downgrade', 'same-origin', 'origin', 'strict-origin', 'origin-when-cross-origin', 'strict-origin-when-cross-origin', 'unsafe-url']
+const HREF = 0, ORIGIN = 1, USER = 3, PASSWORD = 4
+
+let requestOf
+
+class Request {
+  // Its parts, with `body`, `referrer` ('client', '' for none, or an address), and `blob`: what a `blob:`
+  // address meant when the request was made.
+  #r
+  #headers
+  #signal = null
+
+  constructor(input, init = undefined) {
+    if (input === KEY) {
+      this.#r = init
+      this.#headers = init.made
+      return
+    }
+    need(arguments, 1, 'construct \'Request\'')
+    const from = isObject(input) && #r in input ? input : null
+    if (!from) input = $.usv(input)
+    const {
+      body, cache, credentials, duplex, headers, integrity, keepalive, method, mode, priority, redirect, referrer,
+      referrerPolicy, signal, window,
+    } = options(init)
+    const words = {
+      cache: cache !== undefined ? word(cache, ['default', 'no-store', 'reload', 'no-cache', 'force-cache', 'only-if-cached'], 'RequestCache') : undefined,
+      credentials: credentials !== undefined ? word(credentials, ['omit', 'same-origin', 'include'], 'RequestCredentials') : undefined,
+      duplex: duplex !== undefined ? word(duplex, ['half'], 'RequestDuplex') : undefined,
+      mode: mode !== undefined ? word(mode, ['navigate', 'same-origin', 'no-cors', 'cors'], 'RequestMode') : undefined,
+      priority: priority !== undefined ? word(priority, ['high', 'low', 'auto'], 'RequestPriority') : undefined,
+      redirect: redirect !== undefined ? word(redirect, ['follow', 'error', 'manual'], 'RequestRedirect') : undefined,
+      policy: referrerPolicy !== undefined ? word(referrerPolicy, POLICIES, 'ReferrerPolicy') : undefined,
+    }
+    let r
+    if (from) r = { ...from.#r, body: null }
+    else {
+      const parts = $.resolveUrl(input)
+      if (!parts) throw new TypeError(`Failed to construct 'Request': Failed to parse URL from ${input}`)
+      if (parts[USER] || parts[PASSWORD]) throw new TypeError(`Failed to construct 'Request': Request cannot be constructed from a URL that includes credentials: ${input}`)
+      r = {
+        method: 'GET', url: parts[HREF], body: null, referrer: 'client', policy: '', mode: 'cors', credentials: 'same-origin',
+        cache: 'default', redirect: 'follow', integrity: '', keepalive: false, made: null, blob: $.blobAt(parts[HREF]),
+      }
+    }
+    if (window !== undefined && window !== null) throw new TypeError('Failed to construct \'Request\': member window is not null')
+    const any = [body, cache, credentials, duplex, headers, integrity, keepalive, method, mode, priority, redirect, referrer, referrerPolicy, signal, window]
+    let isEmpty = true
+    for (let i = 0; i < any.length; i++) if (any[i] !== undefined) isEmpty = false
+    if (!isEmpty) {
+      if (r.mode === 'navigate') r.mode = 'same-origin'
+      r.referrer = 'client'
+      r.policy = ''
+    }
+    if (referrer !== undefined) {
+      const text = $.usv(referrer)
+      const parts = text === '' ? null : $.resolveUrl(text)
+      if (text !== '' && !parts) throw new TypeError(`Failed to construct 'Request': Referrer '${text}' is not a valid URL.`)
+      if (!parts) r.referrer = ''
+      else r.referrer = parts[HREF] === 'about:client' || parts[ORIGIN] !== $.origin() ? 'client' : parts[HREF]
+    }
+    if (words.policy !== undefined) r.policy = words.policy
+    if (words.mode === 'navigate') throw new TypeError('Failed to construct \'Request\': Cannot construct a Request with a RequestInit whose mode member is set as \'navigate\'.')
+    if (words.mode !== undefined) r.mode = words.mode
+    if (words.credentials !== undefined) r.credentials = words.credentials
+    if (words.cache !== undefined) r.cache = words.cache
+    if (r.cache === 'only-if-cached' && r.mode !== 'same-origin') throw new TypeError('Failed to construct \'Request\': \'only-if-cached\' can be set only with \'same-origin\' mode')
+    if (words.redirect !== undefined) r.redirect = words.redirect
+    if (integrity !== undefined) r.integrity = `${integrity}`
+    if (keepalive !== undefined) r.keepalive = !!keepalive
+    if (method !== undefined) {
+      const text = byteText(method), clean = cleanMethod(text)
+      if (clean === null) throw new TypeError(`Failed to construct 'Request': '${text}' is not a valid HTTP method.`)
+      if (clean === undefined) throw new TypeError(`Failed to construct 'Request': '${text}' HTTP method is unsupported.`)
+      r.method = clean
+    }
+    // The signal follows the given one. Most requests have none.
+    const follow = signal !== undefined ? $.use('abort').signalIn(signal, false) : from ? from.#signal : null
+    if (follow) this.#signal = $.use('abort').AbortSignal.any([follow])
+    if (r.mode === 'no-cors' && !/^(GET|HEAD|POST)$/.test(r.method)) throw new TypeError(`Failed to construct 'Request': '${r.method}' is unsupported in no-cors mode.`)
+    this.#headers = makeHeaders(r.mode === 'no-cors' ? 'request-no-cors' : 'request')
+    if (headers !== undefined && !isHeaders(headers)) fill(this.#headers, headers)
+    else if (headers !== undefined || from) {
+      const list = listOf(headers ?? from.#headers)
+      for (let i = 0; i < list.length; i += 2) this.#headers.append(list[i], list[i + 1])
+    }
+    const old = from?.#r.body
+    const isBare = r.method === 'GET' || r.method === 'HEAD'
+    if ((body !== undefined && body !== null || old) && isBare) throw new TypeError('Failed to construct \'Request\': Request with GET/HEAD method cannot have body.')
+    if (body !== undefined && body !== null) {
+      const [made, type] = extract(body)
+      if (type !== null && !this.#headers.has('content-type')) this.#headers.append('Content-Type', type)
+      if (!made.bytes) {
+        if (words.duplex === undefined) throw new TypeError('Failed to construct \'Request\': The `duplex` member must be specified for a request with a streaming body')
+        if (r.mode !== 'same-origin' && r.mode !== 'cors') throw new TypeError('Failed to construct \'Request\': If request is made from ReadableStream, mode should be "same-origin" or "cors"')
+        if (r.keepalive) throw new TypeError('Failed to construct \'Request\': A request with a streaming body cannot be keepalive')
+      }
+      r.body = made
+    } else if (old) {
+      if (old.unusable) throw new TypeError('Failed to construct \'Request\': Cannot construct a Request with a Request object that has already been used.')
+      r.body = old.take()
+    }
+    this.#r = r
+  }
+
+  get method() { return this.#r.method }
+  get url() { return this.#r.url }
+  get headers() { return this.#headers }
+  get destination() {
+    this.#r
+    return ''
+  }
+  get referrer() { return this.#r.referrer === 'client' ? 'about:client' : this.#r.referrer }
+  get referrerPolicy() { return this.#r.policy }
+  get mode() { return this.#r.mode }
+  get credentials() { return this.#r.credentials }
+  get cache() { return this.#r.cache }
+  get redirect() { return this.#r.redirect }
+  get integrity() { return this.#r.integrity }
+  get keepalive() { return this.#r.keepalive }
+  get isReloadNavigation() {
+    this.#r
+    return false
+  }
+  get isHistoryNavigation() {
+    this.#r
+    return false
+  }
+  get signal() {
+    this.#r
+    return this.#signal ??= $.use('abort').makeSignal()
+  }
+  get duplex() {
+    this.#r
+    return 'half'
+  }
+
+  clone() {
+    const r = this.#r
+    if (r.body?.unusable) throw new TypeError('Failed to execute \'clone\' on \'Request\': Request body is already used')
+    const made = makeHeaders(r.mode === 'no-cors' ? 'request-no-cors' : 'request', listOf(this.#headers))
+    const copy = new Request(KEY, { ...r, body: r.body && r.body.clone(), made })
+    copy.#signal = $.use('abort').AbortSignal.any([this.signal])
+    return copy
+  }
+
+  static {
+    requestOf = request => ({ r: request.#r, headers: listOf(request.#headers), signal: request.#signal })
+    mixin(this, request => ({ body: request.#r.body, headers: () => listOf(request.#headers) }))
+  }
+}
+
+// --- Response -------------------------------------------------------------------------------------
+
+const isBodyless = status => status === 101 || status === 103 || status === 204 || status === 205 || status === 304
+
+class Response {
+  // `{ type, url, redirected, status, statusText, body }`
+  #r = { type: 'default', url: '', redirected: false, status: 200, statusText: '', body: null }
+  #headers
+
+  constructor(body = null, init = undefined) {
+    if (body === KEY) {
+      this.#r = init.r
+      this.#headers = init.headers
+      return
+    }
+    // A stream is checked before the rest, and a page may have changed it by then.
+    const made = body === null ? null : extract(body)
+    this.#start(init)
+    if (made) this.#give(...made)
+  }
+
+  #start(init) {
+    const { headers, status, statusText } = options(init)
+    if (status !== undefined) {
+      const n = Number(status)
+      this.#r.status = (Math.trunc(n) || 0) & 0xFFFF
+      if (!(this.#r.status >= 200 && this.#r.status <= 599)) throw new RangeError(`Failed to construct 'Response': The status provided (${this.#r.status}) is outside the range [200, 599].`)
+    }
+    if (statusText !== undefined) {
+      this.#r.statusText = byteText(statusText)
+      if (/[^\t -~\x80-\xFF]/.test(this.#r.statusText)) throw new TypeError('Failed to construct \'Response\': Invalid statusText')
+    }
+    this.#headers = makeHeaders('response')
+    if (headers !== undefined) isHeaders(headers) ? copyInto(this.#headers, headers) : fill(this.#headers, headers)
+  }
+
+  #give(body, type) {
+    if (isBodyless(this.#r.status)) throw new TypeError('Failed to construct \'Response\': Response with null body status cannot have body')
+    this.#r.body = body
+    if (type !== null && !this.#headers.has('content-type')) this.#headers.append('Content-Type', type)
+  }
+
+  static error() { return makeResponse({ type: 'error', status: 0 }, []) }
+
+  static json(data, init = undefined) {
+    need(arguments, 1, 'execute \'json\' on \'Response\'')
+    const text = printJson(data)
+    if (text === undefined) throw new TypeError('Failed to execute \'json\' on \'Response\': The data is not JSON serializable')
+    const response = new Response
+    response.#start(init)
+    response.#give(new Body($.encodeText(text)), 'application/json')
+    return response
+  }
+
+  static redirect(url, status = 302) {
+    need(arguments, 1, 'execute \'redirect\' on \'Response\'')
+    const parts = $.resolveUrl($.usv(url))
+    if (!parts) throw new TypeError(`Failed to execute 'redirect' on 'Response': Failed to parse URL from ${url}`)
+    status = (Math.trunc(Number(status)) || 0) & 0xFFFF
+    if (status !== 301 && status !== 302 && status !== 303 && status !== 307 && status !== 308) throw new RangeError('Failed to execute \'redirect\' on \'Response\': Invalid status code')
+    return makeResponse({ type: 'default', status }, ['Location', parts[HREF]])
+  }
+
+  get type() { return this.#r.type }
+  get url() { return this.#r.url }
+  get redirected() { return this.#r.redirected }
+  get status() { return this.#r.status }
+  get ok() { return this.#r.status >= 200 && this.#r.status <= 299 }
+  get statusText() { return this.#r.statusText }
+  get headers() { return this.#headers }
+
+  clone() {
+    const r = this.#r
+    if (r.body?.unusable) throw new TypeError('Failed to execute \'clone\' on \'Response\': Response body is already used')
+    const guard = r.type === 'default' ? 'response' : 'immutable'
+    return new Response(KEY, { r: { ...r, body: r.body && r.body.clone() }, headers: makeHeaders(guard, listOf(this.#headers)) })
+  }
+
+  static { mixin(this, response => ({ body: response.#r.body, headers: () => listOf(response.#headers) })) }
+}
+
+const copyInto = (headers, from) => {
+  const list = listOf(from)
+  for (let i = 0; i < list.length; i += 2) headers.append(list[i], list[i + 1])
+}
+
+const makeResponse = (r, headers) => new Response(KEY, {
+  r: { type: 'basic', url: '', redirected: false, status: 200, statusText: '', body: null, ...r }, headers: makeHeaders('immutable', headers),
+})
+
+// --- fetch ----------------------------------------------------------------------------------------
+
+const TYPES = { basic: 'basic', cors: 'cors', opaque: 'opaque', opaqueRedirect: 'opaqueredirect' }
+
+const { fetch } = {
+  fetch(input, init = undefined) {
+    let request
+    try {
+      need(arguments, 1, 'execute \'fetch\' on \'Window\'')
+      request = new Request(input, init)
+    } catch (e) { return rejected(e) }
+    return send(requestOf(request))
+  },
+}
+
+// Sends what `requestOf` gives, and answers with a promise for the response.
+const send = ({ r, headers, signal }) => {
+  const out = $.promise()
+  const flow = new Flow
+  let id = 0, forget = () => {}, settled = false
+  const stop = reason => {
+    if (id) $.abortRequest(id)
+    r.body?.cancel(reason)
+    $.reject(out, reason)
+    flow.fail(reason)
+  }
+  if (signal) {
+    const { whenAborted } = $.use('abort')
+    forget = whenAborted(signal, reason => {
+      settled = true
+      stop(reason)
+    })
+    if (settled) return out
+  }
+  flow.drop = () => {
+    forget()
+    if (id && !flow.done) $.abortRequest(id)
+  }
+  const got = (what, ...rest) => {
+    if (what === 'head') {
+      const [status, statusText, url, redirected, headers, visibility] = rest
+      const isHidden = visibility === 'opaque' || visibility === 'opaqueRedirect'
+      const body = isHidden || isBodyless(status) || r.method === 'HEAD' ? null : new Body(flow)
+      $.resolve(out, makeResponse(isHidden
+        ? { type: TYPES[visibility], url: visibility === 'opaque' ? '' : url, status: 0 }
+        : { type: TYPES[visibility], url, redirected, status, statusText, body }, isHidden ? [] : headers))
+    } else if (what === 'body') flow.push(rest[0])
+    else if (what === 'done') {
+      forget()
+      flow.end()
+    } else {
+      forget()
+      $.reject(out, new TypeError('Failed to fetch'))
+      flow.fail(new TypeError('network error'))
+    }
+  }
+  const go = bytes => {
+    if (settled) return
+    id = $.send(got, r.method, r.url, headers, bytes, r.mode, r.credentials, r.cache, r.redirect, r.referrer, r.policy, r.integrity, r.blob)
+  }
+  r.body ? r.body.read(go, e => { if (!settled) $.reject(out, e) }) : go()
+  return out
+}
+
+$.part({ fetch, Headers, Request, Response, send })
+"##

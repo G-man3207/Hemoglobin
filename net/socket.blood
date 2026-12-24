@@ -1,0 +1,236 @@
+namespace hemo.net
+
+/// A WebSocket that a page wants.
+struct Plan {
+    /// Its address with `http:` for `ws:`, since it starts as a request.
+    quest: Quest
+    protocols: Vec<str>
+}
+
+/// What the page does with a socket.
+enum Mail {
+    Text(str)
+    Data(Vec<u8>)
+    Close { code: u16, reason: str }
+}
+
+/// The longest message a server may send.
+const MAX_MESSAGE: u64 = 64 * 1024 * 1024
+
+/// How a socket ended.
+struct End { code: u16, reason: str, clean: bool }
+
+/// Opens a WebSocket for page `tab`.
+pub fn Net.open_socket(n: Net, tab: u32, id: u32, address: str, protocols: Vec<str>) {
+    let key = n.key(tab) ?? return
+    let made = try n.plan_socket(key, address, protocols)
+    match move made {
+        .Ok(p) => {
+            let host = p.quest.to.authority()
+            let size = 4 * address.len()
+            for name in protocols { size += 4 * name.len() }
+            n.add(key, id, host, true, size, .Talk(p))
+        }
+        .Err(why) => {
+            n.note(key, Entry.refused("GET", address, if why is .Failed(text) { text } else { "" }))
+            std.sync.Shared.with_mutex(n.state, { mut s => s.news.push((key, .SocketClosed { id, code: 1006, reason: "", clean: false })) })
+            n.waker.wake()
+        }
+    }
+}
+
+pub fn Net.send_text(n: Net, tab: u32, id: u32, move text: str) { n.post(tab, id, .Text(text)) }
+
+pub fn Net.send_data(n: Net, tab: u32, id: u32, move data: Vec<u8>) { n.post(tab, id, .Data(data)) }
+
+pub fn Net.close_socket(n: Net, tab: u32, id: u32, code: u16, reason: str) { n.post(tab, id, .Close { code, reason: reason.clone() }) }
+
+priv fn Net.post(n: Net, tab: u32, id: u32, move m: Mail) {
+    let key = n.key(tab) ?? return
+    call(std.sync.Shared.with_mutex(n.state, { mut s => s.post(key, id, move m) }))
+}
+
+/// Puts something in the mail of a socket. Answers the thread to wake.
+priv fn State.post(mut s: State, tab: u64, id: u32, move m: Mail) -> Vec<std.sys.Waker> {
+    let wakers: Vec<std.sys.Waker> = Vec.new_linear()
+    for i in 0..s.jobs.len_linear() {
+        if s.jobs[i].tab != tab || s.jobs[i].id != id { continue }
+        s.jobs[i].size += match m { .Text(t) => t.len(), .Data(d) => d.len(), .Close { .. } => 0 }
+        // A page that sends faster than the network takes would fill our memory.
+        if s.bytes_of(tab) <= MAX_BYTES { s.jobs[i].mail.push(move m) } else { s.jobs[i].mail = [.Close { code: 0, reason: "" }] }
+        if s.jobs[i].waker is .Some(w) { wakers.push_linear(w.share()) }
+        return wakers
+    }
+    wakers
+}
+
+priv fn Net.take_mail(n: Net, key: u64) -> Vec<Mail> {
+    std.sync.Shared.with_mutex(n.state, { mut s =>
+        if s.job(key) is .Some(i) {
+            s.jobs[i].size = 0
+            std.mem.take(mut s.jobs[i].mail)
+        } else { [] }
+    })
+}
+
+priv fn Net.plan_socket(n: Net, tab: u64, address: str, protocols: Vec<str>) -> Plan fails { Error } {
+    let from = n.document(tab) ?? fail .Failed("This page has no document yet")
+    let to = url.parse(address, .None) catch { url.BadUrl { .. } => fail .Failed("This is not an address") }
+    match to.scheme {
+        "ws" | "http" => to.scheme = "http"
+        "wss" | "https" => to.scheme = "https"
+        _ => fail .Failed("A WebSocket can't go to a ${to.scheme}: address")
+    }
+    to.fragment = .None
+    if !protocols.all({ p => url.is_token(p) }) { fail .Failed("This is not a list of protocols") }
+    let r = page.Request {
+        id: 0, url: to.text(), method: "GET", headers: [], body: [], purpose: .Other, mode: .Cors, credentials: .Include,
+        redirect: .Error, cache: .NoStore, referrer: "", referrer_policy: "", integrity: "",
+    }
+    Plan { quest: Quest.of(move r, from)?, protocols: protocols.clone() }
+}
+
+/// Opens a socket and carries messages both ways until it ends.
+fn Net.talk(n: Net, mut h: Hand, move p: Plan) needs { Outside } {
+    let e = Entry { method: "GET", url: short(p.quest.to.text().replace("http", "ws")), key: std.sync.next_unique_id(), begun: std.sys.Clock.now() }
+    n.note(h.tab, e)
+    let result = try n.converse(mut h, mut p.quest, p.protocols, mut e)
+    e.time = .Some(((std.sys.Clock.now() - e.begun) / 1_000_000).to_u32())
+    let end = match result {
+        .Ok(end) => End { code: end.code, reason: end.reason.clone(), clean: end.clean }
+        .Err(why) => {
+            e.error = if why is .Failed(text) { short(text) } else { "aborted" }
+            End { code: 1006, reason: "", clean: false }
+        }
+    }
+    n.note(h.tab, e)
+    n.tell(mut h, .SocketClosed { id: h.id, code: end.code, reason: end.reason, clean: end.clean }) ?? ()
+}
+
+priv fn Net.converse(n: Net, mut h: Hand, mut q: Quest, protocols: Vec<str>, mut e: Entry) -> End needs { Outside } fails { Error } {
+    n.route(mut q)?
+    let from = q.from ?? fail .Aborted
+    let c = n.connect(mut h, q.to, from.space)?
+    defer c.close()
+    let protocol = n.shake_hands(mut h, mut c, q, protocols, mut e)?
+    let mail = n.take_mail(h.key)
+    // Closed before it was open.
+    if mail.any({ m => m is .Close { .. } }) { return End { code: 1006, reason: "", clean: false } }
+    n.tell(mut h, .SocketOpened { id: h.id, protocol: move protocol })?
+
+    let ws = opened()?
+    let heard: Vec<http.WsEvent> = []
+    let until = FOREVER
+    // Bytes of a message whose end hasn't come.
+    let part: u64 = 0
+    loop {
+        h.check(n)?
+        for m in mail {
+            let key = mask()?
+            // It fails when the conversation is over, and then nobody listens anyway.
+            match m {
+                .Text(text) => ws.send_text(text, key) ?? ()
+                .Data(data) => ws.send_binary(data, key) ?? ()
+                .Close { code: 0, .. } => fail .Failed("The page sends more than the network takes")
+                .Close { code, reason } => {
+                    let how = if code == 1005 { http.WsClose.NoStatus } else { http.WsClose.try_new(code, reason) ?? http.WsClose.normal() }
+                    ws.close(how, key) ?? ()
+                    until = std.sys.Clock.now() + 10 * SECOND
+                }
+            }
+        }
+        mail = []
+        while ws.has_pending_reply() { if !ws.encode_next_reply(mask()?) { break } }
+        let clear = true
+        loop {
+            let waiting = ws.tx_view().to_vec()
+            let (took, left) = c.offer(waiting)?
+            ws.consume_tx(took)
+            clear = left
+            if !clear || took == waiting.len() { break }
+        }
+        let end: Option<End> = .None
+        for event in move heard {
+            match event {
+                .Message(.Text(text)) => n.tell(mut h, .SocketText { id: h.id, text: text.clone() })?
+                .Message(.Binary(data)) => n.tell(mut h, .SocketData { id: h.id, data: data.clone() })?
+                .Closed(.Clean(.Status { code, reason })) => end = .Some(End { code, reason: reason.clone(), clean: true })
+                .Closed(.Clean(.NoStatus)) => end = .Some(End { code: 1005, reason: "", clean: true })
+                .Closed(.Abnormal) => end = .Some(End { code: 1006, reason: "", clean: false })
+                _ => {}
+            }
+        }
+        heard = []
+        if end is .Some(x) { return End { code: x.code, reason: x.reason.clone(), clean: x.clean } }
+
+        // The first messages can come together with the handshake.
+        let got = if c.rx.is_empty() { c.collect()? } else { Got.Bytes }
+        if got is .Late {
+            let want = std.sys.Interest.of(.Readable)
+            if c.wait(n, mut h, if clear { want } else { want.with(.Writable) }, until)? is .Late {
+                return End { code: 1006, reason: "", clean: false }
+            }
+            mail = n.take_mail(h.key)
+        } else if got is .End {
+            ws.on_eof(mut heard)
+        }
+        if !c.rx.is_empty() {
+            ws.receive(c.rx.view_of(), mut heard) catch {
+                http.WsError.TooLarge { .. } => fail .Failed("The server sent a message of more than ${MAX_MESSAGE / 1024 / 1024} MB")
+                why => fail .Failed("The server breaks the rules of WebSockets ($why)")
+            }
+            part = if heard.any({ m => m is .Message(_) }) { 0 } else { part + c.rx.len() }
+            n.gather(h.key, part)?
+            c.rx.clear()
+        }
+    }
+}
+
+/// The request that turns a connection into a socket. Answers the protocol the server chose.
+priv fn Net.shake_hands(n: Net, mut h: Hand, mut c: Conn, q: Quest, protocols: Vec<str>, mut e: Entry) -> str needs { Outside } fails { Error } {
+    let key = std.enc.base64_str(std.sys.Random.bytes(16) ?? [], .Standard)
+    let cookies = if q.cookie_reach() is .Some(r) { n.cookie_header(q.to, r, wall_seconds()) } else { "" }
+    let headers: Vec<(str, str)> = [
+        ("Connection", "Upgrade"), ("Upgrade", "websocket"), ("User-Agent", n.agent.clone()), ("Origin", if q.from is .Some(d) { d.origin.clone() } else { "null" }),
+        ("Sec-WebSocket-Version", "13"), ("Sec-WebSocket-Key", key.clone()), ("Pragma", "no-cache"), ("Cache-Control", "no-cache"),
+    ]
+    if !n.languages.is_empty() { headers.push(("Accept-Language", n.languages.clone())) }
+    if !protocols.is_empty() { headers.push(("Sec-WebSocket-Protocol", std.text.join(protocols, ", "))) }
+    if !cookies.is_empty() { headers.push(("Cookie", move cookies)) }
+    c.send(n, mut h, write_request("GET", q.to, headers).view_of())?
+    let a = c.answer(n, mut h)?
+    e.status = a.status
+    n.note(h.tab, e)
+    if q.cookie_reach().is_some() { n.take_cookies(q.to, a, wall_seconds()) }
+    if a.status != 101 { fail .Failed("The server answered ${a.status} ${a.reason} instead of opening a WebSocket") }
+    let accept = http.websocket_accept_key(key)
+    let upgraded = std.text.lower(header(a.headers, "upgrade") ?? "") == "websocket"
+    if !upgraded || accept.is_empty() || header(a.headers, "sec-websocket-accept") != .Some(accept) || header(a.headers, "sec-websocket-extensions").is_some() {
+        fail .Failed("The server didn't open the WebSocket properly")
+    }
+    let chosen = header(a.headers, "sec-websocket-protocol") ?? ""
+    if !chosen.is_empty() && !protocols.contains(chosen) { fail .Failed("The server chose a protocol that the page didn't offer: ${short(chosen)}") }
+    chosen
+}
+
+/// `http`'s client knows messages and frames, but can offer a server only one protocol. So the
+/// handshake is ours, and this one gets past its own with an answer we made up.
+priv fn opened() -> http.WsClient fails { Error } {
+    try {
+        let limits = http.WsClientConfig { max_frame_bytes: MAX_MESSAGE, max_message_bytes: MAX_MESSAGE }
+        let ws = http.WsClient.connect("x", "/", [0; 16], [], .None, limits)?
+        ws.consume_tx(ws.tx_view().len())
+        let heard: Vec<http.WsEvent> = []
+        let accept = http.websocket_accept_key("AAAAAAAAAAAAAAAAAAAAAA==")
+        ws.receive("HTTP/1.1 101 OK\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n", mut heard)?
+        ws
+    } catch { _ => fail .Failed("WebSockets don't work") }
+}
+
+/// Every frame has a fresh mask, so that nobody can make a page send bytes that a proxy takes for
+/// something else.
+priv fn mask() -> [u8; 4] needs { std.sys.Random } fails { Error } {
+    let r = std.sys.Random.bytes(4) ?? []
+    if r.len() < 4 { fail .Failed("The system gives no random numbers") }
+    [r[0], r[1], r[2], r[3]]
+}

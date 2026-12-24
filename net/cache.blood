@@ -1,0 +1,142 @@
+namespace hemo.net
+
+/// Responses in memory, for as long as the browser runs.
+struct Cache {
+    all: Vec<Stored> = []
+    size: u64 = 0
+    /// Counts up with every use, to tell old from new.
+    clock: u64 = 0
+}
+
+struct Stored {
+    /// The site of the page, and how far away it is. Pages of other sites can't tell what is here,
+    /// and what an outside server gave never ends up in a page from this computer.
+    owner: str
+    url: str
+    answer: Answer
+    body: Vec<u8>
+    space: Space
+    /// When it came and when it gets stale, in seconds since 1970.
+    came: i64
+    stale: i64
+    /// The headers of the request that decided about the answer (`Vary`).
+    varied: Vec<(str, str)>
+    used: u64 = 0
+}
+
+const MAX_CACHE: u64 = 64 * 1024 * 1024
+const MAX_STORED: u64 = 8 * 1024 * 1024
+
+/// Something to keep for later, or `None` when the server doesn't want that or it's no use. The
+/// body comes afterwards. `sent` are the headers of the request.
+fn Stored.of(owner: str, address: str, a: Answer, sent: [(str, str)], space: Space, now: i64) -> Option<Stored> {
+    let varied: Vec<(str, str)> = []
+    for name in (header(a.headers, "vary") ?? "").split(",") {
+        let name = std.text.lower(name.trim())
+        // Every name costs a copy of what we sent, which can be long, and a server can write many.
+        if name == "*" || varied.len() == 20 { return .None }
+        if !name.is_empty() { varied.push((name.clone(), sent_value(sent, name))) }
+    }
+    let useful = match a.status { 200 | 203 | 404 | 410 => true, _ => false }
+    if !useful || has_directive(a, "no-store") { return .None }
+    let stale = now + lifetime(a, now)
+    if stale <= now && header(a.headers, "etag").is_none() && header(a.headers, "last-modified").is_none() { return .None }
+    // Cookies are taken in once, when the answer comes.
+    let kept = Answer { status: a.status, reason: a.reason.clone(), headers: a.headers.clone(), keeps: false }
+    kept.headers.retain({ h => h.0 != "set-cookie" })
+    .Some(Stored { owner: owner.clone(), url: address.clone(), answer: move kept, body: [], space, came: now, stale, varied: move varied })
+}
+
+/// How many seconds the answer is good without asking again.
+// Without a word from the server we always ask again. Others guess, and then show old files of
+// a server whose files are being worked on.
+priv fn lifetime(a: Answer, now: i64) -> i64 {
+    if has_directive(a, "no-cache") { return 0 }
+    let age = std.num.parse_i64(header(a.headers, "age") ?? "0") ?? 0
+    if directive(a, "max-age") is .Some(text) {
+        let seconds = std.num.parse_i64(text) ?? return 0
+        return std.num.clamp(seconds - age, 0, 366 * 86400)
+    }
+    let expires = moment(header(a.headers, "expires") ?? return 0) ?? return 0
+    let date = moment(header(a.headers, "date") ?? "") ?? now
+    std.num.clamp(expires - date - age, 0, 366 * 86400)
+}
+
+/// What `Cache-Control` says after `name=`.
+fn directive(a: Answer, name: str) -> Option<str> {
+    for part in (header(a.headers, "cache-control") ?? "").split(",") {
+        let (key, value) = split_pair(part)
+        if std.text.eq_ignore_ascii_case(key, name) { return .Some(value.replace("\"", "")) }
+    }
+    .None
+}
+
+fn has_directive(a: Answer, name: str) -> bool { directive(a, name).is_some() }
+
+priv fn sent_value(sent: [(str, str)], name: str) -> str {
+    for i in 0..sent.len() { if std.text.eq_ignore_ascii_case(sent[i].0, name) { return sent[i].1.clone() } }
+    ""
+}
+
+/// What is there for a request with the headers `sent`.
+fn Cache.find(mut c: Cache, owner: str, address: str, sent: [(str, str)]) -> Option<Stored> {
+    let at = c.place(owner, address) ?? return .None
+    for i in 0..c.all[at].varied.len() {
+        if sent_value(sent, c.all[at].varied[i].0) != c.all[at].varied[i].1 { return .None }
+    }
+    c.clock += 1
+    c.all[at].used = c.clock
+    .Some(c.all[at].clone())
+}
+
+priv fn Cache.place(c: Cache, owner: str, address: str) -> Option<u64> {
+    for i in 0..c.all.len() { if c.all[i].url == address && c.all[i].owner == owner { return .Some(i) } }
+    .None
+}
+
+fn Cache.put(mut c: Cache, move s: Stored) {
+    c.drop(s.owner, s.url)
+    if s.body.len() > MAX_STORED { return }
+    c.clock += 1
+    s.used = c.clock
+    c.size += s.cost()
+    c.all.push(move s)
+    while c.size > MAX_CACHE {
+        let oldest: u64 = 0
+        for i in 1..c.all.len() { if c.all[i].used < c.all[oldest].used { oldest = i } }
+        c.size -= c.all[oldest].cost()
+        let _ = c.all.swap_remove(oldest) ?? return
+    }
+}
+
+/// Forgets an answer, because a request changed what is there.
+fn Cache.drop(mut c: Cache, owner: str, address: str) {
+    let at = c.place(owner, address) ?? return
+    c.size -= c.all[at].cost()
+    let _ = c.all.swap_remove(at) ?? return
+}
+
+/// Its bytes. Small ones count for more, so that there are never more than 4000 to look through.
+priv fn Stored.cost(s: Stored) -> u64 {
+    let n = s.body.len() + s.url.len() + 16_000
+    for i in 0..s.answer.headers.len() { n += s.answer.headers[i].0.len() + s.answer.headers[i].1.len() }
+    for i in 0..s.varied.len() { n += s.varied[i].0.len() + s.varied[i].1.len() }
+    n
+}
+
+/// Takes over what a `304 Not Modified` says.
+fn Stored.renew(mut s: Stored, a: Answer, now: i64) {
+    for i in 0..a.headers.len() {
+        let name = a.headers[i].0.clone()
+        match name { "content-length" | "content-encoding" | "content-type" | "transfer-encoding" | "set-cookie" | "connection" => continue, _ => {} }
+        s.answer.headers.retain({ h => h.0 != name })
+    }
+    for i in 0..a.headers.len() {
+        match a.headers[i].0 {
+            "content-length" | "content-encoding" | "content-type" | "transfer-encoding" | "set-cookie" | "connection" => {}
+            _ => s.answer.headers.push((a.headers[i].0.clone(), a.headers[i].1.clone()))
+        }
+    }
+    s.came = now
+    s.stale = now + lifetime(s.answer, now)
+}

@@ -1,0 +1,743 @@
+/// `JSON`: from text to values on the heap, and back. Both are loops that keep track of what is
+/// nested themselves, so that no depth exhausts Blood's stack.
+namespace js
+
+@derive(Copy, js.Builtins)
+@js.Builtins(length: 1)
+pub enum JsonFn {
+    @js.Builtins(name: "isRawJSON") IsRawJson
+    @js.Builtins(name: "rawJSON") RawJson
+    @js.Builtins(length: 3) Stringify
+    // The rest is for `JSON_SCRIPT`.
+    Parse
+    /// `$.noted(text)`: the value with its notes. See `JsonReader`.
+    Noted
+    /// `$.create(o, k, v)`: CreateDataProperty, which doesn't mind when it can't.
+    Create
+}
+
+const JSON_SCRIPT: str = r##"
+$.methods($.json(), {
+  parse(text, reviver) {
+    if (!$.isCallable(reviver)) return $.parse(text);
+    const note = $.noted(text);
+    const root = {};
+    $.put(root, "", note[0]);
+    return revive(root, "", note);
+
+    function revive(holder, name, note) {
+      const value = holder[name];
+      const isObject = typeof value === "object" && value !== null || typeof value === "function";
+      const context = {};
+      let parts;
+      if (note !== undefined && $.is(note[0], value)) {
+        if (isObject) parts = note[1];
+        else $.put(context, "source", note[1]);
+      }
+      if (isObject) {
+        const keys = $.isArray(value) ? undefined : $.keys(value);
+        const n = keys === undefined ? $.toLength(value.length) : keys.length;
+        for (let i = 0; i < n; i++) {
+          const key = keys === undefined ? $.toKey(i) : keys[i];
+          const next = revive(value, key, parts === undefined ? undefined : parts[key]);
+          if (next === undefined) $.remove(value, key);
+          else $.create(value, key, next);
+        }
+      }
+      return $.call(reviver, holder, name, value, context);
+    }
+  },
+});
+"##
+
+priv fn init_json(mut p: page.Page) {
+    let o = define_namespace(mut p, "JSON")
+    for i in 0..JsonFn.index(.Parse) {
+        let f = JsonFn.at(i)
+        define_method(mut p, o, JsonFn.name(i), JsonFn.length(i), .Core(.Json(f)))
+    }
+    run_builtin(mut p, "json", JSON_SCRIPT, [
+        ("json", .Core(.JsonObject)), ("parse", .Core(.Json(.Parse))), ("noted", .Core(.Json(.Noted))),
+        ("create", .Core(.Json(.Create))), ("remove", .Core(.Reflect(.DeleteProperty))), ("is", .Core(.Object(.Is))),
+        ("keys", .Core(.Object(.Keys))), ("isArray", .Core(.IsArray)),
+    ])
+}
+
+priv fn json_call(mut p: page.Page, f: JsonFn, a: Args) -> Value fails { Throw } {
+    let v = p.vm.arg(a, 0)
+    match f {
+        .Parse | .Noted => json_parse(mut p, to_str(mut p, v)?, f is .Noted)?
+        .Create => {
+            let k = to_key(mut p, p.vm.arg(a, 1))?
+            Value.bool(define_own(mut p, v.as_obj(), k, Desc.data(p.vm.arg(a, 2), OPEN))?)
+        }
+        .Stringify => json_stringify(mut p, v, p.vm.arg(a, 1), p.vm.arg(a, 2))?
+        .IsRawJson => Value.bool(v.is_obj() && p.vm.objs[v.index()].kind is .RawJson)
+        .RawJson => {
+            let s = to_str(mut p, v)?
+            let n = p.vm.str_len(s)
+            if n == 0 || is_space(p.vm.unit(s, n - 1).to_u32()) { fail syntax_error(mut p, "Invalid value for JSON.rawJSON") }
+            let first = p.vm.unit(s, 0)
+            if is_space(first.to_u32()) || first == '{' || first == '[' {
+                let message = p.vm.json_message(s, JsonProblem { at: 0 })
+                fail syntax_error(mut p, message)
+            }
+            let _ = json_parse(mut p, s, false)?
+            let o = p.vm.add_obj(NO_OBJECT, .RawJson, 0)
+            p.vm.define(o, p.vm.key("rawJSON"), s.value(), ENUMERABLE)
+            o.value()
+        }
+    }
+}
+
+// --- Parsing ------------------------------------------------------------------------------------
+
+/// What is wrong with a text, and where. Without a `what`, the character there doesn't belong.
+struct JsonProblem {
+    what: str = ""
+    at: u64
+}
+
+/// The text being read: bytes when all of it is ASCII, or else UTF-16 units. Behind its end stands
+/// a 0, which stops every loop.
+///
+/// No method takes the `Vm`: the ownership checker would assume the worst of it, for everyone who
+/// calls a function that may get here.
+priv trait JsonText {
+    fn at(t: Self, i: u64) -> u32
+    /// Whether `word` stands at `at`.
+    fn says(t: Self, at: u64, word: str) -> bool
+    /// A copy of what stands from `from` up to `to`.
+    fn cut(t: Self, from: u64, to: u64) -> Chars
+    /// The number there, which is well formed.
+    fn number(t: Self, from: u64, to: u64) -> f64
+    fn is_end(t: Self, at: u64) -> bool
+}
+
+impl JsonText for Vec<u8> {
+    @inline(always)
+    fn at(t: Vec<u8>, i: u64) -> u32 { t[i].to_u32() }
+
+    @inline(always)
+    fn says(t: Vec<u8>, at: u64, word: str) -> bool { std.bytes.starts_with(t.view_of()[at..], word) }
+
+    fn cut(t: Vec<u8>, from: u64, to: u64) -> Chars { .Ascii(std.bytes.to_str(t.view_of()[from..to]) ?? "") }
+
+    fn number(t: Vec<u8>, from: u64, to: u64) -> f64 {
+        std.num.parse_f64_bytes(t.view_of()[from..to]) ?? std.f64.NAN
+    }
+
+    fn is_end(t: Vec<u8>, at: u64) -> bool { at + 1 == t.len() }
+}
+
+impl JsonText for Vec<u16> {
+    @inline(always)
+    fn at(t: Vec<u16>, i: u64) -> u32 { t[i].to_u32() }
+
+    fn says(t: Vec<u16>, at: u64, word: str) -> bool {
+        // A name without zeros can't match beyond the end.
+        for i in 0..word.len() { if t[at + i] != word.byte(i) { return false } }
+        true
+    }
+
+    fn cut(t: Vec<u16>, from: u64, to: u64) -> Chars { .Wide(t.slice(from, to)) }
+
+    fn number(t: Vec<u16>, from: u64, to: u64) -> f64 {
+        let bytes: Vec<u8> = [u.to_u8() for u in t.view_of()[from..to]]
+        std.num.parse_f64_bytes(bytes) ?? std.f64.NAN
+    }
+
+    fn is_end(t: Vec<u16>, at: u64) -> bool { at + 1 == t.len() }
+}
+
+/// An array or object whose end hasn't come yet.
+@derive(Copy)
+struct JsonOpen {
+    kind: JsonKind
+    /// Where its values start in `JsonReader.values`.
+    base: u64
+    /// What a `.Shared` object looks like once the pending value is there.
+    shape: u32
+    /// Where its names start in `JsonReader.names`, for `.Own`.
+    names: u64
+    /// Which value the pending one replaces, because its name came before, or `NO_SLOT`.
+    again: u32
+}
+
+@derive(Copy, Eq)
+enum JsonKind {
+    Array
+    /// An object that looks like others before it, as far as we know.
+    Shared
+    /// An object with too many names, or too unusual ones, to share its shape.
+    Own
+}
+
+struct JsonReader {
+    at: u64
+    /// The values of everything open, one after the other.
+    values: Vec<Value>
+    names: Vec<Key>
+    open: Vec<JsonOpen>
+    /// Whether a reviver wants to know the source of each value. Then `notes` runs beside `values`,
+    /// with an array for each: the value, and its source text or an object with the notes for what
+    /// is in it.
+    noted: bool
+    notes: Vec<Value>
+}
+
+/// `JSON.parse(s)`, or the note for it.
+pub fn json_parse(mut p: page.Page, s: Str, noted: bool) -> Value fails { Throw } {
+    p.vm.flatten(s)
+    let r = JsonReader { at: 0, values: [], names: [], open: [], noted, notes: [] }
+    let bytes: Vec<u8> = if p.vm.strs[s.id].chars is .Ascii(text) { std.bytes.of_str(text) } else { [] }
+    let done = if bytes.len() == p.vm.str_len(s) {
+        bytes.push(0)
+        try json_read(mut r, mut p.vm, bytes)
+    } else {
+        let units = p.vm.units(s)
+        units.push(0)
+        try json_read(mut r, mut p.vm, units)
+    }
+    match done {
+        .Ok(v) => v
+        .Err(e) => {
+            let message = p.vm.json_message(s, e)
+            fail syntax_error(mut p, message)
+        }
+    }
+}
+
+priv fn json_read<T: JsonText>(mut r: JsonReader, mut vm: Vm, t: T) -> Value fails { JsonProblem } {
+    let root = vm.root_shape(vm.proto(.Object))
+    loop {
+        // A value starts here.
+        r.at = json_space(t, r.at)
+        let from = r.at
+        let c = t.at(from)
+        let v = EMPTY
+        if c == '"' {
+            v = json_string(mut r, mut vm, t)?.value()
+        } else if c == '{' || c == '[' {
+            r.at = json_space(t, from + 1)
+            let kind: JsonKind = if c == '{' { .Shared } else { .Array }
+            if t.at(r.at) != (if c == '{' { '}' } else { ']' }) {
+                r.open.push(JsonOpen { kind, base: r.values.len(), shape: root, names: r.names.len(), again: NO_SLOT })
+                if kind == .Shared { json_name(mut r, mut vm, t, "Expected property name or '}' in JSON")? }
+                continue
+            }
+            r.at += 1
+            v = if kind == .Shared { vm.new_object().value() } else { vm.new_array([]).value() }
+        } else if c == '-' || c >= '0' && c <= '9' {
+            v = Value.num(json_number(mut r, t)?)
+        } else {
+            let (word, value) = if c == 't' { ("true", TRUE) } else if c == 'f' { ("false", FALSE) } else { ("null", NULL) }
+            for i in 0..word.len() { if t.at(from + i) != word.byte(i) { fail JsonProblem { at: from + i } } }
+            r.at += word.len()
+            v = value
+        }
+        let note = EMPTY
+        if r.noted {
+            let source = if v.is_obj() { vm.add_obj(NO_OBJECT, .Plain, EXTENSIBLE).value() } else { json_cut(mut vm, t, from, r.at).value() }
+            note = vm.new_array([v, source]).value()
+        }
+        // Put it where it belongs. That may complete what it is in, and so on.
+        loop {
+            r.at = json_space(t, r.at)
+            if r.open.is_empty() {
+                if !t.is_end(r.at) { fail JsonProblem { what: "Unexpected non-whitespace character after JSON", at: r.at } }
+                return if r.noted { note } else { v }
+            }
+            let top = r.open[r.open.len() - 1]
+            if top.again == NO_SLOT {
+                r.values.push(v)
+                if r.noted { r.notes.push(note) }
+            } else {
+                r.values[top.base + top.again.to_u64()] = v
+                if r.noted { r.notes[top.base + top.again.to_u64()] = note }
+            }
+            let next = t.at(r.at)
+            if next == ',' {
+                r.at += 1
+                if top.kind == .Array { break }
+                r.at = json_space(t, r.at)
+                json_name(mut r, mut vm, t, "Expected double-quoted property name in JSON")?
+                break
+            }
+            if top.kind == .Array {
+                if next != ']' { fail JsonProblem { what: "Expected ',' or ']' after array element in JSON", at: r.at } }
+                v = vm.new_array(r.values.slice(top.base, r.values.len())).value()
+            } else {
+                if next != '}' { fail JsonProblem { what: "Expected ',' or '}' after property value in JSON", at: r.at } }
+                v = if top.kind == .Shared {
+                    vm.new_shaped(top.shape, r.values.view_of()[top.base..]).value()
+                } else {
+                    let o = vm.new_object()
+                    for i in top.base..r.values.len() { vm.define(o, r.names[top.names + i - top.base], r.values[i], OPEN) }
+                    o.value()
+                }
+            }
+            r.at += 1
+            if r.noted { note = json_note(mut r, mut vm, top, v) }
+            r.values.truncate(top.base)
+            r.names.truncate(top.names)
+            r.open.truncate(r.open.len() - 1)
+        }
+    }
+}
+
+/// The note for an array or object that is complete, and out with the ones for its parts.
+priv fn json_note(mut r: JsonReader, mut vm: Vm, top: JsonOpen, v: Value) -> Value {
+    let parts = vm.add_obj(NO_OBJECT, .Plain, EXTENSIBLE)
+    for i in 0..(r.notes.len() - top.base) {
+        let k = match top.kind {
+            .Array => Key.from_index(i.to_u32())
+            .Shared => vm.shapes[top.shape].props[i].key
+            .Own => r.names[top.names + i]
+        }
+        vm.define(parts, k, r.notes[top.base + i], OPEN)
+    }
+    r.notes.truncate(top.base)
+    vm.new_array([v, parts.value()]).value()
+}
+
+@inline(always)
+priv fn json_space<T: JsonText>(t: T, from: u64) -> u64 {
+    let at = from
+    loop {
+        let c = t.at(at)
+        if c != ' ' && c != '\n' && c != '\r' && c != '\t' { return at }
+        at += 1
+    }
+}
+
+/// Reads a name and the colon behind it, and finds the place for its value.
+priv fn json_name<T: JsonText>(mut r: JsonReader, mut vm: Vm, t: T, missing: str) fails { JsonProblem } {
+    if t.at(r.at) != '"' { fail JsonProblem { what: missing.clone(), at: r.at } }
+    let top = r.open[r.open.len() - 1]
+    top.again = NO_SLOT
+    let known: u64 = 0
+    if top.kind == .Shared {
+        // Objects come in rows with the same names. So look first whether what followed before
+        // follows again, and save finding out which name it is.
+        for i in 0..std.num.min(vm.shapes[top.shape].steps.len(), 3) {
+            let next = vm.shapes[top.shape].steps[i]
+            if next.flags != OPEN || next.key.is_index() || !vm.atoms[next.key.bits].plain { continue }
+            if vm.strs[vm.atoms[next.key.bits].text.id].chars is .Ascii(name) {
+                if t.says(r.at + 1, name) && t.at(r.at + 1 + name.len()) == '"' {
+                    known = name.len() + 2
+                    top.shape = next.shape
+                    break
+                }
+            }
+        }
+    }
+    if known != 0 {
+        r.at += known
+    } else {
+        let k = vm.key_of(json_string(mut r, mut vm, t)?)
+        if top.kind == .Shared {
+            top.again = vm.find_slot(top.shape, k)
+            if top.again == NO_SLOT {
+                if vm.next_shape(top.shape, k, OPEN) is .Some(next) {
+                    top.shape = next
+                } else {
+                    top.kind = .Own
+                    for x in vm.shapes[top.shape].props { r.names.push(x.key) }
+                }
+            }
+        }
+        // Of two values with one name the last counts: `define` sees to that in the end.
+        if top.kind == .Own { r.names.push(k) }
+    }
+    r.at = json_space(t, r.at)
+    if t.at(r.at) != ':' { fail JsonProblem { what: "Expected ':' after property name in JSON", at: r.at } }
+    r.at += 1
+    r.open[r.open.len() - 1] = top
+}
+
+/// Reads the string that starts at `r.at`.
+priv fn json_string<T: JsonText>(mut r: JsonReader, mut vm: Vm, t: T) -> Str fails { JsonProblem } {
+    let from = r.at + 1
+    let at = from
+    loop {
+        let c = t.at(at)
+        if c == '"' {
+            r.at = at + 1
+            return json_cut(mut vm, t, from, at)
+        }
+        if c == '\\' || c < ' ' { break }
+        at += 1
+    }
+    let units: Vec<u16> = [t.at(i).to_u16() for i in from..at]
+    loop {
+        let c = t.at(at)
+        if c < ' ' {
+            fail JsonProblem { what: if t.is_end(at) { "Unterminated string in JSON" } else { "Bad control character in string literal in JSON" }, at }
+        }
+        at += 1
+        if c == '"' { break }
+        if c == '\\' {
+            c = t.at(at)
+            at += 1
+            match c {
+                '"' | '\\' | '/' => {}
+                'b' => { c = 8 }
+                'f' => { c = 12 }
+                'n' => { c = 10 }
+                'r' => { c = 13 }
+                't' => { c = 9 }
+                'u' => {
+                    c = 0
+                    for _ in 0..4 {
+                        let d = t.at(at)
+                        let digit: u32 = if d < 128 { std.num.digit_value(d.to_u8()).to_u32() } else { 99 }
+                        if digit >= 16 { fail JsonProblem { what: "Bad Unicode escape in JSON", at } }
+                        c = c * 16 + digit
+                        at += 1
+                    }
+                }
+                _ => { fail JsonProblem { what: if t.is_end(at - 1) { "" } else { "Bad escaped character in JSON" }, at: at - 1 } }
+            }
+        }
+        units.push(c.to_u16())
+    }
+    r.at = at
+    vm.new_wide(move units)
+}
+
+priv fn json_cut<T: JsonText>(mut vm: Vm, t: T, from: u64, to: u64) -> Str {
+    if to - from == 1 && t.at(from) < 128 { return vm.ascii_strs[t.at(from)] }
+    match move t.cut(from, to) {
+        .Ascii(text) => vm.new_str(move text)
+        .Wide(units) => vm.new_wide(move units)
+        _ => vm.empty
+    }
+}
+
+const POWERS_OF_TEN: [f64; 16] = [
+    1.0, 1.0e1, 1.0e2, 1.0e3, 1.0e4, 1.0e5, 1.0e6, 1.0e7, 1.0e8, 1.0e9, 1.0e10, 1.0e11, 1.0e12, 1.0e13, 1.0e14, 1.0e15,
+]
+
+/// Reads the number that starts at `r.at`.
+@overflow(wrap)
+priv fn json_number<T: JsonText>(mut r: JsonReader, t: T) -> f64 fails { JsonProblem } {
+    let from = r.at
+    let negative = t.at(from) == '-'
+    let start = if negative { from + 1 } else { from }
+    // All its digits as one whole number, as long as that fits.
+    let m: u64 = 0
+    let at = start
+    while json_digit(t.at(at)) {
+        m = m * 10 + (t.at(at) - '0').to_u64()
+        at += 1
+    }
+    let digits = at - start
+    if digits == 0 { fail JsonProblem { what: "No number after minus sign in JSON", at } }
+    if digits > 1 && t.at(start) == '0' { fail JsonProblem { what: "Unexpected number in JSON", at: start + 1 } }
+    let places: u64 = 0
+    if t.at(at) == '.' {
+        at += 1
+        while json_digit(t.at(at)) {
+            m = m * 10 + (t.at(at) - '0').to_u64()
+            places += 1
+            at += 1
+        }
+        if places == 0 { fail JsonProblem { what: "Unterminated fractional number in JSON", at } }
+    }
+    let simple = digits + places <= 15
+    if t.at(at) == 'e' || t.at(at) == 'E' {
+        simple = false
+        at += 1
+        if t.at(at) == '+' || t.at(at) == '-' { at += 1 }
+        if !json_digit(t.at(at)) { fail JsonProblem { what: "Exponent part is missing a number in JSON", at } }
+        while json_digit(t.at(at)) { at += 1 }
+    }
+    r.at = at
+    if !simple { return t.number(from, at) }
+    // A double holds both exactly, so dividing rounds only once.
+    let x = m.to_f64() / POWERS_OF_TEN[places]
+    if negative { -x } else { x }
+}
+
+@inline(always)
+priv fn json_digit(c: u32) -> bool { c >= '0' && c <= '9' }
+
+/// What went wrong with `s`, in Chrome's words.
+priv fn Vm.json_message(mut vm: Vm, s: Str, e: JsonProblem) -> str {
+    let n = vm.str_len(s)
+    if e.what != "" {
+        let line: u64 = 1
+        let column: u64 = 1
+        for i in 0..e.at {
+            column += 1
+            if vm.unit(s, i) == '\n' {
+                line += 1
+                column = 1
+            }
+        }
+        return "${e.what} at position ${e.at} (line $line column $column)"
+    }
+    if e.at >= n { return "Unexpected end of JSON input" }
+    for word in ["undefined", "NaN", "Infinity", "[object Object]"] {
+        if vm.str_is(s, word) { return "\"$word\" is not valid JSON" }
+    }
+    let from: u64 = if n > 20 && e.at > 10 { e.at - 10 } else { 0 }
+    let to = if n > 20 { std.num.min(e.at + 10, n) } else { n }
+    let (_, units) = vm.code_point(s, e.at)
+    let token = vm.text(vm.slice(s, e.at, e.at + units))
+    let around = vm.text(vm.slice(s, from, to))
+    let before = if from > 0 { "..." } else { "" }
+    let after = if to < n { "..." } else { "" }
+    "Unexpected token '$token', $before\"$around\"$after is not valid JSON"
+}
+
+// --- Printing -----------------------------------------------------------------------------------
+
+/// Deeper than this nothing is printed. Each level looks through all above it for itself.
+const MAX_JSON_DEPTH: u64 = 20_000
+
+/// An array or object being printed.
+@derive(Copy)
+struct JsonScope {
+    holder: Object
+    is_array: bool
+    /// Nothing is in it yet.
+    empty: bool
+    /// The next element. For an object, the place of the next name in `JsonWriter.names`.
+    next: u64
+    end: u64
+    /// How many names there were before.
+    names: u64
+}
+
+struct JsonWriter {
+    out: TextBuilder
+    open: Vec<JsonScope>
+    /// The names in everything open, one after the other.
+    names: Vec<Key>
+    /// The only names to print, if the caller gave a list.
+    only: Option<Vec<Key>>
+    /// A function that sees each value first, or `undefined`.
+    replacer: Value
+    /// What each level is indented by.
+    gap: Str
+}
+
+/// `JSON.stringify(value, replacer, space)`
+// shortcut: a replacer or `toJSON` runs while Blood waits for it, so nothing is collected until the
+// end; make this a built-in script if pages run out of memory here
+pub fn json_stringify(mut p: page.Page, value: Value, replacer: Value, space: Value) -> Value fails { Throw } {
+    let w = JsonWriter { out: TextBuilder.new(), open: [], names: [], only: .None, replacer: UNDEFINED, gap: p.vm.empty }
+    if p.vm.is_callable(replacer) {
+        w.replacer = replacer
+    } else if is_array(mut p, replacer)? {
+        w.only = .Some(json_only(mut p, replacer.as_obj())?)
+    }
+    w.gap = json_gap(mut p, space)?
+    let k = p.vm.key("")
+    let holder = NO_OBJECT
+    if !w.replacer.is_undefined() {
+        holder = p.vm.new_object()
+        p.vm.define(holder, k, value, OPEN)
+    }
+    let whole = json_prepare(mut p, w.replacer, holder, k, value)?
+    if !p.vm.json_has(whole) { return UNDEFINED }
+    json_write(mut p, mut w, whole)?
+    while !w.open.is_empty() {
+        let _ = text_length(mut p, w.out.len())?
+        let depth = w.open.len()
+        let top = w.open[depth - 1]
+        if top.next == top.end {
+            w.open.truncate(depth - 1)
+            w.names.truncate(top.names)
+            if !top.empty { json_line(mut p.vm, mut w, depth - 1) }
+            w.out.push_byte(if top.is_array { ']' } else { '}' })
+            continue
+        }
+        w.open[depth - 1].next += 1
+        let k = if top.is_array { p.vm.index_key(top.next) } else { w.names[top.next] }
+        let v = if top.is_array { p.vm.element(top.holder, top.next) } else { p.vm.plain_value(top.holder, k) }
+        if v == EMPTY { v = get(mut p, top.holder, k)? }
+        if v.is_obj() || v.is_bigint() || !w.replacer.is_undefined() {
+            v = json_prepare(mut p, w.replacer, top.holder, k, v)?
+        }
+        if !p.vm.json_has(v) {
+            if !top.is_array { continue }
+            v = NULL
+        }
+        if !top.empty { w.out.push_byte(',') }
+        w.open[depth - 1].empty = false
+        json_line(mut p.vm, mut w, depth)
+        if !top.is_array {
+            let name = p.vm.key_str(k)
+            if !k.is_index() && p.vm.atoms[k.bits].plain {
+                w.out.push_byte('"')
+                w.out.push(mut p.vm, name)
+                w.out.push_byte('"')
+            } else {
+                json_quote(mut w.out, mut p.vm, name)
+            }
+            w.out.push_byte(':')
+            if w.gap != p.vm.empty { w.out.push_byte(' ') }
+        }
+        json_write(mut p, mut w, v)?
+    }
+    p.vm.finish_text(move w.out).value()
+}
+
+/// The names in a list given as replacer.
+priv fn json_only(mut p: page.Page, list: Object) -> Vec<Key> fails { Throw } {
+    let out: Vec<Key> = []
+    for i in 0..length_of(mut p, list)? {
+        let k = p.vm.index_key(i)
+        let v = get(mut p, list, k)?
+        let counts = v.is_str() || v.is_num() || v.is_obj() && p.vm.objs[v.index()].kind is .String(_) | .Number(_)
+        if !counts { continue }
+        let name = p.vm.key_of(to_str(mut p, v)?)
+        if !out.contains(name) { out.push(name) }
+    }
+    out
+}
+
+/// What `space` indents by: up to ten spaces, or up to ten units of a string.
+priv fn json_gap(mut p: page.Page, space: Value) -> Str fails { Throw } {
+    let v = space
+    if v.is_obj() {
+        match p.vm.objs[v.index()].kind {
+            .Number(_) => { v = Value.num(to_number(mut p, v)?) }
+            .String(_) => { v = to_str(mut p, v)?.value() }
+            _ => {}
+        }
+    }
+    if v.is_num() { v = p.vm.new_str(" ".repeat(if v.as_num() > 0.0 { v.as_num().min(10.0).to_u64() } else { 0 })).value() }
+    // `vm.empty` itself says that nothing is indented.
+    if !v.is_str() || p.vm.str_len(v.as_str()) == 0 { return p.vm.empty }
+    p.vm.slice(v.as_str(), 0, std.num.min(p.vm.str_len(v.as_str()), 10))
+}
+
+/// What to print for `value`, after its `toJSON` and the replacer had their say.
+priv fn json_prepare(mut p: page.Page, replacer: Value, holder: Object, k: Key, value: Value) -> Value fails { Throw } {
+    let v = value
+    if v.is_obj() || v.is_bigint() {
+        let f = get_value(mut p, v, Name.ToJSON.key())?
+        if p.vm.is_callable(f) { v = call(mut p, f, v, [p.vm.key_str(k).value()])? }
+    }
+    if !replacer.is_undefined() { v = call(mut p, replacer, holder.value(), [p.vm.key_str(k).value(), v])? }
+    if !v.is_obj() { return v }
+    match p.vm.objs[v.index()].kind {
+        .Number(_) => Value.num(to_number(mut p, v)?)
+        .String(_) => to_str(mut p, v)?.value()
+        .Boolean(x) => Value.bool(x)
+        .BigIntObject(x) => Value.bigint(x)
+        _ => v
+    }
+}
+
+/// Whether JSON has a way to print `v`.
+priv fn Vm.json_has(vm: Vm, v: Value) -> bool { !v.is_undefined() && !v.is_symbol() && !vm.is_callable(v) }
+
+/// Prints a primitive, or the start of an array or object.
+priv fn json_write(mut p: page.Page, mut w: JsonWriter, v: Value) fails { Throw } {
+    match v.type() {
+        .String => json_quote(mut w.out, mut p.vm, v.as_str())
+        .Number => w.out.push_ascii(if v.as_num().is_finite() { number_text(v.as_num()) } else { "null" })
+        .Boolean => w.out.push_ascii(if v == TRUE { "true" } else { "false" })
+        .BigInt => { fail type_error(mut p, "Do not know how to serialize a BigInt") }
+        .Object => json_open(mut p, mut w, v.as_obj())?
+        _ => w.out.push_ascii("null")
+    }
+}
+
+priv fn json_open(mut p: page.Page, mut w: JsonWriter, o: Object) fails { Throw } {
+    if p.vm.objs[o.id].kind is .RawJson {
+        let text = p.vm.slots[p.vm.objs[o.id].base]
+        w.out.push(mut p.vm, text.as_str())
+        return
+    }
+    if w.open.find_index({ x => x.holder == o }) is .Some(i) {
+        let message = json_circle(mut p, w, i)
+        fail type_error(mut p, message)
+    }
+    if w.open.len() >= MAX_JSON_DEPTH { fail range_error(mut p, "Maximum call stack size exceeded") }
+    let is_array = is_array(mut p, o.value())?
+    let names = w.names.len()
+    if is_array {
+        w.open.push(JsonScope { holder: o, is_array, empty: true, next: 0, end: length_of(mut p, o)?, names })
+        w.out.push_byte('[')
+        return
+    }
+    if w.only is .Some(only) { w.names.append_copy(only) } else { w.names.append_copy(enumerable_keys(mut p, o)?) }
+    w.open.push(JsonScope { holder: o, is_array, empty: true, next: names, end: w.names.len(), names })
+    w.out.push_byte('{')
+}
+
+/// Starts a new line when the caller wants the result indented.
+priv fn json_line(mut vm: Vm, mut w: JsonWriter, depth: u64) {
+    if w.gap == vm.empty { return }
+    w.out.push_byte('\n')
+    for _ in 0..depth { w.out.push(mut vm, w.gap) }
+}
+
+/// Explains, as Chrome does, how something came to be inside itself. It is `w.open[start]`.
+priv fn json_circle(mut p: page.Page, w: JsonWriter, start: u64) -> str {
+    let out = "Converting circular structure to JSON"
+    let last = w.open.len() - 1
+    for i in start..(last + 1) {
+        let x = w.open[i]
+        let name = p.vm.peek(x.holder, Name.Constructor.key())
+        let class = "object with constructor '${function_name(mut p, name)}'"
+        if i == start { out.push("\n    --> starting at $class") } else if i < start + 4 { out.push(" -> $class") }
+        let step = if x.is_array { "index ${x.next - 1}" } else { "property '${p.vm.key_text(w.names[x.next - 1])}'" }
+        if i == last { out.push("\n    --- $step closes the circle") } else if i < start + 3 { out.push("\n    |     $step") } else if i == start + 3 { out.push("\n    |     ...") }
+    }
+    out
+}
+
+/// Adds `s` as JSON spells a string.
+pub fn json_quote(mut out: TextBuilder, mut vm: Vm, s: Str) {
+    out.push_byte('"')
+    vm.flatten(s)
+    let n = vm.str_len(s)
+    let done: u64 = 0
+    loop {
+        let at = vm.json_plain_end(s, done)
+        out.push_range(mut vm, s, done, at)
+        if at == n { break }
+        match vm.unit(s, at) {
+            '"' => out.push_ascii("\\\"")
+            '\\' => out.push_ascii("\\\\")
+            8 => out.push_ascii("\\b")
+            9 => out.push_ascii("\\t")
+            10 => out.push_ascii("\\n")
+            12 => out.push_ascii("\\f")
+            13 => out.push_ascii("\\r")
+            u => out.push_ascii("\\u${std.text.fmt_hex_u64(u.to_u64(), 4)}")
+        }
+        done = at + 1
+    }
+    out.push_byte('"')
+}
+
+/// Where the first unit at or after `from` is that JSON has to escape.
+priv fn Vm.json_plain_end(vm: Vm, s: Str, from: u64) -> u64 {
+    let i = from
+    match vm.strs[s.id].chars {
+        .Ascii(text) => {
+            let b: [u8] = text
+            while i < b.len() && b[i] >= ' ' && b[i] != '"' && b[i] != '\\' { i += 1 }
+        }
+        .Wide(units) => {
+            while i < units.len() && units[i] >= ' ' && units[i] != '"' && units[i] != '\\' {
+                if units[i] >= 0xD800 && units[i] < 0xE000 {
+                    // Only whole pairs can be printed.
+                    if units[i] >= 0xDC00 || i + 1 == units.len() || units[i + 1] < 0xDC00 || units[i + 1] >= 0xE000 { break }
+                    i += 1
+                }
+                i += 1
+            }
+        }
+        _ => {}
+    }
+    i
+}

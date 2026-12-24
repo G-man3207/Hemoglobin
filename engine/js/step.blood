@@ -1,0 +1,254 @@
+/// Iteration in scripts: `for of`, `for in`, spread, destructuring.
+///
+/// Three registers hold an iteration: the iterator, its `next`, and a position. An array that
+/// nobody could tell from its iterator is its own iterator, with `EMPTY` for `next`. When the
+/// iteration is over or broken, the first register is `undefined`, and closing it does nothing.
+namespace js
+
+/// Whether going through `x` gives its elements and nothing else: an array with the iterator that
+/// every array starts with.
+priv fn Vm.is_plain_list(mut vm: Vm, x: Value) -> bool {
+    if !x.is_obj() || !vm.objs[x.index()].kind.is_array() { return false }
+    let proto = vm.proto(.Array)
+    let shape = vm.objs[x.index()].shape
+    if vm.shapes[shape].proto != proto { return false }
+    if !vm.shapes[shape].props.is_empty() && vm.find_slot(shape, WellKnown.Iterator.key()) != NO_SLOT { return false }
+    let f = vm.peek(proto, WellKnown.Iterator.key())
+    let next = vm.peek(vm.proto(.ArrayIterator), Name.Next.key())
+    f.is_obj() && next.is_obj() && vm.objs[f.index()].kind is .Native(g) && g.call is .Array(.Method(.Values))
+        && vm.objs[next.index()].kind is .Native(h) && h.call is .Iterator(.Next(.Array))
+}
+
+/// `for await`
+pub const ITERATE_ASYNC: u32 = 1
+/// `yield*`, which talks to the iterator itself.
+pub const ITERATE_ALL: u32 = 2
+/// The value is what a call returned.
+pub const ITERATE_RESULT: u32 = 4
+
+/// Starts to go through `x`: the iteration goes into `stack[at]` and the two behind. `mode` has the
+/// `ITERATE_*` bits.
+priv fn begin_iteration(mut p: page.Page, at: u32, x: Value, mode: u32) fails { Throw } {
+    p.vm.exec.stack[at + 2] = ZERO
+    if mode & (ITERATE_ASYNC | ITERATE_ALL) == 0 && p.vm.is_plain_list(x) {
+        p.vm.exec.stack[at] = x
+        p.vm.exec.stack[at + 1] = EMPTY
+        return
+    }
+    if x.is_obj() && p.vm.objs[x.index()].kind is .Values {
+        // `$.record(iterator, next)`
+        p.vm.exec.stack[at] = p.vm.element(x.as_obj(), 0)
+        p.vm.exec.stack[at + 1] = p.vm.element(x.as_obj(), 1)
+        return
+    }
+    let it = if mode & ITERATE_ASYNC != 0 { iterate_async(mut p, x, mode)? } else { iterate_value(mut p, x, mode)? }
+    p.vm.exec.stack[at] = it.iterator
+    p.vm.exec.stack[at + 1] = it.next
+}
+
+/// `iterate`, but the message names the expression.
+priv fn iterate_value(mut p: page.Page, x: Value, mode: u32) -> Iteration fails { Throw } {
+    let f = if x.is_nullish() { UNDEFINED } else { get_value(mut p, x, WellKnown.Iterator.key())? }
+    if !p.vm.is_callable(f) {
+        let words = written_text(mut p)
+        let kind = if mode & ITERATE_ASYNC != 0 { "async iterable" } else { "iterable" }
+        if words == "" { fail type_error(mut p, "${typed_text(mut p, x)} is not $kind (cannot read property Symbol(Symbol.iterator))") }
+        fail type_error(mut p, if mode & ITERATE_RESULT != 0 { "$words is not a function or its return value is not $kind" } else { "$words is not $kind" })
+    }
+    iterate_with(mut p, x, f)?
+}
+
+/// `x[Symbol.asyncIterator]()`, or an ordinary iterator whose results are waited for.
+priv fn iterate_async(mut p: page.Page, x: Value, mode: u32) -> Iteration fails { Throw } {
+    let f = if x.is_nullish() { UNDEFINED } else { get_method(mut p, x, WellKnown.AsyncIterator.key())? }
+    if !f.is_undefined() { return iterate_with(mut p, x, f)? }
+    let sync = iterate_value(mut p, x, mode)?
+    let f = p.vm.exec.from_sync
+    let it = call(mut p, f, UNDEFINED, [sync.iterator, sync.next])?
+    Iteration { iterator: it, next: get_name(mut p, it.as_obj(), .Next)? }
+}
+
+/// The next value of the iteration at `stack[from]` into the register `to`, or on to where `more`
+/// says when there is none.
+@inline(never)
+priv fn step_iteration(mut p: page.Page, to: u32, from: u32, more: u64) fails { Throw } {
+    let base = p.vm.exec.base
+    let it = p.vm.exec.stack[from]
+    let next = p.vm.exec.stack[from + 1]
+    if it.is_undefined() {
+        p.vm.exec.stack[base + to] = UNDEFINED
+        jump_away(mut p, more)
+        return
+    }
+    if next == EMPTY {
+        let i = p.vm.exec.stack[from + 2].as_num().to_u64()
+        if i >= p.vm.array_length(it.as_obj()) {
+            p.vm.exec.stack[from] = UNDEFINED
+            p.vm.exec.stack[base + to] = UNDEFINED
+            jump_away(mut p, more)
+            return
+        }
+        p.vm.exec.stack[from + 2] = Value.int(i + 1)
+        let v = p.vm.element(it.as_obj(), i)
+        p.vm.exec.stack[base + to] = if v == EMPTY { get(mut p, it.as_obj(), p.vm.index_key(i))? } else { v }
+        return
+    }
+    // If anything goes wrong from here on, there is nothing left to close.
+    p.vm.exec.stack[from] = UNDEFINED
+    if next.is_obj() && p.vm.objs[next.index()].kind is .Native(f) {
+        if f.call is .Iterator(.Next(kind)) && p.vm.objs[it.index()].kind is .Iterator(id) && p.vm.iters.cells[id].kind == kind {
+            match step_builtin(mut p, id)? {
+                .Some(v) => {
+                    p.vm.exec.stack[from] = it
+                    p.vm.exec.stack[base + to] = v
+                }
+                .None => {
+                    p.vm.exec.stack[base + to] = UNDEFINED
+                    jump_away(mut p, more)
+                }
+            }
+            return
+        }
+        if f.call is .Run(.Resume(.Next)) && p.vm.objs[it.index()].kind is .Generator(id) && !p.vm.is_async_generator(id) {
+            let top = p.vm.exec.top
+            resume_generator(mut p, it, .Next, UNDEFINED, top, to, .Step)?
+            return
+        }
+    }
+    let at = p.vm.exec.top
+    p.vm.exec.stack[at] = next
+    p.vm.exec.stack[at + 1] = it
+    if p.vm.is_script_function(next) {
+        begin_call(mut p, at, 0, to, .StepResult)?
+        return
+    }
+    let r = call(mut p, next, it, [])?
+    take_step(mut p, r, it)?
+}
+
+priv fn Vm.is_script_function(vm: Vm, f: Value) -> bool { f.is_obj() && vm.objs[f.index()].kind is .Function(_) }
+
+/// Goes on after `next()` of `it` gave `r` to the `Step` right before `Exec.pc`.
+priv fn take_step(mut p: page.Page, r: Value, it: Value) fails { Throw } {
+    let base = p.vm.exec.base
+    let w = p.vm.exec.code[p.vm.exec.pc - 2]
+    let more = p.vm.exec.code[p.vm.exec.pc - 1]
+    if !r.is_obj() { fail not_an_iterator_result(mut p, r) }
+    let done = get_name(mut p, r.as_obj(), .Done)?
+    let to = base + operand_a(w).to_u32()
+    if p.vm.to_bool(done) {
+        p.vm.exec.stack[to] = UNDEFINED
+        jump_away(mut p, more)
+        return
+    }
+    let v = get_name(mut p, r.as_obj(), .Value)?
+    p.vm.exec.stack[to] = v
+    p.vm.exec.stack[base + operand_b(w).to_u32()] = it
+}
+
+priv fn not_an_iterator_result(mut p: page.Page, r: Value) -> Throw {
+    type_error(mut p, "Iterator result ${value_text(mut p, r)} is not an object")
+}
+
+/// Tells the iterator at `stack[at]` that nobody wants the rest. `quiet`: because of an exception,
+/// which counts more than what goes wrong here.
+priv fn close_iteration(mut p: page.Page, at: u32, quiet: bool) fails { Throw } {
+    let it = p.vm.exec.stack[at]
+    p.vm.exec.stack[at] = UNDEFINED
+    if it.is_undefined() || p.vm.exec.stack[at + 1] == EMPTY { return }
+    let r = try finish(mut p, Iteration { iterator: it, next: UNDEFINED })
+    if r is .Err(e) && !quiet { fail e }
+}
+
+/// Appends the elements of `x` to the array `o`, if going through `x` gives nothing else. Answers
+/// whether it did.
+priv fn append_array(mut p: page.Page, o: Object, x: Value) -> bool {
+    if !p.vm.is_plain_list(x) || !(p.vm.objs[x.index()].kind is .Array) || !p.vm.bare_protos(x.as_obj()) { return false }
+    let n = p.vm.objs[x.index()].items.len()
+    p.vm.debt += n * 8
+    p.vm.objs[o.id].items.reserve(n)
+    for i in 0..n {
+        let v = p.vm.objs[x.index()].items[i]
+        p.vm.objs[o.id].items.push(if v == EMPTY { UNDEFINED } else { v })
+    }
+    true
+}
+
+/// `[...rest]`: an array of what the iteration at `stack[from]` has left into `stack[to]`. If that
+/// is no array, the code behind collects it.
+priv fn rest_of_iteration(mut p: page.Page, to: u32, from: u32, more: u64) fails { Throw } {
+    let it = p.vm.exec.stack[from]
+    let items: Vec<Value> = []
+    if !it.is_undefined() && p.vm.exec.stack[from + 1] != EMPTY {
+        p.vm.exec.stack[to] = p.vm.new_array(move items).value()
+        return
+    }
+    if !it.is_undefined() {
+        for i in p.vm.exec.stack[from + 2].as_num().to_u64()..p.vm.array_length(it.as_obj()) {
+            let v = p.vm.element(it.as_obj(), i)
+            items.push(if v == EMPTY { get(mut p, it.as_obj(), p.vm.index_key(i))? } else { v })
+        }
+        p.vm.exec.stack[from] = UNDEFINED
+    }
+    p.vm.exec.stack[to] = p.vm.new_array(move items).value()
+    jump_away(mut p, more)
+}
+
+// --- `for in` -----------------------------------------------------------------------------------
+
+/// Lists the names `for in` goes through. The iteration holds the list, the object and a position.
+priv fn begin_names(mut p: page.Page, at: u32, x: Value) fails { Throw } {
+    let names: Vec<Value> = []
+    let o = NO_OBJECT
+    if !x.is_nullish() { o = to_object(mut p, x)? }
+    if o.is_some() && !(p.vm.objs[o.id].kind is .Proxy { .. }) && p.vm.shows_nothing(p.vm.proto_of(o)) {
+        for k in enumerable_keys(mut p, o)? { names.push(p.vm.key_value(k)) }
+    } else if o.is_some() {
+        let seen: Set<Key> = Set.new()
+        let holder = o
+        while holder.is_some() {
+            let up = get_proto(mut p, holder)?
+            for k in own_keys(mut p, holder)? {
+                if p.vm.is_symbol_key(k) { continue }
+                let .Some(d) = get_own(mut p, holder, k)? else { continue }
+                if (holder != o || up.is_some()) && !seen.insert(k) { continue }
+                if d.flags & ENUMERABLE != 0 { names.push(p.vm.key_value(k)) }
+            }
+            holder = up
+        }
+    }
+    p.vm.exec.stack[at] = p.vm.new_values(move names).value()
+    p.vm.exec.stack[at + 1] = Value.obj_or_null(o)
+    p.vm.exec.stack[at + 2] = ZERO
+}
+
+/// Whether an object and those it inherits from have no names for `for in`, as nearly all
+/// prototypes do.
+priv fn Vm.shows_nothing(vm: Vm, first: Object) -> bool {
+    let o = first
+    while o.is_some() {
+        if vm.is_exotic(o) && !(vm.objs[o.id].kind is .Array && vm.objs[o.id].items.is_empty()) { return false }
+        let shape = vm.objs[o.id].shape
+        for x in vm.shapes[shape].props { if x.key != NO_KEY && x.flags & ENUMERABLE != 0 { return false } }
+        o = vm.shapes[shape].proto
+    }
+    true
+}
+
+/// The next name into `stack[to]`, leaving out properties that are gone by now.
+priv fn next_name(mut p: page.Page, to: u32, from: u32, more: u64) fails { Throw } {
+    let list = p.vm.exec.stack[from].as_obj()
+    let i = p.vm.exec.stack[from + 2].as_num().to_u64()
+    while i < p.vm.objs[list.id].items.len() {
+        let name = p.vm.objs[list.id].items[i]
+        i += 1
+        p.vm.exec.stack[from + 2] = Value.int(i)
+        let k = p.vm.key_of(name.as_str())
+        let o = p.vm.exec.stack[from + 1].as_obj()
+        if p.vm.find_slot(p.vm.objs[o.id].shape, k) != NO_SLOT || has(mut p, o, k)? {
+            p.vm.exec.stack[to] = name
+            return
+        }
+    }
+    jump_away(mut p, more)
+}

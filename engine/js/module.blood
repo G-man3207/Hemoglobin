@@ -10,8 +10,8 @@ namespace js
 
 pub struct Module {
     pub url: str
-    /// The specifiers of its imports, as written, and the module each of them means.
-    pub requests: Vec<str>
+    /// What it imports from, and the module each of them means.
+    pub requests: Vec<ModuleRequest>
     links: Vec<u32>
     imports: Vec<ImportEntry>
     exports: Vec<ExportEntry>
@@ -33,6 +33,8 @@ pub struct Module {
     exported_at: Map<u32, u32>
     /// Whether its body has an `await`.
     awaits: bool
+    /// The default export of a module that isn't a script, or `EMPTY`. Its only slot gets it.
+    given: Value
 
     // How far it is.
     state: ModuleState
@@ -81,11 +83,22 @@ pub fn Module.trace(m: Module, mut marker: Marker) {
     }
     for o in [m.cell, m.namespace_cell, m.meta, m.promise] { marker.object(o) }
     marker.value(m.error)
+    marker.value(m.given)
+}
+
+/// A module to load: the specifier as written, and what it has to be: a script when `kind` is empty,
+/// `json` or `css` for a file whose content is the default export (see `value_module`), or something
+/// nobody knows, which has to fail.
+pub struct ModuleRequest {
+    pub specifier: str
+    pub kind: str
 }
 
 /// `import(specifier)` by running code: load it, then settle `promise` with `import_done`.
 pub struct ImportRequest {
     pub specifier: str
+    /// As in `ModuleRequest`.
+    pub kind: str
     /// The URL of the script or module that asks.
     pub referrer: str
     pub promise: Object
@@ -119,19 +132,39 @@ pub fn compile_module(mut p: page.Page, source: str, url: str) -> u32 fails { Th
     let code = compile_unit(mut p, source.clone(), move unit)?
     let made = p.vm.exec.unit
     let info = std.mem.take(mut p.vm.exec.module_info) ?? ModuleInfo { requests: [], imports: [], exports: [], awaits: false }
-    let requests: Vec<str> = []
-    for s in info.requests { requests.push(p.vm.text(s)) }
+    let requests: Vec<ModuleRequest> = []
+    for r in info.requests { requests.push(ModuleRequest { specifier: p.vm.text(r.specifier), kind: p.vm.text(r.kind) }) }
     p.vm.modules.push(Module {
         url: url.clone(), links: Vec.filled(requests.len(), NOWHERE), requests: move requests, imports: info.imports.clone(),
         exports: info.exports.clone(), first_import: made.first_import, code, setup: made.setup, slots: made.slots,
         names: made.names, cell: NO_OBJECT, namespace_cell: NO_OBJECT, meta: NO_OBJECT, exported: [], exported_at: Map.new(),
-        awaits: info.awaits, state: .New, ran: false, error: EMPTY, place: 0, reaches: 0, root: id, turn: 0, pending: 0,
+        awaits: info.awaits, given: EMPTY, state: .New, ran: false, error: EMPTY, place: 0, reaches: 0, root: id, turn: 0, pending: 0,
         parents: [], promise: NO_OBJECT,
     })
     id
 }
 
-/// Says which module the specifier `requests[request]` of `module` means.
+/// A module that is no script: `value` is its default export.
+pub fn value_module(mut p: page.Page, url: str, value: Value) -> u32 {
+    // An empty script always parses.
+    let id = (try compile_module(mut p, "", url)).ok() ?? 0
+    let name = p.vm.key("*default*")
+    p.vm.exec.names.push(ScopeNames { names: [ScopeName { name, kind: .Const, slot: 0 }] })
+    p.vm.modules[id].names = (p.vm.exec.names.len() - 1).to_u32()
+    p.vm.modules[id].slots = 1
+    p.vm.modules[id].exports = [ExportEntry { name: Name.Default.key(), local: name, request: .None }]
+    p.vm.modules[id].given = value
+    id
+}
+
+/// The module for `with { type: "json" }`. Throws a SyntaxError if `source` is no JSON.
+pub fn json_module(mut p: page.Page, source: str, url: str) -> u32 fails { Throw } {
+    let text = p.vm.new_str(source.clone())
+    let value = json_parse(mut p, text, false)?
+    value_module(mut p, url, value)
+}
+
+/// Says which module `requests[request]` of `module` means.
 pub fn link_module(mut vm: Vm, module: u32, request: u64, to: u32) { vm.modules[module].links[request] = to }
 
 // --- What names mean ----------------------------------------------------------------------------
@@ -297,7 +330,7 @@ priv fn link_graph(mut p: page.Page, module: u32) fails { Throw } {
         if to == NOWHERE {
             for x in order { p.vm.modules[x].state = .New }
             for (x, _) in work { p.vm.modules[x].state = .New }
-            fail type_error(mut p, "Cannot find module '${p.vm.modules[m].requests[i]}'")
+            fail type_error(mut p, "Cannot find module '${p.vm.modules[m].requests[i].specifier}'")
         }
         if p.vm.modules[to].state == .New {
             p.vm.modules[to].state = .Linked
@@ -309,6 +342,7 @@ priv fn link_graph(mut p: page.Page, module: u32) fails { Throw } {
         if slots == 0 { continue }
         let cell = p.vm.new_scope(NO_OBJECT, slots, 0, names)
         for n in p.vm.exec.names[names].names { if n.kind == .Var { p.vm.slots[p.vm.objs[cell.id].base + n.slot] = UNDEFINED } }
+        if p.vm.modules[m].given != EMPTY { p.vm.slots[p.vm.objs[cell.id].base] = p.vm.modules[m].given }
         p.vm.modules[m].cell = cell
     }
     for m in order {
@@ -348,7 +382,7 @@ priv fn join_imports(mut p: page.Page, module: u32) fails { Throw } {
 
 priv fn missing_export(mut p: page.Page, module: u32, request: u32, name: Key, r: Resolved) -> Throw {
     let what = p.vm.key_text(name)
-    let from = p.vm.modules[module].requests[request].clone()
+    let from = p.vm.modules[module].requests[request].specifier.clone()
     let message = if r == .Ambiguous {
         "The requested module '$from' contains conflicting star exports for name '$what'"
     } else {
@@ -628,31 +662,37 @@ priv fn import_module(mut p: page.Page, specifier: Value, options: Value) -> Val
     let promise = new_promise(mut p.vm)
     let asked = try {
         let text = to_text(mut p, specifier)?
-        check_import_options(mut p, options)?
-        text
+        (text, import_kind(mut p, options)?)
     }
     match move asked {
-        .Ok(text) => {
+        .Ok((text, kind)) => {
             let referrer = if p.vm.exec.running_source() is .Some(s) { p.vm.exec.sources[s].base.clone() } else { "" }
-            p.vm.imports.push(ImportRequest { specifier: text, referrer, promise })
+            p.vm.imports.push(ImportRequest { specifier: text, kind, referrer, promise })
         }
         .Err(e) => reject_promise(mut p, promise, e.value)
     }
     promise.value()
 }
 
-/// The attributes in `import(x, { with: { type: "json" } })` have no use yet, but have to be strings.
-priv fn check_import_options(mut p: page.Page, options: Value) fails { Throw } {
-    if options.is_undefined() { return }
+/// The type in `import(x, { with: { type: "json" } })`, or an empty text.
+priv fn import_kind(mut p: page.Page, options: Value) -> str fails { Throw } {
+    let kind = ""
+    if options.is_undefined() { return kind }
     if !options.is_obj() { fail type_error(mut p, "The second argument of import() must be an object") }
     let attributes = get_name(mut p, options.as_obj(), .With)?
-    if attributes.is_undefined() { return }
+    if attributes.is_undefined() { return kind }
     if !attributes.is_obj() { fail type_error(mut p, "The 'with' option must be an object") }
+    let unknown = NO_KEY
     for k in own_keys(mut p, attributes.as_obj())? {
         if p.vm.is_symbol_key(k) { continue }
         let .Some(d) = get_own(mut p, attributes.as_obj(), k)? else { continue }
-        if d.flags & ENUMERABLE != 0 && !get(mut p, attributes.as_obj(), k)?.is_str() { fail type_error(mut p, "Import attribute value must be a string") }
+        if d.flags & ENUMERABLE == 0 { continue }
+        let v = get(mut p, attributes.as_obj(), k)?
+        if !v.is_str() { fail type_error(mut p, "Import attribute value must be a string") }
+        if k == Name.Type.key() { kind = p.vm.text(v.as_str()) } else { unknown = k }
     }
+    if unknown != NO_KEY { fail type_error(mut p, "Import attribute '${p.vm.key_text(unknown)}' is not supported") }
+    kind
 }
 
 /// `import.meta`

@@ -1,0 +1,342 @@
+namespace hemo.net
+
+// A server on this computer for the tests, and a loop like the browser's. Tests say in the address
+// what the server has to answer: `say([("status", "404"), ("x-header", "value"), ("body", "text")])`.
+
+/// What the server heard.
+priv struct Seen {
+    requests: Vec<str> = []
+    connections: u64 = 0
+}
+
+priv struct Guest {
+    fd: Option<std.os.Fd>
+    heard: std.bytes.Bytes = std.bytes.Bytes.new()
+    is_socket: bool = false
+    /// It hears nothing more: the next request finds the connection closed.
+    is_deaf: bool = false
+    /// Pieces that go out one by one, each when somebody asks for `/go`.
+    later: Vec<str> = []
+}
+
+/// The path that makes the server give this answer. Besides headers there are `status`, `body`,
+/// `size` (of a long body), `gzip` (a body to compress), `pieces` (a body in chunks, split at `|`), `echo` (the request as
+/// the body), `raw` (all bytes of the answer), `loop`, `hang`, `close`, and `deaf` for a server that
+/// closes the connection once the next request comes. With `etag` it knows `304`.
+priv fn say(parts: [(str, str)]) -> str { "/say?${url.format_query(parts)}" }
+
+priv fn field(head: str, name: str) -> str {
+    for line in head.split("\r\n") {
+        let i = line.find(": ") ?? continue
+        if std.text.eq_ignore_ascii_case(line[..i], name) { return line[i + 2..].clone() }
+    }
+    ""
+}
+
+/// The answer to a request, and what follows later.
+priv fn answer(head: str) -> (std.bytes.Bytes, Vec<str>) {
+    let target = head.split(" ")[1].clone()
+    let query = url.parse_query(target[std.num.min(target.find("?") ?? target.len(), target.len() - 1) + 1..])
+    let out = std.bytes.Bytes.new()
+    let status = "200"
+    let headers = ""
+    let body = std.bytes.of_str("ok")
+    let later: Vec<str> = []
+    let chunked = false
+    for i in 0..query.len() {
+        let value = query[i].1.clone()
+        match query[i].0 {
+            "status" => status = move value
+            "body" => body = std.bytes.of_str(value)
+            "echo" => body = std.bytes.of_str(head)
+            "size" => {
+                body = []
+                while body.len() < (std.num.parse_u64(value) ?? 0) { body.push_bytes("All work and no play makes Jack a dull boy. ") }
+            }
+            "gzip" => {
+                body = std.compress.gzip.compress(value)
+                headers.push("Content-Encoding: gzip\r\n")
+            }
+            "pieces" => {
+                chunked = true
+                later = value.split("|")
+            }
+            "raw" => {
+                out.push_str(value)
+                return (move out, [])
+            }
+            "hang" => return (move out, [])
+            "etag" => {
+                headers.push("ETag: $value\r\n")
+                if field(head, "if-none-match") == value { status = "304" }
+            }
+            // To itself, for ever.
+            "loop" => headers.push("Location: $target\r\n")
+            "close" => headers.push("Connection: close\r\n")
+            _ => headers.push("${query[i].0}: $value\r\n")
+        }
+    }
+    let size = if chunked { "Transfer-Encoding: chunked" } else { "Content-Length: ${body.len()}" }
+    out.push_str("HTTP/1.1 $status Fine\r\n$headers$size\r\n\r\n")
+    if !chunked && !head.starts_with("HEAD ") && status != "304" { out.push_bytes(body) }
+    (move out, move later)
+}
+
+priv fn write(fd: std.os.Fd, bytes: [u8]) needs { std.sys.Net } { std.sys.Net.send(fd, bytes) ?? () }
+
+/// Answers until the scope it runs in ends.
+priv fn serve(listener: std.os.Fd, seen: std.sync.Shared<std.sync.Mutex<Seen>>) needs { Outside } {
+    let poll = std.sys.Poll.open() catch { _ => return }
+    std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable)) ?? ()
+    let guests: Vec<Guest> = Vec.new_linear()
+    let events: Vec<std.sys.PollEvent> = []
+    while !std.tasks.scope_cancelled() {
+        let count = std.sys.Poll.wait(mut poll, mut events, .None) ?? 0
+        for i in 0..count {
+            let token = events[i].token.raw
+            if token == 0 {
+                match try std.sys.Net.accept(listener) {
+                    .Ok(fd) => {
+                        std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: guests.len_linear() + 1 }, std.sys.Interest.of(.Readable)) ?? ()
+                        guests.push_linear(Guest { fd: .Some(fd) })
+                        std.sync.Shared.with_mutex(seen, { mut s => s.connections += 1 })
+                    }
+                    .Err(_) => {}
+                }
+                continue
+            }
+            let go = hear(mut guests[token - 1], seen)
+            if go { for g in mut guests { g.go_on() } }
+        }
+    }
+    std.sys.Poll.close(mut poll) ?? ()
+    for g in move guests { let Guest { fd, .. } = move g; if move fd is .Some(f) { std.sys.Net.close_quiet(move f) } }
+}
+
+/// Sends the next piece to who still waits for one.
+priv fn Guest.go_on(mut g: Guest) needs { std.sys.Net } {
+    let later = std.mem.take(mut g.later)
+    if g.fd is .Some(fd) && !later.is_empty() { next_piece(fd, mut later) }
+    g.later = move later
+}
+
+priv fn next_piece(fd: std.os.Fd, mut later: Vec<str>) needs { std.sys.Net } {
+    let piece = later.remove(0) ?? return
+    write(fd, "${std.text.lower(hex(piece.len()))}\r\n$piece\r\n")
+    if later.is_empty() { write(fd, "0\r\n\r\n") }
+}
+
+priv fn hex(n: u64) -> str {
+    let digits = "0123456789abcdef"
+    if n < 16 { digits[n..n + 1].clone() } else { "${hex(n / 16)}${digits[n % 16..n % 16 + 1]}" }
+}
+
+/// Reads what a guest says and answers it. Answers whether it was `/go`.
+priv fn hear(mut g: Guest, seen: std.sync.Shared<std.sync.Mutex<Seen>>) -> bool needs { std.sys.Net } {
+    let taken = std.mem.replace(mut g.fd, .None)
+    let .Some(fd) = move taken else { return false }
+    let n = std.sys.Net.recv_upto(fd, mut g.heard, 1 << 20) ?? 0
+    if n == 0 || g.is_deaf {
+        std.sys.Net.close_quiet(move fd)
+        return false
+    }
+    let go = false
+    loop {
+        if g.is_socket {
+            if !echo(fd, mut g.heard) {
+                std.sys.Net.close_quiet(move fd)
+                return go
+            }
+            break
+        }
+        let text = std.text.from_utf8_lossy(g.heard.view_of())
+        let end = text.find("\r\n\r\n") ?? break
+        let head = text[..end].clone()
+        let size = std.num.parse_u64(field(head, "content-length")) ?? 0
+        if g.heard.len() < end + 4 + size { break }
+        let whole = text[..end + 4 + size].clone()
+        g.heard.consume(end + 4 + size)
+        std.sync.Shared.with_mutex(seen, { mut s => s.requests.push(whole.clone()) })
+        if head.starts_with("GET /go ") { go = true }
+        let asked = head.split("\r\n")[0].clone()
+        g.is_deaf = asked.contains("deaf=")
+        if head.starts_with("GET /socket") {
+            g.is_socket = true
+            let offered = field(head, "sec-websocket-protocol").split(", ")
+            let protocol = if offered[0].is_empty() { "" } else { "Sec-WebSocket-Protocol: ${offered[offered.len() - 1]}\r\n" }
+            // The first message comes together with the handshake.
+            let start = std.bytes.of_str("HTTP/1.1 101 Go\r\nUpgrade: WebSocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${http.websocket_accept_key(field(head, "sec-websocket-key"))}\r\n$protocol\r\n")
+            start.push_bytes(http.ws_encode_frame(true, 1, "welcome", .None))
+            write(fd, start)
+            continue
+        }
+        let (out, later) = answer(head)
+        write(fd, out.view_of())
+        g.later = later
+        if !g.later.is_empty() { next_piece(fd, mut g.later) }
+        if field(std.text.from_utf8_lossy(out.view_of()).split("\r\n\r\n")[0], "connection") == "close" || asked.contains("raw=") {
+            std.sys.Net.close_quiet(move fd)
+            return go
+        }
+    }
+    if move std.mem.replace(mut g.fd, .Some(fd)) is .Some(f) { std.sys.Net.close_quiet(move f) }
+    go
+}
+
+/// Sends messages back. Answers false when the conversation is over.
+priv fn echo(fd: std.os.Fd, mut heard: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    loop {
+        match http.ws_decode_frame(heard.view_of(), 1 << 26) {
+            .Frame { frame, consumed } => {
+                heard.consume(consumed)
+                if !frame.masked { return false }
+                if frame.opcode == 10 {
+                    write(fd, http.ws_encode_frame(true, 1, "pong", .None).view_of())
+                    continue
+                }
+                if frame.opcode == 8 {
+                    write(fd, http.ws_encode_frame(true, 8, frame.payload, .None).view_of())
+                    return false
+                }
+                if std.bytes.eq(frame.payload, "ping me") { write(fd, http.ws_encode_frame(true, 9, "are you there", .None).view_of()) }
+                if std.bytes.eq(frame.payload, "hang up") { return false }
+                if std.bytes.eq(frame.payload, "say goodbye") { write(fd, http.ws_encode_frame(true, 8, b"\x0f\xa1bye", .None).view_of()) }
+                write(fd, http.ws_encode_frame(true, frame.opcode, frame.payload, .None).view_of())
+            }
+            .Incomplete => return true
+            _ => return false
+        }
+    }
+}
+
+/// The browser's side: a loop that collects what comes.
+priv struct Loop {
+    poller: std.sys.Poller
+    events: Vec<std.sys.PollEvent> = []
+    inbox: Vec<(u32, page.In)> = []
+}
+
+/// All that came for one request.
+priv struct Outcome {
+    head: page.Head
+    body: str
+    failed: str
+}
+
+priv fn nothing() -> page.Head { page.Head { id: 0, url: "", redirected: false, status: 0, status_text: "", headers: [], visibility: .Basic } }
+
+/// Waits for news, at most ten seconds.
+priv fn wait_more(net: Net, mut l: Loop) needs { std.sys.Poll } {
+    let _ = std.sys.Poll.wait(mut l.poller, mut l.events, .Some(10 * SECOND)) ?? 0
+    assert l.events.len() > 0
+    l.inbox.append_move(net.take())
+}
+
+/// Waits until a request is over.
+priv fn finish(net: Net, mut l: Loop, tab: u32, id: u32) -> Outcome needs { std.sys.Poll } {
+    let got = Outcome { head: nothing(), body: "", failed: "" }
+    loop {
+        let left: Vec<(u32, page.In)> = []
+        let over = false
+        for (t, m) in std.mem.take(mut l.inbox) {
+            if t != tab || over { left.push((t, m.clone())); continue }
+            match m {
+                .Head(h) if h.id == id => got.head = h.clone()
+                .Body { id: i, data, done } if i == id => {
+                    got.body.push(std.text.from_utf8_lossy(data))
+                    over = done
+                }
+                .Failed { id: i, message } if i == id => {
+                    got.failed = message.clone()
+                    over = true
+                }
+                _ => left.push((t, m.clone()))
+            }
+        }
+        l.inbox = move left
+        if over { return got }
+        wait_more(net, mut l)
+    }
+}
+
+/// Runs `body` with a server, a network and a loop. The text is the server's address. Answers
+/// whether that worked.
+@inline
+priv fn online(body: (Net, mut Loop, str, std.sync.Shared<std.sync.Mutex<Seen>>) -> ()) -> bool needs { Outside, std.tasks.Tasks } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) ?? return false
+    let site = "http://localhost:${std.sys.Net.local_port(listener) ?? 0}"
+    let seen = std.sync.Shared.new_mutex(Seen {})
+    let l = Loop { poller: std.sys.Poll.open() ?? std.sys.test_poller() }
+    let ran = false
+    match try l.poller.waker(std.sys.Token { raw: 7 }) {
+        .Ok(waker) => {
+            let net = Net.new(move waker, "Tester/1.0", ["de-DE", "de", "en"])
+            scope {
+                let a: std.tasks.Task<(), std.tasks.NoError> = fork { net.run() }
+                let b: std.tasks.Task<(), std.tasks.NoError> = fork { serve(listener, seen) }
+                body(net, mut l, site, seen)
+                net.stop()
+                std.tasks.scope_token().cancel()
+                std.tasks.Task.join_ok(move a)
+                std.tasks.Task.join_ok(move b)
+            }
+            net.close()
+            ran = true
+        }
+        .Err(_) => {}
+    }
+    std.sys.Poll.close(mut l.poller) ?? ()
+    std.sys.Net.close_quiet(move listener)
+    seen.release_mutex()
+    ran
+}
+
+priv fn trip(address: str) -> page.Navigation {
+    page.Navigation {
+        url: address.clone(), method: "GET", body: [], content_type: "", replace: false, new_tab: false, reload: false, by_user: true, referrer: "",
+    }
+}
+
+/// A plain `fetch(address)`.
+priv fn request(id: u32, address: str) -> page.Request {
+    page.Request {
+        id, url: address.clone(), method: "GET", headers: [], body: [], purpose: .Fetch, mode: .Cors, credentials: .SameOrigin,
+        redirect: .Follow, cache: .Default, referrer: "about:client", referrer_policy: "", integrity: "",
+    }
+}
+
+/// Opens a page and waits for it.
+priv fn open(net: Net, mut l: Loop, tab: u32, address: str) -> Outcome needs { std.sys.Poll } {
+    net.navigate(tab, .None, trip(address))
+    finish(net, mut l, tab, 0)
+}
+
+/// Sends a request for page 1 and waits for the answer.
+priv fn ask(net: Net, mut l: Loop, move r: page.Request) -> Outcome needs { std.sys.Poll } {
+    let id = r.id
+    net.fetch(1, move r)
+    finish(net, mut l, 1, id)
+}
+
+/// What the server heard last.
+priv fn last(seen: std.sync.Shared<std.sync.Mutex<Seen>>) -> str {
+    std.sync.Shared.with_mutex(seen, { mut s => if s.requests.is_empty() { "" } else { s.requests[s.requests.len() - 1].clone() } })
+}
+
+priv fn count(seen: std.sync.Shared<std.sync.Mutex<Seen>>) -> (u64, u64) {
+    std.sync.Shared.with_mutex(seen, { mut s => (s.requests.len(), s.connections) })
+}
+
+/// Makes page 1 a page of `address`.
+priv fn pretend(net: Net, mut l: Loop, site: str, address: str, space: Space) needs { std.sys.Poll, std.sys.Clock } {
+    let _ = open(net, mut l, 1, "$site/")
+    if net.key(1) is .Some(key) { net.set_document(key, Document.of(at(address), space)) }
+}
+
+/// A port where nobody listens.
+priv fn free_port() -> u16 needs { std.sys.Net } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) ?? return 0
+    let port = std.sys.Net.local_port(listener) ?? 0
+    std.sys.Net.close_quiet(move listener)
+    port
+}

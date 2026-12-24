@@ -1,0 +1,628 @@
+/// Statements: how control goes through loops, `switch` and `try`, and out of them again.
+namespace js
+
+/// A statement around the one at hand that a jump can lead to or through.
+@derive(Copy)
+pub struct Control {
+    pub kind: ControlKind
+    /// For `.Label`.
+    pub name: Key
+    /// Where `break` and `continue` go; for `.Finally`, where its block starts.
+    pub stop: u32
+    pub next: u32
+    /// The first register of an iteration, or for `.Finally` the one that says how to go on after
+    /// the block, with a value behind it.
+    pub register: u32
+    /// Where exceptions go, and the register they are put into. `NOWHERE` when it takes none.
+    pub handler: u32
+    pub caught: u32
+    /// Since where it guards the code, or `NOWHERE` while it doesn't.
+    pub since: u32
+}
+
+@derive(Copy, Eq)
+pub enum ControlKind {
+    Loop
+    /// A loop over an iterator, which wants to know when nobody needs the rest.
+    Iteration
+    /// `for await`
+    AsyncIteration
+    Switch
+    /// `label:` in front of a statement.
+    Label
+    /// Code with a handler: a `try` with `catch`, or a pattern that goes through an iterator.
+    Guard
+    /// A `try` with `finally`. Whoever leaves goes through its block first.
+    Finally
+}
+
+@derive(Copy, Eq)
+pub enum Leaving { Break, Continue, Return }
+
+/// A jump that waits for a `finally` block. Positions are those in `Compiler.controls`.
+@derive(Copy)
+pub struct Exit {
+    pub control: u32
+    pub how: Leaving
+    pub target: u32
+}
+
+/// What the register of a `finally` block says: nothing happened, or an exception did. Higher
+/// numbers stand for `Compiler.exits`.
+priv const GO_ON: u32 = 0
+priv const GO_THROW: u32 = 1
+priv const GO_EXIT: u32 = 2
+
+pub fn Compiler.push_control(mut c: Compiler, kind: ControlKind, stop: u32, next: u32, register: u32) {
+    c.controls.push(Control { kind, name: NO_KEY, stop, next, register, handler: NOWHERE, caught: 0, since: NOWHERE })
+}
+
+/// From here on, exceptions go to a label, and into a register.
+pub fn Compiler.guard(mut c: Compiler, handler: u32, caught: u32) {
+    let i = c.controls.len() - 1
+    c.controls[i].handler = handler
+    c.controls[i].caught = caught
+    c.controls[i].since = c.code.len().to_u32()
+}
+
+pub fn Compiler.pop_control(mut c: Compiler) {
+    let i = c.controls.len() - 1
+    c.unguard(i)
+    c.controls.truncate(i)
+}
+
+/// Ends the stretch of code that a control guards. Inner ones have to go first: the first handler
+/// that fits an instruction counts.
+priv fn Compiler.unguard(mut c: Compiler, i: u64) {
+    let x = c.controls[i]
+    let here = c.code.len().to_u32()
+    if x.since != NOWHERE && x.since < here {
+        c.handlers.push(Handler { from: x.since, to: here, target: x.handler, register: x.caught })
+    }
+    c.controls[i].since = NOWHERE
+}
+
+/// Leaves all statements inside of the one at `target`, or that one too: `break`, `continue`, or
+/// `return` with a value in a register.
+pub fn gen_exit(mut c: Compiler, how: Leaving, target: u32, value: u32) {
+    let n = c.controls.len()
+    let guarded = n
+    let floor: u64 = if how == .Return { 0 } else { target.to_u64() }
+    let i = n
+    while i > floor {
+        i -= 1
+        let x = c.controls[i]
+        if x.kind == .Finally {
+            // The rest of the way comes after its block.
+            let number = c.exit_number(Exit { control: i.to_u32(), how, target })
+            if how == .Return { c.move_to(x.register + 1, value) }
+            c.emit(.Int, x.register, number, 0)
+            c.jump(x.stop)
+            c.guard_again(guarded)
+            return
+        }
+        if (x.kind == .Iteration || x.kind == .AsyncIteration) && (how != .Continue || i != target) {
+            // What goes wrong from here on is no business of the statements left behind.
+            while guarded > i {
+                guarded -= 1
+                c.unguard(guarded)
+            }
+            gen_close(mut c, x.register, x.kind == .AsyncIteration)
+        }
+    }
+    match how {
+        .Break => c.jump(c.controls[target].stop)
+        .Continue => c.jump(c.controls[target].next)
+        .Return => c.emit_return(value)
+    }
+    c.guard_again(guarded)
+}
+
+priv fn Compiler.guard_again(mut c: Compiler, from: u64) {
+    for i in from..c.controls.len() {
+        if c.controls[i].handler != NOWHERE { c.controls[i].since = c.code.len().to_u32() }
+    }
+}
+
+/// The number that sends a `finally` block on along an exit.
+priv fn Compiler.exit_number(mut c: Compiler, x: Exit) -> u32 {
+    for i in 0..c.exits.len() {
+        let y = c.exits[i]
+        if y.control == x.control && y.how == x.how && y.target == x.target { return GO_EXIT + i.to_u32() }
+    }
+    c.exits.push(x)
+    GO_EXIT + c.exits.len().to_u32() - 1
+}
+
+/// Tells an iterator that nobody wants the rest.
+pub fn gen_close(mut c: Compiler, iteration: u32, waits: bool) {
+    if !waits {
+        c.emit(.Close, iteration, 0, 0)
+        return
+    }
+    let t = c.temp()
+    let done = c.label()
+    c.emit(.CloseAsync, t, iteration, 0)
+    c.emit(.JumpSpecial, t, SPECIAL_EMPTY, 1)
+    c.more(0)
+    c.goes_to(done)
+    c.emit(.Await, t, t, 0)
+    c.emit(.NeedObject, t, 0, 0)
+    c.place(done)
+    c.next = t
+}
+
+/// The end of a guard over an iteration: closes it because of the exception in `caught`, and
+/// throws that again.
+pub fn gen_close_and_throw(mut c: Compiler, iteration: u32, caught: u32, waits: bool) {
+    if waits {
+        // Whatever else goes wrong, the first exception counts.
+        let done = c.label()
+        c.push_control(.Guard, NOWHERE, NOWHERE, 0)
+        c.guard(done, c.temp())
+        let t = c.temp()
+        c.emit(.CloseAsync, t, iteration, 0)
+        c.emit(.JumpSpecial, t, SPECIAL_EMPTY, 1)
+        c.more(0)
+        c.goes_to(done)
+        c.emit(.Await, t, t, 0)
+        c.pop_control()
+        c.place(done)
+        c.next = t - 1
+    } else {
+        c.emit(.Close, iteration, 0, 1)
+    }
+    c.emit(.Throw, caught, 0, 0)
+}
+
+/// `return` with the value in `r`, from wherever the code is.
+pub fn gen_return(mut c: Compiler, r: u32) { gen_exit(mut c, .Return, 0, r) }
+
+/// The instruction that ends the call.
+pub fn Compiler.emit_return(mut c: Compiler, r: u32) {
+    if c.flags & CODE_DERIVED != 0 {
+        let this = c.tasks[c.task].this
+        let t = c.temp()
+        if this == 0 { c.special(t, SPECIAL_EMPTY) } else { c.peek_this(t) }
+        c.emit(.ReturnThis, r, t, 0)
+        c.next = t
+        return
+    }
+    c.emit(if c.flags & (CODE_ASYNC | CODE_GENERATOR) != 0 { .Finish } else { .Return }, r, 0, 0)
+}
+
+// --- Statements ---------------------------------------------------------------------------------
+
+/// The value of a script is that of its last statement; some statements reset it.
+priv fn Compiler.no_result(mut c: Compiler) { if c.result != NOWHERE { c.special(c.result, SPECIAL_UNDEFINED) } }
+
+pub fn gen_list(mut vm: Vm, mut c: Compiler, a: Ast, list: List) {
+    for i in 0..list.len.to_u64() { gen_statement(mut vm, mut c, a, a.items(list)[i]) }
+}
+
+pub fn gen_statement(mut vm: Vm, mut c: Compiler, a: Ast, id: NodeId) {
+    let saved = c.next
+    match a.node(id) {
+        .Expression(e) => { if c.result == NOWHERE { gen_effect(mut vm, mut c, a, e) } else { gen_expr(mut vm, mut c, a, e, c.result) } }
+        .Declare { kind, list } => {
+            for i in 0..list.len.to_u64() { gen_declarator(mut vm, mut c, a, kind, a.items(list)[i]) }
+            return
+        }
+        .Return(value) => {
+            let r = if value.is_none() { c.temp() } else { gen_value(mut vm, mut c, a, value) }
+            if value.is_none() { c.special(r, SPECIAL_UNDEFINED) }
+            // An async generator waits for what it returns.
+            if value.is_some() && c.flags & CODE_ASYNC != 0 && c.flags & CODE_GENERATOR != 0 {
+                let t = c.temp()
+                c.emit(.Await, t, r, 0)
+                r = t
+            }
+            c.mark(a.start(id))
+            gen_return(mut c, r)
+        }
+        .If { .. } => gen_if(mut vm, mut c, a, id)
+        .Block(list) => {
+            let s = c.refs[id.i]
+            c.enter(mut vm, s)
+            if s != 0 { gen_functions(mut vm, mut c, a, list) }
+            gen_list(mut vm, mut c, a, list)
+            if s != 0 { c.leave() }
+        }
+        .For { .. } => gen_for(mut vm, mut c, a, id)
+        .ForIn { left, right, body } => gen_iteration(mut vm, mut c, a, id, left, right, body, .Loop)
+        .ForOf { left, right, body, wait } => {
+            gen_iteration(mut vm, mut c, a, id, left, right, body, if wait { .AsyncIteration } else { .Iteration })
+        }
+        .While { cond, body } => {
+            c.no_result()
+            let (stop, next, start) = (c.label(), c.label(), c.label())
+            c.push_loop(.Loop, stop, next, 0)
+            if !(a.node(cond) is .True) { c.jump(next) }
+            c.place(start)
+            gen_statement(mut vm, mut c, a, body)
+            c.place(next)
+            gen_jump(mut vm, mut c, a, cond, start, true)
+            c.place(stop)
+            c.pop_control()
+        }
+        .DoWhile { body, cond } => {
+            c.no_result()
+            let (stop, next, start) = (c.label(), c.label(), c.label())
+            c.push_loop(.Loop, stop, next, 0)
+            c.place(start)
+            gen_statement(mut vm, mut c, a, body)
+            c.place(next)
+            gen_jump(mut vm, mut c, a, cond, start, true)
+            c.place(stop)
+            c.pop_control()
+        }
+        .Break(label) => gen_exit(mut c, .Break, c.find_control(label, false), 0)
+        .Continue(label) => gen_exit(mut c, .Continue, c.find_control(label, true), 0)
+        .Labeled { label, body } => {
+            let stop = c.label()
+            c.push_control(.Label, stop, NOWHERE, 0)
+            c.controls[c.controls.len() - 1].name = label
+            gen_statement(mut vm, mut c, a, body)
+            c.pop_control()
+            c.place(stop)
+        }
+        .Throw(value) => {
+            let r = gen_value(mut vm, mut c, a, value)
+            c.mark(a.start(id))
+            c.emit(.Throw, r, 0, 0)
+        }
+        .Try { .. } => gen_try(mut vm, mut c, a, id)
+        .Switch { value, cases } => gen_switch(mut vm, mut c, a, id, value, cases)
+        .With { object, body } => {
+            let r = c.temp()
+            gen_expr(mut vm, mut c, a, object, r)
+            c.mark(a.start(object))
+            c.emit(.ToObject, r, r, 0)
+            c.no_result()
+            let s = c.refs[id.i]
+            c.enter(mut vm, s)
+            c.init(c.scopes[s].object, r)
+            gen_statement(mut vm, mut c, a, body)
+            c.leave()
+        }
+        .FunctionDeclaration(f) => {
+            // Annex B.3.2: a function in a block becomes visible outside when control gets there.
+            if c.copies.get_cloned(id.i) is .Some(to) {
+                let r = c.temp()
+                c.read(c.refs[id.i], r, 0)
+                if to != 0 && !c.may_hide(to) {
+                    c.init(to, r)
+                } else {
+                    let holder = gen_holder(mut c, a.funcs[f].name, to)
+                    gen_write_name(mut c, a.funcs[f].name, to, holder, r, a.start(id))
+                }
+            }
+        }
+        .ClassDeclaration(k) => {
+            if c.classes[k].name == NO_KEY { c.classes[k].name = Name.Default.key() }
+            let r = c.temp()
+            gen_class(mut vm, mut c, a, k, a.start(id), r)
+            c.init(c.classes[k].outer, r)
+        }
+        .ExportDefault(value) => {
+            let r = c.temp()
+            gen_named(mut vm, mut c, a, value, Name.Default.key(), r)
+            c.init(c.refs[id.i], r)
+        }
+        _ => {}
+    }
+    c.next = saved
+}
+
+/// `x = value` in a declaration.
+priv fn gen_declarator(mut vm: Vm, mut c: Compiler, a: Ast, kind: DeclareKind, id: NodeId) {
+    let .Declarator { target, value } = a.node(id) else { return }
+    let saved = c.next
+    if a.node(target) is .Ident(name) {
+        let v = c.refs[target.i]
+        if kind == .Var {
+            if value.is_some() { gen_assign_name(mut vm, mut c, a, target, name, value, NOWHERE) }
+        } else if c.variables[v].captured || c.variables[v].checked {
+            let r = c.temp()
+            gen_named(mut vm, mut c, a, value, name, r)
+            c.init(v, r)
+        } else {
+            gen_named(mut vm, mut c, a, value, name, c.variables[v].place)
+        }
+    } else {
+        let r = gen_value(mut vm, mut c, a, value)
+        gen_pattern(mut vm, mut c, a, target, r, if kind == .Var { .Assign } else { .Declare })
+    }
+    c.next = saved
+}
+
+priv fn gen_if(mut vm: Vm, mut c: Compiler, a: Ast, first: NodeId) {
+    c.no_result()
+    let end = c.label()
+    let id = first
+    while a.node(id) is .If { cond, yes, no } {
+        let other = c.label()
+        gen_jump(mut vm, mut c, a, cond, other, false)
+        gen_statement(mut vm, mut c, a, yes)
+        if no.is_some() { c.jump(end) }
+        c.place(other)
+        id = no
+    }
+    if id.is_some() { gen_statement(mut vm, mut c, a, id) }
+    c.place(end)
+}
+
+/// Makes a loop the target of the labels right in front of it.
+priv fn Compiler.push_loop(mut c: Compiler, kind: ControlKind, stop: u32, next: u32, register: u32) {
+    let i = c.controls.len()
+    let loop_at = i.to_u32()
+    while i > 0 && c.controls[i - 1].kind == .Label && c.controls[i - 1].next == NOWHERE && c.controls[i - 1].register == 0 {
+        i -= 1
+        c.controls[i].next = loop_at
+    }
+    c.push_control(kind, stop, next, register)
+}
+
+/// The statement a `break` or `continue` means.
+priv fn Compiler.find_control(c: Compiler, label: Key, is_continue: bool) -> u32 {
+    let i = c.controls.len()
+    while i > 0 {
+        i -= 1
+        let x = c.controls[i]
+        if label != NO_KEY {
+            if x.kind == .Label && x.name == label { return if is_continue { x.next } else { i.to_u32() } }
+            continue
+        }
+        let is_loop = x.kind == .Loop || x.kind == .Iteration || x.kind == .AsyncIteration
+        if is_loop || !is_continue && x.kind == .Switch { return i.to_u32() }
+    }
+    0
+}
+
+priv fn gen_for(mut vm: Vm, mut c: Compiler, a: Ast, id: NodeId) {
+    let .For { init, cond, update, body } = a.node(id) else { return }
+    c.no_result()
+    let s = c.refs[id.i]
+    c.enter(mut vm, s)
+    let saved = c.next
+    if a.node(init) is .Declare { .. } { gen_statement(mut vm, mut c, a, init) } else if init.is_some() { gen_effect(mut vm, mut c, a, init) }
+    // Functions made in one round keep the variables of that round.
+    let cell = if s != 0 && c.scopes[s].slots > 0 { c.scopes[s].register } else { 0u32 }
+    if cell != 0 { c.emit(.CopyScope, cell, 0, 0) }
+    let (stop, next, start, test) = (c.label(), c.label(), c.label(), c.label())
+    c.push_loop(.Loop, stop, next, 0)
+    if cond.is_some() { c.jump(test) }
+    c.place(start)
+    gen_statement(mut vm, mut c, a, body)
+    c.place(next)
+    if cell != 0 { c.emit(.CopyScope, cell, 0, 0) }
+    if update.is_some() { gen_effect(mut vm, mut c, a, update) }
+    c.place(test)
+    if cond.is_some() { gen_jump(mut vm, mut c, a, cond, start, true) } else { c.jump(start) }
+    c.place(stop)
+    c.pop_control()
+    c.next = saved
+    if s != 0 { c.leave() }
+}
+
+/// `for (left in right)`, which is a plain `.Loop` here, and `for (left of right)`.
+priv fn gen_iteration(
+    mut vm: Vm, mut c: Compiler, a: Ast, id: NodeId, left: NodeId, right: NodeId, body: NodeId, kind: ControlKind,
+) {
+    c.no_result()
+    let s = c.refs[id.i]
+    let target = left
+    let binds = Binds.Assign
+    if a.node(left) is .Declare { kind: k, list } {
+        if a.node(a.items(list)[0]) is .Declarator { target: t, value } {
+            target = t
+            // `for (var x = 1 in y)`
+            if value.is_some() { gen_declarator(mut vm, mut c, a, k, a.items(list)[0]) }
+        }
+        if k != .Var { binds = .Declare }
+    }
+    let it = c.temps(3)
+    let v = c.temp()
+    let early = s != 0 && c.needs_cell(s)
+    // The names exist while the right side runs, but may not be used.
+    if early { c.enter(mut vm, s) }
+    let x = gen_value(mut vm, mut c, a, right)
+    c.mark(a.start(right))
+    if kind == .Loop {
+        c.emit(.Names, it, x, 0)
+    } else {
+        let from = c.text_start(a, right)
+        c.mark_call(a.start(right), from)
+        c.emit(.Iterate, it, x, if kind == .AsyncIteration { 1 } else { 0 })
+    }
+    if early { c.leave() }
+    c.next = v + 1
+    let (stop, next) = (c.label(), c.label())
+    c.push_loop(kind, stop, next, it)
+    c.place(next)
+    // A plain variable takes the value right from the iterator.
+    let direct = s != 0 && !early && a.node(target) is .Ident(_)
+    if direct {
+        c.enter(mut vm, s)
+        v = c.variables[c.refs[target.i]].place
+    }
+    let finished = c.label()
+    if kind == .AsyncIteration {
+        c.emit(.StepAsync, v, it, 0)
+        c.emit(.Await, v, v, 0)
+        c.emit(.Unpack, v, v, 0)
+    } else {
+        c.emit(if kind == .Loop { .NextName } else { .Step }, v, it, 0)
+    }
+    c.more(0)
+    c.goes_to(finished)
+    let (handler, caught) = (c.label(), c.temp())
+    if kind != .Loop { c.guard(handler, caught) }
+    if !direct {
+        c.enter(mut vm, s)
+        gen_pattern(mut vm, mut c, a, target, v, binds)
+    }
+    gen_statement(mut vm, mut c, a, body)
+    if s != 0 { c.leave() }
+    c.jump(next)
+    c.pop_control()
+    if kind != .Loop {
+        c.place(handler)
+        gen_close_and_throw(mut c, it, caught, kind == .AsyncIteration)
+    }
+    c.place(finished)
+    c.place(stop)
+}
+
+/// Whether some variable of a scope is captured, or may be used too early.
+priv fn Compiler.needs_cell(c: Compiler, s: u32) -> bool {
+    let v = c.scopes[s].first
+    while v != 0 {
+        if c.variables[v].captured || c.variables[v].checked { return true }
+        v = c.variables[v].next
+    }
+    false
+}
+
+priv fn gen_switch(mut vm: Vm, mut c: Compiler, a: Ast, id: NodeId, value: NodeId, cases: List) {
+    let r = c.temp()
+    gen_expr(mut vm, mut c, a, value, r)
+    c.no_result()
+    c.enter(mut vm, c.refs[id.i])
+    let n = cases.len.to_u64()
+    let constant = 0
+    for i in 0..n {
+        let .Case { cond, body } = a.node(a.items(cases)[i]) else { continue }
+        gen_functions(mut vm, mut c, a, body)
+        if a.node(cond) is .Number(_) | .String(_) { constant += 1 }
+    }
+    let stop = c.label()
+    c.push_control(.Switch, stop, NOWHERE, 0)
+    let first = c.labels.len()
+    for _ in 0..n { let _ = c.label() }
+    let other = stop
+    if constant >= 4 && constant + 1 >= n {
+        // A table finds the case at once.
+        let table: Map<u64, u32> = Map.new()
+        for i in 0..n {
+            let .Case { cond, .. } = a.node(a.items(cases)[i]) else { continue }
+            let label = (first + i).to_u32()
+            let key: u64 = match a.node(cond) {
+                .Number(x) => Value.num(x + 0.0).bits
+                .String(s) => Value.symbol(vm.key_of(s)).bits
+                _ => {
+                    other = label
+                    continue
+                }
+            }
+            if !table.contains(key) { table.insert(key, label) }
+        }
+        vm.exec.switches.push(move table)
+        c.tables.push(vm.exec.switches.len() - 1)
+        c.emit(.Switch, r, 0, 0)
+        c.more(vm.exec.switches.len() - 1)
+        if constant.to_u64() + 1 == n && other == stop { gen_cases(mut vm, mut c, a, cases, r, first, true, mut other) }
+    } else {
+        gen_cases(mut vm, mut c, a, cases, r, first, false, mut other)
+    }
+    c.jump(other)
+    for i in 0..n {
+        let .Case { body, .. } = a.node(a.items(cases)[i]) else { continue }
+        c.place((first + i).to_u32())
+        gen_list(mut vm, mut c, a, body)
+    }
+    c.place(stop)
+    c.pop_control()
+    c.leave()
+}
+
+/// Compares the value in `r` with one case after the other. `rest`: only those without a constant.
+priv fn gen_cases(mut vm: Vm, mut c: Compiler, a: Ast, cases: List, r: u32, first: u64, rest: bool, mut other: u32) {
+    for i in 0..cases.len.to_u64() {
+        let .Case { cond, .. } = a.node(a.items(cases)[i]) else { continue }
+        let label = (first + i).to_u32()
+        if cond.is_none() {
+            other = label
+            continue
+        }
+        if rest && (a.node(cond) is .Number(_) | .String(_)) { continue }
+        let saved = c.next
+        if small_int(a.node(cond)) is .Some(x) {
+            c.emit(.JumpSameInt, r, x, 1)
+        } else {
+            let y = gen_value(mut vm, mut c, a, cond)
+            c.emit(.JumpSame, r, y, 1)
+        }
+        c.more(0)
+        c.goes_to(label)
+        c.next = saved
+    }
+}
+
+priv fn gen_try(mut vm: Vm, mut c: Compiler, a: Ast, id: NodeId) {
+    let .Try { body, handler, finally } = a.node(id) else { return }
+    c.no_result()
+    let way = if finally.is_some() { c.temps(2) } else { 0u32 }
+    let (block, failed) = (c.label(), c.label())
+    if finally.is_some() {
+        c.push_control(.Finally, block, NOWHERE, way)
+        c.guard(failed, way + 1)
+    }
+    if a.node(handler) is .Catch { param, body: inner } {
+        let (catches, after, caught) = (c.label(), c.label(), c.temp())
+        c.push_control(.Guard, NOWHERE, NOWHERE, 0)
+        c.guard(catches, caught)
+        gen_statement(mut vm, mut c, a, body)
+        c.pop_control()
+        c.jump(after)
+        c.place(catches)
+        c.no_result()
+        c.enter(mut vm, c.refs[handler.i])
+        if param.is_some() { gen_pattern(mut vm, mut c, a, param, caught, .Declare) }
+        gen_statement(mut vm, mut c, a, inner)
+        c.leave()
+        c.place(after)
+    } else {
+        gen_statement(mut vm, mut c, a, body)
+    }
+    if finally.is_none() { return }
+    let control = (c.controls.len() - 1).to_u32()
+    c.pop_control()
+    let (done, throws) = (c.label(), c.label())
+    c.emit(.Int, way, GO_ON, 0)
+    c.jump(block)
+    c.place(failed)
+    c.emit(.Int, way, GO_THROW, 0)
+    c.place(block)
+    // The block doesn't change the value of the script unless it is left early.
+    let kept = c.temp()
+    let result = c.result
+    if result != NOWHERE { c.move_to(kept, result) }
+    c.no_result()
+    gen_statement(mut vm, mut c, a, finally)
+    if result != NOWHERE { c.move_to(result, kept) }
+    c.emit(.JumpSameInt, way, GO_ON, 1)
+    c.more(0)
+    c.goes_to(done)
+    c.emit(.JumpSameInt, way, GO_THROW, 1)
+    c.more(0)
+    c.goes_to(throws)
+    let i: u64 = 0
+    while i < c.exits.len() {
+        let x = c.exits[i]
+        if x.control == control {
+            // Someone else may use this position after us.
+            c.exits[i].control = NOWHERE
+            let skip = c.label()
+            c.emit(.JumpSameInt, way, GO_EXIT + i.to_u32(), 0)
+            c.more(0)
+            c.goes_to(skip)
+            gen_exit(mut c, x.how, x.target, way + 1)
+            c.place(skip)
+        }
+        i += 1
+    }
+    c.place(throws)
+    c.emit(.Throw, way + 1, 0, 0)
+    c.place(done)
+}

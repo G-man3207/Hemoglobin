@@ -1,0 +1,1453 @@
+/// Expressions. A value goes into the register the caller names, so that `x = a + b` is a single
+/// instruction.
+namespace js
+
+// --- Constants ----------------------------------------------------------------------------------
+
+pub fn Compiler.number(mut c: Compiler, to: u32, x: f64) {
+    let i = x.to_i32()
+    if i >= -32768 && i <= 32767 && Value.num(i.to_f64()).bits == Value.num(x).bits {
+        c.emit(.Int, to, i.to_u32() & 0xFFFF, 0)
+        return
+    }
+    c.emit(.Load, to, 0, 0)
+    c.more(Value.num(x).bits)
+}
+
+/// `to` = a value that `Exec.consts` keeps alive.
+pub fn Compiler.constant(mut c: Compiler, mut vm: Vm, to: u32, v: Value) {
+    vm.exec.consts.push(v)
+    c.emit(.Load, to, 0, 0)
+    c.more(v.bits)
+}
+
+/// `to` = the property key as a value.
+pub fn Compiler.key(mut c: Compiler, mut vm: Vm, to: u32, k: Key) {
+    if k.is_index() {
+        c.number(to, k.index().to_f64())
+        return
+    }
+    let v = vm.key_value(k)
+    c.constant(mut vm, to, v)
+}
+
+/// The whole number a literal spells, if an operand can hold it, as its 16 bits.
+pub fn small_int(a: Ast, id: NodeId) -> Option<u32> {
+    let x = match a.node(id) {
+        .Number(x) => x
+        .Unary { op: .Minus, value } => {
+            let .Number(x) = a.node(value) else { return .None }
+            if x == 0.0 { return .None }
+            -x
+        }
+        _ => { return .None }
+    }
+    let i = x.to_i32()
+    if i.to_f64() != x || i < -32768 || i > 32767 { return .None }
+    .Some(i.to_u32() & 0xFFFF)
+}
+
+/// The number for `Special` of an expression that is always the same.
+priv fn Compiler.special_value(c: Compiler, a: Ast, id: NodeId) -> Option<u32> {
+    match a.node(id) {
+        .Null => .Some(SPECIAL_NULL)
+        .True => .Some(SPECIAL_TRUE)
+        .False => .Some(SPECIAL_FALSE)
+        .Ident(name) => {
+            if name == Name.Undefined.key() && c.refs[id.i] == 0 && c.object_scope == 0 { .Some(SPECIAL_UNDEFINED) } else { .None }
+        }
+        .Unary { op, value } => {
+            let .Number(x) = a.node(value) else { return .None }
+            match op {
+                .Void => .Some(SPECIAL_UNDEFINED)
+                .Not => .Some(if x == 0.0 || x != x { SPECIAL_TRUE } else { SPECIAL_FALSE })
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+// --- Any expression -----------------------------------------------------------------------------
+
+/// Whether an expression writes its result as the very last thing, so that it can go right into a
+/// variable that the expression itself may read.
+priv fn is_direct(a: Ast, at: NodeId) -> bool {
+    let id = at
+    loop {
+        match a.node(id) {
+            .Array(_) | .Object(_) | .Logical { .. } | .Class(_) => { return false }
+            .Conditional { yes, no, .. } => {
+                if !is_direct(a, yes) { return false }
+                id = no
+            }
+            .Sequence(list) => { id = a.items(list)[list.len.to_u64() - 1] }
+            _ => { return true }
+        }
+    }
+}
+
+/// `to` = the value of an expression. If `is_direct` says no, `to` may change on the way.
+pub fn gen_expr(mut vm: Vm, mut c: Compiler, a: Ast, at: NodeId, to: u32) {
+    let saved = c.next
+    let end = NOWHERE
+    let id = at
+    loop {
+        match a.node(id) {
+            .Number(x) => c.number(to, x)
+            .String(s) => c.constant(mut vm, to, s.value())
+            .BigInt(s) => {
+                let x = std.bigint.BigInt.parse(vm.text(s)) ?? std.bigint.BigInt.zero()
+                let v = vm.new_bigint(move x)
+                c.constant(mut vm, to, v)
+            }
+            .Null => c.special(to, SPECIAL_NULL)
+            .True => c.special(to, SPECIAL_TRUE)
+            .False => c.special(to, SPECIAL_FALSE)
+            .This | .NewTarget => c.read(c.refs[id.i], to, a.start(id))
+            .Ident(name) => gen_name(mut vm, mut c, id, a.start(id), name, to, false)
+            .ImportMeta => c.emit(.ImportMeta, to, 0, 0)
+            .Regex { pattern, flags } => {
+                c.mark(a.start(id))
+                c.emit(.MakeRegExp, to, 0, 0)
+                c.more(vm.exec.consts.len())
+                vm.exec.consts.push(pattern.value())
+                vm.exec.consts.push(flags.value())
+            }
+            .Template { texts, exprs } => gen_template(mut vm, mut c, a, texts, exprs, to)
+            .Array(list) => gen_array(mut vm, mut c, a, list, to)
+            .Object(list) => gen_object(mut vm, mut c, a, list, to)
+            .Function(f) => c.closure(to, c.numbers[f], 0)
+            .Class(k) => gen_class(mut vm, mut c, a, k, a.start(id), to)
+            .Unary { op, value } => gen_unary(mut vm, mut c, a, id, op, value, to)
+            .Update { target, prefix, down } => gen_update(mut vm, mut c, a, id, target, prefix, down, to)
+            .Binary { .. } => gen_binary(mut vm, mut c, a, id, to)
+            .Logical { .. } => gen_logical(mut vm, mut c, a, id, to)
+            .Assign { target, value } => gen_assign(mut vm, mut c, a, id, target, value, to)
+            .AssignOp { op, target, value } => gen_assign_op(mut vm, mut c, a, id, op, target, value, to)
+            .AssignLogical { op, target, value } => gen_assign_logical(mut vm, mut c, a, op, target, value, to)
+            .Conditional { cond, yes, no } => {
+                let other = c.label()
+                gen_jump(mut vm, mut c, a, cond, other, false)
+                gen_expr(mut vm, mut c, a, yes, to)
+                if end == NOWHERE { end = c.label() }
+                c.jump(end)
+                c.place(other)
+                id = no
+                continue
+            }
+            .Member { .. } | .Index { .. } | .PrivateMember { .. } | .Call { .. } | .TaggedTemplate { .. } => {
+                gen_chain(mut vm, mut c, a, id, to, false)
+            }
+            .Chain(inner) => {
+                let outer = c.chain
+                let (nothing, done) = (c.label(), c.label())
+                c.chain = nothing
+                gen_expr(mut vm, mut c, a, inner, to)
+                c.jump(done)
+                c.place(nothing)
+                c.special(to, SPECIAL_UNDEFINED)
+                c.place(done)
+                c.chain = outer
+            }
+            .New { callee, args } => {
+                let f = c.temps(2)
+                gen_expr(mut vm, mut c, a, callee, f)
+                let n = gen_arguments(mut vm, mut c, a, args)
+                c.mark(a.start(id))
+                c.emit(if n == NOWHERE { .NewList } else { .New }, to, f, if n == NOWHERE { 0 } else { n })
+            }
+            .Sequence(list) => {
+                let n = list.len.to_u64()
+                for i in 0..(n - 1) { gen_effect(mut vm, mut c, a, a.items(list)[i]) }
+                id = a.items(list)[n - 1]
+                continue
+            }
+            .Yield { value, delegate } => gen_yield(mut vm, mut c, a, id, value, delegate, to)
+            .Await(value) => {
+                let r = gen_value(mut vm, mut c, a, value)
+                c.mark(a.start(id))
+                c.emit(.Await, to, r, 0)
+            }
+            .ImportCall { value, options } => {
+                let x = c.temps(2)
+                gen_expr(mut vm, mut c, a, value, x)
+                if options.is_some() { gen_expr(mut vm, mut c, a, options, x + 1) } else { c.special(x + 1, SPECIAL_UNDEFINED) }
+                c.mark(a.start(id))
+                c.emit(.Import, to, x, x + 1)
+            }
+            _ => c.special(to, SPECIAL_UNDEFINED)
+        }
+        break
+    }
+    if end != NOWHERE { c.place(end) }
+    c.next = saved
+}
+
+/// The register of a variable that holds nothing but its value: whoever reads it needs no
+/// instruction.
+priv fn Compiler.plain(c: Compiler, v: u32) -> Option<u32> {
+    if v == 0 { return .None }
+    let x = c.variables[v]
+    if x.captured || x.checked || x.kind == .Import || c.may_hide(v) { .None } else { .Some(x.place) }
+}
+
+/// The value of an expression in some register, which nobody may write to.
+pub fn gen_value(mut vm: Vm, mut c: Compiler, a: Ast, id: NodeId) -> u32 {
+    if a.node(id) is .Ident(_) | .This { if c.plain(c.refs[id.i]) is .Some(r) { return r } }
+    let r = c.temp()
+    gen_expr(mut vm, mut c, a, id, r)
+    r
+}
+
+/// The same for an operand that has to survive the evaluation of others: `changes` says whether
+/// they assign to variables.
+priv fn gen_operand(mut vm: Vm, mut c: Compiler, a: Ast, id: NodeId, changes: bool) -> u32 {
+    let free = c.next
+    let r = gen_value(mut vm, mut c, a, id)
+    if !changes || r >= free { return r }
+    let t = c.temp()
+    c.move_to(t, r)
+    t
+}
+
+/// Runs an expression for what it does.
+pub fn gen_effect(mut vm: Vm, mut c: Compiler, a: Ast, at: NodeId) {
+    let saved = c.next
+    match a.node(at) {
+        .Assign { target, value } => gen_assign(mut vm, mut c, a, at, target, value, NOWHERE)
+        .AssignOp { op, target, value } => gen_assign_op(mut vm, mut c, a, at, op, target, value, NOWHERE)
+        .AssignLogical { op, target, value } => gen_assign_logical(mut vm, mut c, a, op, target, value, NOWHERE)
+        .Update { target, prefix, down } => gen_update(mut vm, mut c, a, at, target, prefix, down, NOWHERE)
+        .Sequence(list) => { for i in 0..list.len.to_u64() { gen_effect(mut vm, mut c, a, a.items(list)[i]) } }
+        .Conditional { cond, yes, no } => {
+            let (other, end) = (c.label(), c.label())
+            gen_jump(mut vm, mut c, a, cond, other, false)
+            gen_effect(mut vm, mut c, a, yes)
+            c.jump(end)
+            c.place(other)
+            gen_effect(mut vm, mut c, a, no)
+            c.place(end)
+        }
+        .Logical { op, left, right } if op != .Coalesce => {
+            let skip = c.label()
+            gen_jump(mut vm, mut c, a, left, skip, op == .Or)
+            gen_effect(mut vm, mut c, a, right)
+            c.place(skip)
+        }
+        .Unary { op, value } if op == .Not || op == .Void => gen_effect(mut vm, mut c, a, value)
+        _ => gen_expr(mut vm, mut c, a, at, c.temp())
+    }
+    c.next = saved
+}
+
+/// Whether an expression is a function or class without a name, which gets one from where it goes.
+pub fn is_nameless(a: Ast, id: NodeId) -> bool {
+    match a.node(id) {
+        .Function(f) => a.funcs[f].name == NO_KEY
+        .Class(k) => a.classes[k].name == NO_KEY
+        _ => false
+    }
+}
+
+/// `to` = the value of an expression that is called `name` if it is a nameless function.
+pub fn gen_named(mut vm: Vm, mut c: Compiler, a: Ast, id: NodeId, name: Key, to: u32) {
+    match a.node(id) {
+        .Function(f) => { if a.funcs[f].name == NO_KEY { c.tasks[c.numbers[f]].name = name } }
+        .Class(k) => { if a.classes[k].name == NO_KEY { c.classes[k].name = name } }
+        _ => {}
+    }
+    gen_expr(mut vm, mut c, a, id, to)
+}
+
+// --- Names --------------------------------------------------------------------------------------
+
+/// `to` = the variable called `name`. `peek`: an unknown name gives `undefined`, for `typeof`.
+priv fn gen_name(mut vm: Vm, mut c: Compiler, id: NodeId, at: u32, name: Key, to: u32, peek: bool) {
+    let v = c.refs[id.i]
+    let found = c.label()
+    if c.may_hide(v) { gen_look(mut c, name, v, .WithGet, to, 0, found) }
+    if v != 0 {
+        c.read(v, to, at)
+    } else if name == Name.Undefined.key() {
+        c.special(to, SPECIAL_UNDEFINED)
+    } else {
+        if c.top == .Builtin { c.stray(mut vm, name) }
+        c.mark(at)
+        c.emit(if peek { .PeekGlobal } else { .GetGlobal }, to, 0, 0)
+        c.named(name)
+    }
+    c.place(found)
+}
+
+/// Built-in scripts don't use globals, because a page could change them.
+priv fn Compiler.stray(mut c: Compiler, mut vm: Vm, name: Key) {
+    if c.problem == "" { c.problem = "a built-in script uses the global '${vm.key_text(name)}'" }
+}
+
+/// Asks every object that may hide the variable `v`, and goes to `found` with the first that has
+/// the name.
+priv fn gen_look(mut c: Compiler, name: Key, v: u32, op: Op, to: u32, this: u32, found: u32) {
+    let level = c.scopes[c.variables[v].scope].level
+    let s = c.object_scope
+    while s != 0 && c.scopes[s].level > level {
+        let t = c.temp()
+        c.read(c.scopes[s].object, t, 0)
+        c.emit(op, to, t, this)
+        c.keep(name)
+        c.more(name.bits.to_u64())
+        c.goes_to(found)
+        c.next = t
+        s = c.scopes[s].outer_object
+    }
+}
+
+/// The object that hides the variable `v`, or `undefined`, in a register; 0 when there can't be
+/// one. An assignment decides that before it evaluates its value.
+pub fn gen_holder(mut c: Compiler, name: Key, v: u32) -> u32 {
+    if !c.may_hide(v) { return 0 }
+    let o = c.temp()
+    let found = c.label()
+    gen_look(mut c, name, v, .WithFind, o, 0, found)
+    c.special(o, SPECIAL_UNDEFINED)
+    c.place(found)
+    o
+}
+
+/// Assigns the value in `r` to the variable `v` called `name`, or to the object `gen_holder` found.
+pub fn gen_write_name(mut c: Compiler, name: Key, v: u32, holder: u32, r: u32, at: u32) {
+    let (found, done) = (c.label(), c.label())
+    c.mark(at)
+    let strict: u32 = if c.strict { 1 } else { 0 }
+    if holder != 0 { c.jump_on(.JumpDefined, holder, found) }
+    let x = c.variables[v]
+    if v == 0 {
+        c.emit(.SetGlobal, r, 0, strict)
+        c.named(name)
+    } else if x.kind == .Const || x.kind == .Import || x.kind == .Own {
+        if x.kind == .Const {
+            let t = c.temp()
+            c.read(v, t, at)
+        }
+        if x.kind != .Own || c.strict { c.emit(.BadAssign, 0, 0, 0) }
+    } else if x.captured {
+        c.reach(v, .Set, r)
+    } else {
+        if x.checked { c.emit(.Check, x.place, 0, 0) }
+        c.move_to(x.place, r)
+    }
+    if holder != 0 {
+        c.jump(done)
+        c.place(found)
+        c.emit(.SetProp, holder, r, strict)
+        c.named(name)
+        c.place(done)
+    }
+}
+
+/// `name = value`, and `to` = the value unless that is `NOWHERE`.
+pub fn gen_assign_name(mut vm: Vm, mut c: Compiler, a: Ast, id: NodeId, name: Key, value: NodeId, to: u32) {
+    let v = c.refs[id.i]
+    let kind = c.variables[v].kind
+    if c.plain(v) is .Some(r) && (kind == .Var || kind == .Let) {
+        if is_direct(a, value) {
+            gen_named(mut vm, mut c, a, value, name, r)
+        } else {
+            let t = c.temp()
+            gen_named(mut vm, mut c, a, value, name, t)
+            c.move_to(r, t)
+        }
+        if to != NOWHERE { c.move_to(to, r) }
+        return
+    }
+    let holder = gen_holder(mut c, name, v)
+    let r = if is_nameless(a, value) { c.temp() } else { gen_value(mut vm, mut c, a, value) }
+    if is_nameless(a, value) { gen_named(mut vm, mut c, a, value, name, r) }
+    gen_write_name(mut c, name, v, holder, r, a.start(id))
+    if to != NOWHERE { c.move_to(to, r) }
+}
+
+// --- Assignment targets -------------------------------------------------------------------------
+
+/// The left side of an assignment, once everything in it has been evaluated.
+@derive(Copy)
+pub enum Target {
+    Name { id: NodeId, name: Key, holder: u32 }
+    Member { object: u32, name: Key }
+    Item { object: u32, key: u32 }
+    Private { object: u32, key: u32 }
+    Super { home: u32, key: u32, this: u32 }
+    Pattern(NodeId)
+    /// `f() = 1`
+    Nothing
+}
+
+/// Evaluates the left side of an assignment. `changes`: what follows assigns to variables.
+/// `twice`: the target is read before it is written, so its key is converted once and for all.
+pub fn gen_target(mut vm: Vm, mut c: Compiler, a: Ast, id: NodeId, changes: bool, twice: bool) -> Target {
+    match a.node(id) {
+        .Ident(name) => .Name { id, name, holder: gen_holder(mut c, name, c.refs[id.i]) }
+        .Member { object, name, .. } => {
+            if a.node(object) is .Super {
+                let (home, this) = gen_super(mut c, a, object)
+                let key = c.temp()
+                c.key(mut vm, key, name)
+                return .Super { home, key, this }
+            }
+            .Member { object: gen_operand(mut vm, mut c, a, object, changes), name }
+        }
+        .Index { object, index, .. } => {
+            if a.node(object) is .Super {
+                let (home, this) = gen_super(mut c, a, object)
+                let key = gen_operand(mut vm, mut c, a, index, changes)
+                return .Super { home, key: gen_key(mut c, key, twice), this }
+            }
+            let o = gen_operand(mut vm, mut c, a, object, changes || c.refs[id.i] != 0)
+            if a.node(index) is .String(s) {
+                let k = vm.key_of(s)
+                if !k.is_index() { return .Member { object: o, name: k } }
+            }
+            let key = gen_operand(mut vm, mut c, a, index, changes)
+            .Item { object: o, key: if a.node(index) is .Number(_) { key } else { gen_key(mut c, key, twice) } }
+        }
+        .PrivateMember { object, .. } => {
+            let o = gen_operand(mut vm, mut c, a, object, changes)
+            .Private { object: o, key: gen_private(mut c, id, a.start(id)) }
+        }
+        .ArrayPattern(_) | .ObjectPattern(_) => .Pattern(id)
+        _ => {
+            gen_effect(mut vm, mut c, a, id)
+            c.mark(a.start(id))
+            c.emit(.Complain, Complaint.index(.NotAssignable).to_u32(), 0, 0)
+            .Nothing
+        }
+    }
+}
+
+/// The key in `r`, converted when it is used twice.
+priv fn gen_key(mut c: Compiler, r: u32, twice: bool) -> u32 {
+    if !twice { return r }
+    let t = c.temp()
+    c.emit(.ToKey, t, r, 0)
+    t
+}
+
+/// The register with the key of a private name.
+pub fn gen_private(mut c: Compiler, id: NodeId, at: u32) -> u32 {
+    let v = c.refs[id.i]
+    if c.plain(v) is .Some(r) { return r }
+    let r = c.temp()
+    c.read(v, r, at)
+    r
+}
+
+/// The registers with the home object and `this` for `super.x`.
+priv fn gen_super(mut c: Compiler, a: Ast, id: NodeId) -> (u32, u32) {
+    let r = c.temps(2)
+    c.read(c.tasks[c.task].this, r + 1, a.start(id))
+    c.read(c.refs[id.i], r, a.start(id))
+    (r, r + 1)
+}
+
+/// `to` = what the target holds now.
+pub fn gen_read(mut vm: Vm, mut c: Compiler, a: Ast, target: Target, to: u32, at: u32) {
+    match target {
+        .Name { id, name, holder } => {
+            let (found, done) = (c.label(), c.label())
+            if holder != 0 { c.jump_on(.JumpDefined, holder, found) }
+            let v = c.refs[id.i]
+            if v != 0 {
+                c.read(v, to, at)
+            } else {
+                c.mark(at)
+                c.emit(.GetGlobal, to, 0, 0)
+                c.named(name)
+            }
+            if holder != 0 {
+                c.jump(done)
+                c.place(found)
+                c.get(mut vm, to, holder, name, at)
+                c.place(done)
+            }
+        }
+        .Member { object, name } => c.get(mut vm, to, object, name, at)
+        .Item { object, key } => {
+            c.mark(at)
+            c.emit(.GetItem, to, object, key)
+        }
+        .Private { object, key } => {
+            c.mark(at)
+            c.emit(.GetPrivate, to, object, key)
+        }
+        .Super { home, key, this } => {
+            c.mark(at)
+            c.emit(.GetSuper, to, home, key)
+            c.more(this.to_u64())
+        }
+        .Pattern(_) | .Nothing => {}
+    }
+}
+
+/// Assigns the value in `r` to the target.
+pub fn gen_write(mut vm: Vm, mut c: Compiler, a: Ast, target: Target, r: u32, at: u32) {
+    let strict: u32 = if c.strict { 1 } else { 0 }
+    match target {
+        .Name { id, name, holder } => gen_write_name(mut c, name, c.refs[id.i], holder, r, at)
+        .Member { object, name } => {
+            c.mark(at)
+            c.emit(.SetProp, object, r, strict)
+            c.named(name)
+        }
+        .Item { object, key } => {
+            c.mark(at)
+            c.emit(if c.strict { .SetItemStrict } else { .SetItem }, object, key, r)
+        }
+        .Private { object, key } => {
+            c.mark(at)
+            c.emit(.SetPrivate, object, key, r)
+        }
+        .Super { home, key, this } => {
+            c.mark(at)
+            c.emit(.SetSuper, r, home, key)
+            c.more(this.to_u64() | (strict.to_u64() << 32))
+        }
+        .Pattern(id) => gen_pattern(mut vm, mut c, a, id, r, .Assign)
+        .Nothing => {}
+    }
+}
+
+/// `to = object.name`
+pub fn Compiler.get(mut c: Compiler, mut vm: Vm, to: u32, object: u32, name: Key, at: u32) {
+    c.mark(at)
+    if name.is_index() {
+        if name.index() <= 0xFFFF {
+            c.emit(.GetIndex, to, object, name.index())
+            return
+        }
+        let k = c.temp()
+        c.key(mut vm, k, name)
+        c.emit(.GetItem, to, object, k)
+        c.next = k
+        return
+    }
+    c.emit(if name == Name.Length.key() { .GetLength } else { .GetProp }, to, object, 0)
+    c.named(name)
+}
+
+priv fn gen_assign(mut vm: Vm, mut c: Compiler, a: Ast, id: NodeId, left: NodeId, value: NodeId, to: u32) {
+    match a.node(left) {
+        .Ident(name) => gen_assign_name(mut vm, mut c, a, left, name, value, to)
+        .ArrayPattern(_) | .ObjectPattern(_) => {
+            let r = gen_value(mut vm, mut c, a, value)
+            gen_pattern(mut vm, mut c, a, left, r, .Assign)
+            if to != NOWHERE { c.move_to(to, r) }
+        }
+        _ => {
+            let target = gen_target(mut vm, mut c, a, left, c.refs[id.i] != 0, false)
+            let r = gen_value(mut vm, mut c, a, value)
+            gen_write(mut vm, mut c, a, target, r, a.start(left))
+            if to != NOWHERE { c.move_to(to, r) }
+        }
+    }
+}
+
+priv fn gen_assign_op(
+    mut vm: Vm, mut c: Compiler, a: Ast, id: NodeId, op: BinaryOp, left: NodeId, value: NodeId, to: u32,
+) {
+    let changes = c.refs[id.i] != 0
+    if a.node(left) is .Ident(_) && !changes && !c.may_hide(c.refs[left.i]) {
+        let v = c.refs[left.i]
+        let kind = c.variables[v].kind
+        if c.plain(v) is .Some(r) && (kind == .Var || kind == .Let) {
+            gen_apply(mut vm, mut c, a, op, r, r, value, a.start(id))
+            if to != NOWHERE { c.move_to(to, r) }
+            return
+        }
+    }
+    let target = gen_target(mut vm, mut c, a, left, true, true)
+    let r = c.temp()
+    gen_read(mut vm, mut c, a, target, r, a.start(left))
+    gen_apply(mut vm, mut c, a, op, r, r, value, a.start(id))
+    gen_write(mut vm, mut c, a, target, r, a.start(left))
+    if to != NOWHERE { c.move_to(to, r) }
+}
+
+/// `target &&= value` and its kin.
+priv fn gen_assign_logical(mut vm: Vm, mut c: Compiler, a: Ast, op: LogicalOp, left: NodeId, value: NodeId, to: u32) {
+    let target = gen_target(mut vm, mut c, a, left, true, true)
+    let r = c.temp()
+    let skip = c.label()
+    gen_read(mut vm, mut c, a, target, r, a.start(left))
+    c.jump_on(match op { .And => .JumpUnless, .Or => .JumpIf, .Coalesce => .JumpNotNullish }, r, skip)
+    if a.node(left) is .Ident(name) { gen_named(mut vm, mut c, a, value, name, r) } else { gen_expr(mut vm, mut c, a, value, r) }
+    gen_write(mut vm, mut c, a, target, r, a.start(left))
+    c.place(skip)
+    if to != NOWHERE { c.move_to(to, r) }
+}
+
+/// `++x`, `x--`
+priv fn gen_update(
+    mut vm: Vm, mut c: Compiler, a: Ast, id: NodeId, value: NodeId, prefix: bool, down: bool, to: u32,
+) {
+    let op: Op = if down { .Dec } else { .Inc }
+    let v = if a.node(value) is .Ident(_) { c.refs[value.i] } else { 0u32 }
+    let kind = c.variables[v].kind
+    if c.plain(v) is .Some(r) && (kind == .Var || kind == .Let) {
+        c.mark(a.start(id))
+        if to == NOWHERE || prefix {
+            c.emit(op, r, r, 0)
+            if to != NOWHERE { c.move_to(to, r) }
+            return
+        }
+        let t = c.temp()
+        c.emit(.Numeric, t, r, 0)
+        c.emit(op, r, t, 0)
+        c.move_to(to, t)
+        return
+    }
+    let target = gen_target(mut vm, mut c, a, value, true, true)
+    let r = c.temps(2)
+    gen_read(mut vm, mut c, a, target, r, a.start(value))
+    c.mark(a.start(id))
+    if to == NOWHERE || prefix {
+        c.emit(op, r + 1, r, 0)
+    } else {
+        c.emit(.Numeric, r, r, 0)
+        c.emit(op, r + 1, r, 0)
+    }
+    gen_write(mut vm, mut c, a, target, r + 1, a.start(value))
+    if to != NOWHERE { c.move_to(to, if prefix { r + 1 } else { r }) }
+}
+
+// --- Operators ----------------------------------------------------------------------------------
+
+priv fn operator(op: BinaryOp) -> Op {
+    match op {
+        .Add => .Add
+        .Sub => .Sub
+        .Mul => .Mul
+        .Div => .Div
+        .Mod => .Mod
+        .Pow => .Pow
+        .BitAnd => .BitAnd
+        .BitOr => .BitOr
+        .BitXor => .BitXor
+        .Shl => .Shl
+        .Shr => .Shr
+        .UShr => .UShr
+        .Eq => .Eq
+        .NotEq => .NotEq
+        .StrictEq => .Same
+        .StrictNotEq => .NotSame
+        .Less => .Less
+        .LessEq => .LessEq
+        .Greater => .Greater
+        .GreaterEq => .GreaterEq
+        .In => .In
+        .InstanceOf => .InstanceOf
+    }
+}
+
+/// The instruction for `x op 5`, if there is one.
+priv fn int_operator(op: BinaryOp) -> Option<Op> {
+    match op {
+        .Add => .Some(.AddInt)
+        .Sub => .Some(.SubInt)
+        .Mul => .Some(.MulInt)
+        .BitAnd => .Some(.BitAndInt)
+        .BitOr => .Some(.BitOrInt)
+        .Shl => .Some(.ShlInt)
+        .Shr => .Some(.ShrInt)
+        .UShr => .Some(.UShrInt)
+        _ => .None
+    }
+}
+
+/// `to = left op value`, with the left operand in a register already.
+priv fn gen_apply(mut vm: Vm, mut c: Compiler, a: Ast, op: BinaryOp, to: u32, left: u32, value: NodeId, at: u32) {
+    let saved = c.next
+    if int_operator(op) is .Some(short) {
+        if small_int(a, value) is .Some(n) {
+            c.mark(at)
+            c.emit(short, to, left, n)
+            return
+        }
+    }
+    let r = gen_value(mut vm, mut c, a, value)
+    c.mark(at)
+    c.emit(operator(op), to, left, r)
+    c.next = saved
+}
+
+/// Operators, from the left: there may be thousands in a row.
+priv fn gen_binary(mut vm: Vm, mut c: Compiler, a: Ast, id: NodeId, to: u32) {
+    let from = c.spine.len()
+    let at = id
+    while a.node(at) is .Binary { left, .. } {
+        c.spine.push(at)
+        at = left
+    }
+    let sum = c.temp()
+    let x: u32 = 0
+    if a.node(at) is .PrivateName(_) {
+        // `#x in o`
+        let n = c.spine.pop() ?? NO_NODE
+        let .Binary { right, .. } = a.node(n) else { return }
+        let key = gen_private(mut c, at, a.start(at))
+        let o = gen_value(mut vm, mut c, a, right)
+        x = if c.spine.len() == from { to } else { sum }
+        c.mark(a.start(n))
+        c.emit(.HasPrivate, x, key, o)
+    } else if a.node(at) is .Ident(_) | .This {
+        x = gen_value(mut vm, mut c, a, at)
+    } else {
+        gen_expr(mut vm, mut c, a, at, sum)
+        x = sum
+    }
+    while c.spine.len() > from {
+        let n = c.spine.pop() ?? NO_NODE
+        let .Binary { op, right, .. } = a.node(n) else { break }
+        if c.refs[n.i] != 0 && x < sum {
+            c.move_to(sum, x)
+            x = sum
+        }
+        c.next = std.num.max(c.next, sum + 1)
+        let result = if c.spine.len() == from { to } else { sum }
+        gen_apply(mut vm, mut c, a, op, result, x, right, a.start(n))
+        x = result
+    }
+}
+
+/// `a && b`, `a || b`, `a ?? b`
+priv fn gen_logical(mut vm: Vm, mut c: Compiler, a: Ast, id: NodeId, to: u32) {
+    let from = c.spine.len()
+    let at = id
+    while a.node(at) is .Logical { left, .. } {
+        c.spine.push(at)
+        at = left
+    }
+    gen_expr(mut vm, mut c, a, at, to)
+    while c.spine.len() > from {
+        let n = c.spine.pop() ?? NO_NODE
+        let .Logical { op, right, .. } = a.node(n) else { break }
+        let skip = c.label()
+        c.jump_on(match op { .And => .JumpUnless, .Or => .JumpIf, .Coalesce => .JumpNotNullish }, to, skip)
+        gen_expr(mut vm, mut c, a, right, to)
+        c.place(skip)
+    }
+}
+
+priv fn gen_unary(mut vm: Vm, mut c: Compiler, a: Ast, id: NodeId, op: UnaryOp, value: NodeId, to: u32) {
+    if c.special_value(a, id) is .Some(x) {
+        c.special(to, x)
+        return
+    }
+    match op {
+        .Minus => {
+            if a.node(value) is .Number(x) {
+                c.number(to, -x)
+                return
+            }
+        }
+        .Typeof => {
+            let t = c.temp()
+            let r = t
+            if a.node(value) is .Ident(name) && c.plain(c.refs[value.i]).is_none() {
+                gen_name(mut vm, mut c, value, a.start(value), name, t, true)
+            } else {
+                r = gen_value(mut vm, mut c, a, value)
+            }
+            c.emit(.TypeOf, to, r, 0)
+            return
+        }
+        .Void => {
+            gen_effect(mut vm, mut c, a, value)
+            c.special(to, SPECIAL_UNDEFINED)
+            return
+        }
+        .Delete => {
+            gen_delete(mut vm, mut c, a, value, to)
+            return
+        }
+        _ => {}
+    }
+    let r = gen_value(mut vm, mut c, a, value)
+    c.mark(a.start(id))
+    c.emit(match op { .Minus => .Minus, .Plus => .Plus, .Not => .Not, _ => .BitNot }, to, r, 0)
+}
+
+priv fn gen_delete(mut vm: Vm, mut c: Compiler, a: Ast, at: NodeId, to: u32) {
+    let id = at
+    let outer = c.chain
+    let (nothing, done) = (c.label(), c.label())
+    if a.node(at) is .Chain(inner) {
+        id = inner
+        c.chain = nothing
+    }
+    match a.node(id) {
+        .Ident(name) => {
+            let v = c.refs[id.i]
+            if c.may_hide(v) { gen_look(mut c, name, v, .WithDelete, to, 0, done) }
+            if v != 0 {
+                c.special(to, SPECIAL_FALSE)
+            } else {
+                c.emit(.DeleteGlobal, to, 0, 0)
+                c.named(name)
+            }
+        }
+        .Member { object, optional, .. } | .Index { object, optional, .. } => {
+            if a.node(object) is .Super {
+                let (_, _) = gen_super(mut c, a, object)
+                if a.node(id) is .Index { index, .. } { gen_effect(mut vm, mut c, a, index) }
+                c.mark(a.start(id))
+                c.emit(.Complain, Complaint.index(.DeleteSuper).to_u32(), 0, 0)
+            } else {
+                let o = gen_operand(mut vm, mut c, a, object, c.refs[id.i] != 0)
+                if optional { c.jump_on(.JumpNullish, o, nothing) }
+                let k = c.temp()
+                if a.node(id) is .Member { name, .. } { c.key(mut vm, k, name) }
+                if a.node(id) is .Index { index, .. } { gen_expr(mut vm, mut c, a, index, k) }
+                c.mark(a.start(id))
+                c.emit(if c.strict { .DeleteStrict } else { .Delete }, to, o, k)
+            }
+        }
+        _ => {
+            gen_effect(mut vm, mut c, a, id)
+            c.special(to, SPECIAL_TRUE)
+        }
+    }
+    c.chain = outer
+    c.jump(done)
+    c.place(nothing)
+    c.special(to, SPECIAL_TRUE)
+    c.place(done)
+}
+
+// --- Conditions ---------------------------------------------------------------------------------
+
+/// Goes to a label when the truth of an expression is `when`, and on to the next instruction
+/// otherwise. Without an expression, it is true.
+pub fn gen_jump(mut vm: Vm, mut c: Compiler, a: Ast, at: NodeId, label: u32, when: bool) {
+    let saved = c.next
+    let id = at
+    let want = when
+    while a.node(id) is .Unary { op: .Not, value } {
+        id = value
+        want = !want
+    }
+    match a.node(id) {
+        .None | .True => { if want { c.jump(label) } }
+        .False => { if !want { c.jump(label) } }
+        .Number(x) => { if want == (x != 0.0 && x == x) { c.jump(label) } }
+        .Logical { op, .. } if op != .Coalesce => {
+            // `a && b && c` nests to the left.
+            let from = c.spine.len()
+            let first = id
+            while a.node(first) is .Logical { op: o, left, .. } && o == op {
+                c.spine.push(first)
+                first = left
+            }
+            let skip = c.label()
+            // Where one operand decides, and where only the last one does.
+            let short = if (op == .Or) == want { label } else { skip }
+            gen_jump(mut vm, mut c, a, first, short, op == .Or)
+            while c.spine.len() > from {
+                let n = c.spine.pop() ?? NO_NODE
+                let .Logical { right, .. } = a.node(n) else { break }
+                if c.spine.len() == from { gen_jump(mut vm, mut c, a, right, label, want) }
+                else { gen_jump(mut vm, mut c, a, right, short, op == .Or) }
+            }
+            c.place(skip)
+        }
+        .Binary { op, left, right } => {
+            if !gen_compare(mut vm, mut c, a, id, op, left, right, label, want) {
+                let r = gen_value(mut vm, mut c, a, id)
+                c.jump_on(if want { .JumpIf } else { .JumpUnless }, r, label)
+            }
+        }
+        .Sequence(list) => {
+            let n = list.len.to_u64()
+            for i in 0..(n - 1) { gen_effect(mut vm, mut c, a, a.items(list)[i]) }
+            gen_jump(mut vm, mut c, a, a.items(list)[n - 1], label, want)
+        }
+        _ => {
+            let r = gen_value(mut vm, mut c, a, id)
+            c.jump_on(if want { .JumpIf } else { .JumpUnless }, r, label)
+        }
+    }
+    c.next = saved
+}
+
+/// Jumps on a comparison with a single instruction, when there is one for it.
+priv fn gen_compare(
+    mut vm: Vm, mut c: Compiler, a: Ast, id: NodeId, op: BinaryOp, left: NodeId, right: NodeId, label: u32, when: bool,
+) -> bool {
+    let want: u32 = if when { 1 } else { 0 }
+    let (jump, jump_int): (Op, Op) = match op {
+        .Less => (.JumpLess, .JumpLessInt)
+        .LessEq => (.JumpLessEq, .JumpLessEqInt)
+        .Greater => (.JumpGreater, .JumpGreaterInt)
+        .GreaterEq => (.JumpGreaterEq, .JumpGreaterEqInt)
+        .StrictEq | .StrictNotEq => (.JumpSame, .JumpSameInt)
+        .Eq | .NotEq => (.JumpEq, .JumpEq)
+        _ => { return false }
+    }
+    if op == .StrictNotEq || op == .NotEq { want = 1 - want }
+    let strict = op == .StrictEq || op == .StrictNotEq
+    if strict || op == .Eq || op == .NotEq {
+        for (x, y) in [(left, right), (right, left)] {
+            if c.special_value(a, y) is .Some(special) {
+                if strict {
+                    let r = gen_value(mut vm, mut c, a, x)
+                    c.emit(.JumpSpecial, r, special, want)
+                    c.more(0)
+                    c.goes_to(label)
+                    return true
+                }
+                if special <= SPECIAL_NULL {
+                    let r = gen_value(mut vm, mut c, a, x)
+                    c.jump_on(if want == 1 { .JumpNullish } else { .JumpNotNullish }, r, label)
+                    return true
+                }
+            }
+            if a.node(x) is .Unary { op: .Typeof, value } && a.node(y) is .String(s) {
+                for i in 0..TypeName.count() {
+                    if !vm.str_is(s, TypeName.name(i)) { continue }
+                    let r = c.temp()
+                    if a.node(value) is .Ident(name) && c.plain(c.refs[value.i]).is_none() {
+                        gen_name(mut vm, mut c, value, a.start(value), name, r, true)
+                    } else {
+                        r = gen_value(mut vm, mut c, a, value)
+                    }
+                    c.emit(.JumpTypeOf, r, i.to_u32(), want)
+                    c.more(0)
+                    c.goes_to(label)
+                    return true
+                }
+            }
+        }
+    }
+    let x = gen_operand(mut vm, mut c, a, left, c.refs[id.i] != 0)
+    if small_int(a, right) is .Some(n) && jump_int != jump {
+        c.mark(a.start(id))
+        c.emit(jump_int, x, n, want)
+    } else {
+        let y = gen_value(mut vm, mut c, a, right)
+        c.mark(a.start(id))
+        c.emit(jump, x, y, want)
+    }
+    c.more(0)
+    c.goes_to(label)
+    true
+}
+
+// --- Members and calls --------------------------------------------------------------------------
+
+/// Where the text of an expression starts, for messages.
+pub fn Compiler.text_start(c: Compiler, a: Ast, id: NodeId) -> u32 {
+    let at = id
+    while first_part(a.node(at)).is_some() { at = first_part(a.node(at)) }
+    a.start(at)
+}
+
+/// The function and `this` for a call live in two registers in a row, and so do the arguments
+/// behind them. Answers how many there are, or `NOWHERE` when they are in an array instead.
+pub fn gen_arguments(mut vm: Vm, mut c: Compiler, a: Ast, args: List) -> u32 {
+    let n = args.len
+    let spread = n > 250
+    for i in 0..n.to_u64() { if a.node(a.items(args)[i]) is .Spread(_) { spread = true } }
+    if spread {
+        gen_array(mut vm, mut c, a, args, c.temp())
+        return NOWHERE
+    }
+    for i in 0..n.to_u64() { gen_expr(mut vm, mut c, a, a.items(args)[i], c.temp()) }
+    n
+}
+
+/// Members and calls from the inside out: `a.b(c).d`. `callee`: the caller is going to call the
+/// result, and wants its `this` in the register behind `to`.
+priv fn gen_chain(mut vm: Vm, mut c: Compiler, a: Ast, id: NodeId, to: u32, callee: bool) {
+    let from = c.spine.len()
+    let at = id
+    loop {
+        let first = match a.node(at) {
+            .Member { object, .. } => object
+            .Index { object, .. } => object
+            .PrivateMember { object, .. } => object
+            .Call { callee: f, .. } => f
+            .TaggedTemplate { tag, .. } => tag
+            _ => NO_NODE
+        }
+        if first.is_none() || a.node(first) is .Super { break }
+        c.spine.push(at)
+        at = first
+    }
+    let f = if callee { to } else { c.temps(2) }
+    let this = f + 1
+    let free = c.next
+    // The value so far, and whether `f` and `this` are ready for a call.
+    let x = this
+    let method = false
+    let alone = c.spine.len() == from
+    let called = if alone { callee } else { is_call(a, c.spine[c.spine.len() - 1]) }
+    match a.node(at) {
+        .Member { .. } | .Index { .. } => {
+            // `super.x`
+            let target = gen_target(mut vm, mut c, a, at, false, false)
+            x = if called { f } else if alone { to } else { this }
+            gen_read(mut vm, mut c, a, target, x, a.start(at))
+            if called && target is .Super { this: r, .. } {
+                c.move_to(this, r)
+                method = true
+            }
+        }
+        .Call { args, .. } => {
+            x = if alone { to } else { this }
+            gen_super_call(mut vm, mut c, a, at, args, x)
+        }
+        .Ident(name) if called && c.may_hide(c.refs[at.i]) => {
+            // What a `with` finds is called as a method of its object.
+            let found = c.label()
+            let v = c.refs[at.i]
+            gen_look(mut c, name, v, .WithGet, f, 1, found)
+            c.special(this, SPECIAL_UNDEFINED)
+            if v != 0 {
+                c.read(v, f, a.start(at))
+            } else {
+                c.mark(a.start(at))
+                c.emit(.GetGlobal, f, 0, 0)
+                c.named(name)
+            }
+            c.place(found)
+            method = true
+        }
+        .Chain(inner) if called && first_part(a.node(inner)).is_some() => {
+            // `(a?.b)()` still calls it as a method.
+            let outer = c.chain
+            let (nothing, done) = (c.label(), c.label())
+            c.chain = nothing
+            gen_chain(mut vm, mut c, a, inner, f, true)
+            c.jump(done)
+            c.place(nothing)
+            c.special(f, SPECIAL_UNDEFINED)
+            c.special(this, SPECIAL_UNDEFINED)
+            c.place(done)
+            c.chain = outer
+            method = true
+        }
+        _ => {
+            let plain = if a.node(at) is .Ident(_) | .This { c.plain(c.refs[at.i]) } else { .None }
+            if plain is .Some(r) {
+                x = r
+            } else {
+                x = if called { f } else { this }
+                gen_expr(mut vm, mut c, a, at, x)
+            }
+        }
+    }
+    c.next = free
+    while c.spine.len() > from {
+        let n = c.spine.pop() ?? NO_NODE
+        let last = c.spine.len() == from
+        called = if last { callee } else { is_call(a, c.spine[c.spine.len() - 1]) }
+        let result = if called { f } else if last { to } else { this }
+        match a.node(n) {
+            .Member { name, optional, .. } => {
+                if called { c.move_to(this, x); x = this }
+                if optional { c.jump_on(.JumpNullish, x, c.chain) }
+                c.get(mut vm, result, x, name, a.start(n))
+                method = called
+            }
+            .PrivateMember { optional, .. } => {
+                if called { c.move_to(this, x); x = this }
+                if optional { c.jump_on(.JumpNullish, x, c.chain) }
+                let key = gen_private(mut c, n, a.start(n))
+                c.mark(a.start(n))
+                c.emit(.GetPrivate, result, x, key)
+                method = called
+            }
+            .Index { index, optional, .. } => {
+                if called || c.refs[n.i] != 0 { c.move_to(this, x); x = this }
+                if optional { c.jump_on(.JumpNullish, x, c.chain) }
+                gen_item(mut vm, mut c, a, n, index, x, result)
+                method = called
+            }
+            .Call { args, optional, .. } => {
+                if !method { c.move_to(f, x) }
+                if optional { c.jump_on(.JumpNullish, f, c.chain) }
+                result = if last && !callee { to } else { this }
+                gen_call(mut vm, mut c, a, n, args, f, method, result)
+                method = false
+            }
+            .TaggedTemplate { template, .. } => {
+                if !method { c.move_to(f, x) }
+                result = if last && !callee { to } else { this }
+                gen_tagged(mut vm, mut c, a, n, template, f, method, result)
+                method = false
+            }
+            _ => {}
+        }
+        x = result
+        c.next = free
+    }
+    if callee {
+        if !method {
+            c.move_to(f, x)
+            c.special(this, SPECIAL_UNDEFINED)
+        }
+    } else {
+        c.move_to(to, x)
+    }
+}
+
+priv fn is_call(a: Ast, id: NodeId) -> bool { a.node(id) is .Call { .. } | .TaggedTemplate { .. } }
+
+/// `to = object[index]`
+priv fn gen_item(mut vm: Vm, mut c: Compiler, a: Ast, id: NodeId, index: NodeId, object: u32, to: u32) {
+    match a.node(index) {
+        .String(s) => {
+            let k = vm.key_of(s)
+            c.get(mut vm, to, object, k, a.start(id))
+            return
+        }
+        .Number(x) => {
+            if x >= 0.0 && x <= 65535.0 && x.trunc() == x {
+                c.mark(a.start(id))
+                c.emit(.GetIndex, to, object, x.to_u32())
+                return
+            }
+        }
+        _ => {}
+    }
+    let k = gen_value(mut vm, mut c, a, index)
+    c.mark(a.start(id))
+    c.emit(.GetItem, to, object, k)
+}
+
+/// Calls the function in `f`. `method`: its `this` is in place.
+priv fn gen_call(mut vm: Vm, mut c: Compiler, a: Ast, id: NodeId, args: List, f: u32, method: bool, to: u32) {
+    let .Call { callee, optional, .. } = a.node(id) else { return }
+    if a.node(callee) is .Ident(name) && name == Name.Eval.key() && !optional {
+        gen_eval(mut vm, mut c, a, id, args, f, method, to)
+        return
+    }
+    let n = gen_arguments(mut vm, mut c, a, args)
+    c.mark_call(a.start(id), c.text_start(a, callee))
+    if n == NOWHERE {
+        if !method { c.special(f + 1, SPECIAL_UNDEFINED) }
+        c.emit(.CallList, to, f, 0)
+    } else {
+        c.emit(if method { .CallMethod } else { .Call }, to, f, n)
+    }
+}
+
+/// `eval(...)`: if that is the real one, the code sees the scopes around it.
+priv fn gen_eval(mut vm: Vm, mut c: Compiler, a: Ast, id: NodeId, args: List, f: u32, method: bool, to: u32) {
+    if !method { c.special(f + 1, SPECIAL_UNDEFINED) }
+    let n = gen_arguments(mut vm, mut c, a, args)
+    c.mark_call(a.start(id), a.start(id))
+    c.emit(.CallEval, to, f, if n == NOWHERE { 0xFFFF } else { n })
+    let cell = c.current_cell(c.scope)
+    let flags: u64 = (if c.strict { EVAL_STRICT } else { 0 }) | (if c.in_fields { EVAL_IN_FIELD } else { 0 })
+    c.more(cell.to_u64() | (flags << 32))
+}
+
+priv fn gen_tagged(
+    mut vm: Vm, mut c: Compiler, a: Ast, id: NodeId, template: NodeId, f: u32, method: bool, to: u32,
+) {
+    let .Template { texts, exprs } = a.node(template) else { return }
+    let r = c.temp()
+    c.emit(.MakeTemplate, r, 0, 0)
+    c.more(vm.exec.templates.len())
+    let cooked: Vec<Value> = []
+    let raw: Vec<Value> = []
+    for i in 0..texts.len.to_u64() {
+        let .TemplateText { cooked: x, raw: y } = a.node(a.items(texts)[i]) else { continue }
+        cooked.push(if x == NO_STR { UNDEFINED } else { x.value() })
+        raw.push(y.value())
+    }
+    let list = vm.new_values([vm.new_values(move cooked).value(), vm.new_values(move raw).value()])
+    vm.exec.templates.push(list.value())
+    for i in 0..exprs.len.to_u64() { gen_expr(mut vm, mut c, a, a.items(exprs)[i], c.temp()) }
+    c.mark_call(a.start(id), c.text_start(a, first_part(a.node(id))))
+    c.emit(if method { .CallMethod } else { .Call }, to, f, exprs.len + 1)
+}
+
+/// `super(...)`
+priv fn gen_super_call(mut vm: Vm, mut c: Compiler, a: Ast, id: NodeId, args: List, to: u32) {
+    let task = c.tasks[c.task]
+    let f = c.temps(2)
+    c.read(task.active, f, a.start(id))
+    c.read(task.target, f + 1, a.start(id))
+    let n = gen_arguments(mut vm, mut c, a, args)
+    c.mark(a.start(id))
+    let r = c.temp()
+    c.emit(if n == NOWHERE { .SuperList } else { .SuperCall }, r, f, if n == NOWHERE { 0 } else { n })
+    c.mark(a.start(id))
+    let x = c.variables[task.this]
+    if x.captured {
+        let s = c.scopes[x.scope]
+        let own = s.task == c.task
+        c.emit(.BindThis, r, if own { s.register } else { SCOPE_REGISTER }, if own || c.cells < s.cells { 0 } else { c.cells - s.cells })
+        c.more(x.place.to_u64())
+    } else {
+        c.emit(.JumpSpecial, x.place, SPECIAL_EMPTY, 1)
+        let fine = c.label()
+        c.more(0)
+        c.goes_to(fine)
+        c.emit(.Complain, Complaint.index(.SuperTwice).to_u32(), 0, 0)
+        c.place(fine)
+        c.move_to(x.place, r)
+    }
+    c.emit(.InitFields, f, r, 0)
+    c.move_to(to, r)
+}
+
+/// `to` = `this` as it is, be it empty.
+pub fn Compiler.peek_this(mut c: Compiler, to: u32) {
+    let x = c.variables[c.tasks[c.task].this]
+    if x.captured { c.emit(.PeekSlot, to, c.scopes[x.scope].register, x.place) } else { c.move_to(to, x.place) }
+}
+
+// --- Literals -----------------------------------------------------------------------------------
+
+priv fn gen_template(mut vm: Vm, mut c: Compiler, a: Ast, texts: List, exprs: List, to: u32) {
+    let first = c.next
+    for i in 0..texts.len.to_u64() {
+        if a.node(a.items(texts)[i]) is .TemplateText { cooked, .. } && vm.str_len(cooked) != 0 {
+            c.constant(mut vm, c.temp(), cooked.value())
+        }
+        if i < exprs.len.to_u64() { gen_expr(mut vm, mut c, a, a.items(exprs)[i], c.temp()) }
+    }
+    let n = c.next - first
+    if n == 0 {
+        c.constant(mut vm, to, vm.empty.value())
+        return
+    }
+    if exprs.len > 0 { c.mark(a.start(a.items(exprs)[0])) }
+    c.emit(.Concat, to, first, n)
+}
+
+/// How many elements are collected in registers before they go into an array.
+priv const CHUNK: u32 = 32
+
+pub fn gen_array(mut vm: Vm, mut c: Compiler, a: Ast, list: List, to: u32) {
+    let first = c.next
+    let made = false
+    for i in 0..list.len.to_u64() {
+        let id = a.items(list)[i]
+        let waiting = c.next - first
+        let spread = a.node(id) is .Spread(_)
+        if spread || waiting == CHUNK {
+            if !made || waiting > 0 { c.emit(if made { .Append } else { .MakeArray }, to, first, waiting) }
+            made = true
+            c.next = first
+        }
+        if a.node(id) is .Spread(value) {
+            let r = gen_value(mut vm, mut c, a, value)
+            c.mark_call(a.start(value), c.text_start(a, value))
+            c.emit(.AppendAll, to, r, 0)
+            c.next = first
+        } else {
+            let r = c.temp()
+            if id.is_none() { c.special(r, SPECIAL_EMPTY) } else { gen_expr(mut vm, mut c, a, id, r) }
+        }
+    }
+    let waiting = c.next - first
+    if !made || waiting > 0 { c.emit(if made { .Append } else { .MakeArray }, to, first, waiting) }
+    c.next = first
+}
+
+/// The names of an object literal, if its values can be given all at once.
+priv fn plain_names(mut vm: Vm, c: Compiler, a: Ast, list: List) -> Vec<Key> {
+    let names: Vec<Key> = []
+    if list.len > MAX_SHARED { return [] }
+    for i in 0..list.len.to_u64() {
+        let .Property { key, value, kind, computed } = a.node(a.items(list)[i]) else { return [] }
+        if computed || kind == .Get || kind == .Set || kind == .Proto { return [] }
+        let .String(s) = a.node(key) else { return [] }
+        let k = vm.key_of(s)
+        if k.is_index() || names.contains(k) { return [] }
+        if a.node(value) is .Function(f) && kind == .Method && c.needs_home(c.numbers[f]) { return [] }
+        names.push(k)
+    }
+    names
+}
+
+/// Whether a method uses `super`.
+pub fn Compiler.needs_home(c: Compiler, task: u32) -> bool {
+    let v = c.scopes[c.tasks[task].scope].first
+    while v != 0 {
+        if c.variables[v].name == Name.Super.key() { return c.variables[v].used }
+        v = c.variables[v].next
+    }
+    false
+}
+
+priv fn gen_object(mut vm: Vm, mut c: Compiler, a: Ast, list: List, to: u32) {
+    if list.len == 0 {
+        c.emit(.NewObject, to, 0, 0)
+        return
+    }
+    let names = plain_names(mut vm, c, a, list)
+    if !names.is_empty() {
+        let first = c.temps(list.len)
+        for i in 0..list.len {
+            let .Property { value, .. } = a.node(a.items(list)[i]) else { continue }
+            gen_named(mut vm, mut c, a, value, names[i], first + i)
+        }
+        vm.exec.literals.push(Literal { names: move names, shape: 0 })
+        c.emit(.MakeObject, to, first, 0)
+        c.more(vm.exec.literals.len() - 1)
+        return
+    }
+    c.emit(.NewObject, to, 0, 0)
+    let free = c.next
+    for i in 0..list.len.to_u64() {
+        c.next = free
+        let id = a.items(list)[i]
+        if a.node(id) is .Spread(value) {
+            let r = gen_value(mut vm, mut c, a, value)
+            c.mark(a.start(value))
+            c.emit(.CopyProps, to, r, 0)
+            c.more(0)
+            continue
+        }
+        let .Property { key, value, kind, computed } = a.node(id) else { continue }
+        c.mark(a.start(id))
+        if kind == .Proto {
+            c.emit(.SetProto, to, gen_value(mut vm, mut c, a, value), 0)
+        } else if kind == .Get || kind == .Set {
+            gen_method(mut vm, mut c, a, to, key, computed, value, (if kind == .Get { AS_GETTER } else { AS_SETTER }) | AS_ENUMERABLE)
+        } else if kind == .Method {
+            gen_method(mut vm, mut c, a, to, key, computed, value, AS_METHOD | AS_ENUMERABLE)
+        } else {
+            gen_field(mut vm, mut c, a, to, key, computed, value)
+        }
+    }
+    c.next = free
+}
+
+/// Defines `object[key] = value`.
+pub fn gen_field(mut vm: Vm, mut c: Compiler, a: Ast, object: u32, key: NodeId, computed: bool, value: NodeId) {
+    if !computed && a.node(key) is .String(s) {
+        let k = vm.key_of(s)
+        let r = c.temp()
+        gen_named(mut vm, mut c, a, value, k, r)
+        gen_put(mut vm, mut c, object, k, r)
+        return
+    }
+    let k = c.temp()
+    gen_expr(mut vm, mut c, a, key, k)
+    c.emit(.ToKey, k, k, 0)
+    let r = c.temp()
+    gen_expr(mut vm, mut c, a, value, r)
+    if is_nameless(a, value) { c.emit(.SetName, r, k, 0) }
+    c.emit(.PutItem, object, k, r)
+}
+
+/// Defines `object.k = r`.
+pub fn gen_put(mut vm: Vm, mut c: Compiler, object: u32, k: Key, r: u32) {
+    if k.is_index() {
+        let t = c.temp()
+        c.key(mut vm, t, k)
+        c.emit(.PutItem, object, t, r)
+        return
+    }
+    c.emit(.PutProp, object, r, 0)
+    c.named(k)
+}
+
+/// Adds a method, getter or setter to an object or a class.
+pub fn gen_method(
+    mut vm: Vm, mut c: Compiler, a: Ast, object: u32, key: NodeId, computed: bool, value: NodeId, bits: u64,
+) {
+    let .Function(f) = a.node(value) else { return }
+    let task = c.numbers[f]
+    let k = c.temp()
+    if !computed && a.node(key) is .String(s) {
+        let name = vm.key_of(s)
+        c.tasks[task].name = name
+        c.key(mut vm, k, name)
+    } else {
+        gen_expr(mut vm, mut c, a, key, k)
+        c.emit(.ToKey, k, k, 0)
+    }
+    let r = c.temp()
+    c.closure(r, task, if c.needs_home(task) { object } else { 0 })
+    if computed { c.emit(.SetName, r, k, (bits & 3).to_u32()) }
+    c.emit(.PutMethod, object, k, r)
+    c.more(bits)
+}
+
+// --- Generators ---------------------------------------------------------------------------------
+
+priv fn gen_yield(mut vm: Vm, mut c: Compiler, a: Ast, id: NodeId, value: NodeId, delegate: bool, to: u32) {
+    let waits = c.flags & CODE_ASYNC != 0
+    if delegate {
+        gen_delegate(mut vm, mut c, a, id, value, waits, to)
+        return
+    }
+    let r = c.temp()
+    if value.is_some() { gen_expr(mut vm, mut c, a, value, r) } else { c.special(r, SPECIAL_UNDEFINED) }
+    c.mark(a.start(id))
+    if waits { c.emit(.Await, r, r, 0) }
+    let next = c.label()
+    c.emit(.Yield, r, r, 0)
+    c.more(0)
+    c.goes_to(next)
+    // `return(x)` ends the function here, through every `finally` around.
+    if waits { c.emit(.Await, r, r, 0) }
+    gen_return(mut c, r)
+    c.place(next)
+    c.move_to(to, r)
+}
+
+/// `yield* value`: hands everything on, in both directions.
+priv fn gen_delegate(mut vm: Vm, mut c: Compiler, a: Ast, id: NodeId, value: NodeId, waits: bool, to: u32) {
+    let it = c.temps(3)
+    // What came in, how, and a result in between.
+    let (x, how, t) = (c.temp(), c.temp(), c.temp())
+    gen_expr(mut vm, mut c, a, value, x)
+    c.mark_call(a.start(value), c.text_start(a, value))
+    c.emit(.Iterate, it, x, if waits { 1 } else { 2 })
+    c.special(x, SPECIAL_UNDEFINED)
+    c.emit(.Int, how, RESUME_NEXT, 0)
+    let (round, done, gone, result) = (c.label(), c.label(), c.label(), c.label())
+    c.place(round)
+    c.mark(a.start(id))
+    c.emit(.Delegate, it, x, how)
+    c.more(0)
+    c.goes_to(gone)
+    if waits { c.emit(.Await, x, x, 0) }
+    c.emit(.NeedObject, x, 0, 0)
+    c.get(mut vm, t, x, Name.Done.key(), a.start(id))
+    c.jump_on(.JumpIf, t, done)
+    if waits { c.get(mut vm, x, x, Name.Value.key(), a.start(id)) }
+    c.emit(.YieldResult, x, x, how)
+    if waits {
+        c.emit(.JumpSameInt, how, RESUME_RETURN, 0)
+        c.more(0)
+        c.goes_to(round)
+        let failed = c.label()
+        c.push_control(.Guard, NOWHERE, NOWHERE, 0)
+        c.guard(failed, x)
+        c.emit(.Await, x, x, 0)
+        c.pop_control()
+        c.jump(round)
+        c.place(failed)
+        c.emit(.Int, how, RESUME_THROW, 0)
+    }
+    c.jump(round)
+    c.place(gone)
+    if waits { c.emit(.Await, x, x, 0) }
+    gen_return(mut c, x)
+    c.place(done)
+    c.get(mut vm, x, x, Name.Value.key(), a.start(id))
+    c.emit(.JumpSameInt, how, RESUME_RETURN, 0)
+    c.more(0)
+    c.goes_to(result)
+    gen_return(mut c, x)
+    c.place(result)
+    c.move_to(to, x)
+}

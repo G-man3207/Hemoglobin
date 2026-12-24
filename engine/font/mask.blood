@@ -1,0 +1,164 @@
+/// From glyphs to pixels.
+namespace font
+
+/// Glyphs that were drawn before.
+pub struct Masks {
+    priv index: Map<MaskKey, ()>
+    /// In the order of `index`.
+    priv list: Vec<Mask>
+    priv bytes: u64
+}
+
+@derive(Copy, Eq, Hash)
+pub struct MaskKey {
+    priv face: u32
+    priv glyph: u32
+    /// The bits of the size.
+    priv size: u32
+    priv shift: u8
+}
+
+/// When the masks take more bytes than this, all are forgotten.
+priv const MAX_BYTES: u64 = 32_000_000
+/// Pixels on a side. Whoever wants larger glyphs draws their outline.
+priv const MAX_SIDE: f32 = 2048.0
+/// How far a slanted glyph leans, as sideways per up.
+priv const LEAN: f32 = 0.25
+
+pub fn Masks.new() -> Masks { Masks { index: Map.new(), list: [], bytes: 0 } }
+
+/// The pixels of a glyph, from a cache. `shift` moves it right by that many quarters of a pixel.
+/// Glyphs of more than 2048 pixels come out empty.
+pub fn Fonts.mask(mut f: Fonts, face: u32, glyph: u32, size: f32, shift: u8) -> view Mask from { f } {
+    let key = MaskKey { face, glyph, size: size.to_bits(), shift }
+    let i = f.masks.index.ensure(key, ())
+    if i == f.masks.list.len() {
+        i = f.draw_mask(key, size)
+    }
+    f.masks.list[i]
+}
+
+/// Draws a mask and answers its place in the list.
+@cold
+priv fn Fonts.draw_mask(mut f: Fonts, key: MaskKey, size: f32) -> u64 {
+    if f.masks.bytes > MAX_BYTES {
+        f.masks = Masks.new()
+        let _ = f.masks.index.ensure(key, ())
+    }
+    let path = f.outline(key.face, key.glyph, size)
+    let shift = key.shift.to_f32() * 0.25
+    let b = path.bounds()
+    let left = (b.x + shift).floor()
+    let top = b.y.floor()
+    let width = (b.x + b.w + shift).ceil() - left
+    let height = (b.y + b.h).ceil() - top
+    let mask = Mask { left: 0, top: 0, width: 0, height: 0, cover: [] }
+    // Written so that anything that isn't a number stays empty too.
+    if width <= MAX_SIDE && height <= MAX_SIDE && left.abs() < 1.0e6 && top.abs() < 1.0e6 {
+        let w = width.to_u64()
+        mask = Mask {
+            left: left.to_i32(), top: top.to_i32(), width: w.to_u32(), height: height.to_u32(),
+            cover: Vec.filled<u8>(w * height.to_u64(), 0),
+        }
+        // Strokes of the built-in font lie on top of each other. Drawn at once, their edges would add up.
+        let parts: Vec<paint.Path> = if key.face < f.faces.len() && f.faces[key.face].look.font == 0 { contours(path) } else { [move path] }
+        for part in parts {
+            f.raster.begin(mask.left, mask.top, mask.width, mask.height)
+            f.raster.add(part, paint.Matrix { e: shift, ..paint.IDENTITY })
+            while f.raster.next_row(.NonZero) {
+                let row = (f.raster.row - mask.top).to_u64() * w
+                for s in f.raster.spans {
+                    let from = row + (s.x - mask.left).to_u64()
+                    for i in from..from + s.len.to_u64() { mask.cover[i] = std.num.max(mask.cover[i], s.cover) }
+                }
+            }
+        }
+    }
+    f.masks.bytes += mask.cover.len() + 100
+    f.masks.list.push(move mask)
+    f.masks.list.len() - 1
+}
+
+/// Every contour of a path, made of lines, as a path of its own.
+priv fn contours(path: paint.Path) -> Vec<paint.Path> {
+    let out: Vec<paint.Path> = []
+    let i: u64 = 0
+    for c in path.commands {
+        if c == .Move { out.push(paint.Path.new()) }
+        let last = out.len() - 1
+        out[last].commands.push(c)
+        if c == .Close { continue }
+        out[last].points.push(path.points[i])
+        out[last].points.push(path.points[i + 1])
+        i += 2
+    }
+    out
+}
+
+/// The outline of a glyph, for sizes and transforms where the cache doesn't help.
+pub fn Fonts.outline(mut f: Fonts, face: u32, glyph: u32, size: f32) -> paint.Path {
+    let path = paint.Path.new()
+    if face >= f.faces.len() { return path }
+    let looks = f.faces[face].look
+    let font = f.fonts[looks.font]
+    font.draw(f.faces[face], glyph, mut path)
+    if looks.bold { thicken(mut path, font.units * extra_weight(size) * 0.5) }
+    let k = size / font.units
+    let lean = if looks.slant { LEAN } else { 0.0 }
+    let i: u64 = 0
+    while i + 1 < path.points.len() {
+        let y = path.points[i + 1]
+        path.points[i] = (path.points[i] + y * lean) * k
+        path.points[i + 1] = -y * k
+        i += 2
+    }
+    path
+}
+
+/// How much wider the strokes of a font become when it has no bold, in em's: small text gets more.
+priv fn extra_weight(size: f32) -> f32 { 1.0 / 24.0 - ((size - 9.0) / 27.0).max(0.0).min(1.0) * (1.0 / 24.0 - 1.0 / 32.0) }
+
+/// Moves every edge outwards by `by`.
+priv fn thicken(mut path: paint.Path, by: f32) {
+    // Where each contour starts, counted in points, and the end.
+    let starts: Vec<u64> = []
+    let n: u64 = 0
+    for c in path.commands {
+        if c == .Move { starts.push(n) }
+        n += match c { .Move | .Line => 1, .Quad => 2, .Cubic => 3, .Close => 0 }
+    }
+    starts.push(n)
+    // Outer contours turn one way in TrueType and the other in CFF. The area tells which.
+    let old = path.points.clone()
+    let area = 0.0f32
+    for k in 1..starts.len() {
+        for i in starts[k - 1]..starts[k] {
+            let j = if i + 1 < starts[k] { i + 1 } else { starts[k - 1] }
+            area += old[2 * i] * old[2 * j + 1] - old[2 * j] * old[2 * i + 1]
+        }
+    }
+    let out = if area > 0.0 { by } else { -by }
+    for k in 1..starts.len() {
+        for i in starts[k - 1]..starts[k] {
+            let a = way(old, starts[k - 1], starts[k], i, false)
+            let b = way(old, starts[k - 1], starts[k], i, true)
+            // Sharp corners would shoot out far.
+            let reach = out / (1.0 + a.0 * b.0 + a.1 * b.1).max(0.25)
+            path.points[2 * i] += (a.1 + b.1) * reach
+            path.points[2 * i + 1] -= (a.0 + b.0) * reach
+        }
+    }
+}
+
+/// The direction in which a contour reaches a point, or leaves it when `ahead`. Points can lie on top
+/// of each other, so it takes the first neighbour that lies elsewhere.
+priv fn way(points: Vec<f32>, from: u64, to: u64, i: u64, ahead: bool) -> (f32, f32) {
+    let j = i
+    for _ in 0..8u32 {
+        j = if ahead { if j + 1 < to { j + 1 } else { from } } else if j > from { j - 1 } else { to - 1 }
+        let (x, y) = (points[2 * j] - points[2 * i], points[2 * j + 1] - points[2 * i + 1])
+        let far = (x * x + y * y).sqrt()
+        if far > 0.01 { return if ahead { (x / far, y / far) } else { (-x / far, -y / far) } }
+    }
+    (0.0, 0.0)
+}

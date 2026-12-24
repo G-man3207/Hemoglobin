@@ -1,0 +1,161 @@
+/// Iterators: the ones builtin classes hand out, and how builtins go through any iterable.
+namespace js
+
+/// Where a builtin iterator is. Its object has the kind `.Iterator`.
+@derive(Default)
+pub struct IterState {
+    pub kind: IterKind = .Array
+    pub gives: Gives = .Values
+    /// What it goes through; `undefined` once it is done.
+    pub source: Value = UNDEFINED
+    pub at: u64
+}
+
+@derive(Copy, Eq)
+pub enum IterKind {
+    /// Arrays, typed arrays and anything with a `length`.
+    Array
+    Map
+    Set
+    /// The code points of a string.
+    Text
+    /// `text.matchAll(regexp)`. `source` is a `.Values` cell with what `matches_step` needs.
+    Matches
+}
+
+@derive(Copy, Eq)
+pub enum Gives { Keys, Values, Entries }
+
+pub fn IterState.trace(s: IterState, mut m: Marker) { m.value(s.source) }
+
+/// The object `array.values()`, `map.entries()` and their kin return.
+pub fn Vm.new_iterator(mut vm: Vm, kind: IterKind, gives: Gives, source: Value) -> Value {
+    let id = vm.iters.add(IterState { kind, gives, source, at: 0 })
+    vm.new_kind(iterator_proto(kind), .Iterator(id)).value()
+}
+
+priv fn iterator_proto(kind: IterKind) -> Proto {
+    match kind {
+        .Array => .ArrayIterator
+        .Map => .MapIterator
+        .Set => .SetIterator
+        .Text => .StringIterator
+        .Matches => .RegExpStringIterator
+    }
+}
+
+priv fn init_iterators(mut p: page.Page) {
+    for (kind, tag) in [
+        (IterKind.Array, "Array Iterator"), (.Map, "Map Iterator"), (.Set, "Set Iterator"), (.Text, "String Iterator"),
+        (.Matches, "RegExp String Iterator"),
+    ] {
+        let proto = p.vm.proto(iterator_proto(kind))
+        define_method(mut p, proto, "next", 0, .Step)
+        define_tag(mut p, proto, tag)
+    }
+}
+
+/// `next()` of a builtin iterator.
+priv fn step_call(mut p: page.Page, this: Value, a: Args) -> Value fails { Throw } {
+    let o = this.obj_or_none()
+    let .Iterator(id) = p.vm.objs[o.id].kind else { fail type_error(mut p, "next method called on incompatible receiver") }
+    // shortcut: `next` of one builtin iterator works on another, check the class if a test asks
+    match step_builtin(mut p, id)? {
+        .Some(v) => p.vm.iter_result(v, false)
+        .None => p.vm.iter_result(UNDEFINED, true)
+    }
+}
+
+/// Moves the builtin iterator `vm.iters[id]` on, without making a result object.
+pub fn step_builtin(mut p: page.Page, id: u32) -> Option<Value> fails { Throw } {
+    if p.vm.iters.cells[id].source.is_undefined() { return .None }
+    let v = match p.vm.iters.cells[id].kind {
+        .Array => array_step(mut p, id)?
+        .Map | .Set => table_step(mut p, id)?
+        .Text => text_step(mut p, id)?
+        .Matches => matches_step(mut p, id)?
+    }
+    if v.is_none() { p.vm.iters.cells[id].source = UNDEFINED }
+    v
+}
+
+priv fn array_step(mut p: page.Page, id: u32) -> Option<Value> fails { Throw } {
+    let o = p.vm.iters.cells[id].source.as_obj()
+    let n = if p.vm.objs[o.id].kind is .View(_) { view_checked_length(mut p, o)? } else { length_of(mut p, o)? }
+    let i = p.vm.iters.cells[id].at
+    if i >= n { return .None }
+    p.vm.iters.cells[id].at = i + 1
+    let gives = p.vm.iters.cells[id].gives
+    if gives == .Keys { return .Some(Value.int(i)) }
+    let k = p.vm.index_key(i)
+    let v = get(mut p, o, k)?
+    if gives == .Values { return .Some(v) }
+    .Some(p.vm.new_array([Value.int(i), v]).value())
+}
+
+/// `{ value, done }`
+pub fn Vm.iter_result(mut vm: Vm, value: Value, done: bool) -> Value {
+    let o = vm.new_object()
+    vm.add_prop(o, Name.Value.key(), value, OPEN)
+    vm.add_prop(o, Name.Done.key(), Value.bool(done), OPEN)
+    o.value()
+}
+
+/// An iteration that a builtin does over whatever it was given.
+@derive(Copy)
+pub struct Iteration {
+    pub iterator: Value
+    pub next: Value
+}
+
+/// `v[Symbol.iterator]()`
+pub fn iterate(mut p: page.Page, v: Value) -> Iteration fails { Throw } {
+    let f = get_method(mut p, v, WellKnown.Iterator.key())?
+    if f.is_undefined() {
+        let what = p.vm.type_of(v)
+        fail type_error(mut p, "$what is not iterable")
+    }
+    iterate_with(mut p, v, f)?
+}
+
+/// `f.call(v)`, which has to give an iterator.
+pub fn iterate_with(mut p: page.Page, v: Value, f: Value) -> Iteration fails { Throw } {
+    let iterator = call(mut p, f, v, [])?
+    if !iterator.is_obj() { fail type_error(mut p, "Result of the Symbol.iterator method is not an object") }
+    Iteration { iterator, next: get_name(mut p, iterator.as_obj(), .Next)? }
+}
+
+/// The next value, or `None` at the end. When this fails, the iterator is broken and must not be
+/// closed.
+pub fn step(mut p: page.Page, it: Iteration) -> Option<Value> fails { Throw } {
+    if it.next.is_obj() && p.vm.objs[it.next.index()].kind is .Native(f) && f.call is .Step {
+        if p.vm.objs[it.iterator.index()].kind is .Iterator(id) { return step_builtin(mut p, id)? }
+    }
+    let r = call(mut p, it.next, it.iterator, [])?
+    if !r.is_obj() { fail type_error(mut p, "Iterator result is not an object") }
+    let done = get_name(mut p, r.as_obj(), .Done)?
+    if p.vm.to_bool(done) { return .None }
+    .Some(get_name(mut p, r.as_obj(), .Value)?)
+}
+
+/// Tells an iterator that nobody wants the rest, because of `e`: `fail close(mut p, it, e)`.
+pub fn close(mut p: page.Page, it: Iteration, e: Throw) -> Throw {
+    let _ = try finish(mut p, it)
+    e
+}
+
+/// Tells an iterator that nobody wants the rest.
+pub fn finish(mut p: page.Page, it: Iteration) fails { Throw } {
+    let f = get_method(mut p, it.iterator, Name.Return.key())?
+    if f.is_undefined() { return }
+    let r = call(mut p, f, it.iterator, [])?
+    if !r.is_obj() { fail type_error(mut p, "Iterator result is not an object") }
+}
+
+/// Everything an iterable gives.
+pub fn list_from(mut p: page.Page, v: Value) -> Vec<Value> fails { Throw } {
+    let it = iterate(mut p, v)?
+    let out: Vec<Value> = []
+    while step(mut p, it)? is .Some(x) { out.push(x) }
+    out
+}

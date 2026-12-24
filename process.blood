@@ -1,0 +1,166 @@
+namespace hemo
+
+/// The process of one page, seen from the browser. Bytes go both ways over one socket: messages of
+/// `page.In` and `page.Out`, each after its length.
+pub struct Process {
+    pub pid: i32
+    /// The browser's end of the socket. Never blocks.
+    pub fd: i32
+    /// What the process wrote to its standard error, for when it crashes.
+    priv errors: i32
+    priv inbox: std.bytes.Bytes
+    priv outbox: std.bytes.Bytes
+    /// How much of `outbox` is already sent.
+    priv sent: u64
+}
+
+/// The longest message a page may send. A longer one means the page went mad, and it is stopped.
+const MAX_MESSAGE: u64 = 256 * 1024 * 1024
+
+/// Starts a process for a page. It is this same program, called with `--page`.
+fn Process.start(program: str) -> Process
+    needs { std.os.Libc, std.sys.ProcSys, std.sys.Unix }
+    fails { std.sys.IoError } {
+    let (ours, theirs) = std.sys.Unix.pair()?
+    let fd = std.os.into_raw(move ours)
+    let child_fd = std.os.into_raw(move theirs)
+    let pipe = std.sys.PipePair { read: -1, write: -1 }
+    let pid = std.sys.SpawnPid { value: 0 }
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    let code = try {
+        let _ = std.sys.ProcSys.pipe2(mut pipe, O_CLOEXEC | O_NONBLOCK)?
+        std.sys.close_on_exec(fd)?
+        set_nonblocking(fd)?
+        let _ = std.sys.ProcSys.actions_init(mut actions)
+        // Standard input and output are the socket. Everything else closes when the program starts.
+        let _ = std.sys.ProcSys.actions_dup(mut actions, child_fd, 0)
+        let _ = std.sys.ProcSys.actions_dup(mut actions, child_fd, 1)
+        let _ = std.sys.ProcSys.actions_dup(mut actions, pipe.write, 2)
+        // An empty environment: what the user keeps there is none of a page's business.
+        std.sys.ProcSys.spawn_attrs(mut pid, program, .Some(actions), .None, ["hemo", "--page"], [])?
+    } catch {
+        std.os.Errno { code } => code
+    }
+    let _ = std.sys.ProcSys.actions_destroy(mut actions)
+    std.sys.close_raw(child_fd)
+    if pipe.write >= 0 { std.sys.close_raw(pipe.write) }
+    if code != 0 {
+        std.sys.close_raw(fd)
+        if pipe.read >= 0 { std.sys.close_raw(pipe.read) }
+        fail std.sys.io_of(code, program)
+    }
+    Process {
+        pid: pid.value, fd, errors: pipe.read, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), sent: 0,
+    }
+}
+
+const O_NONBLOCK: i32 = 2048
+const O_CLOEXEC: i32 = 524288
+
+priv fn set_nonblocking(fd: i32) needs { std.os.Libc } fails { std.os.Errno } {
+    let f_getfl: i32 = 3
+    let f_setfl: i32 = 4
+    let flags = std.os.Libc.fcntl(fd, f_getfl, 0)?
+    let _ = std.os.Libc.fcntl(fd, f_setfl, flags | O_NONBLOCK)?
+}
+
+/// Queues a message. `flush` sends it.
+fn Process.send(mut c: Process, message: page.In) {
+    let body: buf<u8> = std.buf.new<u8>()
+    message.pack(mut body)
+    c.outbox.push_u32_le(body.len().to_u32())
+    c.outbox.push_bytes(body.view_of())
+}
+
+/// Sends what the process takes right now. Answers whether something is left, so that the caller
+/// waits until there is room again.
+fn Process.flush(mut c: Process) -> bool needs { std.os.Libc } {
+    while c.sent < c.outbox.len() {
+        let n = try {
+            std.os.Libc.write(c.fd, c.outbox.view_range(c.sent, c.outbox.len()))?.to_u64()
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                // A process that is gone shows up when reading.
+                return code == std.os.EAGAIN
+            }
+        }
+        c.sent += n
+    }
+    c.outbox.clear()
+    c.sent = 0
+    false
+}
+
+/// What came of reading from a page.
+enum Heard {
+    /// Everything that was there is in the inbox.
+    Open
+    /// The process ended; this is what it said on its standard error.
+    Ended(str)
+}
+
+/// Reads everything the page sent so far.
+fn Process.read(mut c: Process) -> Heard needs { std.os.Libc } {
+    let chunk: Vec<u8> = Vec.zeroed_u8(256 * 1024)
+    loop {
+        let n = try {
+            std.sys.read_raw(c.fd, mut chunk)?
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                if code == std.os.EAGAIN { return .Open }
+                0
+            }
+        }
+        if n == 0 { return .Ended(c.last_words()) }
+        c.inbox.push_bytes(chunk[..n])
+        if c.inbox.len() > MAX_MESSAGE * 2 { return .Open }
+    }
+}
+
+fn Process.last_words(c: Process) -> str needs { std.os.Libc } {
+    let out: Vec<u8> = Vec.zeroed_u8(4096)
+    let n = try { std.sys.read_raw(c.errors, mut out)? } catch { std.os.Errno { .. } => 0 }
+    std.text.from_utf8_lossy(out[..n])
+}
+
+/// A message from a page, and the pixels that follow a `.Frame`.
+struct Letter {
+    message: page.Out
+    pixels: Vec<u8>
+}
+
+/// The next complete message, if one is there. Fails when the page breaks the protocol, and then
+/// the caller stops the process.
+fn Process.next(mut c: Process) -> Option<Letter> fails { std.Malformed } {
+    if c.inbox.len() < 4 { return .None }
+    let n = std.bytes.load_u32_le(c.inbox.view_of(), 0).to_u64()
+    if n > MAX_MESSAGE { fail std.Malformed { at: 0 } }
+    if c.inbox.len() < 4 + n { return .None }
+    let body = c.inbox.view_range(4, 4 + n)
+    let r = bind.reader(body) catch { bind.TooLarge { .. } => fail std.Malformed { at: 0 } }
+    let message: page.Out = bind.Pack.unpack(body, mut r)?
+    bind.finished(body, r)?
+    let end = 4 + n
+    let pixels: Vec<u8> = []
+    if message is .Frame { width, height, .. } {
+        // Both are 32 bits, so the product fits.
+        let size = width.to_u64() * height.to_u64()
+        if size > MAX_MESSAGE / 4 { fail std.Malformed { at: 0 } }
+        if c.inbox.len() < end + size * 4 { return .None }
+        pixels.push_bytes(c.inbox.view_range(end, end + size * 4))
+        end += size * 4
+    }
+    c.inbox.consume(end)
+    .Some(Letter { message: move message, pixels: move pixels })
+}
+
+/// Ends the process now.
+fn Process.stop(move c: Process) needs { std.os.Libc, std.sys.ProcSys } {
+    let _ = std.sys.ProcSys.kill(c.pid, 9)
+    std.sys.close_raw(c.fd)
+    std.sys.close_raw(c.errors)
+    let status = std.sys.SpawnStatus { value: 0 }
+    let _ = try { std.sys.ProcSys.wait(c.pid, mut status, 0)? } catch { std.os.Errno { .. } => 0 }
+}

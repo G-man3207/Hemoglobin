@@ -5,8 +5,9 @@ namespace web
 pub const SOURCE_INDEXEDDB: str = r##"
 const {
   List, Map, Set, TypeError, Symbol, define, isObject, need, options, word, whole, KEY, illegal,
+  ArrayBuffer, isDetached,
 } = $.use('base')
-const { EventTarget, Event, fire, handlers } = $.use('events')
+const { EventTarget, Event, fire, handlers, failures } = $.use('events')
 const { Date, Array, RegExp } = globalThis
 
 // --- Keys -----------------------------------------------------------------------------------------
@@ -23,7 +24,9 @@ const toKey = (value, seen = new Set) => {
     const t = $.call(getTime, value)
     return t === t ? { rank: DATE, value: t } : null
   }
-  if ($.isBytes(value)) return { rank: BYTES, value: $.copyBytes(value) }
+  if ($.isBytes(value)) {
+    return isDetached(value instanceof ArrayBuffer ? value : value.buffer) ? null : { rank: BYTES, value: $.copyBytes(value) }
+  }
   if (!Array.isArray(value) || seen.has(value)) return null
   seen.add(value)
   const list = new List
@@ -129,7 +132,7 @@ const checkPath = path => {
     const out = []
     for (const p of path) $.put(out, out.length, `${p}`)
     if (!out.length || out.some(p => !PATH.test(p))) $.fail('SyntaxError', 'The keyPath argument contains an invalid key path.')
-    return Object.freeze(out)
+    return out
   }
   path = `${path}`
   if (!PATH.test(path)) $.fail('SyntaxError', 'The keyPath argument contains an invalid key path.')
@@ -229,7 +232,7 @@ class Store extends Records {
     for (const [name, index] of this.indexes) indexes.push([name, index, index.list])
     return { list: this.list.slice(), next: this.next, indexes, live: this.live, name: this.name }
   }
-  restore({ list, next, indexes, live, name }) {
+  restore({ list, next, indexes, live, name = this.name }) {
     this.list = list
     this.next = next
     this.live = live
@@ -366,6 +369,7 @@ class IDBVersionChangeEvent extends Event {
 
 // `T` is what a transaction does; the class that pages see only shows it. States: 'active' while the
 // scripts that can use it run, 'inactive' in between, 'done' at the end.
+const aborted = why => $.domError('AbortError', why)
 class T {
   state = 'active'
   started = false
@@ -432,10 +436,13 @@ class T {
     try { result = f() } catch (e) { error = e }
     settle(request, error ? undefined : result, error)
     this.state = 'active'
+    const before = failures()
     const kept = error
       ? fire(request, new Event('error', { bubbles: true, cancelable: true }))
       : fire(request, new Event('success'))
-    if (error && kept && this.state !== 'done') return this.abort(error)
+    if (this.state === 'done') return
+    if (failures() > before) return this.abort(aborted('A listener failed.'))
+    if (error && kept) return this.abort(error)
     // Promises that the event settled still belong to it, so the rest is another task.
     $.later(() => {
       if (this.state === 'done') return
@@ -454,11 +461,14 @@ class T {
 
   end(type) {
     this.state = 'done'
-    this.data.leave(this)
+    // It goes on showing the stores it had.
+    this.stores = new Map(this.stores)
     $.later(() => {
       this.after?.(type)
+      if (this.connection.upgrade === this) this.connection.upgrade = null
       fire(this.object, new Event(type, { bubbles: type === 'abort' }))
-      this.connection.object && this.connection.rest()
+      this.data.leave(this)
+      this.connection.rest()
     })
   }
 
@@ -466,7 +476,7 @@ class T {
     if (this.state === 'done') return
     this.error = error
     const left = this.waiting
-    if (this.running) left.unshift(this.running)
+    if (this.running && !left.some(x => x.request === this.running.request)) left.unshift(this.running)
     for (const [store, old] of this.undo) store.restore(old)
     this.undone?.()
     this.waiting = new List
@@ -474,7 +484,7 @@ class T {
     for (const { request } of left) {
       if (!request || request.readyState === 'done') continue
       $.later(() => {
-        settle(request, undefined, $.domError('AbortError', 'The transaction was aborted, so the request cannot be fulfilled.'))
+        settle(request, undefined, aborted('The transaction was aborted, so the request cannot be fulfilled.'))
         fire(request, new Event('error', { bubbles: true, cancelable: true }))
       })
     }
@@ -506,7 +516,7 @@ class IDBTransaction extends EventTarget {
     return this.#stores.get(store)
   }
   commit() {
-    this.#t.need()
+    if (this.#t.state !== 'active' || this.#t.committing) $.fail('InvalidStateError', 'Failed to execute \'commit\' on \'IDBTransaction\': The transaction is not active, or has been committed.')
     this.#t.committing = true
     $.later(() => this.#t.check())
   }
@@ -520,8 +530,35 @@ handlers(IDBTransaction, 'abort complete error')
 // --- Stores and indexes ---------------------------------------------------------------------------
 
 const unpack = record => $.unpack(record.value[0], record.value[1])
-const mostOf = count => count === undefined ? Infinity : whole(count, 4294967295) || Infinity
 const DIRECTIONS = ['next', 'nextunique', 'prev', 'prevunique']
+// What `getAll(query, count)` or `getAll({ query, count, direction })` asks for.
+const wanted = (query, count) => {
+  let direction = 'next'
+  if (isObject(query) && !(query instanceof IDBKeyRange) && !(query instanceof Date) && !Array.isArray(query) && !$.isBytes(query)) {
+    direction = query.direction ?? 'next'
+    ;({ query, count } = query)
+  }
+  return {
+    r: rangeOf(query, false),
+    most: count === undefined ? Infinity : whole(count, 4294967295) || Infinity,
+    direction: word(direction, DIRECTIONS, 'IDBCursorDirection'),
+  }
+}
+
+class IDBRecord {
+  #key
+  #primary
+  #value
+  constructor(key, r) {
+    illegal(key)
+    this.#key = fromKey(r.key)
+    this.#primary = r.key === r.primary ? this.#key : fromKey(r.primary)
+    this.#value = unpack(r.record ?? r)
+  }
+  get key() { return this.#key }
+  get primaryKey() { return this.#primary }
+  get value() { return this.#value }
+}
 
 // The reads that stores and indexes share. `x` is `{ t, data, gone }`, and `data` has the records.
 const reading = (Class, inner) => {
@@ -535,15 +572,18 @@ const reading = (Class, inner) => {
     const [from, to] = x.data.span(r)
     return from < to ? x.data.list[from] : undefined
   }
-  const some = (x, r, count) => {
-    const [from, to] = x.data.span(r)
-    return x.data.list.slice(from, Math.min(to, from + count))
-  }
-  const each = (records, f) => {
-    const out = []
-    for (const r of records) $.put(out, out.length, f(r))
-    return out
-  }
+  // Asks for a list of what `f` makes of each record.
+  const all = (object, query, count, f) => ask(object, x => {
+    const { r, most, direction } = wanted(query, count)
+    return x.t.ask(object, () => {
+      let list = x.data.list.slice(...x.data.span(r))
+      if (direction.endsWith('unique')) list = list.filter((r, i) => !i || compare(list[i - 1].key, r.key))
+      if (direction[0] === 'p') list.reverse()
+      const out = []
+      for (let i = 0; i < list.length && i < most; i++) $.put(out, i, f(list[i]))
+      return out
+    })
+  })
   const cursor = (object, query, direction, withValue) => ask(object, x => {
     const r = rangeOf(query, false)
     direction = word(direction, DIRECTIONS, 'IDBCursorDirection')
@@ -572,18 +612,9 @@ const reading = (Class, inner) => {
         })
       })
     },
-    getAll(query = undefined, count = undefined) {
-      return ask(this, x => {
-        const r = rangeOf(query, false), most = mostOf(count)
-        return x.t.ask(this, () => each(some(x, r, most), f => unpack(f.record ?? f)))
-      })
-    },
-    getAllKeys(query = undefined, count = undefined) {
-      return ask(this, x => {
-        const r = rangeOf(query, false), most = mostOf(count)
-        return x.t.ask(this, () => each(some(x, r, most), f => fromKey(f.primary)))
-      })
-    },
+    getAll(query = undefined, count = undefined) { return all(this, query, count, r => unpack(r.record ?? r)) },
+    getAllKeys(query = undefined, count = undefined) { return all(this, query, count, r => fromKey(r.primary)) },
+    getAllRecords(options = undefined) { return all(this, options ?? {}, undefined, r => new IDBRecord(KEY, r)) },
     count(query = undefined) {
       return ask(this, x => {
         const r = rangeOf(query, false)
@@ -608,8 +639,12 @@ const writable = x => {
   if (!x.t.writes) $.fail('ReadOnlyError', 'The transaction is read-only.')
 }
 
-// Puts a value into a store: `[record, keys for the indexes]`, checked.
-const prepare = (store, value, key, hasKey) => {
+// The last number that a store makes up as a key.
+const LAST = 2 ** 53
+
+// Checks a value for a store, and gives a function that makes `[record, keys for the indexes]`. With
+// `only`, a cursor's record, the value must have that key.
+const prepare = (store, value, key, hasKey, only) => {
   if (store.path !== null && hasKey) $.fail('DataError', 'The object store uses in-line keys and the key parameter was provided.')
   if (store.path === null && !store.auto && !hasKey) $.fail('DataError', 'The object store uses out-of-line keys and has no key generator and the key parameter was not provided.')
   let own = hasKey ? needKey(key) : null
@@ -617,6 +652,7 @@ const prepare = (store, value, key, hasKey) => {
   if (store.path !== null) {
     copy = $.clone(value)
     const found = follow(copy, store.path)
+    if (only && (found === NOTHING || compare(toKey(found) ?? { rank: 0 }, only))) $.fail('DataError', 'Evaluating the object store\'s key path yields another key than the cursor\'s.')
     if (found !== NOTHING) own = needKey(found)
     else if (!store.auto) $.fail('DataError', 'Evaluating the object store\'s key path did not yield a value.')
     else if (!canPut(copy, store.path)) $.fail('DataError', 'A generated key could not be inserted into the value.')
@@ -624,18 +660,33 @@ const prepare = (store, value, key, hasKey) => {
   // Packed now, whatever the page does to the value later.
   const packed = own || store.path === null ? $.pack(copy === undefined ? value : copy, []) : null
   return () => {
-    let made = own
-    if (!own) {
-      if (store.next > Number.MAX_SAFE_INTEGER) $.fail('ConstraintError', 'The key generator has no more keys.')
-      made = { rank: NUMBER, value: store.next++ }
-      if (store.path !== null) putAt(copy, store.path, made.value)
-    } else if (store.auto && own.rank === NUMBER && own.value >= store.next) store.next = Math.min(Math.floor(own.value) + 1, Number.MAX_SAFE_INTEGER + 1)
+    if (!own && store.next > LAST) $.fail('ConstraintError', 'The key generator has no more keys.')
+    const made = own ?? { rank: NUMBER, value: store.next }
+    if (!own && store.path !== null) putAt(copy, store.path, made.value)
+    if (store.auto && made.rank === NUMBER && made.value >= store.next) store.next = made.value < LAST ? Math.floor(made.value) + 1 : Infinity
     const record = { key: made, primary: made, value: packed ?? $.pack(copy, []) }
     const keys = new List
     for (const index of store.live) keys.push([index, index.keysOf(copy ??= unpack(record))])
     return [record, keys]
   }
 }
+// Asks for a record to be stored, or for some to be deleted.
+const save = (source, { t }, store, make, replace) => t.ask(source, () => {
+  t.touch(store)
+  const { next } = store
+  const [record, keys] = make()
+  const [from, to] = store.span({ from: record.key, to: record.key })
+  const taken = !replace && from < to
+  if (!taken && store.put(record, keys)) return fromKey(record.key)
+  store.next = next
+  $.fail('ConstraintError', taken ? 'Key already exists in the object store.'
+    : 'Unable to add key to index: at least one key does not satisfy the uniqueness requirements.')
+})
+const drop = (source, { t }, store, range) => t.ask(source, () => {
+  t.touch(store)
+  store.remove(range)
+})
+
 const canPut = (value, path) => {
   const names = path.split('.')
   for (let i = 0; i < names.length - 1; i++) {
@@ -654,12 +705,17 @@ const putAt = (value, path, key) => {
   $.put(value, names[last], key)
 }
 
+// Every store and index gives its own copy of a list, always the same one.
+const ownPath = path => Array.isArray(path) ? path.slice() : path
+
 class IDBObjectStore {
   #x
+  #path
   #indexes = new Map
   constructor(key, t, data) {
     illegal(key)
-    this.#x = { t, data, gone: () => !t.stores.has(data.name) || t.stores.get(data.name) !== data }
+    this.#x = { t, data, gone: () => t.stores.get(data.name) !== data }
+    this.#path = ownPath(data.path)
   }
   get name() { return this.#x.data.name }
   set name(name) {
@@ -673,48 +729,32 @@ class IDBObjectStore {
     data.name = name
     t.stores.set(name, data)
   }
-  get keyPath() { return this.#x.data.path }
+  get keyPath() { return this.#path }
   get autoIncrement() { return this.#x.data.auto }
   get indexNames() { return nameList(this.#x.data.indexes.keys()) }
   get transaction() { return this.#x.t.object }
 
-  #store(args, value, key, replace) {
+  #save(args, value, key, replace) {
     writable(this.#x)
-    const { t, data } = this.#x
-    const make = prepare(data, value, key, args.length > 1 && key !== undefined)
-    return t.ask(this, () => {
-      t.touch(data)
-      const [record, keys] = make()
-      const taken = !replace && data.span({ from: record.key, to: record.key })
-      if (taken && taken[0] < taken[1]) $.fail('ConstraintError', 'Key already exists in the object store.')
-      if (!data.put(record, keys)) $.fail('ConstraintError', 'Unable to add key to index: at least one key does not satisfy the uniqueness requirements.')
-      return fromKey(record.key)
-    })
+    const { data } = this.#x
+    return save(this, this.#x, data, prepare(data, value, key, args.length > 1 && key !== undefined), replace)
   }
   put(value, key = undefined) {
     need(arguments, 1, 'execute \'put\' on \'IDBObjectStore\'')
-    return this.#store(arguments, value, key, true)
+    return this.#save(arguments, value, key, true)
   }
   add(value, key = undefined) {
     need(arguments, 1, 'execute \'add\' on \'IDBObjectStore\'')
-    return this.#store(arguments, value, key, false)
+    return this.#save(arguments, value, key, false)
   }
   delete(query) {
     need(arguments, 1, 'execute \'delete\' on \'IDBObjectStore\'')
     writable(this.#x)
-    const { t, data } = this.#x, r = rangeOf(query, true)
-    return t.ask(this, () => {
-      t.touch(data)
-      data.remove(r)
-    })
+    return drop(this, this.#x, this.#x.data, rangeOf(query, true))
   }
   clear() {
     writable(this.#x)
-    const { t, data } = this.#x
-    return t.ask(this, () => {
-      t.touch(data)
-      data.remove(rangeOf(undefined, false))
-    })
+    return drop(this, this.#x, this.#x.data, rangeOf(undefined, false))
   }
 
   index(name) {
@@ -776,10 +816,12 @@ const changing = x => {
 class IDBIndex {
   #x
   #store
+  #path
   constructor(key, store, x, data) {
     illegal(key)
     this.#store = store
     this.#x = { t: x.t, data, store: x.data, gone: () => x.gone() || x.data.indexes.get(data.name) !== data }
+    this.#path = ownPath(data.path)
   }
   get name() { return this.#x.data.name }
   set name(name) {
@@ -794,7 +836,7 @@ class IDBIndex {
     store.indexes.set(name, data)
   }
   get objectStore() { return this.#store }
-  get keyPath() { return this.#x.data.path }
+  get keyPath() { return this.#path }
   get multiEntry() { return this.#x.data.multi }
   get unique() { return this.#x.data.unique }
   static { reading(this, index => index.#x) }
@@ -900,6 +942,7 @@ class IDBCursor {
     need(arguments, 2, 'execute \'continuePrimaryKey\' on \'IDBCursor\'')
     const c = this.#c
     c.x.t.need()
+    if (c.x.gone()) $.fail('InvalidStateError', 'The cursor\'s source or effective object store has been deleted.')
     if (!(c.source instanceof IDBIndex) || c.direction.endsWith('unique')) $.fail('InvalidAccessError', 'Failed to execute \'continuePrimaryKey\' on \'IDBCursor\': The cursor\'s source is not an index, or its direction is not \'next\' or \'prev\'.')
     c.need()
     const to = needKey(key), primary = needKey(primaryKey)
@@ -908,17 +951,14 @@ class IDBCursor {
   }
   update(value) {
     need(arguments, 1, 'execute \'update\' on \'IDBCursor\'')
-    const store = this.#writes()
-    const { at } = this.#c
-    if (store.keyPath !== null) {
-      const found = follow($.clone(value), store.keyPath)
-      const key = found === NOTHING ? null : toKey(found)
-      if (!key || compare(key, at.primary)) $.fail('DataError', 'Failed to execute \'update\' on \'IDBCursor\': The effective object store of this cursor uses in-line keys and evaluating the key path of the value parameter results in a different value than the cursor\'s effective key.')
-      return store.put(value)
-    }
-    return store.put(value, fromKey(at.primary))
+    const store = this.#writes(), { x, at } = this.#c
+    const inline = store.path !== null
+    return save(this, x, store, prepare(store, value, inline ? undefined : fromKey(at.primary), !inline, inline && at.primary), true)
   }
-  delete() { return this.#writes().delete(fromKey(this.#c.at.primary)) }
+  delete() {
+    const store = this.#writes(), { x, at } = this.#c
+    return drop(this, x, store, { from: at.primary, to: at.primary })
+  }
 
   #writes() {
     const c = this.#c
@@ -926,7 +966,7 @@ class IDBCursor {
     if (!c.x.t.writes) $.fail('ReadOnlyError', 'The record may not be changed inside a read-only transaction.')
     c.need()
     if (!(this instanceof IDBCursorWithValue)) $.fail('InvalidStateError', 'The cursor is a key cursor.')
-    return c.source instanceof IDBIndex ? c.source.objectStore : c.source
+    return c.x.store ?? c.x.data
   }
   static { cursorOf = cursor => cursor.#c }
 }
@@ -937,6 +977,8 @@ class IDBCursorWithValue extends IDBCursor { get value() { return cursorOf(this)
 // A database by its name: its stores, who is connected, and which transactions are under way.
 class Data {
   version = 0
+  // The version that others hear of: an upgrade counts once it is done.
+  known = 0
   stores = new Map
   connections = new List
   transactions = new List
@@ -1047,7 +1089,7 @@ class IDBDatabase extends EventTarget {
     const { durability } = options(init)
     if (durability !== undefined) word(durability, ['default', 'strict', 'relaxed'], 'IDBTransactionDurability')
     const c = this.#c
-    if (c.upgrade && c.upgrade.state !== 'done') $.fail('InvalidStateError', 'Failed to execute \'transaction\' on \'IDBDatabase\': A version change transaction is running.')
+    if (c.upgrade) $.fail('InvalidStateError', 'Failed to execute \'transaction\' on \'IDBDatabase\': A version change transaction is running.')
     if (c.closing) $.fail('InvalidStateError', 'Failed to execute \'transaction\' on \'IDBDatabase\': The database connection is closing.')
     const stores = new Map
     for (const name of wanted) {
@@ -1070,18 +1112,24 @@ class IDBDatabase extends EventTarget {
     const path = keyPath === undefined || keyPath === null ? null : checkPath(keyPath)
     if (t.stores.has(name)) $.fail('ConstraintError', 'Failed to execute \'createObjectStore\' on \'IDBDatabase\': An object store with the specified name already exists.')
     if (autoIncrement && path !== null && (path === '' || Array.isArray(path))) $.fail('InvalidAccessError', 'Failed to execute \'createObjectStore\' on \'IDBDatabase\': The autoIncrement option was set but the keyPath option was empty or an array.')
-    t.stores.set(name, new Store(name, path, !!autoIncrement))
+    const store = new Store(name, path, !!autoIncrement)
+    t.stores.set(name, store)
+    // Going back empties it, but leaves its name.
+    t.undo.set(store, { ...store.copy(), name: undefined })
     return t.object.objectStore(name)
   }
   deleteObjectStore(name) {
     need(arguments, 1, 'execute \'deleteObjectStore\' on \'IDBDatabase\'')
     const t = this.#upgrading('deleteObjectStore')
     if (!t.stores.has(`${name}`)) $.fail('NotFoundError', 'Failed to execute \'deleteObjectStore\' on \'IDBDatabase\': The specified object store was not found.')
-    t.stores.delete(`${name}`)
+    const store = t.stores.get(`${name}`)
+    t.touch(store)
+    t.stores.delete(store.name)
+    store.indexes = new Map
   }
   #upgrading(method) {
     const t = this.#c.upgrade
-    if (!t || t.state === 'done') $.fail('InvalidStateError', `Failed to execute '${method}' on 'IDBDatabase': The database is not running a version change transaction.`)
+    if (!t) $.fail('InvalidStateError', `Failed to execute '${method}' on 'IDBDatabase': The database is not running a version change transaction.`)
     t.need()
     return t
   }
@@ -1111,7 +1159,7 @@ class IDBFactory {
     const data = databaseAt(`${name}`)
     data.queue(() => data.clear(request, null, () => {
       const oldVersion = data.version
-      data.version = 0
+      data.version = data.known = 0
       data.stores = new Map
       settle(request, undefined)
       fire(request, new IDBVersionChangeEvent('success', { oldVersion, newVersion: null }))
@@ -1122,7 +1170,7 @@ class IDBFactory {
 
   databases() {
     const out = []
-    for (const data of databases.values()) if (data.known) $.put(out, out.length, { name: data.name, version: data.known })
+    for (const { name, known } of databases.values()) if (known) $.put(out, out.length, { name, version: known })
     const p = $.promise()
     $.resolve(p, out)
     return p
@@ -1159,12 +1207,12 @@ const open = (data, wanted, request) => {
     const t = c.upgrade = new T(c, data.stores, 'versionchange')
     t.undone = () => {
       data.version = old.version
-      data.stores = old.stores
+      data.stores = c.names = t.stores = old.stores
       c.version = old.version
-      c.names = old.stores
     }
     t.after = type => {
       c.names = new Map(c.names)
+      if (type === 'complete') data.known = version
       // Once the events of the transaction are over.
       $.later(() => {
         if (type === 'complete' && !c.closing) {
@@ -1173,7 +1221,7 @@ const open = (data, wanted, request) => {
           return data.next()
         }
         c.close()
-        no($.domError('AbortError', 'The connection was closed.'))
+        no(aborted('The connection was closed.'))
       })
     }
     data.transactions.push(t)
@@ -1182,7 +1230,9 @@ const open = (data, wanted, request) => {
     $.setParent(request, null)
     // The transaction lasts at least as long as this event.
     t.running = { request: null }
+    const before = failures()
     fire(request, new IDBVersionChangeEvent('upgradeneeded', { oldVersion: old.version, newVersion: version }))
+    if (failures() > before) t.abort(aborted('A listener failed.'))
     $.later(() => {
       if (t.state === 'done') return
       t.state = 'inactive'
@@ -1195,6 +1245,6 @@ const open = (data, wanted, request) => {
 
 $.part({
   indexedDB: new IDBFactory(KEY), IDBFactory, IDBDatabase, IDBTransaction, IDBObjectStore, IDBIndex, IDBCursor, IDBCursorWithValue,
-  IDBKeyRange, IDBRequest, IDBOpenDBRequest, IDBVersionChangeEvent, DOMStringList,
+  IDBKeyRange, IDBRecord, IDBRequest, IDBOpenDBRequest, IDBVersionChangeEvent, DOMStringList,
 })
 "##

@@ -1,0 +1,171 @@
+/// `hemo mcp`: the commands as tools of the Model Context Protocol, with one JSON message per line on
+/// standard input and output. Few tools and few words: every word of theirs costs the agent room.
+namespace hemo
+
+priv struct Call {
+    /// What the client calls it, as JSON.
+    id: str
+    script: Script
+    /// The content of the answer so far, as JSON.
+    parts: Vec<str> = []
+}
+
+const TOOLS: str = r##"
+[{"name":"open","description":"Loads an address and answers with what is on the page. Names in it such as e12 are targets for the other tools.","inputSchema":{"type":"object","properties":{"url":{"type":"string"},"new_tab":{"type":"boolean"}},"required":["url"]}},
+{"name":"do","description":"Runs commands in order until one fails, and answers with what each changed on the page. A command is a list of words, such as [\"fill\",\"e5\",\"Ada\"]. A TARGET is a name such as e12, a CSS selector, or text=Sign in. Commands: COMMANDS","inputSchema":{"type":"object","properties":{"steps":{"type":"array","items":{"type":"array","items":{"type":"string"}}}},"required":["steps"]}},
+{"name":"look","description":"Shows the page or a part of it.","inputSchema":{"type":"object","properties":{"what":{"type":"string","enum":["snapshot","text","html","screenshot","console","network"]},"target":{"type":"string"},"full":{"type":"boolean","description":"screenshot of the whole page, not only the view"}},"required":["what"]}},
+{"name":"eval","description":"Runs JavaScript in the page and answers with the result. await works.","inputSchema":{"type":"object","properties":{"script":{"type":"string"}},"required":["script"]}}]
+"##
+
+/// Serves one client until it closes our standard input. The answer is the exit status.
+fn serve_mcp(way: Way) -> u8 needs { Machine, std.sys.Stdio, std.tasks.Tasks } {
+    let options = way.options()
+    let r = try with_browser(move options, { mut b =>
+        let inbox = std.bytes.Bytes.new()
+        let calls: std.VecDeque<Call> = std.VecDeque.new()
+        let is_open = true
+        // Calls wait for each other: they are about the same page.
+        while is_open || !calls.is_empty() {
+            let also: Vec<Watch> = if is_open { [Watch { fd: 0 }] } else { [] }
+            for n in b.wait(also, .None) {
+                match n {
+                    .Ready(_) => {
+                        let chunk: Vec<u8> = Vec.zeroed_u8(65536)
+                        let count = std.sys.read_raw(0, mut chunk) ?? 0
+                        is_open = count > 0
+                        inbox.push_bytes(chunk[..count])
+                        while take_line(mut inbox) is .Some(line) {
+                            let call = hear_client(line) ?? continue
+                            calls.push_back(move call)
+                            if calls.len() == 1 { begin_call(mut b, mut calls) }
+                        }
+                    }
+                    .Answer(a) => {
+                        let call = calls.pop_front() ?? continue
+                        if call.script.run != a.id {
+                            calls.push_front(move call)
+                            continue
+                        }
+                        call.add(a)
+                        call.script.at += 1
+                        if !a.failed && call.script.begin(mut b) {
+                            calls.push_front(move call)
+                            continue
+                        }
+                        answer(call.id, "{\"content\":[${std.text.join(call.parts, ",")}],\"isError\":${a.failed}}")
+                        begin_call(mut b, mut calls)
+                    }
+                    _ => {}
+                }
+            }
+        }
+    })
+    if r.is_ok() { 0 } else { 1 }
+}
+
+/// Starts the first call in the line that has something to do.
+priv fn begin_call(mut b: Browser, mut calls: std.VecDeque<Call>) needs { Machine, std.sys.Stdio } {
+    while calls.pop_front() is .Some(call) {
+        if call.script.begin(mut b) { return calls.push_front(move call) }
+        answer(call.id, "{\"content\":[]}")
+    }
+}
+
+/// Adds what a step gave to the answer.
+priv fn Call.add(mut c: Call, a: Answer) {
+    if !a.data.is_empty() { c.parts.push("{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":${quoted(std.enc.base64_str(a.data, .Standard))}}") }
+    if a.text == "" { return }
+    let s = c.script
+    let head = if s.steps.len() > 1 { "> ${s.steps[s.at].name}\n" } else { "" }
+    let left = s.steps.len() - s.at - 1
+    let tail = if a.failed && left > 0 { "\n($left more steps were not run)" } else { "" }
+    c.parts.push("{\"type\":\"text\",\"text\":${quoted("$head${a.text}$tail")}}")
+}
+
+/// Answers a message, or gives the call it makes.
+priv fn hear_client(line: str) -> Option<Call> needs { std.sys.Stdio } {
+    let m = std.json.Value.parse(line) catch {
+        std.json.Bad { .. } => {
+            refuse("null", -32700, "This is no JSON")
+            return .None
+        }
+    }
+    let p = Params { all: move m }
+    // What has no number wants no answer.
+    let id = if p.all.get_view("id") is .Some(x) { x.encode() } else { return .None }
+    let given = Params { all: p.all.get("params") ?? std.json.Value.Null }
+    match p.text("method") ?? "" {
+        "initialize" => {
+            let version = given.text("protocolVersion") ?? "2025-06-18"
+            answer(id, "{\"protocolVersion\":${quoted(version)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"hemo\",\"version\":\"0.1.0\"}}")
+        }
+        "ping" => answer(id, "{}")
+        "tools/list" => {
+            let commands = std.text.join([usage(i) for i in 0..COMMANDS.len()], "; ")
+            answer(id, "{\"tools\":${TOOLS.replace("\n", "").replace("COMMANDS", commands)}}")
+        }
+        "tools/call" => {
+            let input = Params { all: given.all.get("arguments") ?? std.json.Value.Null }
+            match try steps_of(given.text("name") ?? "", input) {
+                .Ok(steps) => return .Some(Call { id, script: Script { steps } })
+                .Err(e) => answer(id, "{\"content\":[{\"type\":\"text\",\"text\":${quoted(e.why)}}],\"isError\":true}")
+            }
+        }
+        x => refuse(id, -32601, "There is no method $x")
+    }
+    .None
+}
+
+/// What a tool does, in commands.
+priv fn steps_of(tool: str, p: Params) -> Vec<Step> fails { Wrong } {
+    let params = p.all.encode()
+    match tool {
+        "open" | "eval" => [Step { name: tool.clone(), params }]
+        "look" => [Step { name: p.text("what") ?? "snapshot", params }]
+        "do" => {
+            let list = p.all.get_view("steps") ?? fail Wrong { why: "\"steps\" is missing" }
+            let out: Vec<Step> = []
+            for i in 0..list.len() {
+                let one = Params { all: list.at(i) ?? std.json.Value.Null }
+                let words = one.words()
+                if words.is_empty() { fail Wrong { why: "A step is a list of words, such as [\"click\", \"e5\"]" } }
+                out.push(parse_step(words)?)
+            }
+            out
+        }
+        _ => fail Wrong { why: "There is no tool \"$tool\"" }
+    }
+}
+
+/// The list itself, as texts.
+priv fn Params.words(p: Params) -> Vec<str> {
+    if !p.all.is_array() { return [] }
+    let out: Vec<str> = []
+    for i in 0..p.all.len() { if p.all.at_view(i) is .Some(x) { out.push(x.as_str() ?? x.encode()) } }
+    out
+}
+
+priv fn take_line(mut inbox: std.bytes.Bytes) -> Option<str> {
+    let end = std.bytes.find_byte_opt(inbox.view_of(), '\n') ?? return .None
+    let line = std.text.from_utf8_lossy(inbox.view_range(0, end)).trim().clone()
+    inbox.consume(end + 1)
+    if line == "" { return take_line(mut inbox) }
+    .Some(line)
+}
+
+priv fn answer(id: str, result: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}\n") ?? () }
+
+priv fn refuse(id: str, code: i32, why: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${quoted(why)}}}\n") ?? ()
+}
+
+test "tools in commands" {
+    let tools = std.json.Value.parse(TOOLS)?
+    assert tools.len() == 4
+    let steps = steps_of("do", Params { all: std.json.Value.parse("{\"steps\":[[\"fill\",\"e5\",\"Ada \\\"A\\\"\"],[\"press\",\"Enter\"]]}")? })?
+    assert steps.map({ s => "${s.name} ${s.params}" }) == ["fill {\"target\":\"e5\",\"text\":\"Ada \\\"A\\\"\"}", "press {\"key\":\"Enter\"}"]
+    assert (try steps_of("do", Params { all: std.json.Value.parse("{\"steps\":[\"click e5\"]}")? })).is_err()
+    let inbox = std.bytes.Bytes.new()
+    inbox.push_bytes(std.bytes.of_str("\n{}\n{"))
+    assert take_line(mut inbox) == .Some("{}") && take_line(mut inbox) is .None
+}

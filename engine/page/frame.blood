@@ -1,0 +1,297 @@
+/// Frames: everything between a change to the page and its picture. A frame goes through the steps that
+/// the HTML standard gives it, one after another, with the scripts that belong to each.
+namespace page
+
+/// The page's picture, and what it shows.
+pub struct Screen {
+    pub picture: Picture
+    /// The last picture, and room for the next one.
+    front: paint.Canvas
+    back: paint.Canvas
+    step: Step
+    calls: Vec<web.Frame>
+    /// When the next frame may begin, and when the last one did, until it is done.
+    next: f64
+    began: Option<f64>
+    /// How often layout ran in this frame because observers changed something.
+    rounds: u32
+    /// The window has another size, or other colours.
+    pub resized: bool
+    /// Something looks different that no version tells: a picture came, a find mark moved.
+    pub changed: bool
+    /// Boxes may have moved in this frame.
+    moved: bool
+    seen: Seen
+    /// When the caret last came on, and whether it shows.
+    blinks: f64
+    caret: bool
+    /// When something scrolled last and the browser doesn't know yet.
+    rolled: Option<f64>
+}
+
+/// What the last frame showed.
+@derive(Copy, Eq)
+struct Seen {
+    dom: u64
+    fonts: u64
+    focus: dom.NodeId
+    hover: dom.NodeId
+    active: dom.NodeId
+    target: dom.NodeId
+    ring: bool
+    selection: u64
+}
+
+@derive(Copy, Eq)
+enum Step { Rest, Size, Scroll, Calls, Layout, Observe, Move, Paint }
+
+/// Milliseconds from one frame to the next.
+const FRAME: f64 = 16.0
+const BLINK: f64 = 530.0
+/// A picture may have this many pixels.
+const MAX_PIXELS: u64 = 64 * 1024 * 1024
+
+fn Screen.new() -> Screen {
+    Screen {
+        picture: .None, front: paint.Canvas.new(0, 0), back: paint.Canvas.new(0, 0), step: .Rest, calls: [], next: 0.0, began: .None,
+        rounds: 0, resized: false, changed: true, moved: false,
+        seen: Seen {
+            dom: std.u64.MAX, fonts: 0, focus: dom.NONE, hover: dom.NONE, active: dom.NONE, target: dom.NONE, ring: false,
+            selection: 0,
+        },
+        blinks: 0.0, caret: false, rolled: .None,
+    }
+}
+
+priv fn Page.sees(p: Page) -> Seen {
+    Seen {
+        dom: p.dom.version, fonts: p.fonts.version, focus: p.dom.focus, hover: p.dom.hover, active: p.dom.active,
+        target: p.dom.target, ring: p.dom.focus_visible, selection: p.web.chosen.version,
+    }
+}
+
+/// Whether something changed since the last frame, or a script waits for one.
+fn Page.wants_frame(p: Page) -> bool {
+    if p.hidden || p.holds_picture() { return false }
+    p.screen.changed || p.screen.resized || !p.scrolled.is_empty() || web.wants_frame(p) || p.css.cascade.changed
+        || p.screen.seen != p.sees() || p.screen.rolled.is_some() || p.has_caret() && p.now >= p.screen.blinks + BLINK
+}
+
+fn Page.begin_frame(mut p: Page) -> bool {
+    p.screen.step = .Size
+    p.screen.began = .Some(p.now)
+    p.screen.next = p.now + FRAME
+    p.screen.rounds = 0
+    p.screen.moved = false
+    true
+}
+
+/// Leaves as much time for everything else as the last frame took.
+fn Page.space_frames(mut p: Page) {
+    let .Some(began) = std.mem.replace(mut p.screen.began, .None) else { return }
+    p.screen.next = p.screen.next.max(p.now + (p.now - began).min(300.0))
+}
+
+/// Does the next part of a frame: at most one script each time.
+fn Page.frame_step(mut p: Page) {
+    match p.screen.step {
+        .Rest => {}
+        .Size => {
+            p.screen.step = .Scroll
+            if !p.screen.resized { return }
+            p.screen.resized = false
+            p.screen.changed = true
+            p.effect = .Layout
+            let window = p.vm.global.value()
+            web.fire_later(mut p, window, "resize", js.UNDEFINED)
+            p.ended(web.run_hook(mut p, .Resized, []))
+        }
+        .Scroll => {
+            if p.scrolled.try_pop() is .Some(n) {
+                p.screen.changed = true
+                p.screen.rolled = .Some(p.now)
+                let n = if n == web.page_scroller(p.dom) { dom.DOCUMENT } else { n }
+                let target = web.wrap(mut p, n)
+                p.ended(web.fire(mut p, target, "scroll", js.UNDEFINED))
+                return
+            }
+            p.screen.calls = web.take_frames(mut p)
+            p.screen.calls.reverse()
+            p.screen.step = .Calls
+        }
+        .Calls => {
+            let .Some(f) = p.screen.calls.try_pop() else {
+                p.screen.step = .Layout
+                return
+            }
+            if web.is_canceled(p, f) { return }
+            let t = js.Value.num(web.since_start(p))
+            p.ended(js.run(mut p, f.call, js.UNDEFINED, [t]))
+        }
+        .Layout => {
+            p.update_layout()
+            p.ask_fonts()
+            p.screen.step = .Observe
+        }
+        .Observe => {
+            p.screen.step = .Move
+            if !p.web.hooks[web.Hook.index(.LaidOut)].is_undefined() { p.ended(web.run_hook(mut p, .LaidOut, [])) }
+        }
+        .Move => {
+            if p.effect == .Layout && p.screen.rounds < 4 {
+                p.screen.rounds += 1
+                p.screen.step = .Layout
+                return
+            }
+            p.screen.step = .Paint
+            if p.screen.moved || p.screen.seen.focus != p.dom.focus { p.ended(web.page_moved(mut p)) }
+        }
+        .Paint => {
+            p.screen.step = .Rest
+            p.update_layout()
+            p.finish_frame()
+        }
+    }
+}
+
+/// Paints, and tells the browser and the loader what they should know about the new look.
+priv fn Page.finish_frame(mut p: Page) {
+    if web.show_canvases(mut p) { p.screen.changed = true }
+    let sees = p.sees()
+    if p.screen.seen.focus != sees.focus || p.screen.seen.selection != sees.selection || p.screen.seen.dom != sees.dom {
+        // The caret stays on while someone types.
+        p.screen.blinks = p.now
+        p.screen.caret = true
+        p.screen.changed = true
+    } else if p.has_caret() && p.now >= p.screen.blinks + BLINK {
+        p.screen.blinks = p.now
+        p.screen.caret = !p.screen.caret
+        p.screen.changed = true
+    }
+    if p.screen.seen != sees { p.screen.changed = true }
+    p.screen.seen = sees
+    if p.screen.rolled is .Some(at) && p.now >= at + 200.0 {
+        p.screen.rolled = .None
+        p.out.push(.Scrolled(web.page_scroll(p).1.to_f32()))
+    }
+    p.look_around()
+    if !p.screen.changed { return }
+    p.screen.changed = false
+    if p.screen.picture != .None { p.show() }
+}
+
+/// Paints the view, and sends the part of it that is different.
+priv fn Page.show(mut p: Page) {
+    let (width, height) = p.view_pixels()
+    let canvas = std.mem.replace(mut p.screen.back, paint.Canvas.new(0, 0))
+    if canvas.bitmap.width != width || canvas.bitmap.height != height { canvas = paint.Canvas.new(width, height) }
+    p.draw(mut canvas, 0.0, 0.0, p.view.scale, p.screen.caret && p.has_caret())
+    let change = difference(p.screen.front.bitmap, canvas.bitmap)
+    p.screen.back = std.mem.replace(mut p.screen.front, move canvas)
+    if change is .Some((x, y, w, h)) { p.out.push(.Frame { x, y, width: w, height: h }) }
+}
+
+/// The view in device pixels, within reason.
+priv fn Page.view_pixels(p: Page) -> (u32, u32) {
+    let width = std.num.clamp<u32>((p.view.width * p.view.scale).round().to_u32(), 1, 16384)
+    let height = std.num.clamp<u32>((p.view.height * p.view.scale).round().to_u32(), 1, 16384)
+    if width.to_u64() * height.to_u64() > MAX_PIXELS { (width, (MAX_PIXELS / width.to_u64()).to_u32()) } else { (width, height) }
+}
+
+/// Paints the page as it is now, with the point `(x, y)` of the view at the top left.
+fn Page.draw(mut p: Page, mut canvas: paint.Canvas, x: f32, y: f32, scale: f32, caret: bool) {
+    canvas.save()
+    canvas.transform(paint.Matrix { a: scale, b: 0.0, c: 0.0, d: scale, e: -x * scale, f: -y * scale })
+    let nothing = layout.Place { node: dom.NONE, at: 0 }
+    let state = layout.PaintState { from: nothing, to: nothing, caret, clear: p.screen.picture == .Clear }
+    if p.finder.text != "" {
+        p.look_for()
+        state.marks = p.finder.found.marks.clone()
+    }
+    if web.selected(p) is .Some(s) && s.from != s.to {
+        state.from = p.place_of(s.from, true)
+        state.to = p.place_of(s.to, false)
+        if state.from.node.is_none() || state.to.node.is_none() {
+            state.from = nothing
+            state.to = nothing
+        }
+    }
+    layout.paint_page(p.tree, p.dom, p.css, mut p.fonts, p.images, state, mut canvas)
+    canvas.restore()
+}
+
+/// The place in a text node where a selection starts or ends.
+priv fn Page.place_of(p: Page, at: dom.Point, start: bool) -> layout.Place {
+    if p.dom.kind(at.node) == .Text {
+        return layout.Place { node: at.node, at: dom.byte_of(p.dom.nodes[at.node.i].text, at.at).to_u32() }
+    }
+    let root = p.dom.root(at.node)
+    let n = p.dom.node_after(at, root)
+    if start {
+        while n.is_some() && p.dom.kind(n) != .Text { n = p.dom.following(n, root) }
+        return layout.Place { node: n, at: 0 }
+    }
+    // Backwards: the last text before the end.
+    let last = dom.NONE
+    let x = root
+    while x.is_some() && x != n {
+        if p.dom.kind(x) == .Text { last = x }
+        x = p.dom.following(x, root)
+    }
+    if last.is_none() { return layout.Place { node: dom.NONE, at: 0 } }
+    layout.Place { node: last, at: p.dom.nodes[last.i].text.len().to_u32() }
+}
+
+/// Whether text can be typed now, so that a caret shows.
+priv fn Page.has_caret(p: Page) -> bool {
+    p.screen.picture != .None && p.focused && p.dom.focus.is_some() && web.is_editable(p, p.dom.focus)
+}
+
+/// The smallest rectangle with all pixels that differ, as x, y, width and height.
+priv fn difference(old: paint.Bitmap, new: paint.Bitmap) -> Option<(u32, u32, u32, u32)> {
+    let (w, h) = (new.width.to_u64(), new.height.to_u64())
+    if old.width != new.width || old.height != new.height { return .Some((0, 0, new.width, new.height)) }
+    let top: u64 = 0
+    while top < h && same_pixels(old.pixels[top * w..(top + 1) * w], new.pixels[top * w..(top + 1) * w]) { top += 1 }
+    if top == h { return .None }
+    let end = h
+    while same_pixels(old.pixels[(end - 1) * w..end * w], new.pixels[(end - 1) * w..end * w]) { end -= 1 }
+    let left = w
+    let right: u64 = 0
+    for y in top..end {
+        let a = old.pixels[y * w..(y + 1) * w]
+        let b = new.pixels[y * w..(y + 1) * w]
+        let i: u64 = 0
+        while i < left && a[i] == b[i] { i += 1 }
+        left = i
+        let j = w
+        while j > right && a[j - 1] == b[j - 1] { j -= 1 }
+        right = j
+    }
+    .Some((left.to_u32(), top.to_u32(), (right - left).to_u32(), (end - top).to_u32()))
+}
+
+priv fn same_pixels(a: [u32], b: [u32]) -> bool {
+    let other: u32 = 0
+    for i in 0..a.len() { other |= a[i] ^ b[i] }
+    other == 0
+}
+
+/// Appends the pixels that belong to an `Out.Frame`, row by row, blue first.
+pub fn Page.frame_pixels(p: Page, x: u32, y: u32, width: u32, height: u32, mut out: std.bytes.Bytes) {
+    let b: view paint.Bitmap = p.screen.front.bitmap
+    for row in y..(y + height) {
+        let from = row.to_u64() * b.width.to_u64() + x.to_u64()
+        for i in from..(from + width.to_u64()) { out.push_u32_le(b.pixels[i]) }
+    }
+}
+
+test "only what changed is sent" {
+    let a = paint.Canvas.new(10, 8)
+    let b = paint.Canvas.new(10, 8)
+    assert difference(a.bitmap, b.bitmap).is_none()
+    b.bitmap.pixels[23] = 1
+    b.bitmap.pixels[45] = 1
+    assert difference(a.bitmap, b.bitmap) == .Some((3, 2, 3, 3))
+    assert difference(paint.Canvas.new(1, 1).bitmap, b.bitmap) == .Some((0, 0, 10, 8))
+}

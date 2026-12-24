@@ -1,0 +1,201 @@
+/// A browser in the background that answers one command line after the other, over a Unix socket that
+/// only the user can open.
+namespace hemo
+
+const IDLE: u64 = 30 * 60 * SECOND
+
+/// What a command line asks: the steps, or the end of the browser.
+@derive(bind.Pack)
+priv struct Order {
+    steps: Vec<Step>
+    ends: bool
+}
+
+/// A command line that waits for its answers.
+priv struct Client {
+    fd: i32
+    inbox: std.bytes.Bytes = std.bytes.Bytes.new()
+    script: Option<Script> = .None
+}
+
+/// The folder for sockets, made if needed.
+priv fn socket_folder() -> str needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let base = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp/hemo-${std.sys.Env.var("USER") ?? "user"}"
+    make_private(base)
+    make_private("$base/hemo")
+    "$base/hemo"
+}
+
+/// Gives the steps to the background browser, and starts it if needed.
+fn run_in_session(way: Way, steps: Vec<Step>, ends: bool, tell: (u64, Told) -> ()) needs { Machine, std.sys.Unix } fails { Wrong } {
+    let path = "${socket_folder()}/${file_name(way.session)}"
+    let fd = std.sys.Unix.connect(path) catch {
+        std.sys.IoError { .. } => {
+            if ends { return }
+            start_session(way)?
+            wait_for_session(path)?
+        }
+    }
+    let raw = std.os.into_raw(move fd)
+    defer std.sys.close_raw(raw)
+    write_block(raw, pack(Order { steps: steps.clone(), ends })) catch { std.os.Errno { .. } => fail Wrong { why: "The browser in the background went away" } }
+    let inbox = std.bytes.Bytes.new()
+    // It hangs up when it is gone.
+    if ends { let _ = read_block(raw, mut inbox) }
+    let i: u64 = 0
+    while i < steps.len() {
+        let block = read_block(raw, mut inbox) ?? fail Wrong { why: "The browser in the background went away" }
+        let t: Told = unpack(block) ?? fail Wrong { why: "The browser in the background is another version. \"hemo quit\" ends it." }
+        tell(i, t)
+        if t.failed { return }
+        i += 1
+    }
+}
+
+/// Waits until the new browser listens.
+priv fn wait_for_session(path: str) -> std.os.Fd from {} needs { std.sys.Unix, std.sys.Clock } fails { Wrong } {
+    for _ in 0..200u64 {
+        std.sys.Clock.sleep(std.time.millis(25))
+        match try std.sys.Unix.connect(path) {
+            .Ok(fd) => return fd
+            .Err(_) => {}
+        }
+    }
+    fail Wrong { why: "The browser in the background did not start. \"--once\" works without one." }
+}
+
+/// Starts this program again, on its own, to serve a session.
+priv fn start_session(way: Way) needs { Machine } fails { Wrong } {
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    let attrs = std.sys.SpawnAttrs { words: [0; 48] }
+    let pid = std.sys.SpawnPid { value: 0 }
+    let new_session: i16 = 128
+    let v = way.view
+    let argv: Vec<str> = ["hemo", "--serve", way.session.clone(), way.profile.clone(), "${v.width.to_u32()}x${v.height.to_u32()}", if v.dark { "dark" } else { "" }, if v.touch { "touch" } else { "" }]
+    for x in way.plugins { argv.push(x.clone()) }
+    let envp = [("${x.0}=${x.1}") for x in std.sys.Env.vars()]
+    let r = try {
+        let _ = std.sys.ProcSys.actions_init(mut actions)
+        let _ = std.sys.ProcSys.attrs_init(mut attrs)
+        let _ = std.sys.ProcSys.attrs_flags(mut attrs, new_session)
+        for fd in [0i32, 1, 2] { let _ = std.sys.ProcSys.actions_open(mut actions, fd, "/dev/null", 2, 0) }
+        std.sys.ProcSys.spawn_attrs(mut pid, own_program(), .Some(actions), .Some(attrs), argv, envp)?
+    }
+    let _ = std.sys.ProcSys.actions_destroy(mut actions)
+    let _ = std.sys.ProcSys.attrs_destroy(mut attrs)
+    if !(r is .Ok(0)) { fail Wrong { why: "The browser in the background could not start" } }
+}
+
+/// `hemo --serve SESSION PROFILE SIZE DARK TOUCH PLUGIN...`: the background browser.
+fn serve_session(args: [str]) -> u8 needs { Machine, std.sys.Unix, std.tasks.Tasks } {
+    if args.len() < 5 { return 2 }
+    let way = Way { session: args[0].clone(), profile: args[1].clone(), view: DEFAULT_VIEW }
+    let _ = way.set_size(args[2])
+    way.view.dark = args[3] != ""
+    way.view.touch = args[4] != ""
+    way.plugins = args[5..].to_vec()
+    let path = "${socket_folder()}/${file_name(way.session)}"
+    // Whoever still answers there was quicker.
+    match try std.sys.Unix.connect(path) {
+        .Ok(fd) => {
+            std.os.close_quiet(fd)
+            return 0
+        }
+        .Err(_) => std.sys.Fs.remove(path) ?? ()
+    }
+    let only_mine: u32 = 384
+    let listener = std.os.into_raw(std.sys.Unix.listen_with_mode(path, 16, only_mine) catch { std.sys.IoError { .. } => return 1 })
+    let options = way.options()
+    let r = try with_browser(move options, { mut b => serve(mut b, listener) })
+    std.sys.close_raw(listener)
+    std.sys.Fs.remove(path) ?? ()
+    if r.is_ok() { 0 } else { 1 }
+}
+
+priv fn serve(mut b: Browser, listener: i32) needs { Machine } {
+    let clients: Vec<Client> = []
+    let last = std.sys.Clock.now()
+    loop {
+        let also: Vec<Watch> = [Watch { fd: listener }]
+        for c in clients { also.push(Watch { fd: c.fd }) }
+        let busy = clients.any({ c => c.script.is_some() })
+        for n in b.wait(also, if busy { .None } else { .Some(last + IDLE) }) {
+            match n {
+                .Ready(fd) => {
+                    last = std.sys.Clock.now()
+                    if fd == listener {
+                        let guest = std.os.from_raw(listener)
+                        let got = try std.sys.Net.accept(guest)
+                        let _ = std.os.into_raw(move guest)
+                        if move got is .Ok(c) { clients.push(Client { fd: std.os.into_raw(move c) }) }
+                        continue
+                    }
+                    let i = clients.find_index({ c => c.fd == fd }) ?? continue
+                    if !clients[i].hear() {
+                        b.unwatch(fd)
+                        std.sys.close_raw(fd)
+                        let _ = try clients.remove(i)
+                        continue
+                    }
+                    if clients[i].script.is_some() { continue }
+                    let block = take_block(mut clients[i].inbox) ?? continue
+                    let order: Order = unpack(block) ?? continue
+                    if order.ends { return }
+                    let s = Script { steps: order.steps.clone() }
+                    if s.begin(mut b) { clients[i].script = .Some(s) }
+                }
+                .Answer(a) => {
+                    last = std.sys.Clock.now()
+                    let i = clients.find_index({ c => c.script is .Some(s) && s.run == a.id }) ?? continue
+                    let .Some(s) = std.mem.replace(mut clients[i].script, .None) else { continue }
+                    write_block(clients[i].fd, pack(Told { text: a.text.clone(), data: a.data.clone(), failed: a.failed })) ?? ()
+                    s.at += 1
+                    if !a.failed && s.begin(mut b) { clients[i].script = .Some(s) }
+                }
+                _ => {}
+            }
+        }
+        if !busy && std.sys.Clock.now() >= last + IDLE { return }
+        // The last tab was closed: nobody will miss this browser.
+        if b.tabs.is_empty() && clients.is_empty() && b.has_opened { return }
+    }
+}
+
+/// Reads what a command line sent. Answers false when it's gone.
+priv fn Client.hear(mut c: Client) -> bool needs { std.os.Libc } {
+    let chunk: Vec<u8> = Vec.zeroed_u8(65536)
+    let n = std.sys.read_raw(c.fd, mut chunk) ?? return false
+    c.inbox.push_bytes(chunk[..n])
+    n > 0 && c.inbox.len() < MAX_MESSAGE
+}
+
+// Blocks: a length of four bytes, and as many bytes.
+
+priv fn write_block(fd: i32, bytes: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    let all = std.bytes.Bytes.new()
+    all.push_u32_le(bytes.len().to_u32())
+    all.push_bytes(bytes)
+    let whole = std.os.from_raw(fd)
+    let r = try std.os.send_all(whole, all.view_of())
+    let _ = std.os.into_raw(move whole)
+    r?
+}
+
+priv fn take_block(mut inbox: std.bytes.Bytes) -> Option<Vec<u8>> {
+    if inbox.len() < 4 { return .None }
+    let n = std.bytes.load_u32_le(inbox.view_of(), 0).to_u64()
+    if inbox.len() < 4 + n { return .None }
+    let out = inbox.view_range(4, 4 + n).to_vec()
+    inbox.consume(4 + n)
+    .Some(out)
+}
+
+priv fn read_block(fd: i32, mut inbox: std.bytes.Bytes) -> Option<Vec<u8>> needs { std.os.Libc } {
+    let chunk: Vec<u8> = Vec.zeroed_u8(65536)
+    loop {
+        if take_block(mut inbox) is .Some(b) { return .Some(b) }
+        let n = std.sys.read_raw(fd, mut chunk) ?? return .None
+        if n == 0 { return .None }
+        inbox.push_bytes(chunk[..n])
+    }
+}

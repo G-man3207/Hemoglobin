@@ -1,0 +1,387 @@
+/// `Content-Security-Policy`: what a document says about what may run in it, and where its files may come from. The page asks
+/// before it loads or runs something, and the browser once more when a server sends a request elsewhere.
+namespace page
+
+/// A policy as it was written, and the origin that `'self'` means in it. Documents without an address of their own have those
+/// of whoever made them.
+@derive(bind.Pack, Eq)
+pub struct PolicyText {
+    pub origin: str
+    pub text: str
+    /// `Content-Security-Policy-Report-Only`: it only says what it would refuse.
+    pub reports: bool
+}
+
+pub struct Policy {
+    source: PolicyText
+    own: Option<url.Url>
+    /// Directives and their words. Of several with the same name the first counts.
+    rules: Vec<(str, Vec<str>)>
+}
+
+/// The sources of a policy that a request has to keep to on its way.
+@derive(bind.Pack)
+pub struct SourceRule {
+    pub origin: str
+    pub sources: Vec<str>
+}
+
+/// Something that policies are asked about.
+pub struct PolicyAsk {
+    pub directive: str
+    /// Where it comes from, or nothing when the page has it already.
+    pub address: str = ""
+    /// That, then: a script, a stylesheet, or a handler.
+    pub text: str = ""
+    pub nonce: str = ""
+    pub integrity: str = ""
+    /// A script that runs here wants it, and not the source of the document.
+    pub by_script: bool = false
+    /// The element that it is for.
+    pub node: dom.NodeId = dom.NONE
+}
+
+// --- Reading them -------------------------------------------------------------------------------
+
+/// The policies in the headers of a document from `origin`.
+pub fn policies_in(headers: [(str, str)], origin: str) -> Vec<PolicyText> {
+    let out: Vec<PolicyText> = []
+    for (name, value) in headers {
+        let reports = name == "content-security-policy-report-only"
+        if !reports && name != "content-security-policy" { continue }
+        for text in value.split(",") { if text.trim() != "" { out.push(PolicyText { origin: origin.clone(), text: text.trim(), reports }) } }
+    }
+    out
+}
+
+/// The nonce of an element, for policies. One that took in a piece of another tag has none: somebody may have put something in front of it.
+pub fn Page.nonce_of(p: Page, n: dom.NodeId) -> str {
+    if n.is_none() { return "" }
+    for a in p.dom.nodes[n.i].attrs {
+        for text in [a.name.ascii_lower_str(), a.value.ascii_lower_str()] { if ["<script", "<style", "<link"].any({ x => text.contains(x) }) { return "" } }
+    }
+    p.dom.nonce(n).trim()
+}
+
+/// Whose files `'self'` means: those of the server that the document is from, even in a sandbox.
+fn Page.own_server(p: Page) -> str {
+    let address = if p.opening.url.starts_with("http") { p.opening.url } else { p.opening.referrer }
+    if (try url.parse(address, .None)) is .Ok(u) { u.origin() } else { "null" }
+}
+
+/// What the headers of a document allow it, if they put it into a sandbox.
+pub fn sandbox_in(headers: [(str, str)]) -> Option<str> {
+    for x in policies_in(headers, "") {
+        let p = Policy.read(x)
+        if !x.reports && p.rules.find_index({ r => r.0 == "sandbox" }) is .Some(i) { return .Some(std.text.join(p.rules[i].1, " ").ascii_lower_str()) }
+    }
+    .None
+}
+
+priv fn Policy.read(source: PolicyText) -> Policy {
+    let rules: Vec<(str, Vec<str>)> = []
+    for part in source.text.split(";") {
+        let words = part.split_whitespace()
+        // One with other characters says nothing at all.
+        if words.is_empty() || std.bytes.of_str(part).any({ c => c > 126 || c < 32 && !(c is 9 | 10 | 12 | 13) }) { continue }
+        let name = words[0].ascii_lower_str()
+        if !rules.any({ r => r.0 == name }) { rules.push((name, [words[i].clone() for i in 1..words.len()])) }
+    }
+    Policy { source: source.clone(), own: (try url.parse(source.origin, .None)).ok(), rules }
+}
+
+/// The document has these from the start, from whoever made it.
+fn Page.inherit(mut p: Page, all: [PolicyText]) {
+    p.policies = [Policy.read(x) for x in all]
+    p.dom.guards_styles = !all.is_empty()
+    p.dom.hides_nonces = !all.is_empty()
+}
+
+fn Page.policy_texts(p: Page) -> Vec<PolicyText> { [x.source.clone() for x in p.policies] }
+
+/// The document says so itself, in its headers or in a `<meta>`.
+fn Page.add_policies(mut p: Page, headers: [(str, str)], origin: str) {
+    let found = policies_in(headers, origin)
+    if found.is_empty() { return }
+    for x in found { p.policies.push(Policy.read(x)) }
+    p.dom.guards_styles = true
+    p.out.push(.Policies(p.policy_texts()))
+}
+
+/// The rule of a policy for a directive: its own, or that of a more general one.
+priv fn Policy.rule_for(p: Policy, directive: str) -> Option<u64> {
+    let names = match directive {
+        "script-src-elem" | "script-src-attr" => "$directive script-src default-src"
+        "style-src-elem" | "style-src-attr" => "$directive style-src default-src"
+        "worker-src" => "worker-src child-src script-src default-src"
+        "frame-src" => "frame-src child-src default-src"
+        "base-uri" | "form-action" => directive
+        _ => "$directive default-src"
+    }
+    for name in names.split(" ") { if p.rules.find_index({ r => r.0 == name }) is .Some(i) { return .Some(i) } }
+    .None
+}
+
+/// Whether a policy says anything about a directive.
+pub fn Policy.has_say(p: Policy, directive: str) -> bool { p.rule_for(directive).is_some() }
+
+/// Whether a policy that doesn't only report has a directive, wherever it stands.
+priv fn Page.has_directive(p: Page, name: str) -> bool { p.policies.any({ x => !x.source.reports && x.rules.any({ r => r.0 == name }) }) }
+
+// --- Whether something is allowed ---------------------------------------------------------------
+
+priv fn says(sources: [str], word: str) -> bool { sources.any({ s => s.eq_ignore_ascii_case(word) }) }
+
+/// The hash in a source such as `'sha256-...'`, always written the same way.
+priv fn hash_in(source: str) -> Option<str> {
+    let low = source.ascii_lower_str()
+    if source.len() < 10 || !(low.starts_with("'sha256-") || low.starts_with("'sha384-") || low.starts_with("'sha512-")) || !low.ends_with("'") { return .None }
+    let digits = source[8..source.len() - 1].clone()
+    .Some("${low[1..8]}${digits.replace("-", "+").replace("_", "/")}")
+}
+
+priv fn matches_hash(hash: str, text: str) -> bool {
+    let digits = hash[7..].clone()
+    let want = url.base64(digits) ?? return false
+    let bytes = std.bytes.of_str(text)
+    match hash[..6] {
+        "sha256" => std.bytes.eq(want, std.crypto.sha256(bytes))
+        "sha384" => std.bytes.eq(want, std.crypto.sha384(bytes))
+        _ => std.bytes.eq(want, std.crypto.sha512(bytes))
+    }
+}
+
+/// Whether the sources of a rule allow what is asked for.
+priv fn allows(sources: [str], own: Option<url.Url>, a: PolicyAsk) -> bool {
+    let of_attribute = a.directive.ends_with("-attr") || a.node.is_none() && a.text.starts_with("javascript:")
+    if a.nonce != "" && !of_attribute && sources.any({ s => s.eq_ignore_ascii_case("'nonce-${a.nonce}'") && s.ends_with("-${a.nonce}'") }) { return true }
+    let is_strict = says(sources, "'strict-dynamic'") && a.directive is "script-src-elem" | "script-src-attr" | "worker-src"
+    if a.address == "" {
+        let has_marks = sources.any({ s => hash_in(s).is_some() || s.ascii_lower_str().starts_with("'nonce-") })
+        if says(sources, "'unsafe-inline'") && !has_marks && !is_strict { return true }
+        return (!of_attribute || says(sources, "'unsafe-hashes'")) && sources.any({ s => hash_in(s) is .Some(h) && matches_hash(h, a.text) })
+    }
+    if a.directive == "script-src-elem" && a.integrity != "" {
+        let hashes = [w.split("?")[0].clone() for w in a.integrity.split_whitespace() if hash_in("'${w.split("?")[0]}'").is_some()]
+        if !hashes.is_empty() && hashes.all({ h => sources.any({ s => hash_in(s) == .Some(h.clone()) }) }) { return true }
+    }
+    if is_strict { return a.by_script }
+    let u = url.parse(a.address, .None) catch { url.BadUrl { .. } => return false }
+    sources.any({ s => has_address(s, u, own, false) })
+}
+
+/// Whether a source such as `https://*.example.com/files/` has this address. Where a server sent a request, paths don't count, or
+/// pages could find out by them where that was.
+priv fn has_address(source: str, u: url.Url, own: Option<url.Url>, is_sent: bool) -> bool {
+    let low = source.ascii_lower_str()
+    if low == "'self'" {
+        let o = own ?? return false
+        return u.host.is_some() && u.host == o.host && (u.origin() == o.origin() || is_scheme(o.scheme, u.scheme) && has_port(o.port, o.scheme, u))
+    }
+    if low.starts_with("'") { return false }
+    if low == "*" { return u.scheme is "http" | "https" | "ws" | "wss" || own is .Some(o) && o.scheme == u.scheme }
+    if low.ends_with(":") && !low.contains("/") { return is_scheme(low[..low.len() - 1], u.scheme) }
+    let (scheme, rest) = if (try source.find("://")) is .Ok(i) { (low[..i].clone(), source[i + 3..].clone()) } else { (if own is .Some(o) { o.scheme.clone() } else { "" }, source.clone()) }
+    if !is_scheme(scheme, u.scheme) { return false }
+    let slash = rest.find("/") ?? rest.len()
+    let (written, path) = (rest[..slash].clone(), rest[slash..].clone())
+    let place = written.ascii_lower_str()
+    let colon = place.rfind(":") ?? place.len()
+    let (name, port) = (place[..colon].clone(), place[colon..].clone())
+    let host = u.host ?? return false
+    if !(name == "*" || name == host || name.starts_with("*.") && host.ends_with(name[1..])) { return false }
+    if port != ":*" && !has_port(if port == "" { .None } else { .Some((std.num.parse_u64(port[1..]) ?? return false).to_u16()) }, scheme, u) { return false }
+    if path == "" || path == "/" || is_sent { return true }
+    let (want, got) = (std.text.from_utf8_lossy(url.percent_decode(path)), std.text.from_utf8_lossy(url.percent_decode(u.path)))
+    if want.ends_with("/") { got.starts_with(want) } else { got == want }
+}
+
+/// Whether a scheme in a source also means that of an address: the safer variant of the same, always.
+priv fn is_scheme(source: str, got: str) -> bool {
+    source == got || match source { "http" => got == "https", "ws" => got is "wss" | "http" | "https", "wss" => got == "https", _ => false }
+        || source is "http" | "https" && got == "wss" || source == "http" && got == "ws"
+}
+
+/// Whether the port of a source, or that of its scheme when it has none, is the one of an address.
+priv fn has_port(port: Option<u16>, scheme: str, u: url.Url) -> bool {
+    let usual: u16 = if u.scheme is "https" | "wss" { 443 } else { 80 }
+    let got = u.port ?? usual
+    let want = port ?? return got == usual
+    want == got || want == 80 && got == 443 && u.scheme is "https" | "wss"
+}
+
+/// Whether a request that a server sent elsewhere may go there.
+pub fn SourceRule.allows(r: SourceRule, u: url.Url) -> bool {
+    let own = (try url.parse(r.origin, .None)).ok()
+    r.sources.any({ s => has_address(s, u, own, true) })
+}
+
+// --- The page asks ------------------------------------------------------------------------------
+
+/// What a policy calls a kind of file.
+pub fn directive_for(p: Purpose) -> str {
+    match p {
+        .Script => "script-src-elem"
+        .Style => "style-src-elem"
+        .Image => "img-src"
+        .Font => "font-src"
+        .Media | .Track => "media-src"
+        .Fetch => "connect-src"
+        .Document | .Other => "default-src"
+    }
+}
+
+/// Whether all policies allow something. If one doesn't, the console says so, and scripts hear of it.
+pub fn Page.allows(mut p: Page, a: PolicyAsk) -> bool {
+    let is_allowed = true
+    for i in 0..p.policies.len() {
+        let k = p.policies[i].rule_for(a.directive) ?? continue
+        if allows(p.policies[i].rules[k].1, p.policies[i].own, a) { continue }
+        if !p.policies[i].source.reports { is_allowed = false }
+        p.refuse(i, k, a)
+    }
+    is_allowed
+}
+
+/// The same for what is only loaded in case it is needed, so nobody hears of it.
+pub fn Page.would_allow(p: Page, a: PolicyAsk) -> bool {
+    p.policies.all({ x => x.source.reports || !(x.rule_for(a.directive) is .Some(k) && !allows(x.rules[k].1, x.own, a)) })
+}
+
+/// What a request for something allowed has to keep to when its server sends it elsewhere.
+pub fn Page.rules_for(p: Page, a: PolicyAsk) -> Vec<SourceRule> {
+    let out: Vec<SourceRule> = []
+    for x in p.policies {
+        if x.source.reports { continue }
+        let k = x.rule_for(a.directive) ?? continue
+        // One that is allowed for another reason than its address may go anywhere.
+        if allows(x.rules[k].1, x.own, PolicyAsk { nonce: "", integrity: "", by_script: false, ..a.clone() }) { out.push(SourceRule { origin: x.source.origin.clone(), sources: x.rules[k].1.clone() }) }
+    }
+    out
+}
+
+/// Why scripts can't make code out of this text, if they can't. `is_wasm`: the code is WebAssembly.
+pub fn Page.refuses_eval(mut p: Page, code: str, is_wasm: bool = false) -> Option<str> {
+    let why: Option<str> = .None
+    for i in 0..p.policies.len() {
+        let k = p.policies[i].rule_for("script-src") ?? continue
+        let sources = p.policies[i].rules[k].1.clone()
+        if says(sources, "'unsafe-eval'") || is_wasm && says(sources, "'wasm-unsafe-eval'") { continue }
+        if !p.policies[i].source.reports { why = .Some("Refused to make code out of ${if is_wasm { "WebAssembly" } else { "a string" }} because the Content-Security-Policy of the page doesn't have 'unsafe-eval': \"${p.policies[i].written(k)}\"") }
+        // Reports call it that.
+        p.refuse(i, k, PolicyAsk { directive: "script-src", address: if is_wasm { "wasm-eval:" } else { "eval:" }, text: code.clone() })
+    }
+    why
+}
+
+/// A rule as it stands in the policy.
+priv fn Policy.written(p: Policy, k: u64) -> str { "${p.rules[k].0} ${std.text.join(p.rules[k].1, " ")}".trim() }
+
+/// An address without what others shouldn't see of it.
+priv fn for_report(address: str) -> str {
+    let u = url.parse(address, .None) catch { url.BadUrl { .. } => return address.clone() }
+    if !(u.scheme is "http" | "https" | "ws" | "wss") { return u.scheme }
+    url.Url { username: "", password: "", ..u }.without_fragment()
+}
+
+priv fn Page.refuse(mut p: Page, i: u64, k: u64, a: PolicyAsk) {
+    let (rule, source) = (p.policies[i].written(k), p.policies[i].source.clone())
+    // An error made here knows which script wants it.
+    let (file, line, column) = js.error_position(mut p, js.type_error(mut p, "").value)
+    // Whoever wants to make code hears of it by an error.
+    if a.directive != "script-src" {
+        let what = if a.address != "" { "load ${shortest(a.address)}" } else {
+            match a.directive { "script-src-attr" => "run a handler in an attribute", "script-src-elem" => "run a script in the document", _ => "apply styles in the document" }
+        }
+        let text = "${if source.reports { "Report only: refused" } else { "Refused" }} to $what because of the Content-Security-Policy of the page: \"$rule\""
+        p.out.push(.Console(Message { level: .Error, text, url: if file == "" { p.opening.url.clone() } else { file.clone() }, line, column }))
+    }
+    let u = try url.parse(a.address, .None)
+    let blocked = if a.address == "" { "inline" } else if a.directive == "frame-src" && u is .Ok(x) && x.origin() != p.own_server() { x.origin() } else { for_report(a.address) }
+    let sample = if a.text != "" && says(p.policies[i].rules[k].1, "'report-sample'") { a.text[..a.text.floor_char_boundary(std.num.min(40, a.text.len()))].clone() } else { "" }
+    let facts = [
+        ("document-uri", "documentURI", for_report(p.opening.url)), ("referrer", "referrer", for_report(p.opening.referrer)), ("violated-directive", "violatedDirective", a.directive.clone()),
+        ("effective-directive", "effectiveDirective", a.directive.clone()), ("original-policy", "originalPolicy", source.text.clone()), ("disposition", "disposition", if source.reports { "report" } else { "enforce" }),
+        ("blocked-uri", "blockedURI", blocked), ("script-sample", "sample", sample), ("source-file", "sourceFile", for_report(file)), ("line-number", "lineNumber", "$line"), ("column-number", "columnNumber", "$column"),
+        ("status-code", "statusCode", "200"),
+    ]
+    p.report_refusal(i, facts)
+    // For files the document hears of it.
+    web.tell_refusal(mut p, if a.address == "" { a.node } else { dom.NONE }, facts)
+}
+
+/// `report-uri`: tells the website what its policy refused, each thing once.
+priv fn Page.report_refusal(mut p: Page, i: u64, facts: [(str, str, str)]) {
+    let k = p.policies[i].rules.find_index({ r => r.0 == "report-uri" }) ?? return
+    let out = js.TextBuilder.new()
+    for j in 0..facts.len() {
+        let (name, _, fact) = facts[j].clone()
+        let value = p.vm.new_str(fact.clone())
+        out.push_ascii("${if j == 0 { "{\"csp-report\":{" } else { "," }}\"$name\":")
+        if name is "line-number" | "column-number" | "status-code" { out.push_ascii(fact) } else { js.json_quote(mut out, mut p.vm, value) }
+    }
+    out.push_ascii("}}")
+    let written = p.vm.finish_text(move out)
+    let body = p.vm.text(written)
+    if p.reported.len() >= 100 || p.reported.contains(body) { return }
+    p.reported.push(body.clone())
+    for address in p.policies[i].rules[k].1.clone() {
+        let u = web.resolve(p, address) ?? continue
+        if !(u.scheme is "http" | "https") { continue }
+        p.out.push(.Fetch(Request {
+            id: p.take_id(), url: u.text(), method: "POST", headers: [("Content-Type", "application/csp-report")], body: std.bytes.of_str(body), purpose: .Other, mode: .NoCors, credentials: .SameOrigin,
+            redirect: .Follow, cache: .NoStore, referrer: web.own_referrer(p), referrer_policy: "", integrity: "", keepalive: true,
+        }))
+    }
+}
+
+/// `upgrade-insecure-requests`: the address that stands for one of `http:`.
+pub fn Page.upgraded(p: Page, address: str) -> str {
+    if p.policies.is_empty() || !(address.starts_with("http:") || address.starts_with("ws:")) || !p.has_directive("upgrade-insecure-requests") { return address.clone() }
+    let u = url.parse(address, .None) catch { url.BadUrl { .. } => return address.clone() }
+    let host = u.host ?? ""
+    if host == "localhost" || host.ends_with(".localhost") || host.starts_with("127.") || host == "[::1]" { return address.clone() }
+    u.scheme = if u.scheme == "ws" { "wss" } else { "https" }
+    if u.port == .Some(443) { u.port = .None }
+    u.text()
+}
+
+// --- Tests --------------------------------------------------------------------------------------
+
+priv fn ruled(text: str) -> Policy { Policy.read(PolicyText { origin: "https://a.example", text: text.clone(), reports: false }) }
+
+priv fn is_let(text: str, a: PolicyAsk) -> bool {
+    let x = ruled(text)
+    let k = x.rule_for(a.directive) ?? return true
+    allows(x.rules[k].1, x.own, a)
+}
+
+test "addresses that a source of a policy means" {
+    for (source, address, want) in [
+        ("'self'", "https://a.example/x", true), ("'SELF'", "https://a.example/x", true), ("'self'", "https://b.a.example/x", false), ("'self'", "https://a.example:8443/", false), ("'self'", "wss://a.example/", true),
+        ("'self'", "data:,x", false), ("'self'", "blob:https://a.example/1", false), ("*", "http://b.example/", true), ("*", "data:,x", false), ("data:", "data:,x", true), ("https:", "https://b.example/", true),
+        ("https:", "http://b.example/", false), ("http:", "https://b.example/", true), ("b.example", "https://b.example/x", true), ("b.example", "http://b.example/x", false), ("http://b.example", "https://b.example/x", true),
+        ("*.b.example", "https://c.b.example/", true), ("*.b.example", "https://b.example/", false), ("B.example/js/", "https://b.example/js/x.js", true), ("b.example/js", "https://b.example/js/x.js", false),
+        ("b.example/a%20b", "https://b.example/a b", true), ("b.example:*", "https://b.example:81/", true), ("b.example", "https://b.example:81/", false), ("b.example:80", "https://b.example/", true),
+        ("https://*:8443", "https://c.example:8443/", true), ("'none'", "https://a.example/", false), ("ws://b.example", "wss://b.example/", true),
+    ] { assert is_let("img-src $source", PolicyAsk { directive: "img-src", address: address.clone() }) == want }
+}
+
+test "what policies say about scripts" {
+    let nonce = "script-src 'nonce-Abc' 'unsafe-inline'"
+    let hash = "script-src 'sha256-qznLcsROx4GACP2dm0UCKCzCG+HiZ1guq6ZZDob/Tng='"
+    for (text, what, given, want) in [
+        ("img-src x", "inline", "", true), ("default-src 'self'", "inline", "", false), ("default-src 'none'; script-src 'unsafe-inline'", "inline", "", true),
+        ("script-src 'unsafe-inline'; script-src 'none'", "inline", "", true), (nonce.clone(), "inline", "", false), (nonce.clone(), "inline", "Abc", true), (nonce.clone(), "inline", "abc", false), (nonce.clone(), "file", "Abc", true),
+        (nonce.clone(), "handler", "", false), (nonce.clone(), "handler", "Abc", false), ("script-src 'unsafe-inline'", "handler", "", true), ("script-src 'unsafe-inline'; script-src-attr 'none'", "handler", "", false),
+        ("script-src 'strict-dynamic' https: 'unsafe-inline'", "file", "", false), ("script-src 'strict-dynamic'", "file by a script", "", true), ("script-src 'strict-dynamic' 'unsafe-inline'", "inline", "", false),
+        (hash.clone(), "inline known", "", true), (hash.clone(), "inline", "", false), (hash.clone(), "handler known", "", false), ("$hash 'unsafe-hashes'", "handler known", "", true), (hash.clone(), "file known", "", true), (hash.clone(), "file", "", false),
+    ] {
+        let is_known = what.ends_with("known")
+        let is_file = what.starts_with("file")
+        assert is_let(text, PolicyAsk {
+            directive: if what.starts_with("handler") { "script-src-attr" } else { "script-src-elem" }, address: if is_file { "https://b.example/x.js" } else { "" }, nonce: given.clone(), by_script: what.ends_with("a script"),
+            text: if is_file { "" } else if is_known { "alert('Hello, world.');" } else { "alert(1)" }, integrity: if is_file && is_known { "sha256-qznLcsROx4GACP2dm0UCKCzCG+HiZ1guq6ZZDob/Tng=" } else { "" },
+        }) == want
+    }
+}

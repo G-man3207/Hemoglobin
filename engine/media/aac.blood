@@ -1,0 +1,578 @@
+namespace media
+
+// AAC of low complexity (ISO/IEC 13818-7 and 14496-3), as MP4 files bring it. What some files add to make up for a low
+// rate (SBR and PS) is skipped, so that they sound duller, which the standard allows.
+
+/// Unpacks AAC.
+pub struct Aac {
+    /// Of what comes out: samples per second, and channels in this order: left, right, middle, low, and those behind.
+    pub rate: u32
+    pub channels: u32
+    /// Which limits of bands it has.
+    priv table: u64
+    priv bits: Bits
+    /// Where the codes of all books start, with 19 bits.
+    priv starts: Vec<u32>
+    priv long: Turn
+    priv short: Turn
+    /// The first half of the windows: long and short, and each as a sine and as Kaiser-Bessel.
+    priv rising: [[Vec<f32>; 2]; 2]
+    priv kept: Vec<Kept>
+    priv noise: u32
+    /// For the second channel of a pair: the bands that have the same noise as the first, and where that started.
+    priv same: [bool; 128]
+    priv seeds: [u32; 128]
+}
+
+/// What a channel leaves for the next frame: the second half of its samples, and the shape of its window.
+priv struct Kept {
+    rest: Vec<f32>
+    shape: u64
+}
+
+/// `ics_info`
+priv struct Info {
+    /// One long window, one that goes over to short ones, eight short ones, or one that comes back.
+    sequence: u32
+    shape: u64
+    /// How many bands have anything, and how many windows are in each group.
+    max: u64
+    groups: Vec<u64>
+}
+
+/// What a frame has for a channel. Bands are numbered from 0 on for long windows, and by 16 for each group of short ones.
+priv struct Channel {
+    info: Info
+    books: [u8; 128]
+    factors: [i32; 128]
+    /// By window.
+    spectrum: Vec<f32>
+    filters: Vec<Tns>
+}
+
+/// A filter that shapes noise in time, for the bands from `from` to `to` of a window.
+priv struct Tns {
+    window: u64
+    from: u64
+    to: u64
+    down: bool
+    /// Reflection coefficients.
+    by: Vec<f32>
+}
+
+// The books that aren't codes for numbers.
+priv const NOISE: u8 = 13
+priv const OPPOSITE: u8 = 14
+priv const INTENSITY: u8 = 15
+
+priv const RATES: [u32; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350]
+/// The lowest rate for each of the tables, where a rate isn't one of those.
+priv const LIMITS: [u32; 12] = [92017, 75132, 55426, 46009, 37566, 27713, 23004, 18783, 13856, 11502, 9391, 0]
+
+/// `setup` is an `AudioSpecificConfig`.
+pub fn Aac.new(setup: [u8]) -> Aac fails { Broken } {
+    let b = Bits.new(setup.to_vec())
+    let kind = read_kind(mut b)
+    let rate = read_rate(mut b)
+    let layout = b.take(4)
+    if kind is 5 | 29 {
+        let _ = read_rate(mut b)
+        kind = read_kind(mut b)
+    }
+    if kind != 2 { fail Broken { why: "AAC of kind $kind" } }
+    if layout == 0 || layout > 7 { fail Broken { why: "AAC with other channels" } }
+    if b.flag() { fail Broken { why: "AAC with short frames" } }
+    if b.is_over() || rate == 0 { fail Broken { why: "AAC without its parameters" } }
+
+    let starts: Vec<u32> = []
+    for book in 0..12 {
+        let at: u32 = 0
+        for i in BOOKS[book].to_u64()..BOOKS[book + 1].to_u64() {
+            starts.push(at)
+            at += 1 << (19 - (CODES[i] >> 9).to_u32())
+        }
+    }
+    let channels = if layout == 7 { 8 } else { layout }
+    Aac {
+        rate, channels, table: LIMITS[..].find_index({ x => rate >= x }) ?? 11, bits: Bits.new([]), starts: move starts, long: Turn.new(512), short: Turn.new(64),
+        rising: [[sine(1024), kaiser(1024, 4.0)], [sine(128), kaiser(128, 6.0)]],
+        kept: [Kept { rest: Vec.filled(1024, 0.0), shape: 0 } for _ in 0..channels], noise: 1, same: [false; 128], seeds: [0; 128],
+    }
+}
+
+priv fn read_kind(mut b: Bits) -> u32 {
+    let x = b.take(5)
+    if x == 31 { 32 + b.take(6) } else { x }
+}
+
+/// The rate, or 0 if there is no such one.
+priv fn read_rate(mut b: Bits) -> u32 {
+    let i = b.take(4)
+    if i == 15 { b.take(24) } else if i < 13 { RATES[i] } else { 0 }
+}
+
+/// Forgets what came before.
+pub fn Aac.reset(mut a: Aac) { for k in mut a.kept { k.rest = Vec.filled(1024, 0.0) } }
+
+/// Unpacks a frame: 1024 samples from -1 to 1 for each channel, in turns.
+pub fn Aac.push(mut a: Aac, data: [u8]) -> Vec<f32> fails { Broken } {
+    a.bits = Bits.new(data.to_vec())
+    let count = a.channels.to_u64()
+    let out = Vec.filled<f32>(1024 * count, 0.0)
+    // In a file the middle comes first, and the low one last.
+    let order: [u64; 8] = if count < 3 { [0, 1, 0, 0, 0, 0, 0, 0] } else if count < 6 { [2, 0, 1, 3, 4, 0, 0, 0] } else if count == 6 { [2, 0, 1, 4, 5, 3, 0, 0] } else { [2, 6, 7, 0, 1, 4, 5, 3] }
+    let next: u64 = 0
+    loop {
+        if a.bits.is_over() { fail Broken { why: "a frame that ends too early" } }
+        let kind = a.bits.take(3)
+        match kind {
+            0 | 1 | 3 => {
+                let _ = a.bits.take(4)
+                let n: u64 = if kind == 1 { 2 } else { 1 }
+                if next + n > count { fail Broken { why: "more channels than there are" } }
+                a.same = [false; 128]
+                if n == 1 {
+                    let c = a.read_channel(.None)?
+                    a.sound(mut c, order[next], mut out)
+                } else {
+                    let (c, d) = a.read_pair()?
+                    a.sound(mut c, order[next], mut out)
+                    a.sound(mut d, order[next + 1], mut out)
+                }
+                next += n
+            }
+            4 => {
+                let _ = a.bits.take(4)
+                let aligned = a.bits.flag()
+                let size = a.bits.take(8).to_u64()
+                if size == 255 { size += a.bits.take(8).to_u64() }
+                if aligned { a.bits.align() }
+                a.bits.at += size * 8
+            }
+            6 => {
+                let size = a.bits.take(4).to_u64()
+                if size == 15 { size = a.bits.take(8).to_u64() + 14 }
+                a.bits.at += size * 8
+            }
+            7 => { return out }
+            _ => fail Broken { why: "AAC with coupled channels" }
+        }
+    }
+}
+
+/// `channel_pair_element`
+priv fn Aac.read_pair(mut a: Aac) -> (Channel, Channel) fails { Broken } {
+    let info: Option<Info> = .None
+    let mask: u32 = 0
+    let middle = [false; 128]
+    if a.bits.flag() {
+        let i = a.read_info()?
+        mask = a.bits.take(2)
+        if mask == 3 { fail Broken { why: "a pair that can't be" } }
+        for g in 0..i.groups.len() { for b in 0..i.max { middle[g * 16 + b] = mask == 2 || mask == 1 && a.bits.flag() } }
+        info = .Some(move i)
+    }
+    let c = a.read_channel(info.clone())?
+    for i in 0..128 { a.same[i] = middle[i] && c.books[i] == NOISE }
+    let d = a.read_channel(info)?
+    if mask == 0 && !d.books[..].any({ b => b == INTENSITY || b == OPPOSITE }) { return (c, d) }
+
+    let limits = a.limits(d.info.sequence == 2)
+    let window: u64 = 0
+    for g in 0..d.info.groups.len() {
+        for b in 0..d.info.max {
+            let i = g * 16 + b
+            let book = d.books[i]
+            let is_both = middle[i] && c.books[i] < NOISE && book < NOISE
+            if !is_both && book < OPPOSITE { continue }
+            // Only its direction and how loud it is differ from the first.
+            let by = (-0.25 * d.factors[i].to_f32()).exp2() * (if (book == OPPOSITE) != middle[i] { -1.0 } else { 1.0 })
+            for w in window..window + d.info.groups[g] {
+                for k in w * 128 + limits[b].to_u64()..w * 128 + limits[b + 1].to_u64() {
+                    let (x, y) = (c.spectrum[k], d.spectrum[k])
+                    if is_both {
+                        c.spectrum[k] = x + y
+                        d.spectrum[k] = x - y
+                    } else { d.spectrum[k] = x * by }
+                }
+            }
+        }
+        window += d.info.groups[g]
+    }
+    (c, d)
+}
+
+/// Where the bands start, and at last where they end.
+priv fn Aac.limits(a: Aac, short: bool) -> Vec<u16> {
+    let i = a.table * 2 + if short { 1 } else { 0 }
+    BANDS[BAND_TABLES[i].to_u64()..BAND_TABLES[i + 1].to_u64()].to_vec()
+}
+
+/// `ics_info`
+priv fn Aac.read_info(mut a: Aac) -> Info fails { Broken } {
+    let _ = a.bits.flag()
+    let sequence = a.bits.take(2)
+    let shape = a.bits.take(1).to_u64()
+    let groups: Vec<u64> = [1]
+    let max: u64 = 0
+    if sequence == 2 {
+        max = a.bits.take(4).to_u64()
+        for _ in 0..7 { if a.bits.flag() { groups[groups.len() - 1] += 1 } else { groups.push(1) } }
+    } else {
+        max = a.bits.take(6).to_u64()
+        if a.bits.flag() { fail Broken { why: "AAC with prediction" } }
+    }
+    if max >= a.limits(sequence == 2).len() { fail Broken { why: "more bands than there are" } }
+    Info { sequence, shape, max, groups }
+}
+
+/// `individual_channel_stream`, without what the channels of a pair have in common.
+priv fn Aac.read_channel(mut a: Aac, common: Option<Info>) -> Channel fails { Broken } {
+    let gain = a.bits.take(8).to_i32()
+    let info = match common { .Some(i) => i.clone(), .None => a.read_info()? }
+    let c = Channel { info: move info, books: [0; 128], factors: [0; 128], spectrum: Vec.filled(1024, 0.0), filters: [] }
+    let short = c.info.sequence == 2
+    let size: u64 = if short { 3 } else { 5 }
+    let count = c.info.groups.len()
+
+    // Which bands have which book.
+    for g in 0..count {
+        let b: u64 = 0
+        while b < c.info.max {
+            let book = a.bits.take(4).to_u8()
+            let end = b
+            loop {
+                let n = a.bits.take(size).to_u64()
+                end += n
+                if n != (1 << size) - 1 || end > c.info.max { break }
+            }
+            if end > c.info.max || end == b && a.bits.is_over() || book == 12 { fail Broken { why: "bands that can't be" } }
+            for k in b..end { c.books[g * 16 + k] = book }
+            b = end
+        }
+    }
+
+    // How loud they are.
+    let (factor, noise, place, had_noise) = (gain, gain - 90, 0i32, false)
+    for g in 0..count {
+        for b in 0..c.info.max {
+            let i = g * 16 + b
+            match c.books[i] {
+                0 => {}
+                NOISE => {
+                    noise += if had_noise { a.code(0).to_i32() - 60 } else { a.bits.take(9).to_i32() - 256 }
+                    had_noise = true
+                    c.factors[i] = noise
+                }
+                INTENSITY | OPPOSITE => {
+                    place += a.code(0).to_i32() - 60
+                    c.factors[i] = place
+                }
+                _ => {
+                    factor += a.code(0).to_i32() - 60
+                    if factor < 0 || factor > 255 { fail Broken { why: "a band that is too loud" } }
+                    c.factors[i] = factor
+                }
+            }
+        }
+    }
+
+    // Single peaks.
+    let pulses: Vec<(u64, i32)> = []
+    if a.bits.flag() {
+        let n = a.bits.take(2) + 1
+        let first = a.bits.take(6).to_u64()
+        let limits = a.limits(false)
+        if short || first >= limits.len() { fail Broken { why: "pulses that can't be" } }
+        let at = limits[first].to_u64()
+        for _ in 0..n {
+            at += a.bits.take(5).to_u64()
+            pulses.push((at, a.bits.take(4).to_i32()))
+        }
+        if at >= 1024 { fail Broken { why: "pulses that can't be" } }
+    }
+    if a.bits.flag() { c.filters = a.read_filters(c.info) }
+    if a.bits.flag() { fail Broken { why: "AAC with gain control" } }
+    a.read_spectrum(mut c, pulses)?
+    c
+}
+
+/// `tns_data`
+priv fn Aac.read_filters(mut a: Aac, info: Info) -> Vec<Tns> {
+    let short = info.sequence == 2
+    let bands = a.limits(short).len() - 1
+    // No filter goes beyond these.
+    let most = std.num.min(info.max, FILTERED[a.table * 2 + if short { 1 } else { 0 }].to_u64())
+    let out: Vec<Tns> = []
+    for w in 0..(if short { 8u64 } else { 1 }) {
+        let n = a.bits.take(if short { 1 } else { 2 })
+        if n == 0 { continue }
+        let fine = a.bits.take(1)
+        let top = bands
+        for _ in 0..n {
+            let length = a.bits.take(if short { 4 } else { 6 }).to_u64()
+            let order = a.bits.take(if short { 3 } else { 5 }).to_u64()
+            let bottom = top.saturating_sub(length)
+            if order > 0 {
+                let down = a.bits.flag()
+                let bits = 3 + fine - a.bits.take(1)
+                let by: Vec<f32> = []
+                for _ in 0..order {
+                    // A signed number of so many bits.
+                    let x = a.bits.take(bits.to_u64()).to_i32()
+                    if x >> (bits - 1).to_i32() != 0 { x -= 1 << bits.to_i32() }
+                    let step = (1 << (2 + fine).to_i32()).to_f32()
+                    by.push((x.to_f32() * std.f32.PI * 0.5 / (if x >= 0 { step - 0.5 } else { step + 0.5 })).sin())
+                }
+                by.truncate(if short { 7 } else { 12 })
+                out.push(Tns { window: w, from: std.num.min(bottom, most), to: std.num.min(top, most), down, by })
+            }
+            top = bottom
+        }
+    }
+    out
+}
+
+/// `spectral_data`, at its real size.
+priv fn Aac.read_spectrum(mut a: Aac, mut c: Channel, pulses: Vec<(u64, i32)>) fails { Broken } {
+    let limits = a.limits(c.info.sequence == 2)
+    let q = [0i32; 1024]
+    let window: u64 = 0
+    for g in 0..c.info.groups.len() {
+        for b in 0..c.info.max {
+            let i = g * 16 + b
+            let book = c.books[i].to_u64()
+            if book == 0 || book >= OPPOSITE.to_u64() { continue }
+            if book == NOISE.to_u64() && a.same[i] { std.mem.swap(mut a.noise, mut a.seeds[i]) } else { a.seeds[i] = a.noise }
+            for w in window..window + c.info.groups[g] {
+                let (from, to) = (w * 128 + limits[b].to_u64(), w * 128 + limits[b + 1].to_u64())
+                if book == NOISE.to_u64() {
+                    // As loud as it says, whatever comes out of the dice.
+                    let sum = 0.0f32
+                    for k in from..to {
+                        a.noise = a.noise.wrapping_mul(1664525).wrapping_add(1013904223)
+                        let x = (a.noise >> 8).to_f32() - 8388608.0
+                        c.spectrum[k] = x
+                        sum += x * x
+                    }
+                    let by = (0.25 * c.factors[i].to_f32()).exp2() / (sum + 1.0).sqrt()
+                    for k in from..to { c.spectrum[k] *= by }
+                    continue
+                }
+                let k = from
+                while k < to {
+                    let x = a.code(book).to_i32()
+                    if book < 5 {
+                        q[k] = x / 27
+                        q[k + 1] = x / 9 % 3
+                        q[k + 2] = x / 3 % 3
+                        q[k + 3] = x % 3
+                        for j in k..k + 4 { if book < 3 { q[j] -= 1 } else if q[j] != 0 && a.bits.flag() { q[j] = -q[j] } }
+                        k += 4
+                        continue
+                    }
+                    let base = SIZES[book - 5].to_i32()
+                    q[k] = x / base
+                    q[k + 1] = x % base
+                    if book < 7 {
+                        q[k] -= 4
+                        q[k + 1] -= 4
+                    } else {
+                        let signs = [false; 2]
+                        for j in 0..2 { signs[j] = q[k + j] != 0 && a.bits.flag() }
+                        for j in 0..2 {
+                            if book == 11 && q[k + j] == 16 {
+                                let bits: u64 = 4
+                                while a.bits.flag() { bits += 1 }
+                                if bits > 12 { fail Broken { why: "a number that is too large" } }
+                                q[k + j] = (1 << bits.to_i32()) + a.bits.take(bits).to_i32()
+                            }
+                            if signs[j] { q[k + j] = -q[k + j] }
+                        }
+                    }
+                    k += 2
+                }
+                if a.bits.is_over() { fail Broken { why: "a frame that ends too early" } }
+            }
+        }
+        window += c.info.groups[g]
+    }
+    for (k, by) in pulses { q[k] += if q[k] > 0 { by } else { -by } }
+
+    window = 0
+    for g in 0..c.info.groups.len() {
+        for b in 0..c.info.max {
+            let book = c.books[g * 16 + b]
+            if book == 0 || book >= NOISE { continue }
+            let by = (0.25 * (c.factors[g * 16 + b] - 100).to_f32()).exp2()
+            for w in window..window + c.info.groups[g] {
+                for k in w * 128 + limits[b].to_u64()..w * 128 + limits[b + 1].to_u64() {
+                    if q[k] != 0 {
+                        let x = q[k].to_f32()
+                        c.spectrum[k] = x * x.abs().cbrt() * by
+                    }
+                }
+            }
+        }
+        window += c.info.groups[g]
+    }
+}
+
+/// Reads a code and answers its place in the book: book 0 is for how loud bands are.
+priv fn Aac.code(mut a: Aac, book: u64) -> u32 {
+    let x = a.bits.peek(19)
+    let (from, to) = (BOOKS[book].to_u64(), BOOKS[book + 1].to_u64())
+    // The last code that doesn't start after it.
+    while to - from > 1 {
+        let middle = (from + to) / 2
+        if a.starts[middle] <= x { from = middle } else { to = middle }
+    }
+    a.bits.at += (CODES[from] >> 9).to_u64()
+    (CODES[from] & 511).to_u32()
+}
+
+// --- From frequencies to samples ----------------------------------------------------------------
+
+/// Turns the spectrum of a channel into samples, and adds what the frame before left.
+priv fn Aac.sound(mut a: Aac, mut c: Channel, place: u64, mut out: Vec<f32>) {
+    let limits = a.limits(c.info.sequence == 2)
+    for f in c.filters { filter(mut c.spectrum, f.window * 128 + limits[f.from].to_u64(), f.window * 128 + limits[f.to].to_u64(), f) }
+    let (was, is) = (a.kept[place].shape, c.info.shape)
+    let x = [0.0f32; 2048]
+    if c.info.sequence == 2 {
+        // Eight in the middle, each over half of the next.
+        let y = [0.0f32; 2048]
+        for w in 0..8 {
+            a.short.back(c.spectrum, w * 128, mut y)
+            for i in 0..128 {
+                x[448 + w * 128 + i] += y[i] * a.rising[1][if w == 0 { was } else { is }][i]
+                x[576 + w * 128 + i] = y[128 + i] * a.rising[1][is][127 - i]
+            }
+        }
+    } else {
+        a.long.back(c.spectrum, 0, mut x)
+        if c.info.sequence == 3 {
+            for i in 0..448 { x[i] = 0.0 }
+            for i in 0..128 { x[448 + i] *= a.rising[1][was][i] }
+        } else { for i in 0..1024 { x[i] *= a.rising[0][was][i] } }
+        if c.info.sequence == 1 {
+            for i in 0..128 { x[1472 + i] *= a.rising[1][is][127 - i] }
+            for i in 1600..2048 { x[i] = 0.0 }
+        } else { for i in 0..1024 { x[1024 + i] *= a.rising[0][is][1023 - i] } }
+    }
+    let count = a.channels.to_u64()
+    for i in 0..1024 {
+        out[i * count + place] = a.kept[place].rest[i] + x[i]
+        a.kept[place].rest[i] = x[1024 + i]
+    }
+    a.kept[place].shape = is
+}
+
+/// Runs a filter over the frequencies from `from` to `to`.
+priv fn filter(mut x: Vec<f32>, from: u64, to: u64, f: Tns) {
+    // From reflection coefficients to those of a filter.
+    let a = [0.0f32; 13]
+    for m in 0..f.by.len() {
+        let b = a
+        for i in 0..m { a[i] = b[i] + f.by[m] * b[m - 1 - i] }
+        a[m] = f.by[m]
+    }
+    for i in 0..to - from {
+        let at = if f.down { to - 1 - i } else { from + i }
+        for k in 0..std.num.min(f.by.len(), i) { x[at] -= a[k] * x[if f.down { at + k + 1 } else { at - k - 1 }] }
+    }
+}
+
+priv fn sine(n: u64) -> Vec<f32> { [((i.to_f64() + 0.5) * std.f64.PI / (2 * n).to_f64()).sin().to_f32() for i in 0..n] }
+
+/// The first half of a Kaiser-Bessel derived window.
+priv fn kaiser(n: u64, alpha: f64) -> Vec<f32> {
+    let sums: Vec<f64> = []
+    let sum = 0.0f64
+    for i in 0..=n {
+        let x = 2.0 * i.to_f64() / n.to_f64() - 1.0
+        sum += bessel(std.f64.PI * alpha * (1.0 - x * x).max(0.0).sqrt())
+        sums.push(sum)
+    }
+    [(sums[i] / sum).sqrt().to_f32() for i in 0..n]
+}
+
+/// The modified Bessel function of the first kind and order 0.
+priv fn bessel(x: f64) -> f64 {
+    let (sum, term, k) = (1.0f64, 1.0f64, 1.0f64)
+    while term > sum * 1e-17 {
+        term *= x * x / (4.0 * k * k)
+        sum += term
+        k += 1.0
+    }
+    sum
+}
+
+/// Turns frequencies into samples with a Fourier transform of a quarter of the size.
+priv struct Turn {
+    size: u64
+    /// `cos` and `sin` for before and after it, and for within.
+    twist: Vec<(f32, f32)>
+    roots: Vec<(f32, f32)>
+    order: Vec<u16>
+}
+
+priv fn Turn.new(size: u64) -> Turn {
+    let n = size.to_f64()
+    // Twice this makes the result as large as it has to be, for samples from -1 to 1.
+    let scale = (1.0 / (2.0 * n * 32768.0)).sqrt()
+    let bits = size.trailing_zeros()
+    let around = 2.0 * std.f64.PI
+    Turn {
+        size, twist: [(((k.to_f64() + 0.125) * around / (4.0 * n)).cos() * scale, ((k.to_f64() + 0.125) * around / (4.0 * n)).sin() * scale) for k in 0..size].map({ x => (x.0.to_f32(), x.1.to_f32()) }),
+        roots: [((k.to_f64() * around / n).cos().to_f32(), (k.to_f64() * around / n).sin().to_f32()) for k in 0..size / 2],
+        order: [((i.to_u32().reverse_bits()) >> (32 - bits.to_u32())).to_u16() for i in 0..size],
+    }
+}
+
+/// The inverse of the modified discrete cosine transform: `size * 2` numbers from `from` on give `size * 4`.
+priv fn Turn.back(t: Turn, spectrum: [f32], from: u64, mut out: [f32; 2048]) {
+    let n = t.size
+    let (re, im) = ([0.0f32; 512], [0.0f32; 512])
+    for k in 0..n {
+        let (a, b) = (spectrum[from + k * 2], spectrum[from + n * 2 - 1 - k * 2])
+        let (c, s) = t.twist[k]
+        let to = t.order[k].to_u64()
+        re[to] = a * c + b * s
+        im[to] = b * c - a * s
+    }
+    let half: u64 = 1
+    while half < n {
+        let i: u64 = 0
+        while i < n {
+            for j in 0..half {
+                let (c, s) = t.roots[j * (n / 2 / half)]
+                let (p, q) = (i + j, i + j + half)
+                let (x, y) = (re[q] * c + im[q] * s, im[q] * c - re[q] * s)
+                re[q] = re[p] - x
+                im[q] = im[p] - y
+                re[p] += x
+                im[p] += y
+            }
+            i += half * 2
+        }
+        half *= 2
+    }
+    for k in 0..n {
+        let (c, s) = t.twist[k]
+        let (x, y) = (re[k], im[k])
+        re[k] = x * c + y * s
+        im[k] = y * c - x * s
+    }
+    let h = n / 2
+    for i in 0..h {
+        out[i * 2] = re[h + i]
+        out[i * 2 + 1] = -im[h - 1 - i]
+        out[n + i * 2] = im[i]
+        out[n + i * 2 + 1] = -re[n - 1 - i]
+        out[n * 2 + i * 2] = im[h + i]
+        out[n * 2 + i * 2 + 1] = -re[h - 1 - i]
+        out[n * 3 + i * 2] = -re[i]
+        out[n * 3 + i * 2 + 1] = im[n - 1 - i]
+    }
+}

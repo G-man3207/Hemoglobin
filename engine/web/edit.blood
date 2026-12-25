@@ -40,6 +40,12 @@ pub enum EditHelper {
     /// `(element, inputType, data)`: does what `beforeinput` announced. Answers whether that changed
     /// anything.
     Edit
+    /// `(element, text, at, isDone)`: puts the text of an input method in the place of its last draft, or of what is selected.
+    /// The caret goes behind `at` of its characters.
+    Draft
+    IsDrafting
+    /// `(element)`: the draft stays as it is.
+    SettleDraft
     /// `(element, inputType)`: what that step is going to change in an editing host, as a list of
     /// StaticRanges.
     TargetRanges
@@ -94,6 +100,15 @@ priv fn edit_help(mut p: page.Page, f: EditHelper, a: js.Args) -> js.Value fails
             let type = text_arg(mut p, a, 1)?
             let data = if p.vm.arg(a, 2).is_nullish() { "" } else { text_arg(mut p, a, 2)? }
             js.Value.bool(if p.dom.is_text_field(n) || is_date_field(p.dom, n) { edit_field(mut p, n, type, data) } else { edit_host(mut p, n, type, data) })
+        }
+        .Draft => {
+            draft_text(mut p, n, text_arg(mut p, a, 1)?, number_arg(p, a, 2).to_u32(), p.vm.to_bool(p.vm.arg(a, 3)))
+            js.UNDEFINED
+        }
+        .IsDrafting => js.Value.bool(p.web.input.draft.is_some())
+        .SettleDraft => {
+            settle_draft(mut p, n)
+            js.UNDEFINED
         }
         .TargetRanges => {
             let type = text_arg(mut p, a, 1)?
@@ -292,6 +307,84 @@ priv fn edit_field(mut p: page.Page, n: dom.NodeId, type: str, data: str) -> boo
     true
 }
 
+// --- Input methods ------------------------------------------------------------------------------
+
+/// The draft of an input method, in UTF-16 units of a text node or of what is typed into a field.
+@derive(Copy)
+pub struct Draft {
+    pub node: dom.NodeId
+    pub from: u32
+    pub to: u32
+}
+
+priv fn draft_text(mut p: page.Page, n: dom.NodeId, text: str, at: u32, done: bool) {
+    let old = std.mem.take(mut p.web.input.draft)
+    if old is .None { remember(mut p, n, false) }
+    let is_field = takes_text(p.dom, n)
+    // Scripts may have changed the text meanwhile.
+    if old is .Some(d) && !is_gone(p.dom, d.node) && (d.node == n || p.dom.is_inside(d.node, n)) {
+        if is_field { select_field(mut p, n, d.from, d.to, false) } else if d.to <= p.dom.length(d.node) { select_span(mut p, dom.Point { node: d.node, at: d.from }, dom.Point { node: d.node, at: d.to }) }
+    }
+    let start = if is_field { p.dom.controls[p.dom.control(n)].from } else { 0 }
+    let type = if text == "" { "deleteContentBackward" } else { "insertText" }
+    p.web.input.is_drafting = true
+    if text != "" || old.is_some() { let _ = if is_field { edit_field(mut p, n, type, text) } else { edit_host(mut p, n, type, text) } }
+    p.web.input.is_drafting = false
+    if done { return keep(mut p, n) }
+    let end = if is_field { dom.Point { node: n, at: p.dom.controls[p.dom.control(n)].to } } else if ends(p) is .Some(s) { s.1 } else { return keep(mut p, n) }
+    // A field may have taken less than all of it.
+    let from = if is_field { start } else { end.at.saturating_sub(dom.units(text)) }
+    p.web.input.draft = .Some(Draft { node: end.node, from, to: end.at })
+    let caret = std.num.min(from + dom.unit_of(text, byte_after(text, at)), end.at)
+    if is_field { select_field(mut p, n, caret, caret, false) } else { select_span(mut p, dom.Point { node: end.node, at: caret }, dom.Point { node: end.node, at: caret }) }
+}
+
+priv fn settle_draft(mut p: page.Page, n: dom.NodeId) {
+    if std.mem.take(mut p.web.input.draft).is_some() { keep(mut p, n) }
+}
+
+/// Where in a text its first `count` characters end.
+priv fn byte_after(text: str, count: u32) -> u64 {
+    let (at, n) = (0u64, 0u32)
+    for c in text.chars() {
+        if n == count { break }
+        n += 1
+        at += std.text.from_scalar(c).len()
+    }
+    at
+}
+
+/// Tells the browser where the user can type, when that is another place than before.
+pub fn tell_caret(mut p: page.Page) {
+    let now = caret_now(mut p)
+    if now == p.web.input.caret { return }
+    p.web.input.caret = now
+    p.out.push(.Caret(now))
+}
+
+priv fn caret_now(mut p: page.Page) -> Option<page.Caret> {
+    let n = p.dom.focus
+    if n.is_none() { return .None }
+    let (left, top) = scroll_of(p.dom, p.dom.html())
+    if p.frame_in(n) is .Some(id) {
+        let (child, at) = p.web.input.child_caret?
+        if child != id { return .None }
+        let r = bounds(mut p, n)
+        return .Some(page.Caret { x: at.x + r.x - left, y: at.y + r.y - top, height: at.height })
+    }
+    if !can_type(p, n) || p.dom.is_tag(n, .Input) && p.dom.input_type(n) == .Password { return .None }
+    let at = caret_point(p, n)?
+    let r = caret_rect(p, at) ?? bounds(mut p, if p.dom.is_element(at.node) { at.node } else { p.dom.parent_element(at.node) })
+    .Some(page.Caret { x: r.x - left, y: r.y - top, height: r.h })
+}
+
+/// Where the caret is in a field or in an editing host.
+priv fn caret_point(p: page.Page, n: dom.NodeId) -> Option<dom.Point> {
+    if !takes_text(p.dom, n) { return if ends(p) is .Some(s) { .Some(s.1) } else { .None } }
+    let c: view dom.Control = p.dom.controls[p.dom.nodes[n.i].control]
+    .Some(dom.Point { node: n, at: if c.backward { c.from } else { c.to } })
+}
+
 /// As much of `data` as a field takes, next to `used` units of text that stay.
 priv fn fitting(d: dom.Dom, n: dom.NodeId, data: str, used: u32) -> str {
     let out = data.replace("\r\n", "\n").replace("\r", "\n")
@@ -458,6 +551,7 @@ priv fn forget_step(mut p: page.Page, s: Step) { if s.copy.is_some() { p.held.re
 /// Called before a change: the state now is one to come back to, unless `more` of the same typing
 /// follows.
 priv fn remember(mut p: page.Page, n: dom.NodeId, more: bool) {
+    if p.web.input.is_drafting { return }
     let now = state_now(mut p, n)
     let h = p.web.input.undo.remove(n.i) ?? History { steps: [], at: 0, typing: false }
     let is_same = h.at < h.steps.len() && h.steps[h.at].text == now.text && (now.copy.is_none() || p.dom.is_equal(h.steps[h.at].copy, now.copy))
@@ -486,6 +580,7 @@ priv fn remember(mut p: page.Page, n: dom.NodeId, more: bool) {
 
 /// Called after a change: adds the new state.
 priv fn keep(mut p: page.Page, n: dom.NodeId) {
+    if p.web.input.is_drafting { return }
     let now = state_now(mut p, n)
     let h = p.web.input.undo.remove(n.i) ?? return
     h.steps.push(now)
@@ -677,10 +772,7 @@ priv fn caret_rect(p: page.Page, at: dom.Point) -> Option<paint.Rect> {
 /// Scrolls so that the caret in a field or an editing host shows.
 priv fn reveal_caret(mut p: page.Page, n: dom.NodeId) {
     p.update_layout()
-    let at = if takes_text(p.dom, n) {
-        let c: view dom.Control = p.dom.controls[p.dom.nodes[n.i].control]
-        dom.Point { node: n, at: if c.backward { c.from } else { c.to } }
-    } else if ends(p) is .Some(s) { s.1 } else { return }
+    let at = caret_point(p, n) ?? return
     let around = if p.dom.is_element(at.node) { at.node } else { p.dom.parent_element(at.node) }
     // An empty line has no letters to stand at.
     let r = caret_rect(p, at) ?? bounds(mut p, around)

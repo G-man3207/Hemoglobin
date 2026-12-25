@@ -1,0 +1,373 @@
+/// HTTP/2: many requests share one connection, a trunk. `http.H2Conn` knows the protocol. A thread of its own moves
+/// the bytes of a trunk. Each request is a stream, which that thread and the one of the request's job both hold.
+namespace hemo.net
+
+/// A connection that takes more requests.
+struct Trunk {
+    /// The job that looks after it.
+    key: u64
+    to: str
+    /// What `Job.host` calls the server.
+    host: str
+    space: Space
+    /// Until its thread takes it.
+    conn: Option<Conn>
+    /// Requests that its thread doesn't know yet.
+    fresh: Vec<Lane>
+}
+
+/// A stream as the thread of the trunk sees it.
+struct Lane {
+    /// 0 until it is open.
+    id: u32 = 0
+    /// Who waits for the answer.
+    job: u64
+    head: Vec<(str, Vec<u8>)>
+    body: Vec<u8>
+    sent: u64 = 0
+    stream: std.sync.Shared<std.sync.Mutex<Stream>>
+}
+
+/// What has come back for a request.
+struct Stream {
+    answer: Option<Answer> = .None
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// How much the job took since the server last got room for more.
+    taken: u64 = 0
+    end: StreamEnd = .Open
+}
+
+@derive(Eq, Show)
+enum StreamEnd {
+    Open
+    /// All of the answer has come.
+    Done
+    Broken(str)
+    /// The server hasn't looked at the request, so it can go out again.
+    Refused(str)
+    /// The job wants no more.
+    Dropped
+}
+
+/// More than this waits at the server until the job has taken what is here.
+const WINDOW: u32 = 1024 * 1024
+/// The job tells the trunk after so much that there is room again.
+const ROOM: u64 = 256 * 1024
+/// How long a trunk stays without requests, and how many there may be: each is a thread.
+const TRUNK_TIME: u64 = 60 * SECOND
+const MAX_TRUNKS: u64 = 24
+
+/// Whether a new connection to `to` may become a trunk.
+fn Net.has_trunk_room(n: Net, to: str) -> bool {
+    std.sync.Shared.with_mutex(n.state, { mut s => s.trunks.len_linear() < MAX_TRUNKS && !s.single.contains(to) })
+}
+
+fn State.trunk(s: State, key: u64) -> Option<u64> {
+    let trunks = s.trunks.view_linear()
+    for i in 0..trunks.len() { if trunks[i].key == key { return .Some(i) } }
+    .None
+}
+
+/// The key of a trunk that leads there.
+fn State.trunk_to(s: State, to: str, from: Space) -> Option<u64> {
+    for t in s.trunks.view_linear() { if t.to == to && t.space >= from { return .Some(t.key) } }
+    .None
+}
+
+/// A line on the trunk to `to`, if there is one. `from` is where the page is. A `fresh` trunk has carried nothing yet.
+fn Net.join_trunk(n: Net, to: str, from: Space, fresh: bool) -> Option<Conn> {
+    let found = std.sync.Shared.with_mutex(n.state, { mut s =>
+        if !s.single.contains(to) && s.trunk_to(to, from) is .Some(key) && s.trunk(key) is .Some(i) { Option<(u64, Space)>.Some((key, s.trunks[i].space)) } else { Option<(u64, Space)>.None }
+    })
+    let (key, space) = found?
+    .Some(Conn { line: .Stream(std.sync.Shared.new_mutex(Stream {}), key), to: to.clone(), space, used: !fresh })
+}
+
+/// Makes a trunk of a connection that speaks HTTP/2, unless somebody was quicker.
+fn Net.lay_trunk(n: Net, move c: Conn, host: str) needs { Outside } {
+    let job = Job { key: std.sync.next_unique_id(), tab: 0, id: 0, work: .Some(.Carry), host: "", lasting: true, size: 0 }
+    let left: Option<Conn> = std.sync.Shared.with_mutex(n.state, { mut s =>
+        if s.trunk_to(c.to, c.space).is_some() {
+            job.release()
+            return .Some(c)
+        }
+        s.trunks.push_linear(Trunk { key: job.key, to: c.to.clone(), host: host.clone(), space: c.space, conn: .Some(c), fresh: Vec.new_linear() })
+        let _ = s.add(move job)
+        .None
+    })
+    if move left is .Some(old) { old.close() }
+    n.schedule()
+}
+
+/// Puts a request on the trunk.
+fn Net.send_on(n: Net, job: u64, stream: std.sync.Shared<std.sync.Mutex<Stream>>, trunk: u64, q: Quest, headers: [(str, str)]) {
+    let head: Vec<(str, Vec<u8>)> = [
+        (":method", std.bytes.of_str(q.method)), (":scheme", std.bytes.of_str(q.to.scheme)),
+        (":authority", std.bytes.of_str(q.to.authority())), (":path", std.bytes.of_str(target_of(q.to))),
+    ]
+    for i in 0..headers.len() {
+        let name = std.text.lower(headers[i].0)
+        if name != "connection" { head.push((move name, header_bytes(headers[i].0, headers[i].1))) }
+    }
+    let lane = Lane { job, head: move head, body: q.body.clone(), stream: stream.share() }
+    let left: Option<Lane> = std.sync.Shared.with_mutex(n.state, { mut s =>
+        let i = s.trunk(trunk) ?? return .Some(lane)
+        s.trunks[i].fresh.push_linear(move lane)
+        .None
+    })
+    if move left is .Some(l) {
+        n.end_lane(l, .Refused("The connection is closed"))
+        l.release()
+    }
+    n.wake(trunk)
+}
+
+/// Wakes the thread of a job.
+fn Net.wake(n: Net, key: u64) {
+    call(std.sync.Shared.with_mutex(n.state, { mut s =>
+        let wakers: Vec<std.sys.Waker> = Vec.new_linear()
+        if s.job(key) is .Some(i) && s.jobs[i].waker is .Some(w) { wakers.push_linear(w.share()) }
+        wakers
+    }))
+}
+
+/// What a job finds on its stream: some bytes, moved to `rx`, or the end, or nothing yet.
+fn Net.read_stream(n: Net, stream: std.sync.Shared<std.sync.Mutex<Stream>>, trunk: u64, mut rx: std.bytes.Bytes) -> Got fails { Error } {
+    let (some, thirsty, end) = std.sync.Shared.with_mutex(stream, { mut s =>
+        let some = !s.rx.is_empty()
+        s.taken += s.rx.len()
+        rx.push_bytes(s.rx.view_of())
+        s.rx.clear()
+        (some, s.taken >= ROOM && s.end is .Open, s.end.clone())
+    })
+    if thirsty { n.wake(trunk) }
+    if some { return .Bytes }
+    match end {
+        .Open => .Late
+        .Done => .End
+        .Broken(why) | .Refused(why) => fail .Failed(why.clone())
+        .Dropped => fail .Aborted
+    }
+}
+
+/// The start of the answer on a stream, once.
+fn Conn.take_answer(c: Conn) -> Option<Answer> {
+    if c.line is .Stream(s, _) { std.sync.Shared.with_mutex(s, { mut x => std.mem.replace(mut x.answer, .None) }) } else { .None }
+}
+
+/// The job doesn't need its line any more.
+fn Net.hang_up(n: Net, move c: Conn) needs { Outside } {
+    let trunk: Option<u64> = if c.line is .Stream(s, key) && std.sync.Shared.with_mutex(s, { mut x =>
+        let open = x.end is .Open
+        if open { x.end = .Dropped }
+        open
+    }) { .Some(key) } else { .None }
+    c.close()
+    if trunk is .Some(key) { n.wake(key) }
+}
+
+// --- The thread of a trunk -----------------------------------------------------------------------
+
+/// All that its thread knows of a trunk.
+struct Traffic {
+    conn: Conn
+    talk: http.H2Conn
+    /// What still has to go out.
+    tx: std.bytes.Bytes
+    lanes: Vec<Lane>
+}
+
+/// Looks after a trunk until its connection ends, or nobody has used it for a while.
+fn Net.carry(n: Net, mut h: Hand) needs { Outside } {
+    let found = std.sync.Shared.with_mutex(n.state, { mut s =>
+        if s.trunk(h.key) is .Some(i) { std.mem.replace(mut s.trunks[i].conn, .None) } else { Option<Conn>.None }
+    })
+    let .Some(conn) = move found else { return }
+    let key: [u8; 16] = [0; 16]
+    let random = std.sys.Random.bytes(16) ?? []
+    for i in 0..random.len() { key[i] = random[i] }
+    let tx = std.bytes.Bytes.new()
+    let config = http.H2Config {
+        mode: .Streaming, max_streams: 100, max_send_body: ROOM, max_send_buffered: 100 * ROOM, max_header_list: MAX_HEAD, max_header_fields: 1000,
+        initial_stream_window: WINDOW, connection_window: 16 * WINDOW,
+    }
+    let t = Traffic { conn: move conn, talk: http.H2Conn.open_with_key(.Client, config, std.crypto.SipKey.from_bytes(key), mut tx), tx: move tx, lanes: Vec.new_linear() }
+    let why = match try t.run(n, mut h) {
+        .Err(.Failed(text)) => text.clone()
+        _ => "The connection is closed"
+    }
+    n.lift_trunk(h.key)
+    let Traffic { conn: c, lanes, .. } = move t
+    for l in move lanes {
+        n.end_lane(l, .Broken(why.clone()))
+        l.release()
+    }
+    c.close()
+}
+
+/// Nobody joins this trunk any more. Those who just did must go elsewhere.
+fn Net.lift_trunk(n: Net, key: u64) needs { Outside } {
+    let gone: Option<Trunk> = std.sync.Shared.with_mutex(n.state, { mut s =>
+        let i = s.trunk(key) ?? return .None
+        s.trunks.items.swap(i, s.trunks.len_linear() - 1)
+        (try s.trunks.pop_linear()).ok()
+    })
+    if move gone is .Some(t) {
+        for i in 0..t.fresh.len_linear() { n.end_lane(t.fresh[i], .Refused("The connection is closed")) }
+        t.close()
+    }
+}
+
+fn Trunk.close(move t: Trunk) needs { Outside } {
+    let Trunk { conn, fresh, .. } = move t
+    for l in move fresh { l.release() }
+    if move conn is .Some(c) { c.close() }
+}
+
+priv fn Lane.release(move l: Lane) {
+    let Lane { stream, .. } = move l
+    stream.release_mutex()
+}
+
+/// Tells the job of a lane how it ended, unless it knows.
+priv fn Net.end_lane(n: Net, l: Lane, end: StreamEnd) {
+    std.sync.Shared.with_mutex(l.stream, { mut s => if s.end is .Open { s.end = end.clone() } })
+    n.wake(l.job)
+}
+
+priv fn Traffic.run(mut t: Traffic, n: Net, mut h: Hand) needs { Outside } fails { Error } {
+    let until = std.sys.Clock.now() + TRUNK_TIME
+    loop {
+        h.check(n)?
+        let fresh = std.sync.Shared.with_mutex(n.state, { mut s =>
+            if s.trunk(h.key) is .Some(i) { std.mem.replace(mut s.trunks[i].fresh, Vec.new_linear()) } else { Vec<Lane>.new_linear() }
+        })
+        for l in move fresh { t.lanes.push_linear(move l) }
+        t.look_around(n)
+
+        let got = t.conn.collect(n)?
+        let rx = std.mem.replace(mut t.conn.rx, std.bytes.Bytes.new())
+        let at: u64 = 0
+        loop {
+            match try t.talk.receive_stream(rx.view_of(), mut at, mut t.tx) {
+                .Ok(.Some(e)) => t.hear(n, h.key, move e)
+                .Ok(.None) => break
+                .Err(e) => {
+                    if e.stream == 0 {
+                        // It hears why, if it still listens.
+                        let _ = try t.flush()
+                        fail .Failed("The server breaks the rules of HTTP/2 (${e.code})")
+                    }
+                    t.end(n, e.stream, .Broken("The server breaks the rules of HTTP/2 (${e.code})"))
+                }
+            }
+        }
+        let clear = t.flush()?
+        if got is .End { fail .Failed("The server closed the connection") }
+        if got is .Bytes || clear && t.can_send() { continue }
+        let idle = t.lanes.len_linear() == 0
+        if !idle { until = std.sys.Clock.now() + TRUNK_TIME } else if t.talk.draining() { return }
+        let want = std.sys.Interest.of(.Readable)
+        let late = t.conn.wait(n, mut h, if clear { want } else { want.with(.Writable) }, if idle { until } else { FOREVER })? is .Late
+        if late { return }
+    }
+}
+
+/// Sends what waits. Answers whether all of it left.
+priv fn Traffic.flush(mut t: Traffic) -> bool needs { Outside } fails { Error } {
+    loop {
+        let (took, clear) = t.conn.offer(t.tx.view_range(0, std.num.min(t.tx.len(), ROOM)))?
+        t.tx.consume(took)
+        if !clear || t.tx.is_empty() { return clear }
+    }
+}
+
+/// Whether a request still has a body that could go out now.
+priv fn Traffic.can_send(t: Traffic) -> bool {
+    t.lanes.view_linear().any({ l => l.id != 0 && l.sent < l.body.len() && t.talk.queued_out(l.id) == 0 })
+}
+
+/// Opens new streams, goes on with long bodies, and passes on what the jobs did meanwhile.
+priv fn Traffic.look_around(mut t: Traffic, n: Net) {
+    let i: u64 = 0
+    while i < t.lanes.len_linear() {
+        let (taken, dropped) = std.sync.Shared.with_mutex(t.lanes[i].stream, { mut s => (std.mem.replace(mut s.taken, 0), s.end is .Dropped) })
+        let end: StreamEnd = if dropped { .Dropped } else { t.move_lane(i, taken) }
+        if end is .Open { i += 1 } else { t.end_at(n, i, end) }
+    }
+}
+
+/// Answers `Open` while the lane goes on.
+priv fn Traffic.move_lane(mut t: Traffic, i: u64, taken: u64) -> StreamEnd {
+    let size = t.lanes[i].body.len()
+    if t.lanes[i].id == 0 {
+        let head = [http.H2Field.new(name, value) for (name, value) in t.lanes[i].head]
+        match try t.talk.open_stream(move head, size == 0, mut t.tx) {
+            .Ok(id) => t.lanes[i].id = id
+            .Err(e) => {
+                if t.talk.draining() { return .Refused("The connection is closed") }
+                // Others have to end first.
+                return if e.code is .RefusedStream { .Open } else { .Broken("This request can't be sent (${e.code})") }
+            }
+        }
+    }
+    let id = t.lanes[i].id
+    if taken > 0 { t.talk.release_stream_capacity(id, taken, mut t.tx) ?? () }
+    let from = t.lanes[i].sent
+    if from < size && t.tx.is_empty() && t.talk.queued_out(id) == 0 {
+        let to = std.num.min(size, from + ROOM)
+        t.lanes[i].sent = to
+        if (try t.talk.send_data(id, t.lanes[i].body[from..to], to == size, mut t.tx)) is .Err(e) { return .Broken("The server doesn't take the request (${e.code})") }
+    }
+    .Open
+}
+
+priv fn Traffic.lane(t: Traffic, id: u32) -> Option<u64> { t.lanes.view_linear().find_index({ l => l.id == id }) }
+
+/// The lane is over. What the server still wants to send, or to hear, is no use.
+priv fn Traffic.end_at(mut t: Traffic, n: Net, i: u64, end: StreamEnd) {
+    if t.lanes[i].id != 0 { t.talk.cancel(t.lanes[i].id, mut t.tx) }
+    t.lanes.items.swap(i, t.lanes.len_linear() - 1)
+    let last = (try t.lanes.pop_linear()).ok()
+    if move last is .Some(l) {
+        n.end_lane(l, end)
+        l.release()
+    }
+}
+
+priv fn Traffic.end(mut t: Traffic, n: Net, id: u32, end: StreamEnd) { if t.lane(id) is .Some(i) { t.end_at(n, i, end) } }
+
+/// Hands on what the server sent.
+priv fn Traffic.hear(mut t: Traffic, n: Net, key: u64, move e: http.H2StreamEvent) needs { Outside } {
+    match move e {
+        .Headers { stream, headers, end_stream } => {
+            let a = Answer { status: 0, reason: "", headers: [], keeps: false }
+            for f in headers {
+                let value = latin(f.value)
+                if f.named(":status") { a.status = (std.num.parse_u64(value) ?? 0).to_u16() } else { a.headers.push((latin(f.name), move value)) }
+            }
+            t.pass(n, stream, end_stream, { mut s => s.answer = .Some(a.clone()) })
+        }
+        .Data { stream, bytes, end_stream } => t.pass(n, stream, end_stream, { mut s => s.rx.push_bytes(bytes) })
+        .Trailers { stream, .. } => t.pass(n, stream, true, { mut s => () })
+        .Informational { .. } => {}
+        .Reset { stream, code } => {
+            // Some want the old way for some things, such as certificates of the client.
+            if code == 13 && t.lane(stream).is_some() { std.sync.Shared.with_mutex(n.state, { mut s => let _ = s.single.insert(t.conn.to.clone()) }) }
+            t.end(n, stream, if code == 7 || code == 13 { .Refused("The server refuses the request") } else { .Broken("The server broke off (code $code)") })
+        }
+        .GoAway { last, .. } => {
+            n.lift_trunk(key)
+            let i: u64 = 0
+            while i < t.lanes.len_linear() {
+                if t.lanes[i].id > last { t.end_at(n, i, .Refused("The connection is closed")) } else { i += 1 }
+            }
+        }
+    }
+}
+
+priv fn Traffic.pass(mut t: Traffic, n: Net, id: u32, last: bool, change: (mut Stream) -> ()) {
+    let i = t.lane(id) ?? return
+    std.sync.Shared.with_mutex(t.lanes[i].stream, { mut s => change(mut s) })
+    if last { t.end_at(n, i, .Done) } else { n.wake(t.lanes[i].job) }
+}

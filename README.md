@@ -2,7 +2,7 @@
 
 A web browser written from scratch in [Blood](https://blood-lang.org), for Linux. The command is `hemo`.
 
-Nothing in it comes from another browser: the HTML and CSS engines, layout, fonts, painting, JavaScript, WebAssembly, the video decoders, the network code and the window are our own. It builds to one program of about 11 MB that needs nothing but the C library.
+Nothing in it comes from another browser: the HTML and CSS engines, layout, fonts, painting, JavaScript, WebAssembly, the video decoders, the network code and the window are our own. It builds to one program of about 14 MB that needs nothing but the C library.
 
 It is made for people and for agents. People get a small, quiet window. Agents get any page as short text, and act on it with commands that say what they changed.
 
@@ -14,6 +14,7 @@ It is made for people and for agents. People get a small, quiet window. Agents g
 
 Needs [Blood](https://blood-lang.org) 0.0.22; `workspace.blood` picks the version.
 
+    blood pkg fetch
     blood build hemo.main -o ./hemo
 
 ## Browse
@@ -73,7 +74,7 @@ A plugin is a folder in `~/.config/hemo/plugins` with a `plugin.json` that says 
 
 ## What it lacks
 
-- Sound: films in H.264 and VP9 play without it for now.
+- Web Audio. Films and sound files play, through PulseAudio or PipeWire.
 - WebGL, service workers, and extensions of other browsers.
 - SIMD, threads, exceptions and garbage-collected types in WebAssembly.
 - An audit of its TLS by somebody outside the project: version 1.3 is Blood's own package, and 1.2, for servers that have nothing newer, is `net/older.blood`.

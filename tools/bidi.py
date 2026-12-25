@@ -4,8 +4,8 @@
     tools/bidi.py DIR > engine/font/bidi_tables.blood
 
 DIR holds, from https://www.unicode.org/Public/VERSION/ucd (and its extracted folder):
-DerivedBidiClass, DerivedJoiningType, BidiMirroring and BidiBrackets, all .txt. `bidi.blood` reads
-the tables.
+DerivedBidiClass, DerivedJoiningType, BidiMirroring, BidiBrackets, VerticalOrientation and
+UnicodeData, all .txt. `bidi.blood` and `down.blood` read the tables.
 """
 import os, re, sys
 
@@ -52,9 +52,22 @@ pairs = {int(a, 16): int(b, 16) for a, b in lines('BidiMirroring')}
 opening = [int(f[0], 16) for f in lines('BidiBrackets') if f[2] == 'o']
 assert all(pairs[c] == int(f[1], 16) for f in lines('BidiBrackets') for c in [int(f[0], 16)])
 
+stands = [False] * TOP
+for f in lines('VerticalOrientation'):
+    a, _, b = f[0].partition('..')
+    fill(stands, int(a, 16), int(b or a, 16), f[1] != 'R')
+forms = {}
+for f in lines('UnicodeData'):
+    kind, *parts = f[5].split() or ['']
+    # Of ASCII characters only the wide ones stand upright by themselves.
+    if kind == '<vertical>' and len(parts) == 1: forms.setdefault(int(parts[0], 16) + (0xFEE0 if len(parts[0].lstrip('0')) == 2 else 0), int(f[0], 16))
+
 version = re.search(r'-([\d.]+)\.txt', open(os.path.join(DIR, 'DerivedBidiClass.txt'), encoding='utf-8').readline())[1]
-print(f"/// Unicode {version}, made by tools/bidi.py: don't edit. `bidi.blood` says how to read it.\nnamespace font")
+print(f"/// Unicode {version}, made by tools/bidi.py: don't edit. `bidi.blood` and `down.blood` say how to read it.\nnamespace font")
 table('WAYS', 'Characters from this one on, up to the next: `c << 8 | joins << 5 | way`.', ranges)
 table('MIRRORED', 'Pairs that change places in text that runs from right to left: `a << 16 | b`.',
       [f'0x{a << 16 | b:X}' for a, b in sorted(pairs.items()) if a < b])
 table('OPENING', 'Opening brackets. The closing ones are their other half in `MIRRORED`.', [f'0x{c:X}' for c in sorted(opening)])
+table('STANDING', 'Where characters begin to stand upright in lines that run down, and where they stop to, by turns.',
+      [f'0x{c:X}' for c in range(TOP) if stands[c] != (c > 0 and stands[c - 1])])
+table('DOWN_FORMS', 'Signs, and how they look in such lines: `a << 16 | b`.', [f'0x{a << 16 | b:X}' for a, b in sorted(forms.items())])

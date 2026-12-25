@@ -27,6 +27,10 @@ struct Tests {
     cull: u32
     is_front_clockwise: bool
     offset: Option<(f32, f32)>
+    /// The images have four samples in each pixel.
+    is_smooth: bool
+    /// The samples that count, as in `Batch.cover`.
+    samples: u64
 }
 
 @derive(Copy, Eq)
@@ -61,7 +65,7 @@ struct Ink {
     changes: u32
 }
 
-const NO_INK: Ink = Ink { r: 0, count: 0, format: FORMATS[68], keep: 0, fill: 0, changes: 0 }
+const NO_INK: Ink = Ink { r: 0, count: 0, format: FORMATS[76], keep: 0, fill: 0, changes: 0 }
 
 @derive(Copy, Eq)
 enum Owner { Nobody, Canvas, Texture(u32, u64), Renderbuffer(u32) }
@@ -84,8 +88,9 @@ struct Batch {
     count: u64
     x: [i32; 4]
     y: [i32; 4]
-    /// A bit for each of the 16.
-    mask: [u32; 4]
+    /// What is covered of each: 16 bits for the first sample of the 16 pixels, then as many for each other sample. Images with
+    /// one sample have the same four times.
+    cover: [u64; 4]
     /// What they are of: a place in `Draw.planes`.
     of: [u32; 4]
     z: Reg
@@ -111,6 +116,8 @@ struct Draw {
     out: u64
     /// Depth and stencil are looked at before the shader runs, or only after it.
     is_early: bool
+    /// The register whose number says how many samples are covered, or `NONE`.
+    alpha: u32
     /// Somebody asks for the depth of fragments.
     needs_depth: bool
     course: Course
@@ -120,6 +127,18 @@ struct Draw {
     passed: u64
     is_tired: bool
 }
+
+/// Where the samples of a pixel are, from its middle, in parts of 256.
+priv const SAMPLES: [(i64, i64); 4] = [(-32, -96), (96, -32), (-96, 32), (32, 96)]
+const ALL: u64 = 0xFFFFFFFFFFFFFFFF
+
+/// The same pixels for all four samples.
+@inline(always)
+fn four(pixels: u32) -> u64 { pixels.to_u64() * 0x1000100010001 }
+
+/// The pixels of which any sample is covered.
+@inline(always)
+fn any_of(cover: u64) -> u32 { ((cover | cover >> 16 | cover >> 32 | cover >> 48) & 0xFFFF).to_u32() }
 
 const RAMP: [f32; 8] = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
 /// The numbers of a plane set before those of the varyings: where, which side, depth and 1 / w.
@@ -185,7 +204,8 @@ fn Draw.triangle(mut d: Draw, ia: u32, ib: u32, ic: u32, provoking: u32, mut w: 
             k += 3
         }
     }
-    d.fill([edge(a, b), edge(b, c), edge(c, a)], left, low, right, high, at.to_u32(), mut w)
+    let many = d.tests.is_smooth
+    d.fill([edge(a.x, a.y, b.x, b.y, many), edge(b.x, b.y, c.x, c.y, many), edge(c.x, c.y, a.x, a.y, many)], left, low, right, high, at.to_u32(), mut w)
 }
 
 /// The smallest step of depth that shows.
@@ -212,49 +232,63 @@ priv fn Slope.of(s: Slope, a: f32, b: f32, c: f32) -> (f32, f32, f32) {
     (a, (p * s.cy - q * s.by) * s.by_area, (q * s.bx - p * s.cx) * s.by_area)
 }
 
-/// How far pixels are inside of an edge: at the middle of pixel (0, 0), and what is added to the right and up. Pixels
-/// right on the edge belong to it if it is at the left or on top.
+/// An edge of something: how far inside of it the samples of pixel (0, 0) are, what is added to the right and up, and the
+/// most and the least of it in a block of 8 by 8 pixels.
+@derive(Copy)
+priv struct Edge { at: [i64; 4], right: i64, up: i64, most: i64, least: i64 }
+
+/// The edge from one place to another, with the inside to the left. What is right on it belongs to it if it is at the left
+/// or on top.
 @inline(always)
-priv fn edge(a: Corner, b: Corner) -> (i64, i64, i64) {
-    let (dx, dy) = ((b.x - a.x).to_i64(), (b.y - a.y).to_i64())
-    let at = dx * (128 - a.y).to_i64() - dy * (128 - a.x).to_i64()
-    let is_mine = dy < 0 || dy == 0 && dx < 0
-    ((at - (if is_mine { 0 } else { 1 })) >> 8, -dy, dx)
+priv fn edge(ax: i32, ay: i32, bx: i32, by: i32, is_smooth: bool) -> Edge {
+    let (dx, dy) = ((bx - ax).to_i64(), (by - ay).to_i64())
+    let middle = dx * (128 - ay).to_i64() - dy * (128 - ax).to_i64() - (if dy < 0 || dy == 0 && dx < 0 { 0 } else { 1 })
+    let at: [i64; 4] = [middle >> 8; 4]
+    let (most, least) = (at[0], at[0])
+    if is_smooth { for k in 0..4u64 {
+        at[k] = (middle + dx * SAMPLES[k].1 - dy * SAMPLES[k].0) >> 8
+        most = std.num.max(most, at[k])
+        least = std.num.min(least, at[k])
+    } }
+    Edge { at, right: -dy, up: dx, most: most + std.num.max(dy * -7, 0) + std.num.max(dx * 7, 0), least: least + std.num.min(dy * -7, 0) + std.num.min(dx * 7, 0) }
 }
 
-/// Goes through the blocks of 8 by 8 pixels that three edges have in common.
-priv fn Draw.fill(mut d: Draw, edges: [(i64, i64, i64); 3], left: i32, low: i32, right: i32, high: i32, of: u32, mut w: World) {
+/// Goes through the blocks of 8 by 8 pixels that three or four edges have in common.
+priv fn Draw.fill(mut d: Draw, edges: [Edge], left: i32, low: i32, right: i32, high: i32, of: u32, mut w: World) {
+    let samples: u64 = if d.tests.is_smooth { 4 } else { 1 }
     let y = low & ~7
     while y < high {
         let x = left & ~7
         while x < right {
-            // How far in the first pixel of the block is, and of which edges some pixels are outside.
-            let at: [i64; 3] = [0; 3]
+            // What is added for the first pixel of the block, and of which edges some samples are outside.
+            let at: [i64; 4] = [0; 4]
             let (is_out, cuts) = (false, 0u32)
-            for i in 0..3u64 {
-                let (c, dx, dy) = edges[i]
-                let v = c + dx * x.to_i64() + dy * y.to_i64()
+            for i in 0..edges.len {
+                let v = edges[i].right * x.to_i64() + edges[i].up * y.to_i64()
                 at[i] = v
-                let most = v + (if dx > 0 { dx * 7 } else { 0 }) + (if dy > 0 { dy * 7 } else { 0 })
-                let least = v + (if dx < 0 { dx * 7 } else { 0 }) + (if dy < 0 { dy * 7 } else { 0 })
-                is_out = is_out || most < 0
-                if least < 0 { cuts = cuts | 1 << i.to_u32() }
+                is_out = is_out || v + edges[i].most < 0
+                if v + edges[i].least < 0 { cuts = cuts | 1 << i.to_u32() }
             }
             if !is_out {
                 let is_whole = x >= left && x + 8 <= right && y >= low && y + 8 <= high
                 for s in 0..4i32 {
-                    let mask: u32 = 0xFFFF
+                    let cover = ALL
                     if cuts != 0 {
-                        for i in 0..3u64 {
+                        for i in 0..edges.len {
                             if cuts >> i.to_u32() & 1 == 0 { continue }
-                            let (_, dx, dy) = edges[i]
-                            let row = at[i] + dy * (s * 2).to_i64()
-                            mask = mask & (inside(row.to_i32(), dx.to_i32()) | inside((row + dy).to_i32(), dx.to_i32()) << 8)
+                            let (by, up) = (edges[i].right.to_i32(), edges[i].up)
+                            let row = at[i] + up * (s * 2).to_i64()
+                            let has: u64 = 0
+                            for k in 0..samples {
+                                let v = row + edges[i].at[k]
+                                has = has | (inside(v.to_i32(), by) | inside((v + up).to_i32(), by) << 8).to_u64() << (k * 16).to_u32()
+                            }
+                            cover = cover & (if samples == 1 { four(has.to_u32()) } else { has })
                         }
                     }
                     let py = y + s * 2
-                    if !is_whole { mask = mask & window(x, py, left, low, right, high) }
-                    if mask != 0 { d.strip(x, py, mask, of, mut w) }
+                    if !is_whole { cover = cover & four(window(x, py, left, low, right, high)) }
+                    if cover != 0 { d.strip(x, py, cover, of, mut w) }
                 }
             }
             x += 8
@@ -263,7 +297,7 @@ priv fn Draw.fill(mut d: Draw, edges: [(i64, i64, i64); 3], left: i32, low: i32,
     }
 }
 
-/// Which of 8 pixels in a row are inside of an edge.
+/// Which of 8 pixels in a row are inside of an edge. No number is larger than the edge can make it in a block that it cuts.
 @inline(always)
 @overflow(wrap)
 priv fn inside(at: i32, by: i32) -> u32 {
@@ -300,6 +334,11 @@ fn Draw.point(mut d: Draw, i: u32, mut w: World) {
         d.put_plane(k, (0.5, 1.0 / size, 0.0))
         d.put_plane(k + 3, (0.5, 0.0, -1.0 / size))
     }
+    if d.tests.is_smooth {
+        let h = (size * 128.0).to_i32()
+        let (x0, y0, x1, y1) = (a.x - h, a.y - h, a.x + h, a.y + h)
+        return d.shape([(x0, y0), (x1, y0), (x1, y1), (x0, y1)], at.to_u32(), mut w)
+    }
     let half = size / 2.0
     let (left, right) = (std.num.max((x - half - 0.5).ceil().to_i32(), d.tests.left), std.num.min((x + half - 0.5).ceil().to_i32(), d.tests.right))
     let (low, high) = (std.num.max((y - half - 0.5).ceil().to_i32(), d.tests.low), std.num.min((y + half - 0.5).ceil().to_i32(), d.tests.high))
@@ -309,7 +348,7 @@ fn Draw.point(mut d: Draw, i: u32, mut w: World) {
         let px = left & ~7
         while px < right {
             let mask = window(px, py, left, low, right, high)
-            if mask != 0 { d.strip(px, py, mask, at.to_u32(), mut w) }
+            if mask != 0 { d.strip(px, py, four(mask), at.to_u32(), mut w) }
             px += 8
         }
         py += 2
@@ -318,7 +357,20 @@ fn Draw.point(mut d: Draw, i: u32, mut w: World) {
 
 const MAX_POINT: f32 = 1024.0
 
-/// A line, one pixel wide: a pixel for each column or row, whatever it crosses more of.
+/// What has four corners, to the left around it.
+priv fn Draw.shape(mut d: Draw, p: [(i32, i32); 4], of: u32, mut w: World) {
+    let (left, low, right, high) = (p[0].0, p[0].1, p[0].0, p[0].1)
+    for (x, y) in p {
+        left = std.num.min(left, x)
+        low = std.num.min(low, y)
+        right = std.num.max(right, x)
+        high = std.num.max(high, y)
+    }
+    let edges = [edge(p[0].0, p[0].1, p[1].0, p[1].1, true), edge(p[1].0, p[1].1, p[2].0, p[2].1, true), edge(p[2].0, p[2].1, p[3].0, p[3].1, true), edge(p[3].0, p[3].1, p[0].0, p[0].1, true)]
+    d.fill(edges, std.num.max(left >> 8, d.tests.left), std.num.max(low >> 8, d.tests.low), std.num.min((right >> 8) + 1, d.tests.right), std.num.min((high >> 8) + 1, d.tests.high), of, mut w)
+}
+
+/// A line, one pixel wide: a pixel for each column or row, whatever it crosses more of. With more samples it is a rectangle.
 fn Draw.line(mut d: Draw, ia: u32, ib: u32, provoking: u32, mut w: World) {
     let (a, b) = (d.corners[ia], d.corners[ib])
     let (dx, dy) = ((b.x - a.x).to_f32() / 256.0, (b.y - a.y).to_f32() / 256.0)
@@ -328,7 +380,8 @@ fn Draw.line(mut d: Draw, ia: u32, ib: u32, provoking: u32, mut w: World) {
     let (x0, y0) = (a.x.to_f32() / 256.0, a.y.to_f32() / 256.0)
     let at = d.new_plane(x0, y0, true)
     let grow = 1.0 / long
-    let plane = Along { grow, is_flat }
+    let long2 = dx * dx + dy * dy
+    let plane = if d.tests.is_smooth { Along { right: dx / long2, up: dy / long2 } } else if is_flat { Along { right: grow, up: 0.0 } } else { Along { right: 0.0, up: grow } }
     d.put_plane(at + 4, plane.of(a.z, b.z))
     d.put_plane(at + 7, plane.of(a.rw, b.rw))
     let k = at + HEAD
@@ -339,6 +392,12 @@ fn Draw.line(mut d: Draw, ia: u32, ib: u32, provoking: u32, mut w: World) {
             d.put_plane(k, p)
             k += 3
         }
+    }
+    if d.tests.is_smooth {
+        // Half a pixel to the left of it.
+        let k = 128.0 / long2.sqrt()
+        let (nx, ny) = ((-dy * k).round_ties_even().to_i32(), (dx * k).round_ties_even().to_i32())
+        return d.shape([(a.x - nx, a.y - ny), (b.x - nx, b.y - ny), (b.x + nx, b.y + ny), (a.x + nx, a.y + ny)], at.to_u32(), mut w)
     }
     let (from, to) = if is_flat { (x0, x0 + dx) } else { (y0, y0 + dy) }
     // The last pixel isn't drawn, so that lines that go on don't have it twice.
@@ -351,32 +410,30 @@ fn Draw.line(mut d: Draw, ia: u32, ib: u32, provoking: u32, mut w: World) {
         let (px, py) = if is_flat { (i, (y0 + (t - x0) * dy * grow).floor().to_i32()) } else { ((x0 + (t - y0) * dx * grow).floor().to_i32(), i) }
         if px < d.tests.left || px >= d.tests.right || py < d.tests.low || py >= d.tests.high { continue }
         if mask != 0 && (px & ~7 != sx || py & ~1 != sy) {
-            d.strip(sx, sy, mask, at.to_u32(), mut w)
+            d.strip(sx, sy, four(mask), at.to_u32(), mut w)
             mask = 0
         }
         sx = px & ~7
         sy = py & ~1
         mask = mask | 1 << ((py & 1) * 8 + (px & 7)).to_u32()
     }
-    if mask != 0 { d.strip(sx, sy, mask, at.to_u32(), mut w) }
+    if mask != 0 { d.strip(sx, sy, four(mask), at.to_u32(), mut w) }
 }
 
+/// How far it goes from one end of a line to the other with each pixel to the right and up, as part of 1.
 @derive(Copy)
-priv struct Along { grow: f32, is_flat: bool }
+priv struct Along { right: f32, up: f32 }
 
-priv fn Along.of(s: Along, a: f32, b: f32) -> (f32, f32, f32) {
-    let by = (b - a) * s.grow
-    if s.is_flat { (a, by, 0.0) } else { (a, 0.0, by) }
-}
+priv fn Along.of(s: Along, a: f32, b: f32) -> (f32, f32, f32) { (a, (b - a) * s.right, (b - a) * s.up) }
 
 // --- Strips -------------------------------------------------------------------------------------
 
-/// A strip with some pixels that are covered.
-priv fn Draw.strip(mut d: Draw, x: i32, y: i32, covered: u32, of: u32, mut w: World) {
-    let mask = covered
+/// A strip with some samples that are covered.
+priv fn Draw.strip(mut d: Draw, x: i32, y: i32, covered: u64, of: u32, mut w: World) {
+    let cover = covered & d.tests.samples
     let s = d.batch.count
     let p = of.to_u64()
-    // The depth of all 16.
+    // The depth of all 16, which is that of their middle for all samples.
     let across = all(x.to_f32() + 0.5 - d.planes[p]) + ramp()
     let up = y.to_f32() + 0.5 - d.planes[p + 1]
     if d.needs_depth { for r in 0..2u64 {
@@ -384,31 +441,52 @@ priv fn Draw.strip(mut d: Draw, x: i32, y: i32, covered: u32, of: u32, mut w: Wo
         std.simd.f32x8.store(std.simd.f32x8.min(std.simd.f32x8.max(z, all(0.0)), all(1.0)), mut d.batch.z.b, s * 64 + r * 32)
     } }
     if d.is_early {
-        mask = d.test(s, x, y, mask, of, true)
-        if mask == 0 { return }
-        d.passed += mask.popcount().to_u64()
+        cover = d.test(s, x, y, cover, of, true)
+        if cover == 0 { return }
+        d.passed += any_of(cover).popcount().to_u64()
         if d.surfaces.is_empty() { return }
     } else if d.tests.has_depth && d.tests.stencil.is_none() && d.linked.frag_depth == NONE {
-        mask = d.test(s, x, y, mask, of, false)
-        if mask == 0 { return }
+        cover = d.test(s, x, y, cover, of, false)
+        if cover == 0 { return }
     }
     d.batch.x[s] = x
     d.batch.y[s] = y
-    d.batch.mask[s] = mask
+    d.batch.cover[s] = cover
     d.batch.of[s] = of
     d.batch.count += 1
     if d.batch.count == 4 { d.shade(mut w) }
 }
 
-/// Looks at stencil and depth for a strip, and changes them if `is_real`. Answers which pixels stay.
-fn Draw.test(mut d: Draw, s: u64, x: i32, y: i32, covered: u32, of: u32, is_real: bool) -> u32 {
+/// Looks at stencil and depth for a strip, and changes them if `is_real`. Answers which samples stay.
+fn Draw.test(mut d: Draw, s: u64, x: i32, y: i32, covered: u64, of: u32, is_real: bool) -> u64 {
     if !d.tests.has_depth && d.tests.stencil.is_none() { return covered }
+    let (px, py, width) = (x.to_u64(), y.to_u64(), d.depth.image.width.to_u64())
+    let at = d.depth.from + py * width + px
+    if !d.depth.image.others.is_empty() {
+        let block = d.depth.image.block_at(px, py)
+        let writes = is_real && (d.tests.has_depth && d.tests.writes_depth || d.tests.stencil.is_some())
+        if writes && covered != four(any_of(covered)) { d.depth.image.split(block) }
+        if d.depth.image.others[block] & MIXED != 0 {
+            let out = d.test_sample(s, at, width, (covered & 0xFFFF).to_u32(), of, is_real).to_u64()
+            for k in 1..4u64 {
+                let shift = (k * 16).to_u32()
+                out = out | d.test_sample(s, d.depth.image.other(block, k, px, py), 8, (covered >> shift & 0xFFFF).to_u32(), of, is_real).to_u64() << shift
+            }
+            // Where all of it is new all samples are the same again.
+            if out == ALL && writes && d.tests.has_depth && d.tests.writes_depth && d.tests.stencil.is_none() && d.depth.image.stencil.is_empty() { d.depth.image.others[block] = d.depth.image.others[block] & ~MIXED }
+            return out
+        }
+    }
+    covered & four(d.test_sample(s, at, width, any_of(covered), of, is_real))
+}
+
+/// The same for one sample of each pixel, which are at `at` and the row above `step` further on.
+priv fn Draw.test_sample(mut d: Draw, s: u64, at: u64, step: u64, covered: u32, of: u32, is_real: bool) -> u32 {
     let out: u32 = 0
-    let width = d.depth.image.width.to_u64()
     for r in 0..2u64 {
         let mask = covered >> (r * 8).to_u32() & 0xFF
         if mask == 0 { continue }
-        let at = d.depth.from + (y.to_u64() + r) * width + x.to_u64()
+        let at = at + r * step
         let z = load_z(d.batch.z, s * 2 + r)
         let side: Option<Stencil> = if d.tests.stencil is .Some(both) { .Some(both[if d.planes[of.to_u64() + 2] > 0.0 { 0u64 } else { 1 }]) } else { .None }
         if side is .Some(t) { mask = d.stencil_in(t, at, mask) }

@@ -111,3 +111,5 @@ A plugin is a folder in `~/.config/hemo/plugins` with a `plugin.json` that says 
 ## License
 
 Hemoglobin is free software under the [GNU General Public License, version 3](LICENSE).
+
+Its data about characters and languages comes from Unicode, under the [Unicode License](UNICODE-LICENSE.txt).

@@ -1,10 +1,12 @@
-# Hemoglobin
+<h1><img src="docs/assets/hero.svg" alt="Hemoglobin"></h1>
 
 A web browser written from scratch in [Blood](https://blood-lang.org), for Linux. The command is `hemo`.
 
 Nothing in it comes from another browser: the HTML and CSS engines, layout, fonts, painting, JavaScript, the network code and the window are our own. It builds to one program of about 11 MB that needs nothing but the C library.
 
 It is made for people and for agents. People get a small, quiet window. Agents get any page as short text, and act on it with commands that say what they changed.
+
+<img src="docs/assets/readers.png" alt="A to-do list in the Hemoglobin window, next to the same page as the text that hemo snapshot prints and the changes that a click answers with.">
 
 **It is young.** Many sites work, some don't, and nobody has audited its security. Don't do your banking in it yet.
 
@@ -56,6 +58,8 @@ Every command prints what an agent, or a person at a terminal, wants to know nex
 A plugin is a folder in `~/.config/hemo/plugins` with a `plugin.json` that says which pages and requests it is about. `page.js` runs in those pages. `main.js` runs on its own and gets `hemo`: `hemo.command(name, help, f)` adds a command to the command line, to MCP and to the window at once, and `hemo.on('request', f)` can block or redirect requests. `plugin/plugins.blood` has the details.
 
 ## How it is built
+
+<img src="docs/assets/processes.svg" alt="Pages, frames and workers each run in a sealed process and only exchange messages with the browser process, which alone reaches the network, files and the window.">
 
 - **One process per document.** A page runs in a process that can't open files, connect to anything or start programs: after it starts, the kernel refuses all of that. It only exchanges messages with the browser process, and `engine/page/protocol.blood` is all it can say. Frames and Workers get processes of their own.
 - **The browser process trusts no page.** Cookies, origins, CORS and storage are enforced there, by what it knows itself.

@@ -1,0 +1,242 @@
+/// `navigator.storage.getDirectory()`: files that the scripts of an origin keep. They belong to its `CacheStore` and count with its
+/// caches: what there is is in memory, and what is in them is on the disk if the profile has a name.
+namespace hemo
+
+@derive(bind.Pack)
+struct StoredFile {
+    /// From the root on, which has an empty one: `/folder/file`.
+    path: str
+    is_folder: bool
+    /// The number of its file on the disk, or 0 as long as it is empty. That one knows its size and when it changed.
+    file: u64 = 0
+    /// What is in it, without a profile.
+    data: Vec<u8> = []
+    size: u64 = 0
+    /// In milliseconds since 1970.
+    changed: f64
+}
+
+@derive(bind.Pack)
+priv struct FileIndex { format: u32, owner: str, last: u64, files: Vec<StoredFile> }
+
+/// Another one when `StoredFile` changes. Then what is on the disk doesn't count any more.
+priv const FILE_FORMAT: u32 = 1
+/// How many one origin can have, and how long their paths can be.
+priv const MAX_KEPT_FILES: u64 = 100_000
+priv const MAX_PATH: u64 = 4096
+/// What each counts besides what is in it.
+priv const FILE_WEIGHT: u64 = 200
+
+/// `Out.File`
+fn Browser.ask_file(mut b: Browser, number: u32, id: u32, move ask: page.FileAsk) needs { Machine } {
+    let k = b.cache_store(number) ?? return
+    let answer = b.do_file(k, number, id, move ask) ?? return
+    if b.caches[k].changed { b.save_soon() }
+    let to = if answer is .Lost(held) { held } else { id }
+    if b.page(number) is .Some(i) { b.pages[i].send(.Filed { id: to, answer }) }
+}
+
+/// Does what a script asks. Nothing: it hears of that only when it fails.
+priv fn Browser.do_file(mut b: Browser, k: u64, number: u32, id: u32, move ask: page.FileAsk) -> Option<page.FileAnswer> needs { Machine } {
+    let (folder, room, owner) = (b.cache_folder(k), b.cache_room(k), b.caches[k].owner.clone())
+    let now = std.sys.Clock.wall().ns.to_f64() / 1.0e6
+    .Some(match move ask {
+        .Find { path, is_folder, create } => b.caches[k].find_file(path, is_folder, create, room, now)
+        .List(path) => b.caches[k].list_files(path)
+        .Read(path) => b.caches[k].read_file(path, folder, true)
+        .Take { path, hold, reads } => {
+            if b.is_taken(owner, path, .Some(hold)) { return .Some(.Taken) }
+            if b.locks.count({ l => l.page == number }) >= MAX_LOCKS { return .Some(.Full) }
+            let found = b.caches[k].read_file(path, folder, reads)
+            if found is .Data { .. } { b.locks.push(Lock { owner, name: hold_name(path, hold), page: number, id, shared: true, held: true }) }
+            found
+        }
+        .Write { id: held, at, data } => {
+            let path = b.held_file(number, held) ?? return .None
+            if b.caches[k].change_file(path, at, .Some(data), folder, room, now) { return .None }
+            .Lost(held)
+        }
+        .Cut { id: held, size } => {
+            let path = b.held_file(number, held) ?? return .None
+            if b.caches[k].change_file(path, size, .None, folder, room, now) { return .None }
+            .Lost(held)
+        }
+        .Drop { id: held, data } => {
+            let path = b.held_file(number, held) ?? return .Some(.Missing)
+            b.locks.retain { l => !(l.page == number && l.id == held) }
+            let .Some(bytes) = data else { return .Some(.Done) }
+            b.caches[k].put_file(path, move bytes, folder, room, now)
+        }
+        .Remove { path, recursive } => if b.is_taken(owner, path) { .Taken } else { b.caches[k].remove_files(path, recursive, folder) }
+        .Move { path, to } => if b.is_taken(owner, path) || b.is_taken(owner, to) { .Taken } else { b.caches[k].move_files(path, to, folder) }
+    })
+}
+
+// --- Who is at work on a file -------------------------------------------------------------------
+
+/// Scripts can ask for a lock with such a name themselves, and then they are in their own way.
+priv fn hold_name(path: str, hold: page.Hold) -> str { "\0$path\0${page.Hold.index(hold)}" }
+
+/// Whether somebody is at work on a file, or on something in a folder, so that nobody can have it like this. Pages that sleep let go of it.
+priv fn Browser.is_taken(mut b: Browser, owner: str, path: str, hold: Option<page.Hold> = .None) -> bool needs { Machine } {
+    let (file, inside) = ("\0$path\0", "\0$path/")
+    let friends = if hold is .Some(h) && !(h is .Alone) { hold_name(path, h) } else { "" }
+    let at_work = [l.page for l in b.locks if l.owner == owner && (l.name.starts_with(file) || l.name.starts_with(inside)) && l.name != friends]
+    let taken = false
+    for n in at_work { if !b.oust(n) && b.page(n).is_some() { taken = true } }
+    taken
+}
+
+/// The path of a file that a page has taken.
+priv fn Browser.held_file(b: Browser, number: u32, id: u32) -> Option<str> {
+    let l = b.locks.find({ l => l.page == number && l.id == id && l.name.starts_with("\0") && l.name.len() > 2 })?
+    .Some(l.name[1..l.name.len() - 2].clone())
+}
+
+// --- What there is ------------------------------------------------------------------------------
+
+priv fn CacheStore.file_at(s: CacheStore, path: str) -> Option<u64> { s.files.find_index({ f => f.path == path }) }
+
+priv fn CacheStore.has_folder(s: CacheStore, path: str) -> bool { path == "" || s.files.any({ f => f.is_folder && f.path == path }) }
+
+/// The folder that something is in.
+priv fn above(path: str) -> str { path[..path.rfind("/") ?? 0].clone() }
+
+priv fn CacheStore.find_file(mut s: CacheStore, path: str, is_folder: bool, create: bool, room: u64, now: f64) -> page.FileAnswer {
+    if path == "" { return if is_folder { .Done } else { .Other } }
+    if s.file_at(path) is .Some(i) { return if s.files[i].is_folder == is_folder { .Done } else { .Other } }
+    if !create || !s.has_folder(above(path)) { return .Missing }
+    if s.files.len() >= MAX_KEPT_FILES || path.len() > MAX_PATH || room < FILE_WEIGHT + path.len() { return .Full }
+    s.size += FILE_WEIGHT + path.len()
+    s.files.push(StoredFile { path: path.clone(), is_folder, changed: now })
+    s.changed = true
+    .Done
+}
+
+priv fn CacheStore.list_files(s: CacheStore, path: str) -> page.FileAnswer {
+    if !s.has_folder(path) { return .Missing }
+    let start = path.len() + 1
+    .Names([(f.path[start..].clone(), f.is_folder) for f in s.files if f.path.starts_with("$path/") && !f.path[start..].contains("/")])
+}
+
+/// `reads`: with what is in it.
+priv fn CacheStore.read_file(s: CacheStore, path: str, folder: str, reads: bool) -> page.FileAnswer needs { std.sys.Fs } {
+    if path == "" { return .Other }
+    let i = s.file_at(path) ?? return .Missing
+    let f: view StoredFile = s.files[i]
+    if f.is_folder { return .Other }
+    let data = if !reads { [] } else if f.file == 0 { f.data.clone() } else { std.sys.Fs.read("$folder/${f.file}") ?? return .Missing }
+    .Data { data, changed: f.changed }
+}
+
+/// Puts bytes into a file from `at` on, or cuts it there. Answers whether there is room.
+priv fn CacheStore.change_file(mut s: CacheStore, path: str, at: u64, data: Option<Vec<u8>>, folder: str, room: u64, now: f64) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let i = s.file_at(path) ?? return true
+    let size = if data is .Some(bytes) { std.num.max(s.files[i].size, at.saturating_add(bytes.len())) } else { at }
+    if size > page.MAX_KEPT_FILE || size > s.files[i].size + room { return false }
+    if folder == "" {
+        if size > s.files[i].size { s.files[i].data.append_move(Vec.zeroed_u8(size - s.files[i].size)) } else { s.files[i].data.truncate(size) }
+        if data is .Some(bytes) { for j in 0..bytes.len() { s.files[i].data[at + j] = bytes[j] } }
+    } else {
+        if s.files[i].file == 0 {
+            make_private(folder)
+            s.last += 1
+            s.files[i].file = s.last
+            s.changed = true
+        }
+        if (try write_file("$folder/${s.files[i].file}", at, data)).is_err() { return false }
+    }
+    s.size = s.size - s.files[i].size + size
+    s.files[i].size = size
+    s.files[i].changed = now
+    true
+}
+
+// shortcut: `flush` of a script doesn't wait for the disk, so a power failure can lose what was written last; `Fs.sync` once somebody misses it
+priv fn write_file(path: str, at: u64, data: Option<Vec<u8>>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWriteCreate)?
+    let r = try {
+        if data is .Some(bytes) {
+            let done: u64 = 0
+            while done < bytes.len() { done += std.sys.Fs.write_at(fd, at + done, bytes.view_range(done, bytes.len()))? }
+        } else { std.sys.Fs.truncate(fd, at)? }
+    }
+    std.sys.Fs.close(move fd)?
+    r?
+}
+
+/// Gives a file all that is in it at once.
+priv fn CacheStore.put_file(mut s: CacheStore, path: str, move data: Vec<u8>, folder: str, room: u64, now: f64) -> page.FileAnswer needs { std.sys.Fs, std.os.Libc } {
+    let i = s.file_at(path) ?? return .Missing
+    let size = data.len()
+    if size > page.MAX_KEPT_FILE || size > s.files[i].size + room { return .Full }
+    let old = s.files[i].file
+    if folder == "" { s.files[i].data = move data } else {
+        make_private(folder)
+        s.last += 1
+        if (try std.sys.Fs.write_atomic("$folder/${s.last}", data)).is_err() { return .Full }
+        s.files[i].file = s.last
+        if old != 0 { std.sys.Fs.remove("$folder/$old") ?? () }
+    }
+    s.size = s.size - s.files[i].size + size
+    s.files[i].size = size
+    s.files[i].changed = now
+    s.changed = true
+    .Done
+}
+
+/// The root itself stays, but there is nothing in it any more.
+priv fn CacheStore.remove_files(mut s: CacheStore, path: str, recursive: bool, folder: str) -> page.FileAnswer needs { std.sys.Fs } {
+    if path != "" && s.file_at(path).is_none() { return .Missing }
+    let inside = "$path/"
+    if path != "" && !recursive && s.files.any({ f => f.path.starts_with(inside) }) { return .NotEmpty }
+    for f in s.files {
+        if f.path != path && !f.path.starts_with(inside) { continue }
+        s.size -= f.size + FILE_WEIGHT + f.path.len()
+        if f.file != 0 { std.sys.Fs.remove("$folder/${f.file}") ?? () }
+    }
+    s.files.retain { f => f.path != path && !f.path.starts_with(inside) }
+    s.changed = true
+    .Done
+}
+
+/// Gives something another path. A file that is there already goes.
+priv fn CacheStore.move_files(mut s: CacheStore, path: str, to: str, folder: str) -> page.FileAnswer needs { std.sys.Fs } {
+    if path == "" || s.file_at(path).is_none() || !s.has_folder(above(to)) { return .Missing }
+    if path == to { return .Done }
+    if to.starts_with("$path/") || s.has_folder(to) || to.len() > MAX_PATH { return .Other }
+    if s.file_at(to).is_some() { let _ = s.remove_files(to, false, folder) }
+    for f in mut s.files {
+        if f.path != path && !f.path.starts_with("$path/") { continue }
+        let new = "$to${f.path[path.len()..]}"
+        s.size = s.size - f.path.len() + new.len()
+        f.path = new
+    }
+    s.changed = true
+    .Done
+}
+
+// --- On the disk --------------------------------------------------------------------------------
+
+/// Reads what was written down of the files of an origin.
+fn CacheStore.load_files(mut s: CacheStore, folder: str) needs { std.sys.Fs } {
+    let .Ok(x) = (try unpack<FileIndex>(std.sys.Fs.read("$folder/files") ?? [])) else { return }
+    if x.format != FILE_FORMAT || x.owner != s.owner { return }
+    s.last = std.num.max(s.last, x.last)
+    s.files = x.files.clone()
+    for f in mut s.files {
+        if f.file != 0 && (try std.sys.Fs.stat("$folder/${f.file}")) is .Ok(about) {
+            f.size = about.len
+            f.changed = about.modified.ns.to_f64() / 1.0e6
+        } else {
+            f.file = 0
+            f.size = 0
+        }
+        s.size += f.size + FILE_WEIGHT + f.path.len()
+    }
+}
+
+fn CacheStore.save_files(s: CacheStore, folder: str) needs { std.sys.Fs } {
+    if s.files.is_empty() { return std.sys.Fs.remove("$folder/files") ?? () }
+    std.sys.Fs.write_atomic("$folder/files", pack(FileIndex { format: FILE_FORMAT, owner: s.owner.clone(), last: s.last, files: s.files.clone() })) ?? ()
+}

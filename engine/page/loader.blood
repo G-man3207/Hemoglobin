@@ -32,6 +32,10 @@ pub struct Loader {
     modules: Map<str, ModuleState>
     needs: Map<u32, Vec<str>>
     roots: Vec<Root>
+    /// The ones that just didn't come, and why. Whoever wants one the next time asks for it again.
+    gone: Map<str, str>
+    /// Scripts that were asked for with cookies. What they import is asked for like that, too.
+    with_cookies: Set<str>
     map: ImportMap
 
     // --- Links and pictures: `resources.blood`
@@ -59,7 +63,7 @@ pub struct Loader {
     icon: str
     /// The browser knows that the script of this service worker has run, or that it can't.
     announced: bool = false
-    /// That of the last module of an element.
+    /// That of the last script that had one: what scripts import goes by it.
     nonce: str = ""
     /// The promise of the module that this Worker is.
     runs: js.Object = js.NO_OBJECT
@@ -140,7 +144,7 @@ fn Loader.new() -> Loader {
     Loader {
         parser: html.Parser.new(), decoder: html.Decoder.new(.None), parsing: .Idle, shape: .Html, whole: [], loads: [],
         arrived: std.VecDeque.new(), scout: html.Scout.new(), ahead: [], fonts: Set.new(), sources: Map.new(), waiting: dom.NONE, late: [], in_order: [],
-        any_order: [], modules: Map.new(), needs: Map.new(), roots: [], map: ImportMap { names: [], scopes: [] },
+        any_order: [], modules: Map.new(), needs: Map.new(), roots: [], gone: Map.new(), with_cookies: Set.new(), map: ImportMap { names: [], scopes: [], hashes: Map.new(), settled: Map.new() },
         links: Map.new(), blocking: [], imports: [], shown: Map.new(), pictures: Map.new(), lazy: [], shows_all: false, refresh: .None,
         scroll: .None, title: "", icon: "", stage: .Parsing, patience: 1000, began: 0.0, leaving: .None,
     }
@@ -150,6 +154,7 @@ fn Loader.new() -> Loader {
 pub fn Loader.trace(l: Loader, mut m: js.Marker) {
     for i in 0..l.roots.len() { if l.roots[i].who is .Import(promise) { m.object(promise) } }
     l.modules.for_each { _, s => if s is .Failed(e) { m.value(e) } }
+    l.sources.for_each { _, s => if s is .Broken(e) { m.value(e) } }
 }
 
 /// The nodes that must not be freed although they may be outside the document.
@@ -276,7 +281,7 @@ fn Page.manner_of(p: Page, n: dom.NodeId) -> Manner {
 fn is_use(d: dom.Dom, n: dom.NodeId) -> bool { d.nodes[n.i].space == .Svg && d.tag_name(n) == "use" }
 
 priv fn manner_in(crossorigin: Option<str>) -> Manner {
-    if crossorigin is .Some(x) { Manner { mode: .Cors, credentials: if x == "use-credentials" { .Include } else { .SameOrigin } } } else { Manner {} }
+    if crossorigin is .Some(x) { Manner { mode: .Cors, credentials: if x.eq_ignore_ascii_case("use-credentials") { .Include } else { .SameOrigin } } } else { Manner {} }
 }
 
 fn attr_of(d: dom.Dom, n: dom.NodeId, name: str) -> Option<str> { if d.attr(n, name) is .Some(v) { .Some(v.to_owned()) } else { .None } }
@@ -339,7 +344,7 @@ fn Page.load(mut p: Page, wanted: str, purpose: Purpose, move what: What, how: M
         p.loader.arrived.push_back(move load)
         return
     }
-    p.note_request(id, address, match purpose { .Script => "script", .Style if load.what is .Import(_) => "css", .Style => "link", .Track => "track", .Font => "css", _ => if load.what is .Hint(_) { "link" } else if how.by_style { "css" } else { "img" } })
+    p.note_request(id, address, match purpose { .Script | .Json | .Text => "script", .Style if load.what is .Module(_) => "script", .Style if load.what is .Import(_) => "css", .Style => "link", .Track => "track", .Font => "css", _ => if load.what is .Hint(_) { "link" } else if how.by_style { "css" } else { "img" } })
     p.loader.loads.push(move load)
     p.out.push(.Fetch(Request {
         id, url: address.clone(), method: "GET", headers: [], body: [], purpose, mode: how.mode, credentials: how.credentials,
@@ -375,10 +380,11 @@ fn Page.look_ahead(mut p: Page) {
         let address = (f.attr(if f.is_script { "src" } else { "href" }) ?? "").trim()
         if !wanted || address == "" { continue }
         let u = p.upgraded((web.resolve(p, address) ?? continue).text())
-        if !p.would_allow(PolicyAsk { directive: if f.is_script { "script-src-elem" } else { "style-src-elem" }, address: u.clone(), nonce: f.attr("nonce") ?? "", integrity: f.attr("integrity") ?? "" }) { continue }
+        let integrity = f.attr("integrity") ?? if how.mode == .Cors { p.loader.map.hashes.get_cloned(u) ?? "" } else { "" }
+        if !p.would_allow(PolicyAsk { directive: if f.is_script { "script-src-elem" } else { "style-src-elem" }, address: u.clone(), nonce: f.attr("nonce") ?? "", integrity: integrity.clone() }) { continue }
         if u.starts_with("data:") || u.starts_with("blob:") || p.loader.loads.any({ l => l.asked == u }) || p.loader.ahead.any({ l => l.asked == u }) { continue }
-        let what: What = .Ahead { purpose: if f.is_script { .Script } else { .Style }, mode: how.mode, credentials: how.credentials, integrity: f.attr("integrity") ?? "" }
-        p.load(u, if f.is_script { .Script } else { .Style }, move what, Manner { holds: false, ..how }, f.attr("integrity") ?? "")
+        let what: What = .Ahead { purpose: if f.is_script { .Script } else { .Style }, mode: how.mode, credentials: how.credentials, integrity: integrity.clone() }
+        p.load(u, if f.is_script { .Script } else { .Style }, move what, Manner { holds: false, ..how }, integrity)
     }
 }
 
@@ -421,10 +427,7 @@ priv fn Page.arrive(mut p: Page, move l: Load) {
         return
     }
     // Policies have said why themselves.
-    if l.problem is .Some(why) && why != "" && !(l.what is .Hint(_) | .Document) {
-        let text = "Failed to load ${shortest(l.url)}: $why"
-        p.out.push(.Console(Message { level: .Error, text: move text, url: p.opening.url.clone(), line: 0, column: 0 }))
-    }
+    if l.problem is .Some(why) && why != "" && !(l.what is .Hint(_) | .Document) { p.say(.Error, "Failed to load ${shortest(l.url)}: $why") }
     match l.what {
         .Document => p.end_document(l.head)
         .Script(n) => p.script_came(n, l)
@@ -446,11 +449,14 @@ fn Page.tell(mut p: Page, n: dom.NodeId, type: str) {
     web.fire_later(mut p, target, type, js.UNDEFINED)
 }
 
+/// Writes something into the console.
+fn Page.say(mut p: Page, level: Level, move text: str) { p.out.push(.Console(Message { level, text: move text, url: p.opening.url.clone(), line: 0, column: 0 })) }
+
 /// An address for a message: `data:` ones can be endless.
 priv fn shortest(url: str) -> str { if url.len() > 200 { "${url[..url.floor_char_boundary(100)]}..." } else { url.clone() } }
 
 /// The text of a file that is always in UTF-8, such as a module.
-fn Load.text(l: Load) -> str { html.decode_file(l.data, .None, "utf-8") }
+fn Load.text(l: Load) -> str { html.decode_utf8(l.data) }
 
 /// The encoding of the document, by the standard's name.
 pub fn Page.encoding(p: Page) -> str { p.loader.decoder.name() }
@@ -583,19 +589,15 @@ priv fn Page.end_document(mut p: Page, h: Option<Head>) {
 
 /// This page is a Worker, and its script is there.
 priv fn Page.start_worker(mut p: Page) {
-    let text = html.decode_file(p.loader.whole, .None, "utf-8")
+    let text = html.decode_utf8(p.loader.whole)
     let address = p.opening.url.clone()
     p.loader.whole = []
     p.loader.parsing = .Over
     p.loader.stage = .Loaded
     p.ready = .Complete
     if p.opening.module {
-        match try js.compile_module(mut p, text, address) {
-            .Ok(id) => {
-                p.need(id, address)
-                p.loader.roots.push(Root { who: .Worker, key: "", module: id })
-                p.check_roots()
-            }
+        match try p.new_module(text, address, 1, .SameOrigin) {
+            .Ok(id) => p.wait_for(.Worker, "", id)
             .Err(e) => p.refuse_worker(e.value)
         }
         return

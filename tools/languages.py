@@ -95,7 +95,7 @@ def patterns(words, shapes, calendar, clocks):
         if set(key) <= set(FIELDS) and not re.search('EB|vvvv', key) and (short == key or short not in formats['availableFormats']):
             # Swiss German has the year of the week once, where everybody has the year.
             shapes[short] = quoted(pattern).replace('Y', 'y')
-    shapes['G'] = 'G'
+    for field in 'Gmsv': shapes[field] = field
     # Scripts ask for `EEE` and never for `E`, so how wide that is in the pattern doesn't matter.
     for key, pattern in shapes.items():
         keep = "'" if 'EE' not in key else "'Ec"
@@ -306,7 +306,7 @@ def common(part):
     """What most languages say, for those things that all of them say and that nothing else can stand for."""
     root = {}
     for key in full['sv'][part]:
-        if next_key(key) or key == 'money' if part else set(key) & set('Gv') and key != 'Gy': continue
+        if next_key(key) or key == 'money' if part else set(key) & set('Gv') and key not in ('G', 'Gy', 'v'): continue
         if not all(key in full[t][part] for t in tops): continue
         value, n = collections.Counter(full[t][part][key] for t in tops).most_common(1)[0]
         if n > 2: root[key] = value

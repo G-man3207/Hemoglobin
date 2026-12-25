@@ -1,0 +1,315 @@
+/// What the garbage collector frees: structs, arrays and exceptions. They are cells in the heap of the scripts, of the
+/// kind `js.Kind.Wasm`, so both worlds can hold each other. A reference to one is the value that scripts have for it,
+/// and a small number as a reference is a number of theirs.
+namespace wasm
+
+/// In place of a type: an exception. Its first item is its tag, and behind that is what it brings.
+pub const EXCEPTION: u32 = 0xFFFF_FFFF
+/// What one array may have, in items of 8 bytes.
+priv const MOST_ITEMS: u64 = 1 << 26
+
+/// How many bytes an element takes, as a power of two. Small ones share an item of 8 bytes, the first in its low bits.
+fn Field.size(f: Field) -> u64 { match f.kind { .I32 | .F32 => if f.narrow == 8 { 0 } else if f.narrow == 16 { 1 } else { 2 }, .V128 => 4, _ => 3 } }
+
+priv fn item(bits: u64) -> js.Value { js.Value { bits } }
+
+/// The cell of a struct or an array, unless it is null: other references don't get here.
+@inline(always)
+priv fn cell_of(bits: u64) -> Option<u32> { if item(bits).is_obj() { .Some(item(bits).index()) } else { .None } }
+
+priv fn length_of(vm: js.Vm, cell: u32) -> u64 { if vm.objs[cell].kind is .Wasm { len, .. } { len.to_u64() } else { 0 } }
+
+@inline(always)
+priv fn element(vm: js.Vm, cell: u32, i: u64, size: u64) -> u64 {
+    if size == 3 { return vm.objs[cell].items[i].bits }
+    let share = 3 - size
+    vm.objs[cell].items[i >> share].bits >> ((i & (1u64 << share) - 1) << size + 3) & (1u64 << (8u64 << size)) - 1
+}
+
+@inline(always)
+priv fn put_element(mut vm: js.Vm, cell: u32, i: u64, size: u64, v: u64) {
+    if size == 3 {
+        vm.objs[cell].items[i] = item(v)
+        return
+    }
+    let share = 3 - size
+    let shift = (i & (1u64 << share) - 1) << size + 3
+    let mask = (1u64 << (8u64 << size)) - 1 << shift
+    vm.objs[cell].items[i >> share] = item(vm.objs[cell].items[i >> share].bits & ~mask | v << shift & mask)
+}
+
+/// A small number with its sign, as one of 32 bits.
+priv fn with_sign(v: u64, bits: u64) -> u64 { if bits == 8 { v.to_i8().to_i32().to_u32().to_u64() } else if bits == 16 { v.to_i16().to_i32().to_u32().to_u64() } else { v } }
+
+/// `struct.new`. `empty`: every field gets the first value of its type, and not what is at `at`.
+@inline(never)
+fn Store.new_struct(s: Store, mut vm: js.Vm, kind: u32, stack: [u64], at: u64, empty: bool) -> u64 {
+    let items: Vec<js.Value> = []
+    let refs = false
+    let from = at
+    for f in s.kinds[kind].fields {
+        for i in 0..f.kind.size() {
+            let v = if empty { s.first_of(f.kind) } else { stack[from + i] }
+            items.push(item(if f.narrow != 0 { v & (1u64 << f.narrow.to_u64()) - 1 } else { v }))
+        }
+        from += f.kind.size()
+        if f.kind.is_ref() { refs = true }
+    }
+    let len = items.len().to_u32()
+    vm.new_wasm(kind, len, refs, move items).bits
+}
+
+/// `struct.get` and `struct.set`: the word has the sign for a small number, or 128 for two items.
+@inline(never)
+fn read_field(vm: js.Vm, mut stack: [u64], a: u64, b: u64, i: u64, word: u64) -> Option<Trap> {
+    let cell = cell_of(stack[b]) ?? return .Some(.Null)
+    if word == 128 { stack[a + 1] = vm.objs[cell].items[i + 1].bits }
+    stack[a] = with_sign(vm.objs[cell].items[i].bits, word)
+    .None
+}
+
+@inline(never)
+fn write_field(mut vm: js.Vm, stack: [u64], a: u64, b: u64, i: u64, word: u64) -> Option<Trap> {
+    let cell = cell_of(stack[b]) ?? return .Some(.Null)
+    if word == 128 { vm.objs[cell].items[i + 1] = item(stack[a + 1]) }
+    vm.objs[cell].items[i] = item(if word is 8 | 16 { stack[a] & (1u64 << word) - 1 } else { stack[a] })
+    .None
+}
+
+/// `array.get` and `array.set`: the word has the size of an element, and above 8 bits the sign for a small number.
+@inline(never)
+fn read_element(vm: js.Vm, mut stack: [u64], a: u64, b: u64, c: u64, word: u64) -> Option<Trap> {
+    let cell = cell_of(stack[b]) ?? return .Some(.Null)
+    let i = stack[c]
+    if i >= length_of(vm, cell) { return .Some(.Array) }
+    if word == 4 {
+        stack[a] = vm.objs[cell].items[2 * i].bits
+        stack[a + 1] = vm.objs[cell].items[2 * i + 1].bits
+    } else { stack[a] = with_sign(element(vm, cell, i, word & 0xFF), word >> 8) }
+    .None
+}
+
+@inline(never)
+fn write_element(mut vm: js.Vm, stack: [u64], a: u64, b: u64, c: u64, word: u64) -> Option<Trap> {
+    let cell = cell_of(stack[b]) ?? return .Some(.Null)
+    let i = stack[c]
+    if i >= length_of(vm, cell) { return .Some(.Array) }
+    set_element(mut vm, cell, i, word, stack[a], if word == 4 { stack[a + 1] } else { 0 })
+    .None
+}
+
+priv fn set_element(mut vm: js.Vm, cell: u32, i: u64, size: u64, lo: u64, hi: u64) {
+    if size != 4 { return put_element(mut vm, cell, i, size, lo) }
+    vm.objs[cell].items[2 * i] = item(lo)
+    vm.objs[cell].items[2 * i + 1] = item(hi)
+}
+
+fn array_length(vm: js.Vm, bits: u64) -> Option<u64> { if cell_of(bits) is .Some(cell) { .Some(length_of(vm, cell)) } else { .None } }
+
+/// All other instructions for arrays. What they take starts at `a`, and their result goes there. `word`: the number of the
+/// instruction, and above 32 bits the type. `second`: the segment, or how many elements there are.
+@inline(never)
+fn Store.array_do(mut s: Store, mut vm: js.Vm, word: u64, second: u64, mut stack: [u64], a: u64) -> Option<Trap> {
+    let (code, kind) = (word & 0xFF, (word >> 32).to_u32())
+    let f = s.kinds[kind].fields[0]
+    let (size, width) = (f.size(), f.kind.size())
+    if code <= 10 {
+        let n = match code { 6 => stack[a + width], 7 => stack[a], 8 => second, _ => stack[a + 1] }
+        let count = (n << size) + 7 >> 3
+        if count > MOST_ITEMS || vm.live + vm.debt > js.MAX_DEBT { return .Some(.TooLarge) }
+        let v = if code == 6 { stack[a] } else if code == 7 { s.first_of(f.kind) } else { 0 }
+        // The same number in every part of an item.
+        if size < 3 {
+            v &= (1u64 << (8u64 << size)) - 1
+            for k in size..3 { v |= v << (8u64 << k) }
+        }
+        let items: Vec<js.Value> = Vec.filled(count, item(v))
+        if code == 6 && size == 4 { for i in 0..n { items[2 * i + 1] = item(stack[a + 1]) } }
+        if code == 9 {
+            let from = stack[a]
+            let data: view Vec<u8> = s.instances[s.instance].data[second]
+            if !has_room(data.len(), from, n << size) { return .Some(.Data) }
+            for i in 0..n << size { items[i >> 3] = item(items[i >> 3].bits | data[from + i].to_u64() << (i & 7) * 8) }
+        }
+        if code == 10 {
+            let from = stack[a]
+            let all: view Vec<u64> = s.instances[s.instance].elements[second]
+            if !has_room(all.len(), from, n) { return .Some(.Elements) }
+            for i in 0..n { items[i] = item(all[from + i]) }
+        }
+        let made = vm.new_wasm(kind, n.to_u32(), f.kind.is_ref(), move items).bits
+        if code == 8 {
+            let cell = item(made).index()
+            for i in 0..n { set_element(mut vm, cell, i, size, stack[a + i * width], if size == 4 { stack[a + i * width + 1] } else { 0 }) }
+        }
+        stack[a] = made
+        return .None
+    }
+    let cell = cell_of(stack[a]) ?? return .Some(.Null)
+    let to = stack[a + 1]
+    if code == 16 {
+        let n = stack[a + 2 + width]
+        if !has_room(length_of(vm, cell), to, n) { return .Some(.Array) }
+        for i in to..to + n { set_element(mut vm, cell, i, size, stack[a + 2], stack[a + 3]) }
+        return .None
+    }
+    if code == 17 {
+        let other = cell_of(stack[a + 2]) ?? return .Some(.Null)
+        let (from, n) = (stack[a + 3], stack[a + 4])
+        if !has_room(length_of(vm, cell), to, n) || !has_room(length_of(vm, other), from, n) { return .Some(.Array) }
+        for i in 0..n {
+            // They may be the same, and overlap.
+            let k = if to <= from { i } else { n - 1 - i }
+            if size == 4 {
+                set_element(mut vm, cell, to + k, 4, vm.objs[other].items[2 * (from + k)].bits, vm.objs[other].items[2 * (from + k) + 1].bits)
+            } else { put_element(mut vm, cell, to + k, size, element(vm, other, from + k, size)) }
+        }
+        return .None
+    }
+    let (from, n) = (stack[a + 2], stack[a + 3])
+    if !has_room(length_of(vm, cell), to, n) { return .Some(.Array) }
+    if code == 18 {
+        if !has_room(s.instances[s.instance].data[second].len(), from, n << size) { return .Some(.Data) }
+        // As if it were an array of bytes.
+        for i in 0..n << size { put_element(mut vm, cell, (to << size) + i, 0, s.instances[s.instance].data[second][from + i].to_u64()) }
+        return .None
+    }
+    if !has_room(s.instances[s.instance].elements[second].len(), from, n) { return .Some(.Elements) }
+    for i in 0..n { vm.objs[cell].items[to + i] = item(s.instances[s.instance].elements[second][from + i]) }
+    .None
+}
+
+// --- What something is --------------------------------------------------------------------------
+
+/// A type as part of an instruction. `null`: with nothing at all.
+fn Heap.coded(h: Heap, null: bool) -> u64 {
+    let code: u64 = if h is .Kind(i) { i.to_u64() } else { 1 << 32 }
+    for i in 0..HEAPS.len() { if HEAPS[i] == h { code |= i } }
+    if null { code | 1 << 63 } else { code }
+}
+
+/// Whether a reference leads to something of the type in `word`.
+@inline(never)
+fn Store.is_one(s: Store, vm: js.Vm, bits: u64, word: u64) -> bool {
+    let want = if word >> 32 & 1 != 0 { HEAPS[word & 0xFF] } else { Heap.Kind(word.to_u32()) }
+    let null = word >> 63 != 0
+    if s.is_below(want, .Func) { return if bits == 0 { null } else { s.is_below(.Kind(s.funcs[(bits - 1).to_u32()].signature), want) } }
+    if bits == s.null { return null }
+    if want is .Extern | .Exn { return true }
+    s.is_below(s.kind_of(vm, bits), want)
+}
+
+/// What the page or a module has made: `Any` is something of the page.
+pub fn Store.kind_of(s: Store, vm: js.Vm, bits: u64) -> Heap {
+    let v = item(bits)
+    if v.is_num() { return if small_number(v) is .Some(_) { .I31 } else { .Any } }
+    if v.is_obj() && vm.objs[v.index()].kind is .Wasm { type, .. } && type != EXCEPTION { .Kind(type) } else { .Any }
+}
+
+/// A number that a reference can be: of 31 bits, with its sign.
+priv fn small_number(v: js.Value) -> Option<i32> {
+    let n = v.as_num().to_i32()
+    if n.to_f64().to_bits() == v.bits && n >= -0x4000_0000 && n < 0x4000_0000 { .Some(n) } else { .None }
+}
+
+/// `ref.i31`
+fn as_ref(v: u64) -> u64 { js.Value.num(((v << 33).to_i64() >> 33).to_f64()).bits }
+
+/// `i31.get_s` and `i31.get_u`
+fn from_ref(bits: u64, signed: bool) -> Option<u64> {
+    let v = item(bits)
+    if !v.is_num() { return .None }
+    let n = v.as_num().to_i32().to_u32()
+    .Some((if signed { n } else { n & 0x7FFF_FFFF }).to_u64())
+}
+
+// --- Exceptions ---------------------------------------------------------------------------------
+
+/// Code in which exceptions are caught.
+struct Handler {
+    /// Where that is. Whoever throws or calls there is behind the first and up to the last.
+    from: u32
+    to: u32
+    /// Where on the stack what an exception brings goes, and how many blocks are around it.
+    place: u64
+    level: u64
+    clauses: Vec<Clause>
+    /// For `delegate`: whoever stands inside of more blocks than that isn't asked.
+    passes: Option<u64> = .None
+}
+
+/// Who catches which one, and where the code goes on then.
+@derive(Copy)
+struct Clause {
+    /// Nothing for all.
+    tag: Option<u32>
+    pad: u32
+    /// Where the exception itself goes.
+    itself: Itself
+}
+
+@derive(Copy, Eq)
+enum Itself { Nowhere, First, Last }
+
+/// `throw`: what it brings is at `at`.
+fn Store.new_exception(s: Store, mut vm: js.Vm, tag: u32, stack: [u64], at: u64) -> u64 {
+    let items: Vec<js.Value> = [js.Value.int(tag.to_u64())]
+    let from = at
+    for t in s.signature(s.tags[tag]).params {
+        for i in 0..t.size() { items.push(item(stack[from + i])) }
+        from += t.size()
+    }
+    let len = items.len().to_u32()
+    vm.new_wasm(EXCEPTION, len, true, move items).bits
+}
+
+/// The tag of an exception, if it is one.
+pub fn tag_of(vm: js.Vm, v: js.Value) -> Option<u32> { if v.is_obj() && vm.objs[v.index()].kind is .Wasm { type: EXCEPTION, .. } { .Some(vm.objs[v.index()].items[0].as_num().to_u32()) } else { .None } }
+
+/// The body that code belongs to: the last one that starts before it.
+fn Store.body_at(s: Store, pc: u64) -> u64 {
+    let (low, high) = (0u64, s.bodies.len())
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if s.bodies[middle].at.to_u64() < pc { low = middle } else { high = middle }
+    }
+    low
+}
+
+/// An exception is under way from where the code stands. Answers whether one of the calls since the last one from outside
+/// catches it. Then the code goes on there.
+pub fn Store.raise(mut s: Store, vm: js.Vm, e: u64) -> bool {
+    let tag = tag_of(vm, item(e)) ?? return false
+    loop {
+        let body = s.body_at(s.pc.to_u64())
+        let from = if body == 0 { 0 } else { s.bodies[body - 1].handlers.to_u64() }
+        let most = std.u64.MAX
+        for i in from..s.bodies[body].handlers.to_u64() {
+            let (after, up_to, level) = (s.handlers[i].from, s.handlers[i].to, s.handlers[i].level)
+            if s.pc <= after || s.pc > up_to || level > most { continue }
+            if s.handlers[i].passes is .Some(l) { most = l }
+            for c in s.handlers[i].clauses {
+                if c.tag is .Some(t) && s.instances[s.instance].tags[t] != tag { continue }
+                let at = s.base.to_u64() + s.handlers[i].place
+                if c.itself == .First {
+                    s.stack[at] = e
+                    at += 1
+                }
+                let cell = item(e).index()
+                if c.tag.is_some() {
+                    for k in 1..vm.objs[cell].items.len() {
+                        s.stack[at] = vm.objs[cell].items[k].bits
+                        at += 1
+                    }
+                }
+                if c.itself == .Last { s.stack[at] = e }
+                s.pc = c.pad
+                return true
+            }
+        }
+        let f = s.frames.get_cloned(s.frames.len() - 1) ?? return false
+        if f.pc == 0 { return false }
+        let _ = s.frames.try_pop()
+        s.come_back(f)
+    }
+}

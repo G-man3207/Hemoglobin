@@ -1,0 +1,444 @@
+/// Makes the code of a shader shorter once it is there. `emit.blood` copies values freely and takes new registers for each.
+/// Here instructions read values from where they came from, what nobody needs goes, and registers are used again.
+namespace gl
+
+/// Registers that were taken together. They stay next to each other.
+@derive(Copy)
+struct Group { at: u32, size: u32 }
+
+/// So many registers may a shader have in the end.
+const MAX_REGS: u32 = 0x6000
+/// How many loops and rounds through them are looked at: more is more than any shader needs that is no trap.
+priv const MAX_LOOPS: u64 = 1024
+priv const MAX_ROUNDS: u32 = 64
+/// How far apart two instructions may be that become one.
+priv const NEAR: u32 = 100
+
+priv const NOTHING: Ins = Ins { op: .Move, n: 0, dw: 0, aw: 0, bw: 0, cw: 0, d: 0, a: 0, b: 0, c: 0 }
+
+/// A yes or no for each register.
+@derive(Eq)
+priv struct Marks { words: Vec<u64> }
+
+priv fn Marks.none(n: u64) -> Marks { Marks { words: Vec.filled(n / 64 + 1, 0) } }
+
+priv fn Marks.has(m: Marks, r: u32) -> bool { m.words[r / 64] >> (r % 64) & 1 != 0 }
+
+priv fn Marks.add(mut m: Marks, r: u32) { m.words[r / 64] = m.words[r / 64] | 1u64 << (r % 64) }
+
+priv fn Marks.drop(mut m: Marks, r: u32) { m.words[r / 64] = m.words[r / 64] & ~(1u64 << (r % 64)) }
+
+priv fn Marks.join(mut m: Marks, other: Marks) { for i in 0..m.words.len() { m.words[i] = m.words[i] | other.words[i] } }
+
+priv struct Tidier {
+    code: Vec<Ins>
+    lookups: Vec<Lookup>
+    /// The first has all that comes in from outside and goes out in the end. It stays where it is.
+    groups: Vec<Group>
+    group_of: Vec<u32>
+    /// For each instruction the first before it that jumps to it, and the last after it that goes back to it, or `NONE`.
+    jumped_from: Vec<u32>
+    again_from: Vec<u32>
+}
+
+/// Which registers were copied, and are still what they were copied from. Times are places in the code, from 1 on.
+priv struct Copies { of: Vec<u32>, since: Vec<u32>, written: Vec<u32> }
+
+// --- What instructions read and write -----------------------------------------------------------
+
+/// How many registers an instruction reads through `a`, `b` and `c`. Those with one operand name it as `b`, too.
+priv fn Ins.takes(x: Ins) -> [u64; 3] {
+    let n = x.n.to_u64()
+    match x.op {
+        .Mad | .Mix | .Smooth | .Select | .MoveIf => [n, n, n]
+        .Give => [n, 1, 1]
+        .Reach | .UnpackSnorm | .UnpackUnorm | .UnpackHalf => [1, 0, 0]
+        .PackSnorm | .PackUnorm | .PackHalf => [2, 0, 0]
+        .Take | .Word => [0, 1, 0]
+        .JumpIfNot | .JumpIfNone | .Again | .Kill => [0, 0, 1]
+        .Jump | .End | .Texture => [0, 0, 0]
+        _ => [n, n, 0]
+    }
+}
+
+/// How many it writes. `Give` writes somewhere in a group.
+priv fn Ins.gives(x: Ins) -> u64 {
+    match x.op {
+        .Jump | .JumpIfNot | .JumpIfNone | .Again | .Kill | .End | .Give => 0
+        .Dot | .Reach | .PackSnorm | .PackUnorm | .PackHalf => 1
+        .UnpackSnorm | .UnpackUnorm | .UnpackHalf => 2
+        _ => x.n.to_u64()
+    }
+}
+
+priv fn Ins.is_nothing(x: Ins) -> bool { x.op == .Move && x.n == 0 }
+
+priv fn Ins.jumps_on(x: Ins) -> bool { x.op is .Jump | .JumpIfNot | .JumpIfNone }
+
+/// What a lookup reads, and how many numbers of each.
+priv fn Lookup.takes(l: Lookup) -> [(Val, u64); 6] {
+    let kind = SAMPLERS[l.kind.to_u64()]
+    let slopes: u64 = if !l.read.has_gradient { 0 } else if kind.shape is .Flat | .Layers { 2 } else { 3 }
+    let place: u64 = if l.read.is_size { 0 } else { (if kind.shape == .Flat { 2 } else { 3 }) + (if kind.is_shadow { 1 } else { 0 }) }
+    [
+        (l.place, place), (l.level, if l.read.has_level || l.read.is_size { 1 } else { 0 }), (l.slope_x, slopes), (l.slope_y, slopes), (l.bias, if l.read.has_bias { 1 } else { 0 }),
+        (val(l.by), if l.by == NONE { 0 } else { 1 }),
+    ]
+}
+
+priv fn Tidier.group(t: Tidier, r: u32) -> Group { t.groups[t.group_of[r]] }
+
+/// The registers that an instruction reads, without the fixed ones, which nothing changes.
+priv fn Tidier.reads(t: Tidier, x: Ins) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let n = x.takes()
+    for i in 0..n[0] { out.push(place(x.a, x.aw, i).to_u32()) }
+    if x.b != x.a || x.bw != x.aw || n[1] > n[0] { for i in 0..n[1] { out.push(place(x.b, x.bw, i).to_u32()) } }
+    for i in 0..n[2] { out.push(place(x.c, x.cw, i).to_u32()) }
+    if x.op == .MoveIf { for i in 0..x.n.to_u64() { out.push(place(x.d, x.dw, i).to_u32()) } }
+    if x.op == .Take && x.a < FIXED {
+        let u = t.group(x.a)
+        for r in u.at..u.at + u.size { out.push(r) }
+    }
+    if x.op == .Texture { for (v, count) in t.lookups[x.a].takes() { for i in 0..count.to_u32() { out.push(v.part(i).r) } } }
+    out.retain({ r => r < FIXED })
+    move out
+}
+
+/// The registers that it writes, fixed ones too. For `Give` all that it could.
+priv fn Tidier.writes(t: Tidier, x: Ins) -> Vec<u32> {
+    if x.op == .Give {
+        let u = t.group(x.d)
+        return [r for r in u.at..u.at + u.size]
+    }
+    [place(x.d, x.dw, i).to_u32() for i in 0..x.gives()]
+}
+
+/// The same with other registers: `f` says which.
+fn Ins.renamed(x: Ins, f: u32 -> u32) -> Ins {
+    let n = x.takes()
+    Ins {
+        d: if x.gives() > 0 || x.op == .Give { f(x.d) } else { x.d }, a: if n[0] > 0 || x.op == .Take { f(x.a) } else { x.a }, b: if n[1] > 0 { f(x.b) } else { x.b },
+        c: if n[2] > 0 { f(x.c) } else { x.c }, ..x
+    }
+}
+
+fn Lookup.renamed(l: Lookup, f: u32 -> u32) -> Lookup {
+    Lookup {
+        place: Val { r: f(l.place.r), ..l.place }, level: Val { r: f(l.level.r), ..l.level }, slope_x: Val { r: f(l.slope_x.r), ..l.slope_x }, slope_y: Val { r: f(l.slope_y.r), ..l.slope_y },
+        bias: Val { r: f(l.bias.r), ..l.bias }, by: if l.by == NONE { NONE } else { f(l.by) }, ..l
+    }
+}
+
+// --- All of it ----------------------------------------------------------------------------------
+
+/// Tidies up the code of a stage. Answers how many registers it has besides the fixed ones, or nothing if that is too many.
+/// Multiplying and adding only become one with `joins`: the result can be another in its last bit, which matters where two
+/// shaders must agree.
+fn tidy(mut code: Vec<Ins>, mut lookups: Vec<Lookup>, groups: Vec<Group>, joins: bool) -> Option<u32> {
+    let last = groups[groups.len() - 1]
+    let group_of: Vec<u32> = Vec.with_capacity((last.at + last.size).to_u64())
+    for i in 0..groups.len() { for _ in 0..groups[i].size { group_of.push(i.to_u32()) } }
+    let t = Tidier { code: std.mem.take(mut code), lookups: std.mem.take(mut lookups), groups: groups.clone(), group_of: move group_of, jumped_from: [], again_from: [] }
+    let is_fine = true
+    for _ in 0..2 {
+        t.find_jumps()
+        if !is_fine || t.code.count({ x => x.op == .Again }) > MAX_LOOPS { return .None }
+        t.follow()
+        t.join(joins)
+        is_fine = t.reap()
+    }
+    let count = if is_fine { t.settle() } else { .None }
+    code = std.mem.take(mut t.code)
+    lookups = std.mem.take(mut t.lookups)
+    count
+}
+
+priv fn Tidier.find_jumps(mut t: Tidier) {
+    t.jumped_from = Vec.filled(t.code.len(), NONE)
+    t.again_from = Vec.filled(t.code.len(), NONE)
+    for i in 0..t.code.len() {
+        let x = t.code[i]
+        if x.jumps_on() { t.jumped_from[x.a] = std.num.min(t.jumped_from[x.a], i.to_u32()) }
+        if x.op == .Again { t.again_from[x.a] = i.to_u32() }
+    }
+}
+
+// --- Copies -------------------------------------------------------------------------------------
+
+/// Where the value of a register came from, if it is still there.
+priv fn Copies.source(c: Copies, r: u32) -> u32 {
+    if r >= FIXED || c.of[r] == NONE || c.written[r] != c.since[r] { return r }
+    let s = c.of[r]
+    if s >= FIXED || c.written[s] < c.since[r] { s } else { r }
+}
+
+/// The sources of the numbers of an operand, if they can be named together.
+priv fn Tidier.sources(t: Tidier, c: Copies, r: u32, w: u8, n: u64) -> (u32, u8) {
+    if n == 0 { return (r, w) }
+    let some = [c.source(place(r, w, i).to_u32()) for i in 0..n]
+    let least = NONE
+    for s in some { least = std.num.min(least, s) }
+    let order: u8 = 0
+    for i in 0..n {
+        let by = some[i] - least
+        // Groups go their own ways later.
+        if by > 3 || least < FIXED && t.group_of[some[i]] != t.group_of[least] { return (r, w) }
+        order = order | by.to_u8() << (i * 2).to_u8()
+    }
+    (least, order)
+}
+
+/// Lets instructions read what was copied and not the copy, as long as it is there.
+priv fn Tidier.follow(mut t: Tidier) {
+    let n = t.group_of.len()
+    let c = Copies { of: Vec.filled(n, NONE), since: Vec.filled(n, 0), written: Vec.filled(n, 0) }
+    // Those that were copied, the last at the end.
+    let copied: Vec<u32> = []
+    for i in 0..t.code.len() {
+        let now = i.to_u32() + 1
+        if t.again_from[i] != NONE {
+            // What the loop writes may have been written already.
+            let hit = Marks.none(n)
+            for k in i..t.again_from[i].to_u64() + 1 { for r in t.writes(t.code[k]) { if r < FIXED { hit.add(r) } } }
+            for r in copied { if c.of[r] != NONE && (hit.has(r) || c.of[r] < FIXED && hit.has(c.of[r])) { c.of[r] = NONE } }
+        }
+        if t.jumped_from[i] != NONE {
+            // Whoever jumped here missed what was copied since.
+            while copied.len() > 0 && c.since[copied[copied.len() - 1]] > t.jumped_from[i] + 1 {
+                let r = copied.try_pop() ?? break
+                c.of[r] = NONE
+            }
+        }
+        let x = t.code[i]
+        let count = x.takes()
+        let (a, b, last) = (t.sources(c, x.a, x.aw, count[0]), t.sources(c, x.b, x.bw, count[1]), t.sources(c, x.c, x.cw, count[2]))
+        x = Ins { a: a.0, aw: a.1, b: b.0, bw: b.1, c: last.0, cw: last.1, ..x }
+        t.code[i] = x
+        if x.op == .Texture {
+            let l = t.lookups[x.a]
+            let some = l.takes()
+            let out = [{
+                let (v, count) = some[k]
+                let (r, w) = t.sources(c, v.r, v.w, count)
+                Val { r, w, ..v }
+            } for k in 0..6u64]
+            t.lookups[x.a] = Lookup { place: out[0], level: out[1], slope_x: out[2], slope_y: out[3], bias: out[4], by: if l.by == NONE { NONE } else { out[5].r }, ..l }
+        }
+        let to = t.writes(x)
+        for r in to { if r < FIXED { c.written[r] = now } }
+        if x.op != .Move { continue }
+        let from = [place(x.a, x.aw, k).to_u32() for k in 0..to.len()]
+        // One that writes what it reads is no copy.
+        if to.any({ r => r >= FIXED || from.contains(r) }) { continue }
+        for k in 0..to.len() {
+            c.of[to[k]] = from[k]
+            c.since[to[k]] = now
+            copied.push(to[k])
+        }
+    }
+}
+
+// --- Two in one ---------------------------------------------------------------------------------
+
+/// How often registers are written, where last, and by how many instructions they are read.
+priv struct Uses { writes: Vec<u32>, at: Vec<u32>, reads: Vec<u32> }
+
+/// Whether an instruction would write one of `to` before it reads it for a later number.
+priv fn Tidier.clashes(t: Tidier, x: Ins, to: Vec<u32>) -> bool {
+    if x.op is .Dot | .Texture | .Reach || x.gives() < 2 { return false }
+    let n = x.takes()
+    for (r, w, count) in [(x.a, x.aw, n[0]), (x.b, x.bw, n[1]), (x.c, x.cw, n[2])] {
+        for i in 1..count { for k in 0..i { if k < to.len() && place(r, w, i).to_u32() == to[k] { return true } } }
+    }
+    // Those that go one number at a time by themselves read everything first, but arrays can be anywhere.
+    x.op == .Take && x.a < FIXED && to.any({ r => r < FIXED && t.group_of[r] == t.group_of[x.a] })
+}
+
+/// The instruction that alone makes all of these registers, for one other alone; nothing jumps there in between.
+priv fn Tidier.maker_of(t: Tidier, u: Uses, some: Vec<u32>, i: u32) -> Option<u32> {
+    let first = some[0]
+    if first >= FIXED || t.group_of[first] == 0 { return .None }
+    let q = u.at[first]
+    if q >= i || i - q > NEAR { return .None }
+    for r in some { if r >= FIXED || t.group_of[r] == 0 || u.writes[r] != 1 || u.reads[r] != 1 || u.at[r] != q { return .None } }
+    for k in q + 1..i + 1 { if t.jumped_from[k] != NONE || t.again_from[k] != NONE { return .None } }
+    .Some(q)
+}
+
+/// Makes one out of two instructions: what works something out writes it where it is copied to, and what multiplies also adds.
+priv fn Tidier.join(mut t: Tidier, adds: bool) {
+    let n = t.group_of.len()
+    let u = Uses { writes: Vec.filled(n, 0), at: Vec.filled(n, 0), reads: Vec.filled(n, 0) }
+    for i in 0..t.code.len() {
+        for r in t.writes(t.code[i]) { if r < FIXED {
+            u.writes[r] += 1
+            u.at[r] = i.to_u32()
+        } }
+        let seen = t.reads(t.code[i])
+        seen.sort()
+        for k in 0..seen.len() { if k == 0 || seen[k] != seen[k - 1] { u.reads[seen[k]] += 1 } }
+    }
+    for i in 0..t.code.len().to_u32() {
+        let x = t.code[i]
+        if x.op == .Move && x.n > 0 { t.write_there(mut u, i) } else if x.op == .Add && adds {
+            if !t.add_there(u, i, x.a, x.aw, x.b, x.bw) { let _ = t.add_there(u, i, x.b, x.bw, x.a, x.aw) }
+        }
+    }
+}
+
+/// A copy of something that is only made to be copied: it is written where it goes at once.
+priv fn Tidier.write_there(mut t: Tidier, mut u: Uses, i: u32) {
+    let x = t.code[i]
+    let from = [place(x.a, x.aw, k).to_u32() for k in 0..x.n.to_u64()]
+    let q = t.maker_of(u, from, i) ?? return
+    let y = t.code[q]
+    let to = t.writes(x)
+    if y.op is .MoveIf | .Give || t.writes(y) != from || to.any({ r => r >= FIXED }) || t.clashes(y, to) { return }
+    for k in q + 1..i {
+        let z = t.code[k]
+        if z.jumps_on() || z.op is .Again | .End || t.writes(z).any({ r => to.contains(r) }) || t.reads(z).any({ r => to.contains(r) }) { return }
+    }
+    t.code[q] = Ins { d: x.d, dw: x.dw, ..y }
+    t.code[i] = NOTHING
+    for r in to { if u.at[r] == i { u.at[r] = q } }
+    for r in from { u.writes[r] = 0 }
+}
+
+/// An addition of a product whose numbers nothing else needs, and of `more`.
+priv fn Tidier.add_there(mut t: Tidier, u: Uses, i: u32, r: u32, w: u8, more: u32, more_w: u8) -> bool {
+    let x = t.code[i]
+    let some = [place(r, w, k).to_u32() for k in 0..x.n.to_u64()]
+    let q = t.maker_of(u, some, i) ?? return false
+    let y = t.code[q]
+    if y.op != .Mul { return false }
+    let made = t.writes(y)
+    let (aw, bw): (u8, u8) = (0, 0)
+    for k in 0..some.len() {
+        let from = made.index_of(some[k]) ?? return false
+        let shift = (k * 2).to_u8()
+        aw = aw | (y.aw >> (from * 2).to_u8() & 3) << shift
+        bw = bw | (y.bw >> (from * 2).to_u8() & 3) << shift
+    }
+    let out = Ins { op: .Mad, a: y.a, aw, b: y.b, bw, c: more, cw: more_w, ..x }
+    // What was multiplied must still be there.
+    for k in q + 1..i { for s in t.writes(t.code[k]) { if s < FIXED && t.reads(y).contains(s) { return false } } }
+    if t.clashes(out, t.writes(x)) { return false }
+    // The product goes later, unless some of its other numbers are needed.
+    t.code[i] = out
+    true
+}
+
+// --- What is needed -----------------------------------------------------------------------------
+
+/// Goes backwards through the code and finds which registers are still needed where loops start, for as long as that
+/// changes. Then `removes` takes out what makes nothing that is needed. Answers those sets, by the places of the loops, and
+/// what is needed at the very start; or nothing if it doesn't come to an end.
+priv fn Tidier.flow(mut t: Tidier, removes: bool) -> Option<(std.Map<u32, Marks>, Marks)> {
+    let loops: std.Map<u32, Marks> = std.Map.new()
+    for _ in 0..MAX_ROUNDS {
+        let (is_new, live) = t.go_back(mut loops, false)
+        if is_new { continue }
+        if removes { let _ = t.go_back(mut loops, true) }
+        return .Some((move loops, move live))
+    }
+    .None
+}
+
+priv fn Tidier.go_back(mut t: Tidier, mut loops: std.Map<u32, Marks>, removes: bool) -> (bool, Marks) {
+    let n = t.group_of.len()
+    let live = Marks.none(n)
+    for r in 0..t.groups[0].size { live.add(r) }
+    let is_new = false
+    // What is needed where jumps go that are still to come.
+    let ahead: std.Map<u32, Marks> = std.Map.new()
+    let i = t.code.len().to_u32()
+    while i > 0 {
+        i -= 1
+        let x = t.code[i]
+        let keep = true
+        if x.jumps_on() {
+            if x.op == .Jump { live = Marks.none(n) }
+            if ahead.get_view(x.a) is .Some(m) { live.join(m) }
+            // One over nothing goes.
+            keep = false
+            for k in i + 1..x.a { keep = keep || !t.code[k].is_nothing() }
+            if t.jumped_from[x.a] == i { let _ = ahead.remove(x.a) }
+        } else if x.op == .Again { if loops.get_view(x.a) is .Some(m) { live.join(m) } } else if !(x.op is .Kill | .End) {
+            let to = t.writes(x)
+            keep = to.any({ r => r >= FIXED || live.has(r) })
+            if keep && !(x.op is .MoveIf | .Give) { for r in to { if r < FIXED { live.drop(r) } } }
+        }
+        if keep { for r in t.reads(x) { live.add(r) } } else if removes { t.code[i] = NOTHING }
+        if t.jumped_from[i] != NONE { ahead.insert(i, live.clone()) }
+        if t.again_from[i] != NONE && loops.get_view(i) != .Some(live) {
+            loops.insert(i, live.clone())
+            is_new = true
+        }
+    }
+    (is_new, move live)
+}
+
+/// Takes out what nobody needs, and closes the gaps. Answers `false` if that would take too long.
+priv fn Tidier.reap(mut t: Tidier) -> bool {
+    if t.flow(true).is_none() { return false }
+    let to: Vec<u32> = []
+    let out: Vec<Ins> = []
+    for x in t.code {
+        to.push(out.len().to_u32())
+        if !x.is_nothing() { out.push(x) }
+    }
+    for i in 0..out.len() { if out[i].jumps_on() || out[i].op == .Again { out[i].a = to[out[i].a] } }
+    t.code = move out
+    true
+}
+
+// --- Registers ----------------------------------------------------------------------------------
+
+/// Gives groups places where nothing else is that is needed at the same time. Answers how many registers that takes.
+priv fn Tidier.settle(mut t: Tidier) -> Option<u32> {
+    t.find_jumps()
+    let (loops, start) = t.flow(false) ?? return .None
+    let n = t.groups.len()
+    // The first and the last instruction that has to do with each.
+    let (first, last) = (Vec.filled<u32>(n, NONE), Vec.filled<u32>(n, 0))
+    for i in 0..t.code.len().to_u32() {
+        let x = t.code[i]
+        let some = t.reads(x)
+        for r in t.writes(x) { if r < FIXED { some.push(r) } }
+        let from = i
+        if x.op == .Again {
+            // What a loop needs when it starts must last to its end.
+            from = x.a
+            if loops.get_view(x.a) is .Some(m) { for r in 0..t.group_of.len().to_u32() { if m.has(r) { some.push(r) } } }
+        }
+        for r in some {
+            first[t.group_of[r]] = std.num.min(first[t.group_of[r]], from)
+            last[t.group_of[r]] = std.num.max(last[t.group_of[r]], i)
+        }
+    }
+    for r in 0..t.group_of.len().to_u32() { if start.has(r) { first[t.group_of[r]] = 0 } }
+
+    let order = [k.to_u32() for k in 1..n if first[k] != NONE]
+    order.sort_by({ a, b => first[a].cmp(first[b]) })
+    let to = Vec.filled<u32>(n, 0)
+    // Those that are in use now, from the lowest place up.
+    let busy: Vec<u32> = []
+    let most = t.groups[0].size
+    for k in order {
+        busy.retain({ b => last[b] >= first[k] })
+        let (at, i, size) = (t.groups[0].size, 0u64, t.groups[k].size)
+        while i < busy.len() && at + size > to[busy[i]] {
+            at = std.num.max(at, to[busy[i]] + t.groups[busy[i]].size)
+            i += 1
+        }
+        to[k] = at
+        let _ = try busy.insert(i, k)
+        most = std.num.max(most, at + size)
+        if most > MAX_REGS { return .None }
+    }
+    let names = [if t.group_of[r] == 0 { r.to_u32() } else { to[t.group_of[r]] + r.to_u32() - t.group(r.to_u32()).at } for r in 0..t.group_of.len()]
+    for i in 0..t.code.len() { t.code[i] = t.code[i].renamed({ r => if r < FIXED { names[r] } else { r } }) }
+    for i in 0..t.lookups.len() { t.lookups[i] = t.lookups[i].renamed({ r => if r < FIXED { names[r] } else { r } }) }
+    .Some(most)
+}

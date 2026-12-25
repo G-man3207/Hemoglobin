@@ -12,7 +12,7 @@ It is made for people and for agents. People get a small, quiet window. Agents g
 
 ## Build
 
-Needs [Blood](https://blood-lang.org) 0.0.22; `workspace.blood` picks the version.
+Needs [Blood](https://blood-lang.org) 0.0.23; `workspace.blood` picks the version.
 
     blood pkg fetch
     blood build hemo.main -o ./hemo

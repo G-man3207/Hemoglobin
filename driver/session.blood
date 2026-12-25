@@ -1,6 +1,6 @@
 /// `hemo --driver`: one session of WebDriver, and its browser. The commands come from the front (`front.blood`) through
 /// standard input. Each is a job that goes on whenever the browser has news, so nothing here waits. What a command does in a
-/// page is in `engine/web/script/driver.blood`.
+/// page is in `engine/web/script/driver.blood`. Messages of WebDriver BiDi: `bidi.blood`.
 namespace hemo.driver
 
 pub struct Driver {
@@ -22,6 +22,7 @@ pub struct Driver {
     typed: Option<str> = .None
     /// The window as it is when it neither fills the screen nor is minimized.
     normal: page.View
+    talk: Talk
 }
 
 /// A command at work.
@@ -79,20 +80,19 @@ const MS: u64 = 1_000_000
 
 /// Runs a session until it ends or the front hangs up. The answer is the exit status.
 pub fn run(program: str) -> u8 needs { hemo.ui.Desk, std.tasks.Tasks } {
-    let d = Driver { orders: std.VecDeque.new(), wants: Wants {}, greeting: "", devices: Map.new(), normal: (Wants {}).view }
+    let d = Driver { orders: std.VecDeque.new(), wants: Wants {}, greeting: "", devices: Map.new(), normal: (Wants {}).view, talk: Talk {} }
     while d.orders.is_empty() { if !d.hear() { return 1 } }
     let first = d.orders.pop_front() ?? return 1
-    let made = try read_wants(first.body, first.path[first.path.len() - 1])
-    if made is .Err(e) {
-        answer(first.id, status_of(e.code), error_body(e.code, e.message, e.data), true)
-        return 1
-    }
+    let n = first.path.len()
+    let made = try read_wants(first.body, first.path[n - 2], first.path[n - 1], first.method == "")
+    if made is .Err(e) { return refuse(first, e) }
     if move made is .Ok((wants, greeting)) {
         d.normal = wants.view
+        d.talk.is_on = wants.speaks
         d.wants = wants
         d.greeting = greeting
     }
-    d.job = .Some(Job { id: first.id, verb: .NewSession, path: [], params: std.json.Value.Null, begun: 0 })
+    d.job = .Some(Job { id: first.id, verb: .NewSession, path: first.path.clone(), params: std.json.Value.Null, begun: 0 })
     let (window, view) = (d.wants.window, d.wants.view)
     let options = hemo.Options { program: program.clone(), view, window, driver: .Some(move d) }
     let r = try {
@@ -104,25 +104,30 @@ pub fn run(program: str) -> u8 needs { hemo.ui.Desk, std.tasks.Tasks } {
         }
         0u8
     } catch {
-        hemo.window.NoDisplay { why } => refuse(first.id, why)
-        std.sys.IoError { kind, .. } => refuse(first.id, kind.message())
+        hemo.window.NoDisplay { why } => refuse(first, Failure { code: "session not created", message: "The browser could not start: $why" })
+        std.sys.IoError { kind, .. } => refuse(first, Failure { code: "session not created", message: "The browser could not start: ${kind.message()}" })
     }
     r
 }
 
-priv fn refuse(id: u32, why: str) -> u8 needs { std.os.Libc } {
-    answer(id, 500, error_body("session not created", "The browser could not start: $why", ""), true)
+/// There will be no session. A message of BiDi has its number in front of the path.
+priv fn refuse(first: Order, e: Failure) -> u8 needs { std.os.Libc } {
+    if first.method == "" { answer(first.id, 0, refusal(first.path[0], e.code, e.message), true) }
+    else { answer(first.id, status_of(e.code), error_body(e.code, e.message, e.data), true) }
     1
 }
 
-priv fn answer(id: u32, status: u16, body: str, over: bool) needs { std.os.Libc } {
+fn answer(id: u32, status: u16, body: str, over: bool) needs { std.os.Libc } {
     hemo.write_block(1, hemo.pack(Answered { id, status, body: body.clone(), over })) ?? ()
 }
 
 /// Reads what the front sent. Answers false when it is gone.
 priv fn Driver.hear(mut d: Driver) -> bool needs { std.os.Libc } {
     let n = hemo.read_more(0, mut d.inbox) catch { std.os.Errno { code } => { if code == std.os.EINTR { return true } else { 0 } } }
-    while hemo.take_block(mut d.inbox) is .Some(block) { d.orders.push_back(hemo.unpack(block) ?? return false) }
+    while hemo.take_block(mut d.inbox) is .Some(block) {
+        let o: Order = hemo.unpack(block) ?? return false
+        if o.method == "" && o.path.is_empty() { d.talk.inbox.push((o.id, o.body.clone())) } else { d.orders.push_back(o) }
+    }
     n > 0
 }
 
@@ -138,7 +143,10 @@ pub fn hear(mut b: hemo.Browser) needs { hemo.Machine } {
 /// Goes on with the commands, as far as they get.
 pub fn work(mut b: hemo.Browser) needs { hemo.Machine } {
     let .Some(d) = std.mem.replace(mut b.driver, .None) else { return }
-    while !d.is_over && d.step(mut b) {}
+    loop {
+        let moved = !d.is_over && d.step(mut b)
+        if !(d.talk_on(mut b) || moved) { break }
+    }
     b.replies.clear()
     b.driver = .Some(d)
 }
@@ -146,7 +154,7 @@ pub fn work(mut b: hemo.Browser) needs { hemo.Machine } {
 /// When something is due next.
 pub fn Driver.next_due(d: Driver) -> u64 { if d.job is .Some(j) { j.due } else { std.u64.MAX } }
 
-priv fn Driver.end(mut d: Driver, mut b: hemo.Browser) {
+fn Driver.end(mut d: Driver, mut b: hemo.Browser) {
     d.is_over = true
     b.news.push(.Quit)
 }
@@ -188,6 +196,12 @@ priv fn Driver.follow(mut d: Driver, mut b: hemo.Browser, mut j: Job, move next:
     let now = std.sys.Clock.now()
     match move next {
         .Done(value) => {
+            if j.verb is .NewSession {
+                let is_bidi = j.path.len() == 3 && j.path[0] != "session"
+                let body = if is_bidi { success(j.path[0], value) } else { "{\"value\":$value}" }
+                hemo.write_block(1, hemo.pack(Answered { id: j.id, status: 200, body, over: false, speaks: d.talk.is_on })) ?? ()
+                return false
+            }
             let over = j.verb is .DeleteSession || b.tabs.is_empty()
             answer(j.id, 200, "{\"value\":$value}", over)
             if over { d.end(mut b) }
@@ -484,17 +498,7 @@ priv fn Driver.start(mut d: Driver, mut b: hemo.Browser, mut j: Job) -> Next nee
 
 /// A page did what it was asked for.
 priv fn Driver.answered(mut d: Driver, mut b: hemo.Browser, mut j: Job, move reply: page.Reply) -> Next needs { hemo.Machine } fails { Failure } {
-    let value = match move reply {
-        .Text(text) => text
-        // `code|message` or `code|message|data`
-        .Failed(text) => {
-            let at = text.find("|") ?? text.len()
-            let (code, rest) = (text[..at].clone(), text[std.num.min(at + 1, text.len())..].clone())
-            let cut = if code == "javascript error" { rest.find("\u{1}") ?? rest.len() } else { rest.len() }
-            fail Failure { code, message: rest[..cut].clone(), data: rest[std.num.min(cut + 1, rest.len())..].clone() }
-        }
-        .Data(_) | .InFrame(_) | .FramesFirst => fail Failure { code: "unknown error", message: "The page gave something else" }
-    }
+    let value = text_of_reply(move reply)?
     match j.verb {
         .SwitchToFrame => {
             d.frames.push((j.page, (std.num.parse_u64(value) ?? 0).to_u32()))
@@ -515,12 +519,25 @@ priv fn Driver.answered(mut d: Driver, mut b: hemo.Browser, mut j: Job, move rep
             d.next_tick(b, mut j)?
         }
         .SendKeys if value == "\"files\"" => {
-            let files = files_text(j)?
+            let files = files_text(text_of(j, "text")?.split("\n"))?
             d.ask(b, "sendKeys", ",\"ref\":${hemo.quoted(j.path[3])},\"strict\":${d.wants.strict_files}${passed(j, "text")},\"files\":$files")?
         }
         .Click | .SendKeys | .Back | .Forward => .Leave
         .ElementScreenshot => .Make("screenshot", ",\"now\":true,\"target\":${hemo.quoted("${if d.frames.is_empty() { "" } else { "f${j.page}" }}${(std.json.Value.parse(value) ?? std.json.Value.Null).as_str() ?? ""}")}")
         _ => .Done(value)
+    }
+}
+
+/// The value in the answer of a page, as JSON.
+fn text_of_reply(move reply: page.Reply) -> str fails { Failure } {
+    match move reply {
+        .Text(text) => text
+        // `code|message`
+        .Failed(text) => {
+            let at = text.find("|") ?? text.len()
+            fail Failure { code: text[..at].clone(), message: text[std.num.min(at + 1, text.len())..].clone() }
+        }
+        .Data(_) | .InFrame(_) | .FramesFirst => fail Failure { code: "unknown error", message: "The page gave something else" }
     }
 }
 
@@ -621,11 +638,11 @@ priv fn with_windows(b: hemo.Browser, number: u32, value: str) -> str {
     out
 }
 
-/// The files that `text` names for a file field, one on each line.
+/// The files at these paths, for a file field.
 // shortcut: they go to the page as base64 in one message, send them like `Command.Upload` once suites upload films
-priv fn files_text(j: Job) -> str needs { std.sys.Fs } fails { Failure } {
+fn files_text(paths: Vec<str>) -> str needs { std.sys.Fs } fails { Failure } {
     let out: Vec<str> = []
-    for path in text_of(j, "text")?.split("\n") {
+    for path in paths {
         let data = std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail bad("The file \"$path\" can't be read: ${kind.message()}") }
         let parts = path.split("/")
         let kind = std.mime.from_path(path) ?? "application/octet-stream"

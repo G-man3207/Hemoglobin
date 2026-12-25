@@ -449,6 +449,128 @@ test "caches are those of their origin, and are there again the next time" {
     } }
 }
 
+/// The number of the event of this kind that a service worker got since the last time.
+priv fn Browser.event_for(mut b: Browser, number: u32, kind: str) -> u32 {
+    for m in b.sent(number) {
+        let .Event { id, event } = m else { continue }
+        if (match event { .Install => "install", .Activate => "activate", .Fetch { request, .. } => request.url.clone(), .Message { .. } => "message" }) == kind { return id }
+    }
+    0
+}
+
+/// The server has this script for the service worker that is on its way.
+priv fn Browser.answer_script(mut b: Browser, script: str) -> u32 needs { Machine } {
+    let runner = b.jobs[0].runner
+    b.take_news(runner, .Head(page.Head { id: 0, url: "https://a.example/js/sw.js", redirected: false, status: 200, status_text: "", headers: [("content-type", "text/javascript"), ("service-worker-allowed", "/")], visibility: .Basic }))
+    b.take_news(runner, .Body { id: 0, data: std.bytes.of_str(script), done: true })
+    runner
+}
+
+test "a service worker comes, answers for the network, and makes way for the next" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(false) { mut b =>
+            let (_, one) = b.pretend_tab("https://a.example/")
+            let (_, other) = b.pretend_tab("https://b.example/")
+            let register = page.ServiceAsk.Register { url: "https://a.example/js/sw.js", scope: "https://a.example/", module: false, imports: "imports" }
+            // Only where the server lets it, and only for its own origin.
+            b.say(one, .Service { id: 5, ask: register.clone() })
+            let runner = b.jobs[0].runner
+            b.take_news(runner, .Head(page.Head { id: 0, url: "https://a.example/js/sw.js", redirected: false, status: 200, status_text: "", headers: [("content-type", "text/javascript")], visibility: .Basic }))
+            assert b.sent(one).any({ m => m is .Serviced { id: 5, answer: .Failed { why, .. } } && why.contains("max scope allowed ('https://a.example/js/')") }) && b.page(runner).is_none() && b.jobs.is_empty()
+            b.say(other, .Service { id: 4, ask: register.clone() })
+            assert b.sent(other)[0] is .Serviced { id: 4, answer: .Failed { name: "SecurityError", .. } }
+
+            b.say(one, .Service { id: 6, ask: register.clone() })
+            let runner = b.answer_script("one")
+            assert b.sent(runner).any({ m => m is .Open(o) && o.kind is .Worker && o.worker != 0 && o.origin == "https://a.example" })
+            assert b.sent(one).is_empty()
+            b.say(runner, .Service { id: 0, ask: .Ready { fetches: true } })
+            assert b.sent(one).any({ m => m is .Serviced { id: 6, answer: .Registrations(all) } && all[0].workers.len() == 1 && all[0].workers[0].state is .Installing })
+            let install = b.event_for(runner, "install")
+            b.say(runner, .EventDone { id: install, ok: true })
+            let activate = b.event_for(runner, "activate")
+            assert install != 0 && activate != 0 && b.jobs.is_empty()
+            // What is there already goes on without it, until it claims its pages.
+            let wanted = page.Request {
+                id: 7, url: "https://a.example/x", method: "GET", headers: [], body: [], purpose: .Fetch, mode: .Cors, credentials: .SameOrigin,
+                redirect: .Follow, cache: .Default, referrer: "", referrer_policy: "", integrity: "",
+            }
+            b.say(one, .Fetch(wanted.clone()))
+            assert b.servings.is_empty()
+            b.say(runner, .Service { id: 8, ask: .Claim })
+            assert b.sent(one).any({ m => m is .Registration { controls: true, .. } }) && b.pages[b.page(one) ?? 0].controller != 0 && b.pages[b.page(other) ?? 0].controller == 0
+            // Requests wait until it is active.
+            b.say(one, .Fetch(wanted.clone()))
+            assert b.event_for(runner, "https://a.example/x") == 0
+            b.say(runner, .EventDone { id: activate, ok: true })
+            let ask = b.event_for(runner, "https://a.example/x")
+            assert ask != 0
+            let _ = b.sent(one)
+            let head = page.Head { id: 0, url: "", redirected: false, status: 201, status_text: "", headers: [("content-type", "text/x")], visibility: .Basic }
+            // Nobody else can answer, and nobody twice.
+            b.say(one, .Serve { id: ask, part: .Head(head.clone()) })
+            b.say(runner, .Serve { id: ask, part: .Head(head.clone()) })
+            b.say(runner, .Serve { id: ask, part: .Pass })
+            b.say(runner, .Serve { id: ask, part: .Body { data: [1], done: false } })
+            b.say(runner, .Serve { id: ask, part: .Body { data: [2], done: true } })
+            b.say(runner, .Serve { id: ask, part: .Body { data: [3], done: true } })
+            let got = b.sent(one)
+            assert got.len() == 3 && got[0] is .Head(h) && h.id == 7 && h.status == 201 && got[2] is .Body { id: 7, data, done: true } && data == [2]
+            b.say(runner, .EventDone { id: ask, ok: true })
+
+            // A document that it makes, at the address that was asked for.
+            let tab = b.open_tab("https://a.example/deep/page", true)
+            let ask = b.event_for(runner, "https://a.example/deep/page")
+            b.say(runner, .Serve { id: ask, part: .Head(page.Head { url: "https://a.example/index.html", headers: [("content-type", "text/html")], ..head.clone() }) })
+            let t = b.tab(tab) ?? 0
+            let live = b.tabs[t].live
+            assert b.tabs[t].url == "https://a.example/deep/page" && b.net.origin(live) == "https://a.example" && b.pages[b.page(live) ?? 0].controller != 0
+            b.say(runner, .Serve { id: ask, part: .Body { data: std.bytes.of_str("<p>x"), done: true } })
+            assert b.sent(live).any({ m => m is .Open(o) && o.controller is .Some(r) && r.workers[0].state is .Activated })
+
+            // Its process ends, and another one comes when somebody needs it. Then it has the script that is kept.
+            b.drop_page(runner)
+            b.say(one, .Fetch(wanted.clone()))
+            let again = b.pages[b.pages.find_index({ p => p.role is .Service(_) }) ?? 0].number
+            assert again != runner && b.sent(again).any({ m => m is .Body { data, done: true, .. } && data == std.bytes.of_str("one") })
+            // It crashes with the request: the network answers instead.
+            b.lose_page(again, "x")
+            assert b.servings.is_empty() && b.calls.is_empty()
+
+            // The same script again changes nothing. Another one waits until no page needs the old one.
+            let id = b.pages[b.page(one) ?? 0].controller
+            b.say(one, .Service { id: 9, ask: .Update(id) })
+            let _ = b.answer_script("one")
+            assert b.services[0].all[0].workers.len() == 1 && b.jobs.is_empty()
+            b.say(one, .Service { id: 9, ask: .Update(id) })
+            let next = b.answer_script("two")
+            b.say(next, .Service { id: 0, ask: .Ready { fetches: false } })
+            let install = b.event_for(next, "install")
+            b.say(next, .EventDone { id: install, ok: true })
+            assert b.services[0].all[0].workers.len() == 2 && b.event_for(next, "activate") == 0
+            b.close_tab(tab)
+            assert b.services[0].all[0].workers.len() == 2
+            b.drop_page(one)
+            assert b.services[0].all[0].workers.len() == 1
+            let activate = b.event_for(next, "activate")
+            b.say(next, .EventDone { id: activate, ok: true })
+            // It is there again after a new start, and gone after somebody wants that.
+            b.services = []
+            let (_, two) = b.pretend_tab("https://a.example/z")
+            let _ = b.sent(two)
+            b.say(two, .Service { id: 10, ask: .Find("https://a.example/z") })
+            let got = b.sent(two)
+            assert got[0] is .Serviced { answer: .Registrations(all), .. } && all.len() == 1 && all[0].workers[0].state is .Activated
+            assert b.services[0].all[0].workers[0].files[0].data == std.bytes.of_str("two")
+            b.say(two, .Service { id: 11, ask: .Unregister(b.services[0].all[0].id) })
+            assert b.services[0].all.is_empty() && b.sent(two).any({ m => m is .Serviced { id: 11, answer: .Done(true) } })
+            b.services = []
+            b.say(two, .Service { id: 12, ask: .All })
+            assert b.sent(two)[0] is .Serviced { answer: .Registrations(all), .. } && all.is_empty()
+        }
+    } }
+}
+
 test "a page fills the screen after a click, and a frame of another website if it may" {
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
         with_lab(true) { mut b =>

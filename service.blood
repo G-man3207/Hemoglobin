@@ -1,0 +1,766 @@
+/// Service workers: scripts of an origin that stand between its pages and the network. A registration is for all addresses that begin
+/// with its scope. One worker of it can install itself, one wait until no page needs the old one any more, and one is active.
+/// To the browser a service worker is a page without a document that belongs to no tab. Its process ends when nobody needed
+/// it for a while, and starts again from the scripts that are kept.
+namespace hemo
+
+struct ServiceStore {
+    /// `Page.storage` of those who can use them.
+    owner: str
+    all: Vec<Registration> = []
+}
+
+struct Registration {
+    id: u32
+    scope: str
+    /// `updateViaCache`
+    imports: str
+    /// Where its server is: a worker reaches no nearer.
+    space: net.Space
+    workers: Vec<ServiceWorker> = []
+    /// `unregister()` was called. Pages that have it keep it until they go.
+    gone: bool = false
+}
+
+struct ServiceWorker {
+    id: u32
+    module: bool
+    state: page.ServiceState
+    /// The first one is its own.
+    files: Vec<page.ServiceFile>
+    /// It listens to requests.
+    fetches: bool = false
+    /// It doesn't wait for the pages of the old one: `skipWaiting()`.
+    skips: bool = false
+}
+
+/// What a registration needs, one after the other for each scope.
+struct ServiceJob {
+    owner: str
+    scope: str
+    kind: JobKind
+    url: str = ""
+    module: bool = false
+    imports: str = ""
+    /// The page that asked, and its number for that, or 0 when nobody waits for an answer.
+    page: u32
+    ask: u32
+    /// The page that gets the script, and then is the worker. 0: this hasn't begun.
+    runner: u32 = 0
+    script: Vec<u8> = []
+    media_type: str = ""
+}
+
+@derive(Copy, Eq)
+enum JobKind { Register, Update, Unregister }
+
+/// An event that a service worker is at.
+struct ServiceCall {
+    id: u32
+    worker: u32
+    kind: CallKind
+    since: u64
+}
+
+@derive(Copy, Eq)
+enum CallKind { Install, Activate, Other }
+
+/// A request that a service worker answers.
+struct Serving {
+    /// The number of its event, or 0 while the worker isn't active yet.
+    call: u32
+    worker: u32
+    page: u32
+    request: page.Request
+    /// For a document: how the network would get it.
+    trip: Option<Trip>
+    begun: bool = false
+}
+
+struct Trip {
+    from: Option<u32>
+    /// The page around the frame, and whether a sandbox takes its origin away.
+    frame: Option<(u32, bool)>
+    to: page.Navigation
+}
+
+/// A process that had nothing to do for so long ends, and so does one that is at something for ever.
+priv const SERVICE_REST: u64 = 30 * SECOND
+priv const SERVICE_TIME: u64 = 300 * SECOND
+/// Of one origin.
+priv const MAX_REGISTRATIONS: u64 = 100
+/// The scripts of one worker, in bytes.
+priv const MAX_SCRIPTS: u64 = 64 * 1024 * 1024
+
+// --- Where they are -----------------------------------------------------------------------------
+
+/// The place of what an origin has. It is read from the disk when somebody wants it for the first time.
+priv fn Browser.services_of(mut b: Browser, owner: str) -> u64 needs { Machine } {
+    if b.services.find_index({ s => s.owner == owner }) is .Some(k) { return k }
+    let s = ServiceStore { owner: owner.clone() }
+    if b.profile.folder != "" && (try unpack<ServiceIndex>(std.sys.Fs.read(b.service_file(owner)) ?? [])) is .Ok(x) && x.format == SERVICE_FORMAT && x.owner == owner {
+        for r in x.all {
+            let worker = ServiceWorker { id: b.take_number(), module: r.module, state: .Activated, files: r.files.clone(), fetches: r.fetches }
+            s.all.push(Registration { id: b.take_number(), scope: r.scope.clone(), imports: r.imports.clone(), space: if r.is_near { .Local } else { .Public }, workers: [move worker] })
+        }
+    }
+    b.services.push(move s)
+    b.services.len() - 1
+}
+
+/// Of a service worker: its store, registration and own place.
+priv fn Browser.service_at(b: Browser, worker: u32) -> Option<(u64, u64, u64)> {
+    for k in 0..b.services.len() {
+        for r in 0..b.services[k].all.len() {
+            if b.services[k].all[r].workers.find_index({ w => w.id == worker }) is .Some(w) { return .Some((k, r, w)) }
+        }
+    }
+    .None
+}
+
+/// The registration for an address: the one with the longest scope.
+priv fn ServiceStore.fits(s: ServiceStore, address: str) -> Option<u64> {
+    let best: Option<u64> = .None
+    for r in 0..s.all.len() {
+        if s.all[r].gone || !address.starts_with(s.all[r].scope) || best is .Some(o) && s.all[o].scope.len() >= s.all[r].scope.len() { continue }
+        best = .Some(r)
+    }
+    best
+}
+
+priv fn Registration.active(r: Registration) -> Option<u64> { r.workers.find_index({ w => w.state is .Activating | .Activated }) }
+
+/// The one that came last.
+priv fn Registration.newest(r: Registration) -> Option<u64> {
+    let best: Option<u64> = .None
+    for w in 0..r.workers.len() { if !(r.workers[w].state is .Parsed) && (best is .None || best is .Some(o) && r.workers[o].id < r.workers[w].id) { best = .Some(w) } }
+    best
+}
+
+priv fn Registration.shown(r: Registration) -> page.RegistrationState {
+    page.RegistrationState { id: r.id, scope: r.scope.clone(), imports: r.imports.clone(), workers: [page.WorkerState { id: w.id, url: w.files[0].url.clone(), state: w.state } for w in r.workers if !(w.state is .Parsed)] }
+}
+
+/// The registration that a new document of an origin is under, if it has an active worker.
+fn Browser.controller_for(mut b: Browser, owner: str, address: str) -> u32 needs { Machine } {
+    if owner == "" { return 0 }
+    let k = b.services_of(owner)
+    let r = b.services[k].fits(address) ?? return 0
+    if b.services[k].all[r].active().is_some() { b.services[k].all[r].id } else { 0 }
+}
+
+/// What a new page is told of it.
+fn Browser.controller_state(b: Browser, id: u32) -> Option<page.RegistrationState> {
+    if id == 0 { return .None }
+    for s in b.services { for r in s.all { if r.id == id { return .Some(r.shown()) } } }
+    .None
+}
+
+/// Tells the pages of the origin how a registration stands.
+priv fn Browser.tell_registration(mut b: Browser, k: u64, r: u64) {
+    let (owner, state) = (b.services[k].owner.clone(), b.services[k].all[r].shown())
+    for p in mut b.pages { if p.is_open && p.storage == owner { p.send(.Registration { state: state.clone(), controls: p.controller == state.id }) } }
+}
+
+// --- What pages ask -----------------------------------------------------------------------------
+
+/// `Out.Service`
+fn Browser.ask_service(mut b: Browser, number: u32, id: u32, move ask: page.ServiceAsk) needs { Machine } {
+    let i = b.page(number) ?? return
+    let owner = b.pages[i].storage.clone()
+    if owner == "" { return b.answer_service(number, id, .Failed { name: "SecurityError", why: "This document has no origin" }) }
+    let k = b.services_of(owner)
+    let own: u32 = if b.pages[i].role is .Service(w) { w } else { 0 }
+    match move ask {
+        .Register { url, scope, module, imports } => {
+            if !b.is_ours(number, url) || !b.is_ours(number, scope) { return b.answer_service(number, id, .Failed { name: "SecurityError", why: "The script and the scope have to be of the origin of the page" }) }
+            b.jobs.push(ServiceJob { owner, scope, kind: .Register, url, module, imports, page: number, ask: id })
+            b.run_jobs()
+        }
+        .Find(address) => {
+            let found: Vec<page.RegistrationState> = if b.services[k].fits(address) is .Some(r) { [b.services[k].all[r].shown()] } else { [] }
+            b.answer_service(number, id, .Registrations(move found))
+        }
+        .All => b.answer_service(number, id, .Registrations([r.shown() for r in b.services[k].all if !r.gone]))
+        .Update(wanted) => b.queue_job(k, wanted, .Update, number, id)
+        .Unregister(wanted) => b.queue_job(k, wanted, .Unregister, number, id)
+        .Tell { worker, data, ports } => {
+            let (at, _, _) = b.service_at(worker) ?? return
+            if at != k { return }
+            let (origin, client, lifted) = (b.pages[i].origin.clone(), b.client(number), b.lift_ports(number, ports))
+            let runner = b.wake_service(worker) ?? return
+            let ports = b.land_ports(runner, move lifted)
+            let _ = b.call_service(worker, .Other, .Message { data, origin, client, ports })
+        }
+        .Skip => {
+            if b.service_at(own) is .Some((k, r, w)) {
+                b.services[k].all[r].workers[w].skips = true
+                b.activate_next(k, r)
+            }
+            b.answer_service(number, id, .Done(true))
+        }
+        .Claim => {
+            let done = b.claim(own)
+            b.answer_service(number, id, if done { .Done(true) } else { .Failed { name: "InvalidStateError", why: "Only the active worker can claim clients." } })
+        }
+        .Clients => {
+            let all: Vec<page.ClientInfo> = []
+            let registration: u32 = if b.service_at(own) is .Some((k, r, _)) { b.services[k].all[r].id } else { 0 }
+            for (n, controller) in [(p.number, p.controller) for p in b.pages if p.is_open && p.storage == owner] {
+                if b.client(n) is .Some(c) { all.push(page.ClientInfo { controlled: controller == registration && registration != 0, ..c }) }
+            }
+            b.answer_service(number, id, .Clients(move all))
+        }
+        .TellClient { client, data, ports } => {
+            let to = b.client_number(owner, client) ?? return
+            let (k, r, _) = b.service_at(own) ?? return
+            let state = b.services[k].all[r].shown()
+            let ports = b.land_ports(to, b.lift_ports(number, ports))
+            if b.page(to) is .Some(p) { b.pages[p].send(.FromWorker { worker: own, state, data, ports }) }
+        }
+        .SendClient { client, url } => {
+            let done = false
+            if b.client_number(owner, client) is .Some(to) && b.is_ours(to, url) && b.top_of(to) is .Some((_, tab)) && b.page(to) is .Some(p) && !(b.pages[p].kind is .Worker) {
+                b.steer(tab, to, typed(url))
+                done = true
+            }
+            b.answer_service(number, id, .Done(done))
+        }
+        .Ready { fetches } => b.service_ready(own, fetches)
+        .Keep(file) => {
+            let (k, r, w) = b.service_at(own) ?? return
+            let size: u64 = 0
+            for f in b.services[k].all[r].workers[w].files { size += f.data.len() }
+            if size + file.data.len() > MAX_SCRIPTS || b.services[k].all[r].workers[w].files.any({ f => f.url == file.url }) { return }
+            b.services[k].all[r].workers[w].files.push(move file)
+        }
+    }
+}
+
+priv fn Browser.answer_service(mut b: Browser, number: u32, id: u32, move answer: page.ServiceAnswer) { if id != 0 && b.page(number) is .Some(i) { b.pages[i].send(.Serviced { id, answer }) } }
+
+/// Whether an address is one of the origin of a page, and of a server.
+priv fn Browser.is_ours(b: Browser, number: u32, address: str) -> bool {
+    let i = b.page(number) ?? return false
+    let u = url.parse(address, .None) catch { url.BadUrl { .. } => return false }
+    (u.scheme == "https" || u.scheme == "http" && net.is_here(u.host ?? "")) && u.origin() == b.pages[i].origin
+}
+
+/// The page that scripts call `client`.
+priv fn Browser.client_number(b: Browser, owner: str, client: str) -> Option<u32> {
+    let i = b.pages.find_index({ p => p.is_open && p.storage == owner && !(p.role is .Service(_)) && b.client_id(p.number) == client })?
+    .Some(b.pages[i].number)
+}
+
+/// What service workers hear of a page.
+priv fn Browser.client(b: Browser, number: u32) -> Option<page.ClientInfo> {
+    let i = b.page(number)?
+    let (_, tab) = b.top_of(number)?
+    let (kind, frame) = match b.pages[i].kind {
+        .Worker => (if b.shared.any({ w => w.page == number }) { "sharedworker" } else { "worker" }, "none")
+        .Frame => ("window", "nested")
+        .Page => ("window", if b.tab(tab) is .Some(t) && b.tabs[t].from_script { "auxiliary" } else { "top-level" })
+    }
+    let shows = b.active == tab && kind == "window"
+    .Some(page.ClientInfo { id: b.client_id(number), url: b.pages[i].url.clone(), kind, frame, visible: shows, focused: shows && b.pages[i].kind is .Page })
+}
+
+/// `clients.claim()`: the pages in the scope of a worker are its own from now on. Answers whether it may do that.
+priv fn Browser.claim(mut b: Browser, worker: u32) -> bool {
+    let (k, r, w) = b.service_at(worker) ?? return false
+    if !(b.services[k].all[r].workers[w].state is .Activating | .Activated) { return false }
+    let (owner, state) = (b.services[k].owner.clone(), b.services[k].all[r].shown())
+    for i in 0..b.pages.len() {
+        if !b.pages[i].is_open || b.pages[i].storage != owner || b.pages[i].role is .Service(_) || b.pages[i].controller == state.id { continue }
+        if b.services[k].fits(b.pages[i].url) != .Some(r) { continue }
+        b.pages[i].controller = state.id
+        b.pages[i].send(.Registration { state: state.clone(), controls: true })
+    }
+    true
+}
+
+// --- Jobs ---------------------------------------------------------------------------------------
+
+priv fn Browser.queue_job(mut b: Browser, k: u64, registration: u32, kind: JobKind, number: u32, id: u32) needs { Machine } {
+    let r = b.services[k].all.find_index({ r => r.id == registration }) ?? return b.answer_service(number, id, if kind is .Unregister { .Done(false) } else { .Failed { name: "TypeError", why: "Failed to update a ServiceWorker: it is no longer registered" } })
+    let job = ServiceJob { owner: b.services[k].owner.clone(), scope: b.services[k].all[r].scope.clone(), kind, page: number, ask: id }
+    if b.services[k].all[r].newest() is .Some(w) {
+        job.url = b.services[k].all[r].workers[w].files[0].url.clone()
+        job.module = b.services[k].all[r].workers[w].module
+        job.imports = b.services[k].all[r].imports.clone()
+    }
+    b.jobs.push(move job)
+    b.run_jobs()
+}
+
+/// A page under a registration is there: looks whether its script is another one by now.
+fn Browser.refresh_service(mut b: Browser, number: u32) needs { Machine } {
+    let i = b.page(number) ?? return
+    let id = b.pages[i].controller
+    if id == 0 { return }
+    let k = b.services_of(b.pages[i].storage.clone())
+    if b.services[k].all.any({ r => r.id == id && !r.gone }) && !b.jobs.any({ j => j.page == number && j.kind is .Update }) { b.queue_job(k, id, .Update, number, 0) }
+}
+
+/// Begins the first job for each scope.
+priv fn Browser.run_jobs(mut b: Browser) needs { Machine } {
+    let j: u64 = 0
+    while j < b.jobs.len() {
+        let waits = b.jobs[j].runner != 0
+        for o in 0..j { if b.jobs[o].owner == b.jobs[j].owner && b.jobs[o].scope == b.jobs[j].scope { waits = true } }
+        if waits || !b.begin_job(j) { j += 1 }
+    }
+}
+
+/// Answers whether the job is over already.
+priv fn Browser.begin_job(mut b: Browser, j: u64) -> bool needs { Machine } {
+    let k = b.services_of(b.jobs[j].owner.clone())
+    let r = b.services[k].all.find_index({ r => !r.gone && r.scope == b.jobs[j].scope })
+    let newest: Option<u64> = if r is .Some(r) { b.services[k].all[r].newest() } else { .None }
+    if b.jobs[j].kind is .Unregister {
+        if r is .Some(r) {
+            b.services[k].all[r].gone = true
+            b.save_services(k)
+            b.clear_registrations(k)
+        }
+        b.end_job(j, .Done(r.is_some()))
+        return true
+    }
+    if r is .Some(r) && newest is .Some(w) && b.jobs[j].kind is .Register {
+        let same = b.services[k].all[r].workers[w].files[0].url == b.jobs[j].url && b.services[k].all[r].workers[w].module == b.jobs[j].module && b.services[k].all[r].imports == b.jobs[j].imports
+        if same {
+            b.end_job(j, .Registrations([b.services[k].all[r].shown()]))
+            return true
+        }
+    }
+    if b.jobs[j].url == "" || r.is_none() && b.services[k].all.len() >= MAX_REGISTRATIONS {
+        b.end_job(j, .Failed { name: "TypeError", why: "There is no such service worker, or there are too many" })
+        return true
+    }
+    let runner = b.add_page(.Service(0), DEFAULT_VIEW)
+    b.jobs[j].runner = runner
+    if b.page(runner) is .Some(i) { b.pages[i].kind = .Worker }
+    b.net.load_service(runner, b.jobs[j].page, b.jobs[j].url)
+    false
+}
+
+/// The job at `j` is over, and whoever asked hears of it. `run_jobs` begins the next one.
+priv fn Browser.end_job(mut b: Browser, j: u64, move answer: page.ServiceAnswer) {
+    let job = b.jobs.try_remove(j) ?? return
+    b.answer_service(job.page, job.ask, move answer)
+}
+
+priv fn Browser.fail_job(mut b: Browser, runner: u32, move name: str, why: str) needs { Machine } {
+    let j = b.jobs.find_index({ j => j.runner == runner }) ?? return
+    let text = "Failed to register a ServiceWorker for scope ('${b.jobs[j].scope}') with script ('${b.jobs[j].url}'): $why"
+    if b.jobs[j].kind is .Register && b.top_of(b.jobs[j].page) is .Some((_, tab)) { b.warn(tab, text) }
+    b.end_job(j, .Failed { name, why: text })
+    b.drop_page(runner)
+    b.run_jobs()
+}
+
+/// News of the script of a new service worker.
+fn Browser.arrive_service(mut b: Browser, number: u32, move m: page.In) needs { Machine } {
+    let j = b.jobs.find_index({ j => j.runner == number }) ?? return b.drop_page(number)
+    match move m {
+        .Head(h) => {
+            if h.status < 200 || h.status > 299 { return b.fail_job(number, "TypeError", "A bad HTTP response code (${h.status}) was received when fetching the script.") }
+            let allowed: Option<str> = .None
+            for (name, value) in h.headers {
+                if name == "content-type" { b.jobs[j].media_type = value.clone() }
+                if name == "service-worker-allowed" { allowed = .Some(value.clone()) }
+            }
+            let kind = if url.media_type(b.jobs[j].media_type) is .Some(t) { t.essence.clone() } else { "" }
+            if !net.is_script(kind) { return b.fail_job(number, "SecurityError", "The script has an unsupported MIME type ('${cut(kind, 100)}').") }
+            let limit = widest_scope(b.jobs[j].url, allowed)
+            if !b.jobs[j].scope.starts_with(limit) { return b.fail_job(number, "SecurityError", "The path of the provided scope is not under the max scope allowed ('${cut(limit, 1000)}').") }
+        }
+        .Body { data, done, .. } => {
+            b.jobs[j].script.append_move(data)
+            if b.jobs[j].script.len() > MAX_SCRIPTS { return b.fail_job(number, "TypeError", "The script is too large.") }
+            if done { b.take_script(j, number) }
+        }
+        .Failed { message, .. } => b.fail_job(number, "TypeError", "An unknown error occurred when fetching the script: $message")
+        _ => {}
+    }
+}
+
+/// How far up the scope of a script can go: to its own folder, or to where its server says.
+priv fn widest_scope(script: str, allowed: Option<str>) -> str {
+    let u = url.parse(script, .None) catch { url.BadUrl { .. } => return "?" }
+    let limit = url.parse(allowed ?? "./", .Some(u)) catch { url.BadUrl { .. } => return "?" }
+    if limit.origin() == u.origin() { url.Url { query: .None, fragment: .None, ..limit }.text() } else { "?" }
+}
+
+test "how far a service worker reaches" {
+    for (script, allowed, want) in [
+        ("https://a.example/js/sw.js?x", Option<str>.None, "https://a.example/js/"), ("https://a.example/sw.js", .None, "https://a.example/"), ("https://a.example/js/sw.js", .Some("/"), "https://a.example/"),
+        ("https://a.example/js/sw.js", .Some("../b"), "https://a.example/b"), ("https://a.example/js/sw.js", .Some("https://b.example/"), "?"),
+    ] { assert widest_scope(script, allowed) == want }
+}
+
+/// All of the script is there.
+priv fn Browser.take_script(mut b: Browser, j: u64, runner: u32) needs { Machine } {
+    let k = b.services_of(b.jobs[j].owner.clone())
+    let r = b.services[k].all.find_index({ r => !r.gone && r.scope == b.jobs[j].scope }) ?? b.services[k].all.len()
+    let file = page.ServiceFile { url: b.jobs[j].url.clone(), media_type: b.jobs[j].media_type.clone(), data: std.mem.take(mut b.jobs[j].script) }
+    if r < b.services[k].all.len() {
+        b.services[k].all[r].imports = b.jobs[j].imports.clone()
+        // shortcut: what it imports isn't looked at, compare that too once a site changes only there
+        if b.services[k].all[r].newest() is .Some(w) && b.services[k].all[r].workers[w].files[0].url == file.url && std.bytes.eq(b.services[k].all[r].workers[w].files[0].data, file.data) {
+            b.end_job(j, .Registrations([b.services[k].all[r].shown()]))
+            b.drop_page(runner)
+            return b.run_jobs()
+        }
+    } else {
+        let new = Registration { id: b.take_number(), scope: b.jobs[j].scope.clone(), imports: b.jobs[j].imports.clone(), space: b.net.space(b.jobs[j].page) }
+        b.services[k].all.push(move new)
+    }
+    let id = b.take_number()
+    b.services[k].all[r].workers.push(ServiceWorker { id, module: b.jobs[j].module, state: .Parsed, files: [move file] })
+    if b.page(runner) is .Some(i) { b.pages[i].role = .Service(id) }
+    if !b.start_service(runner, id) { b.service_broke(id) }
+}
+
+/// Its script has run. A new one can install itself now.
+priv fn Browser.service_ready(mut b: Browser, worker: u32, fetches: bool) needs { Machine } {
+    let (k, r, w) = b.service_at(worker) ?? return
+    b.services[k].all[r].workers[w].fetches = fetches
+    if !(b.services[k].all[r].workers[w].state is .Parsed) { return }
+    b.drop_workers(k, r, .Installing)
+    if b.service_at(worker) is .Some((k, r, w)) { b.services[k].all[r].workers[w].state = .Installing }
+    b.tell_registration(k, r)
+    // Whoever asked hears of it now, and the job goes on until it is installed.
+    let runner = b.service_page(worker) ?? return
+    if b.jobs.find_index({ j => j.runner == runner }) is .Some(j) {
+        b.answer_service(b.jobs[j].page, b.jobs[j].ask, .Registrations([b.services[k].all[r].shown()]))
+        b.jobs[j].ask = 0
+    }
+    let _ = b.call_service(worker, .Install, .Install)
+}
+
+/// A new worker that didn't get as far as being installed.
+fn Browser.service_broke(mut b: Browser, worker: u32) needs { Machine } {
+    let runner = b.service_page(worker) ?? 0
+    if b.service_at(worker) is .Some((k, r, w)) {
+        let _ = b.services[k].all[r].workers.try_remove(w)
+        b.tell_registration(k, r)
+        if b.services[k].all[r].workers.is_empty() { let _ = b.services[k].all.try_remove(r) }
+    }
+    if b.jobs.any({ j => j.runner == runner }) { b.fail_job(runner, "TypeError", "ServiceWorker script evaluation failed") } else { b.drop_page(runner) }
+}
+
+/// Takes the workers in a state out of a registration.
+priv fn Browser.drop_workers(mut b: Browser, k: u64, r: u64, state: page.ServiceState) needs { Machine } {
+    let old = [w.id for w in b.services[k].all[r].workers if w.state == state || state is .Activated && w.state is .Activating]
+    b.services[k].all[r].workers.retain { w => !old.contains(w.id) }
+    for id in old { if b.service_page(id) is .Some(n) { b.drop_page(n) } }
+}
+
+/// The waiting worker becomes the active one, when no page needs the old one any more or it doesn't care.
+priv fn Browser.activate_next(mut b: Browser, k: u64, r: u64) needs { Machine } {
+    let w = b.services[k].all[r].workers.find_index({ w => w.state is .Installed }) ?? return
+    let id = b.services[k].all[r].id
+    if b.services[k].all[r].active().is_some() && !b.services[k].all[r].workers[w].skips && b.pages.any({ p => p.controller == id }) { return }
+    let worker = b.services[k].all[r].workers[w].id
+    b.drop_workers(k, r, .Activated)
+    let (k, r, w) = b.service_at(worker) ?? return
+    b.services[k].all[r].workers[w].state = .Activating
+    b.tell_registration(k, r)
+    let _ = b.call_service(worker, .Activate, .Activate)
+}
+
+/// Forgets registrations that are gone, once no page has them any more.
+priv fn Browser.clear_registrations(mut b: Browser, k: u64) needs { Machine } {
+    let r: u64 = 0
+    while r < b.services[k].all.len() {
+        let id = b.services[k].all[r].id
+        if !b.services[k].all[r].gone || b.pages.any({ p => p.controller == id }) {
+            r += 1
+            continue
+        }
+        let workers = [w.id for w in b.services[k].all[r].workers]
+        b.services[k].all[r].workers = []
+        b.tell_registration(k, r)
+        let _ = b.services[k].all.try_remove(r)
+        for w in workers { if b.service_page(w) is .Some(n) { b.drop_page(n) } }
+    }
+}
+
+// --- Their processes ----------------------------------------------------------------------------
+
+priv fn Browser.service_page(b: Browser, worker: u32) -> Option<u32> { .Some(b.pages[b.pages.find_index({ p => p.role == .Service(worker) })?].number) }
+
+/// The page of a service worker, which starts if it doesn't run.
+priv fn Browser.wake_service(mut b: Browser, worker: u32) -> Option<u32> needs { Machine } {
+    let known = b.service_page(worker)
+    if known.is_some() { return known }
+    let number = b.add_page(.Service(worker), DEFAULT_VIEW)
+    if b.start_service(number, worker) { .Some(number) } else { .None }
+}
+
+/// Gives a service worker its process and its script.
+priv fn Browser.start_service(mut b: Browser, number: u32, worker: u32) -> bool needs { Machine } {
+    let (k, r, w) = b.service_at(worker) ?? return false
+    let owner = b.services[k].owner.clone()
+    let origin = owner.split("^")[0].clone()
+    let files = b.services[k].all[r].workers[w].files.clone()
+    let (address, module, state) = (files[0].url.clone(), b.services[k].all[r].workers[w].module, b.services[k].all[r].shown())
+    let own = files.remove(0) ?? return false
+    if !b.net.place(number, address, b.services[k].all[r].space, .None) || !b.give_process(number, .None) {
+        b.drop_page(number)
+        return false
+    }
+    let i = b.page(number) ?? return false
+    b.pages[i].kind = .Worker
+    b.pages[i].is_open = true
+    b.pages[i].url = address.clone()
+    b.pages[i].origin = origin.clone()
+    b.pages[i].storage = move owner
+    b.pages[i].send(.Open(page.Opening {
+        url: address.clone(), origin, referrer: "", cookies: "", local: [], session: [], history_length: 1, state: .None, scroll_y: 0.0, user_agent: USER_AGENT,
+        languages: b.languages.clone(), zone_offset: zone_minutes(), zone_name: b.zone_name.clone(), scripts: [], trusted: false, kind: .Worker, module, worker, service: .Some(state), files,
+    }))
+    b.pages[i].send_text(address, "text/javascript;charset=utf-8", own.data)
+    true
+}
+
+/// Gives an event to a service worker. Answers its number, or 0 if that can't start.
+priv fn Browser.call_service(mut b: Browser, worker: u32, kind: CallKind, move event: page.ServiceEvent) -> u32 needs { Machine } {
+    let number = b.wake_service(worker) ?? return 0
+    let i = b.page(number) ?? return 0
+    let id = b.take_number()
+    b.calls.push(ServiceCall { id, worker, kind, since: std.sys.Clock.now() })
+    b.pages[i].send(.Event { id, event })
+    id
+}
+
+/// `Out.EventDone`
+fn Browser.service_done(mut b: Browser, number: u32, id: u32, ok: bool) needs { Machine } {
+    let i = b.page(number) ?? return
+    // The time without anything to do begins now.
+    b.pages[i].begun = std.sys.Clock.now()
+    let c = b.calls.find_index({ c => c.id == id && b.pages[i].role == .Service(c.worker) }) ?? return
+    let (worker, kind) = (b.calls[c].worker, b.calls[c].kind)
+    let _ = b.calls.try_remove(c)
+    b.end_call(worker, kind, ok)
+}
+
+/// What follows from the end of an event.
+priv fn Browser.end_call(mut b: Browser, worker: u32, kind: CallKind, ok: bool) needs { Machine } {
+    if kind is .Other { return }
+    let (k, r, w) = b.service_at(worker) ?? return
+    if kind is .Install {
+        let runner = b.service_page(worker) ?? 0
+        if ok {
+            b.drop_workers(k, r, .Installed)
+            if b.service_at(worker) is .Some((k, r, w)) { b.services[k].all[r].workers[w].state = .Installed }
+            b.tell_registration(k, r)
+            b.save_services(k)
+            b.activate_next(k, r)
+        } else {
+            b.service_broke(worker)
+        }
+        if b.jobs.find_index({ j => j.runner == runner && runner != 0 }) is .Some(j) { let _ = b.jobs.try_remove(j) }
+        return b.run_jobs()
+    }
+    b.services[k].all[r].workers[w].state = .Activated
+    b.tell_registration(k, r)
+    b.save_services(k)
+    // What waited for that.
+    for s in 0..b.servings.len() { if s < b.servings.len() && b.servings[s].worker == worker && b.servings[s].call == 0 { b.send_serving(s) } }
+}
+
+/// A page is gone. If it was a service worker, nobody has to wait for that. If it was the last one that needed one, another one can take over.
+fn Browser.leave_service(mut b: Browser, i: u64) needs { Machine } {
+    let (number, controller, role) = (b.pages[i].number, b.pages[i].controller, b.pages[i].role)
+    b.pages[i].controller = 0
+    b.servings.retain { s => s.page != number }
+    for j in mut b.jobs { if j.page == number { j.ask = 0 } }
+    if role is .Service(worker) {
+        let calls = [(c.kind, c.id) for c in b.calls if c.worker == worker]
+        b.calls.retain { c => c.worker != worker }
+        let left = [s.page for s in b.servings if s.worker == worker && s.call != 0]
+        for _ in left {
+            let s = b.servings.find_index({ s => s.worker == worker && s.call != 0 }) ?? break
+            b.end_serving(s, if b.servings[s].begun { .Failed } else { .Pass })
+        }
+        for (kind, _) in calls { b.end_call(worker, kind, !(kind is .Install)) }
+    }
+    if controller == 0 { return }
+    for k in 0..b.services.len() {
+        if b.services[k].all.find_index({ r => r.id == controller }) is .Some(r) {
+            b.activate_next(k, r)
+            return b.clear_registrations(k)
+        }
+    }
+}
+
+/// Ends processes of service workers that had nothing to do for a while, or never come to an end.
+fn Browser.rest_services(mut b: Browser) needs { Machine } {
+    let now = std.sys.Clock.now()
+    for n in [p.number for p in b.pages if p.role is .Service(w) && p.is_open && b.rests_at(p) <= now] { b.drop_page(n) }
+}
+
+priv fn Browser.rests_at(b: Browser, p: Page) -> u64 {
+    let .Service(worker) = p.role else { return std.u64.MAX }
+    let since = std.u64.MAX
+    for c in b.calls { if c.worker == worker { since = std.num.min(since, c.since) } }
+    if since == std.u64.MAX { p.begun + SERVICE_REST } else { since + SERVICE_TIME }
+}
+
+fn Browser.service_due(b: Browser) -> u64 {
+    let due = std.u64.MAX
+    for p in b.pages { if p.role is .Service(_) && p.is_open { due = std.num.min(due, b.rests_at(p)) } }
+    due
+}
+
+// --- Requests -----------------------------------------------------------------------------------
+
+/// The active worker of a registration, if it listens to requests.
+priv fn Browser.listener(b: Browser, registration: u32) -> Option<u32> {
+    if registration == 0 { return .None }
+    for s in b.services {
+        for r in s.all { if r.id == registration && r.active() is .Some(w) { return if r.workers[w].fetches { .Some(r.workers[w].id) } else { .None } } }
+    }
+    .None
+}
+
+/// Gives a request of a page to its service worker. Answers it if there is none that listens.
+fn Browser.serve(mut b: Browser, number: u32, move r: page.Request) -> Option<page.Request> needs { Machine } {
+    let i = b.page(number) ?? return .Some(r)
+    let worker = b.listener(b.pages[i].controller) ?? return .Some(r)
+    b.servings.push(Serving { call: 0, worker, page: number, request: move r, trip: .None })
+    b.send_serving(b.servings.len() - 1)
+    .None
+}
+
+/// The same for a document on its way to page `number`. Answers whether there is one.
+fn Browser.serve_document(mut b: Browser, number: u32, trip: Trip) -> bool needs { Machine } {
+    let n = trip.to.clone()
+    let u = url.parse(n.url, .None) catch { url.BadUrl { .. } => return false }
+    if u.scheme != "https" && !(u.scheme == "http" && net.is_here(u.host ?? "")) { return false }
+    let owner = u.origin()
+    if trip.frame is .Some((around, opaque)) {
+        // shortcut: in frames of other websites service workers sleep, wake them once a site needs that
+        if opaque || b.pages[b.page(around) ?? return false].storage != owner { return false }
+    }
+    let k = b.services_of(owner)
+    let r = b.services[k].fits(n.url) ?? return false
+    let worker = b.listener(b.services[k].all[r].id) ?? return false
+    let headers: Vec<(str, str)> = [("accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"), ("upgrade-insecure-requests", "1")]
+    if n.content_type != "" { headers.push(("content-type", n.content_type.clone())) }
+    let request = page.Request {
+        id: 0, url: n.url.clone(), method: n.method.clone(), headers, body: n.body.clone(), purpose: .Document, mode: .Navigate, credentials: .Include, redirect: .Manual,
+        cache: if n.reload { .NoCache } else { .Default }, referrer: n.referrer.clone(), referrer_policy: "", integrity: "",
+    }
+    b.servings.push(Serving { call: 0, worker, page: number, request, trip: .Some(trip.clone()) })
+    b.send_serving(b.servings.len() - 1)
+    true
+}
+
+/// Gives the worker its event, once it is active.
+priv fn Browser.send_serving(mut b: Browser, s: u64) needs { Machine } {
+    let (worker, number) = (b.servings[s].worker, b.servings[s].page)
+    let (k, r, w) = b.service_at(worker) ?? return b.end_serving(s, .Pass)
+    if !(b.services[k].all[r].workers[w].state is .Activated) { return }
+    let (client, is_document) = (b.client_id(number), b.servings[s].trip.is_some())
+    let event = page.ServiceEvent.Fetch {
+        request: b.servings[s].request.clone(), client: if is_document { "" } else { client.clone() }, resulting: if is_document { client } else { "" },
+        in_frame: b.servings[s].trip is .Some(t) && t.frame.is_some(),
+    }
+    let call = b.call_service(worker, .Other, move event)
+    if s < b.servings.len() { if call == 0 { b.end_serving(s, .Pass) } else { b.servings[s].call = call } }
+}
+
+/// `Out.Serve`
+fn Browser.hear_served(mut b: Browser, number: u32, call: u32, part: page.Served) needs { Machine } {
+    let i = b.page(number) ?? return
+    let role = b.pages[i].role
+    let s = b.servings.find_index({ s => call != 0 && s.call == call && role == .Service(s.worker) }) ?? return
+    b.end_serving(s, part)
+}
+
+/// Passes on what a service worker says to a request, and is through with that after the last part.
+priv fn Browser.end_serving(mut b: Browser, s: u64, part: page.Served) needs { Machine } {
+    let (number, id) = (b.servings[s].page, b.servings[s].request.id)
+    match part {
+        .Head(h) => {
+            if b.servings[s].begun { return }
+            b.servings[s].begun = true
+            let head = page.Head { id, ..h.clone() }
+            if b.servings[s].trip is .Some(t) {
+                // The document has the address that was asked for, wherever the worker got it from.
+                head.url = t.to.url.clone()
+                let space = if b.service_at(b.servings[s].worker) is .Some((k, r, _)) { b.services[k].all[r].space } else { net.Space.Public }
+                if !b.net.place(number, head.url, space, t.frame) { return b.end_serving(s, .Failed) }
+            }
+            b.take_news(number, .Head(head))
+        }
+        .Body { data, done } => {
+            if !b.servings[s].begun { return }
+            if done { let _ = b.servings.try_remove(s) }
+            b.take_news(number, .Body { id, data: data.clone(), done })
+        }
+        .Failed => {
+            let _ = b.servings.try_remove(s)
+            b.take_news(number, .Failed { id, message: "The service worker had no answer" })
+        }
+        .Pass | .From(_) => {
+            if b.servings[s].begun { return }
+            let x = b.servings.try_remove(s) ?? return
+            let Serving { request, trip, .. } = move x
+            if move trip is .Some(t) { return b.travel(number, t) }
+            if part is .From(address) {
+                if !(request.mode is .NoCors) { return b.take_news(number, .Failed { id, message: "The service worker gave an answer that this page can't see" }) }
+                request.url = address.clone()
+            }
+            b.net.fetch(number, move request)
+        }
+    }
+}
+
+/// Has the network get a document.
+fn Browser.travel(mut b: Browser, number: u32, move t: Trip) {
+    let Trip { from, frame, to } = move t
+    if frame is .Some((around, opaque)) { b.net.navigate_frame(number, around, opaque, from ?? around, move to) } else { b.net.navigate(number, from, move to) }
+}
+
+/// The page doesn't want it any more: `Out.Abort`.
+fn Browser.stop_serving(mut b: Browser, number: u32, request: u32) { b.servings.retain { s => !(s.page == number && s.request.id == request) } }
+
+// --- On the disk --------------------------------------------------------------------------------
+
+@derive(bind.Pack)
+priv struct ServiceIndex { format: u32, owner: str, all: Vec<KeptService> }
+
+@derive(bind.Pack)
+priv struct KeptService {
+    scope: str
+    imports: str
+    /// Its server is on this computer or in the network of the user.
+    is_near: bool
+    module: bool
+    fetches: bool
+    files: Vec<page.ServiceFile>
+}
+
+/// Another one when that changes. Then what is on the disk doesn't count any more.
+priv const SERVICE_FORMAT: u32 = 1
+
+priv fn Browser.service_file(b: Browser, owner: str) -> str { "${b.profile.folder}/workers/${file_name(owner)}" }
+
+/// Writes down the registrations of an origin, each with the worker that is the active one the next time.
+priv fn Browser.save_services(mut b: Browser, k: u64) needs { std.sys.Fs, std.os.Libc } {
+    if b.profile.folder == "" { return }
+    let all: Vec<KeptService> = []
+    for r in b.services[k].all {
+        if r.gone { continue }
+        let w = r.active() ?? r.newest() ?? continue
+        all.push(KeptService { scope: r.scope.clone(), imports: r.imports.clone(), is_near: !(r.space is .Public), module: r.workers[w].module, fetches: r.workers[w].fetches, files: r.workers[w].files.clone() })
+    }
+    let file = b.service_file(b.services[k].owner)
+    if all.is_empty() { return std.sys.Fs.remove(file) ?? () }
+    make_private("${b.profile.folder}/workers")
+    std.sys.Fs.write_atomic(file, pack(ServiceIndex { format: SERVICE_FORMAT, owner: b.services[k].owner.clone(), all })) ?? ()
+}

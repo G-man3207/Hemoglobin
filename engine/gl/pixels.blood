@@ -1,0 +1,878 @@
+/// Pixels on their way into textures, between images and back to scripts; clearing and copying.
+namespace gl
+
+/// What a script gives as pixels: bytes with the type of its view, or a picture of the page, each pixel as alpha, red,
+/// green and blue from the highest byte down, multiplied by its alpha.
+pub enum Pixels { Nothing, Bytes(Vec<u8>, u32), Picture(u32, u32, Vec<u32>, bool) }
+
+/// A part of an image: where it begins, and its width, height and depth.
+@derive(Copy)
+pub struct Region { pub x: i32, pub y: i32, pub z: i32, pub width: i32, pub height: i32, pub depth: i32 }
+
+// --- Where textures are bound -------------------------------------------------------------------
+
+/// Which of the four textures of a unit a target is.
+fn target_place(g: Gl, target: u32) -> Option<u64> {
+    match target {
+        TEXTURE_2D => .Some(0)
+        TEXTURE_CUBE_MAP => .Some(1)
+        TEXTURE_3D if !g.is_old => .Some(2)
+        TEXTURE_2D_ARRAY if !g.is_old => .Some(3)
+        _ => .None
+    }
+}
+
+/// The texture that an image target means now, and the face of a cube it is. 0 if none is bound.
+fn Gl.texture_at(g: Gl, target: u32) -> Option<(u32, u32)> {
+    let (of, face): (u32, u32) = if target >= 0x8515 && target <= 0x851A { (TEXTURE_CUBE_MAP, target - 0x8515) } else if target == TEXTURE_CUBE_MAP { return .None } else { (target, 0) }
+    .Some((g.state.units[g.state.unit].textures[target_place(g, of) ?? return .None], face))
+}
+
+pub fn Gl.bind_texture(mut g: Gl, target: u32, t: u32) {
+    let place = target_place(g, target) ?? return g.wrong(INVALID_ENUM)
+    if t != 0 {
+        if g.is_texture_gone[t] || g.world.textures[t].target != 0 && g.world.textures[t].target != target { return g.wrong(INVALID_OPERATION) }
+        g.world.textures[t].target = target
+    }
+    g.state.units[g.state.unit].textures[place] = t
+}
+
+pub fn Gl.bind_sampler(mut g: Gl, unit: u32, i: u32) {
+    if unit.to_u64() >= MAX_UNITS { return g.wrong(INVALID_VALUE) }
+    if g.samplers.items[i].is_deleted { return g.wrong(INVALID_OPERATION) }
+    g.state.units[unit].sampler = i
+}
+
+/// Sets how something is read. Answers what is wrong, or 0.
+priv fn Rules.set(mut r: Rules, g: Gl, what: u32, n: i64, f: f32) -> u32 {
+    let x = if n < 0 || n > 0xFFFFFFFF { 0u32 } else { n.to_u32() }
+    match what {
+        0x2801 => if x is NEAREST | LINEAR | 0x2700 | 0x2701 | 0x2702 | 0x2703 { r.min = x } else { return INVALID_ENUM }
+        0x2800 => if x is NEAREST | LINEAR { r.mag = x } else { return INVALID_ENUM }
+        0x2802 | 0x2803 | 0x8072 => {
+            if what == 0x8072 && g.is_old || !(x is REPEAT | CLAMP_TO_EDGE | MIRRORED_REPEAT) { return INVALID_ENUM }
+            r.wrap[match what { 0x2802 => 0u64, 0x2803 => 1, _ => 2 }] = x
+        }
+        0x813A if !g.is_old => { r.low = f }
+        0x813B if !g.is_old => { r.high = f }
+        0x884C if !g.is_old => if x is 0 | 0x884E { r.compare = x } else { return INVALID_ENUM }
+        0x884D if !g.is_old => if x >= 0x0200 && x <= 0x0207 { r.function = x } else { return INVALID_ENUM }
+        // shortcut: anisotropy only reads back, take more samples along the slope once floors look too blurred
+        0x84FE if g.has("ext_texture_filter_anisotropic") => if !(f >= 1.0) { return INVALID_VALUE }
+        _ => return INVALID_ENUM
+    }
+    0
+}
+
+priv fn Rules.get(r: Rules, g: Gl, what: u32) -> Option<Answer> {
+    .Some(match what {
+        0x2801 => .Number(r.min.to_i64())
+        0x2800 => .Number(r.mag.to_i64())
+        0x2802 => .Number(r.wrap[0].to_i64())
+        0x2803 => .Number(r.wrap[1].to_i64())
+        0x8072 if !g.is_old => .Number(r.wrap[2].to_i64())
+        0x813A if !g.is_old => .Real(r.low)
+        0x813B if !g.is_old => .Real(r.high)
+        0x884C if !g.is_old => .Number(r.compare.to_i64())
+        0x884D if !g.is_old => .Number(r.function.to_i64())
+        0x84FE if g.has("ext_texture_filter_anisotropic") => .Real(1.0)
+        _ => return .None
+    })
+}
+
+pub fn Gl.texture_parameter(mut g: Gl, target: u32, what: u32, n: i64, f: f32) {
+    let place = target_place(g, target) ?? return g.wrong(INVALID_ENUM)
+    let t = g.state.units[g.state.unit].textures[place]
+    if t == 0 { return g.wrong(INVALID_OPERATION) }
+    if what is 0x813C | 0x813D && !g.is_old {
+        if n < 0 { return g.wrong(INVALID_VALUE) }
+        let level = std.num.min(n, 1000).to_u32()
+        if what == 0x813C { g.world.textures[t].base = level } else { g.world.textures[t].last = level }
+        return
+    }
+    let rules = g.world.textures[t].rules
+    let code = rules.set(g, what, n, f)
+    if code != 0 { return g.wrong(code) }
+    g.world.textures[t].rules = rules
+}
+
+pub fn Gl.ask_texture(mut g: Gl, target: u32, what: u32) -> Answer {
+    let place = target_place(g, target) ?? {
+        g.wrong(INVALID_ENUM)
+        return .Nothing
+    }
+    let t = g.state.units[g.state.unit].textures[place]
+    if t == 0 {
+        g.wrong(INVALID_OPERATION)
+        return .Nothing
+    }
+    let x: view Texture = g.world.textures[t]
+    let (base, last, levels) = (x.base, x.last, x.levels)
+    if !g.is_old {
+        match what {
+            0x813C => return .Number(base.to_i64())
+            0x813D => return .Number(last.to_i64())
+            0x912F => return .Yes(levels > 0)
+            0x82DF => return .Number(levels.to_i64())
+            _ => {}
+        }
+    }
+    if x.rules.get(g, what) is .Some(a) { return a }
+    g.wrong(INVALID_ENUM)
+    .Nothing
+}
+
+pub fn Gl.sampler_parameter(mut g: Gl, i: u32, what: u32, n: i64, f: f32) {
+    if g.samplers.items[i].is_deleted { return g.wrong(INVALID_OPERATION) }
+    let rules = g.samplers.items[i].rules
+    let code = rules.set(g, what, n, f)
+    if code != 0 { return g.wrong(code) }
+    g.samplers.items[i].rules = rules
+}
+
+pub fn Gl.ask_sampler(mut g: Gl, i: u32, what: u32) -> Answer {
+    if g.samplers.items[i].is_deleted {
+        g.wrong(INVALID_OPERATION)
+        return .Nothing
+    }
+    if g.samplers.items[i].rules.get(g, what) is .Some(a) { return a }
+    g.wrong(INVALID_ENUM)
+    .Nothing
+}
+
+// --- Into textures ------------------------------------------------------------------------------
+
+/// How rows and layers lie in memory: from one to the next, where they begin, and where they end.
+priv fn Packing.layout(p: Packing, r: Region, size: u32) -> (u64, u64, u64, u64) {
+    let (w, h, d) = (r.width.to_u64(), r.height.to_u64(), r.depth.to_u64())
+    let row = (if p.row > 0 { p.row.to_u64() } else { w }) * size.to_u64()
+    let step = (row + p.alignment.to_u64() - 1) / p.alignment.to_u64() * p.alignment.to_u64()
+    let layer = step * (if p.rows > 0 { p.rows.to_u64() } else { h })
+    let from = p.skip_images.to_u64() * layer + p.skip_rows.to_u64() * step + p.skip_pixels.to_u64() * size.to_u64()
+    if w == 0 || h == 0 || d == 0 { return (step, layer, from, 0) }
+    (step, layer, from, from + (d - 1) * layer + (h - 1) * step + w * size.to_u64())
+}
+
+/// Whether views with units of this type give pixels of that type.
+priv fn views_fit(view_kind: u32, kind: u32) -> bool {
+    match kind {
+        UNSIGNED_BYTE => view_kind == UNSIGNED_BYTE
+        BYTE => view_kind == BYTE
+        0x8033 | 0x8034 | 0x8363 | HALF_FLOAT | HALF_FLOAT_OES => view_kind == UNSIGNED_SHORT
+        0x8368 | 0x8C3B | 0x8C3E | 0x84FA => view_kind == UNSIGNED_INT
+        x => view_kind == x
+    }
+}
+
+/// Whether a type of pixels is one at all here, and a format.
+priv fn Gl.knows_pixels(g: Gl, format: u32, kind: u32) -> bool {
+    let is_kind = match kind {
+        UNSIGNED_BYTE | 0x8033 | 0x8034 | 0x8363 => true
+        FLOAT_TYPE => !g.is_old || g.has("oes_texture_float")
+        HALF_FLOAT_OES => g.is_old && g.has("oes_texture_half_float")
+        UNSIGNED_SHORT | UNSIGNED_INT | 0x84FA => !g.is_old || g.has("webgl_depth_texture")
+        _ => !g.is_old && unit_bytes(kind) > 0
+    }
+    let is_format = match format {
+        RGBA | RGB | ALPHA | LUMINANCE | LUMINANCE_ALPHA => true
+        DEPTH_COMPONENT | DEPTH_STENCIL => !g.is_old || g.has("webgl_depth_texture")
+        0x8C40 | 0x8C42 => g.is_old && g.has("ext_srgb")
+        _ => !g.is_old && channels(format) > 0
+    }
+    is_kind && is_format
+}
+
+/// The format that a texture gets for an internal format and pixels of this format and type. Remembers what is wrong if there
+/// is none.
+priv fn Gl.format_for(mut g: Gl, internal: u32, format: u32, kind: u32) -> Option<u16> {
+    if !g.knows_pixels(format, kind) {
+        g.wrong(INVALID_ENUM)
+        return .None
+    }
+    let is_unsized = internal is RGBA | RGB | ALPHA | LUMINANCE | LUMINANCE_ALPHA | 0x8C40 | 0x8C42 || g.is_old && internal is DEPTH_COMPONENT | DEPTH_STENCIL
+    if is_unsized {
+        let made: Option<u16> = if internal == format { unsized_format(internal, kind) } else { .None }
+        if made.is_none() || !g.is_old && !(kind is UNSIGNED_BYTE | 0x8033 | 0x8034 | 0x8363) {
+            g.wrong(INVALID_OPERATION)
+            return .None
+        }
+        return made
+    }
+    let i = if g.is_old || internal is 0x803C | 0x8040 | 0x8045 | 0x8816 | 0x8818 | 0x8819 | 0x881C | 0x881E | 0x881F | 0x8D48 || internal >= 0x83F0 && internal <= 0x83F3 { Option<u16>.None } else { format_place(internal) }
+    let place = i ?? {
+        g.wrong(INVALID_VALUE)
+        return .None
+    }
+    let f = format_at(place)
+    if f.comes_as() != format || !f.takes(kind) {
+        g.wrong(INVALID_OPERATION)
+        return .None
+    }
+    .Some(place)
+}
+
+/// The levels that a texture of this size can have.
+fn levels_for(size: u32) -> u32 { 32 - std.num.max(size, 1).leading_zeros() }
+
+/// Whether a level and a size are possible for a target. Remembers what is wrong if not.
+priv fn Gl.size_fits(mut g: Gl, target: u32, level: i32, width: i32, height: i32, depth: i32) -> bool {
+    let most: i32 = if target == TEXTURE_3D { MAX_DEPTH_3D.to_i32() } else { MAX_SIZE.to_i32() }
+    let is_fine = level >= 0 && level.to_u32() < levels_for(most.to_u32()) && width >= 0 && height >= 0 && depth >= 0 && {
+        let here = most >> level
+        let is_cube = target >= 0x8515 && target <= 0x851A
+        let deepest = if target == TEXTURE_3D { here } else if target == TEXTURE_2D_ARRAY { MAX_DEPTH_3D.to_i32() } else { 1 }
+        let is_even = !g.is_old || level == 0 || width & (width - 1) == 0 && height & (height - 1) == 0
+        width <= here && height <= here && depth <= deepest && (!is_cube || width == height) && (is_even || width == 0 || height == 0)
+    }
+    if !is_fine { g.wrong(INVALID_VALUE) }
+    is_fine
+}
+
+/// Puts an image where a texture has a level.
+priv fn Gl.place_image(mut g: Gl, t: u32, level: u32, face: u32, move x: Image) {
+    let i = (level * (if g.world.textures[t].target == TEXTURE_CUBE_MAP { 6 } else { 1 }) + face).to_u64()
+    while g.world.textures[t].images.len() <= i { g.world.textures[t].images.push(Image.default()) }
+    g.world.textures[t].images[i] = move x
+}
+
+/// The bytes that a level of a texture takes now.
+priv fn Gl.level_bytes(g: Gl, t: u32, level: u32, face: u32) -> u64 { if g.world.textures[t].image(level, face) is .Some(i) { g.world.textures[t].images[i].data.len() } else { 0 } }
+
+/// `texImage2D` and `texImage3D`. An offset stands for pixels in the buffer that is bound for them.
+pub fn Gl.texture_image(mut g: Gl, target: u32, level: i32, internal: u32, r: Region, border: i32, format: u32, kind: u32, pixels: Pixels, offset: Option<i64>) {
+    let (t, face) = g.texture_at(target) ?? return g.wrong(INVALID_ENUM)
+    let place = g.format_for(internal, format, kind) ?? return
+    if !g.size_fits(target, level, r.width, r.height, r.depth) { return }
+    if border != 0 { return g.wrong(INVALID_VALUE) }
+    let is_depth = format_at(place).kept == .Depth
+    if t == 0 || g.world.textures[t].levels > 0 || is_depth && (target == TEXTURE_3D || g.is_old && (level != 0 || target != TEXTURE_2D || !(pixels is .Nothing))) { return g.wrong(INVALID_OPERATION) }
+    if !g.pixels_fit(r, format, kind, pixels, offset) { return }
+    let (w, h, d) = (r.width.to_u32(), r.height.to_u32(), r.depth.to_u32())
+    if !g.takes(g.level_bytes(t, level.to_u32(), face), image_bytes(w, h, d, place)) { return }
+    let x = if w == 0 || h == 0 || d == 0 { Image { format: place, ..Image.default() } } else { Image.blank(w, h, d, place) }
+    g.fill_image(mut x, Region { x: 0, y: 0, z: 0, ..r }, format, kind, pixels, offset)
+    g.place_image(t, level.to_u32(), face, move x)
+}
+
+/// Whether there are enough pixels of the right type. Remembers what is wrong if not.
+priv fn Gl.pixels_fit(mut g: Gl, r: Region, format: u32, kind: u32, pixels: Pixels, offset: Option<i64>) -> bool {
+    let b = g.state.pixel_unpack
+    if offset is .Some(at) {
+        let (_, _, _, end) = g.state.unpack.layout(r, pixel_bytes(format, kind))
+        if at < 0 { g.wrong(INVALID_VALUE) } else if b == 0 || at.to_u64() + end > g.buffers.items[b].data.len() || at % unit_bytes(kind).to_i64() != 0 { g.wrong(INVALID_OPERATION) } else { return true }
+        return false
+    }
+    if !(pixels is .Nothing) && b != 0 {
+        g.wrong(INVALID_OPERATION)
+        return false
+    }
+    if pixels is .Bytes(data, view_kind) {
+        let (_, _, _, end) = g.state.unpack.layout(r, pixel_bytes(format, kind))
+        let row = g.state.unpack.row
+        if !views_fit(view_kind, kind) || end > data.len() || row > 0 && row < g.state.unpack.skip_pixels + r.width.to_u32() {
+            g.wrong(INVALID_OPERATION)
+            return false
+        }
+    }
+    true
+}
+
+/// Puts pixels in a part of an image.
+priv fn Gl.fill_image(g: Gl, mut x: Image, r: Region, format: u32, kind: u32, pixels: Pixels, offset: Option<i64>) {
+    let (w, h, d) = (r.width.to_u64(), r.height.to_u64(), r.depth.to_u64())
+    if w == 0 || h == 0 || d == 0 { return }
+    let p = g.state.unpack
+    if pixels is .Picture(across, down, colors, is_opaque) {
+        // Pictures come from above, and so they lie in the texture unless they are flipped.
+        let rows = if p.rows > 0 { p.rows.to_u64() } else { h }
+        for z in 0..d {
+            for y in 0..h {
+                let from = p.skip_rows.to_u64() + (p.skip_images.to_u64() + z) * rows + y
+                let line = if g.state.flips { down.to_u64() - 1 - std.num.min(from, down.to_u64() - 1) } else { from }
+                let start = line * across.to_u64() + p.skip_pixels.to_u64()
+                if start + w > colors.len() { return }
+                let at = ((r.z.to_u64() + z) * x.height.to_u64() + r.y.to_u64() + y) * x.width.to_u64() + r.x.to_u64()
+                x.put_colors(at, colors.view_of()[start..start + w], format, g.state.premultiplies || is_opaque)
+            }
+        }
+        return
+    }
+    let (step, layer, from, _) = p.layout(r, pixel_bytes(format, kind))
+    let base = from + (if offset is .Some(at) { at.to_u64() } else { 0 })
+    if pixels is .Nothing && offset.is_none() { return }
+    let empty: Vec<u8> = []
+    let data: [u8] = if offset.is_some() { g.buffers.items[g.state.pixel_unpack].data } else if pixels is .Bytes(b, _) { b } else { empty }
+    for z in 0..d {
+        for y in 0..h {
+            let line = if g.state.flips && offset.is_none() { h - 1 - y } else { y }
+            let at = ((r.z.to_u64() + z) * x.height.to_u64() + r.y.to_u64() + y) * x.width.to_u64() + r.x.to_u64()
+            x.put_row(at, w, data[base + z * layer + line * step..], format, kind, g.state.premultiplies && offset.is_none() && format is RGBA | LUMINANCE_ALPHA)
+        }
+    }
+}
+
+/// `texSubImage2D` and `texSubImage3D`
+pub fn Gl.texture_part(mut g: Gl, target: u32, level: i32, r: Region, format: u32, kind: u32, pixels: Pixels, offset: Option<i64>) {
+    let (t, face) = g.texture_at(target) ?? return g.wrong(INVALID_ENUM)
+    if !g.knows_pixels(format, kind) { return g.wrong(INVALID_ENUM) }
+    if level < 0 || level > 13 || r.width < 0 || r.height < 0 || r.depth < 0 || r.x < 0 || r.y < 0 || r.z < 0 { return g.wrong(INVALID_VALUE) }
+    if t == 0 { return g.wrong(INVALID_OPERATION) }
+    let i = g.world.textures[t].image(level.to_u32(), face) ?? return g.wrong(INVALID_OPERATION)
+    let (w, h, d, place) = (g.world.textures[t].images[i].width, g.world.textures[t].images[i].height, g.world.textures[t].images[i].depth, g.world.textures[t].images[i].format)
+    if r.x.to_i64() + r.width.to_i64() > w.to_i64() || r.y.to_i64() + r.height.to_i64() > h.to_i64() || r.z.to_i64() + r.depth.to_i64() > d.to_i64() { return g.wrong(INVALID_VALUE) }
+    let f = format_at(place)
+    let is_fine = if g.is_old { unsized_format(format, kind) == .Some(place) } else { f.comes_as() == format && f.takes(kind) || f.code is 0x8058 | 0x8051 | 0x8056 | 0x8057 | 0x8D62 && f.base == format && f.takes(kind) }
+    if !is_fine || g.is_old && f.kept == .Depth { return g.wrong(INVALID_OPERATION) }
+    if !g.pixels_fit(r, format, kind, pixels, offset) { return }
+    let x = std.mem.take(mut g.world.textures[t].images[i])
+    g.fill_image(mut x, r, format, kind, pixels, offset)
+    g.world.textures[t].images[i] = move x
+}
+
+/// Puts a row of a picture in an image. If `stays`, the colours stay multiplied by their alpha.
+priv fn Image.put_colors(mut x: Image, at: u64, row: [u32], format: u32, stays: bool) {
+    let f = format_at(x.format)
+    let is_quick = f.kept == .Bytes && format is RGBA | RGB
+    for i in 0..row.len {
+        let c = row[i]
+        let (a, r, g, b) = (c >> 24, c >> 16 & 255, c >> 8 & 255, c & 255)
+        if !stays && a != 255 && a != 0 {
+            r = std.num.min((r * 255 + a / 2) / a, 255)
+            g = std.num.min((g * 255 + a / 2) / a, 255)
+            b = std.num.min((b * 255 + a / 2) / a, 255)
+        }
+        if is_quick {
+            std.bytes.store_u32_le_slice(mut x.data, (at + i) * 4, r | g << 8 | b << 16 | (if format == RGB || f.bits[3] == 0 { 255 } else { a }) << 24)
+            continue
+        }
+        if f.kept == .Wholes {
+            x.set_texel(at + i, [r, g, b, a])
+            continue
+        }
+        let v = [(r.to_f32() / 255.0).to_bits(), (g.to_f32() / 255.0).to_bits(), (b.to_f32() / 255.0).to_bits(), (a.to_f32() / 255.0).to_bits()]
+        x.set_texel(at + i, match format { LUMINANCE | LUMINANCE_ALPHA => [v[0], v[0], v[0], v[3]], ALPHA => [0, 0, 0, v[3]], _ => v })
+    }
+}
+
+/// `texStorage2D` and `texStorage3D`: all levels at once, for good.
+pub fn Gl.texture_storage(mut g: Gl, target: u32, levels: i32, internal: u32, width: i32, height: i32, depth: i32) {
+    let place = target_place(g, target) ?? return g.wrong(INVALID_ENUM)
+    let t = g.state.units[g.state.unit].textures[place]
+    let format = (if internal is 0x8040 | 0x803C | 0x8045 | 0x8D48 { Option<u16>.None } else { format_place(internal) }) ?? return g.wrong(INVALID_ENUM)
+    if internal >= 0x83F0 && internal <= 0x83F3 && !g.has("webgl_compressed_texture_s3tc") { return g.wrong(INVALID_ENUM) }
+    let is_cube = target == TEXTURE_CUBE_MAP
+    if levels < 1 || width < 1 || height < 1 || depth < 1 || is_cube && width != height { return g.wrong(INVALID_VALUE) }
+    if !g.size_fits(if is_cube { 0x8515 } else { target }, 0, width, height, depth) { return }
+    let (w, h, d) = (width.to_u32(), height.to_u32(), depth.to_u32())
+    let is_deep = target == TEXTURE_3D
+    if t == 0 || g.world.textures[t].levels > 0 || levels.to_u32() > levels_for(std.num.max(std.num.max(w, h), if is_deep { d } else { 1 })) || is_deep && format_at(format).kept == .Depth { return g.wrong(INVALID_OPERATION) }
+    let faces: u32 = if is_cube { 6 } else { 1 }
+    let total: u64 = 0
+    for level in 0..levels.to_u32() { total += image_bytes(std.num.max(w >> level, 1), std.num.max(h >> level, 1), if is_deep { std.num.max(d >> level, 1) } else { d }, format) * faces.to_u64() }
+    if !g.takes(g.world.textures[t].bytes(), total) { return }
+    g.world.textures[t].images = []
+    for level in 0..levels.to_u32() { for face in 0..faces { g.place_image(t, level, face, Image.blank(std.num.max(w >> level, 1), std.num.max(h >> level, 1), if is_deep { std.num.max(d >> level, 1) } else { d }, format)) } }
+    g.world.textures[t].levels = levels.to_u32()
+}
+
+/// `generateMipmap`
+pub fn Gl.make_levels(mut g: Gl, target: u32) {
+    let place = target_place(g, target) ?? return g.wrong(INVALID_ENUM)
+    let t = g.state.units[g.state.unit].textures[place]
+    if t == 0 { return g.wrong(INVALID_OPERATION) }
+    let base = if g.world.textures[t].levels > 0 { std.num.min(g.world.textures[t].base, g.world.textures[t].levels - 1) } else { g.world.textures[t].base }
+    let faces: u32 = if target == TEXTURE_CUBE_MAP { 6 } else { 1 }
+    if base > 31 { return g.wrong(INVALID_OPERATION) }
+    let i = g.world.textures[t].image(base, 0) ?? return g.wrong(INVALID_OPERATION)
+    let (w, h, d, format) = (g.world.textures[t].images[i].width, g.world.textures[t].images[i].height, g.world.textures[t].images[i].depth, g.world.textures[t].images[i].format)
+    for face in 0..faces {
+        let k = g.world.textures[t].image(base, face) ?? return g.wrong(INVALID_OPERATION)
+        if faces == 6 && (g.world.textures[t].images[k].width != w || w != h || g.world.textures[t].images[k].format != format) { return g.wrong(INVALID_OPERATION) }
+    }
+    let f = format_at(format)
+    let is_uneven = w & (w - 1) != 0 || h & (h - 1) != 0
+    let can_average = f.is_smooth && f.kept != .Depth && f.types[0] != 0 && (g.is_old || f.draws > 0 && g.can_draw_on(f) || f.base is LUMINANCE | LUMINANCE_ALPHA | ALPHA)
+    if !can_average || g.is_old && (is_uneven || f.is_srgb) { return g.wrong(INVALID_OPERATION) }
+    let is_deep = target == TEXTURE_3D
+    let last = std.num.min(base + levels_for(std.num.max(std.num.max(w, h), if is_deep { d } else { 1 })) - 1, g.world.textures[t].last)
+    if g.world.textures[t].levels > 0 { last = std.num.min(last, g.world.textures[t].levels - 1) }
+    for level in base + 1..last + 1 {
+        for face in 0..faces {
+            let from = g.world.textures[t].image(level - 1, face) ?? return
+            let x = half_image(g.world.textures[t].images[from], is_deep)
+            if !g.takes(g.level_bytes(t, level, face), x.data.len()) { return }
+            g.place_image(t, level, face, move x)
+        }
+    }
+}
+
+/// An image half as large. Each texel is what four, or eight, or as many as there are, have on average.
+priv fn half_image(x: Image, is_deep: bool) -> Image {
+    let f = format_at(x.format)
+    let (w, h, d) = (std.num.max(x.width / 2, 1), std.num.max(x.height / 2, 1), if is_deep { std.num.max(x.depth / 2, 1) } else { x.depth })
+    let out = Image.blank(w, h, d, x.format)
+    let light: Vec<f32> = if f.is_srgb { [from_srgb(i.to_f32() / 255.0) for i in 0..256u32] } else { [] }
+    let (across, along) = (x.width.to_u64(), x.height.to_u64())
+    for z in 0..d.to_u64() {
+        for y in 0..h.to_u64() {
+            for k in 0..w.to_u64() {
+                // An uneven side has one more, which goes with the last.
+                let (x0, x1) = (k * 2, if k + 1 == w.to_u64() { across } else { k * 2 + 2 })
+                let (y0, y1) = (y * 2, if y + 1 == h.to_u64() { along } else { y * 2 + 2 })
+                let (z0, z1) = if is_deep { (z * 2, if z + 1 == d.to_u64() { x.depth.to_u64() } else { z * 2 + 2 }) } else { (z, z + 1) }
+                let sum: [f32; 4] = [0.0; 4]
+                let n = ((x1 - x0) * (y1 - y0) * (z1 - z0)).to_f32()
+                for c in z0..z1 {
+                    for b in y0..y1 {
+                        for a in x0..x1 {
+                            let at = (c * along + b) * across + a
+                            for i in 0..4u64 {
+                                sum[i] += if f.kept == .Bytes {
+                                    let v = x.data[at * 4 + i]
+                                    if f.is_srgb && i < 3 { light[v] } else { v.to_f32() }
+                                } else { std.f32.from_bits(std.bytes.load_u32_le(x.data, at * 16 + i * 4)) }
+                            }
+                        }
+                    }
+                }
+                let to = (z * h.to_u64() + y) * w.to_u64() + k
+                for i in 0..4u64 {
+                    let v = sum[i] / n
+                    if f.kept == .Bytes { out.data[to * 4 + i] = if f.is_srgb && i < 3 { to_byte(to_srgb(v)) } else { (v + 0.5).to_u8() } } else { std.bytes.store_u32_le_slice(mut out.data, to * 16 + i * 4, v.to_bits()) }
+                }
+            }
+        }
+    }
+    out
+}
+
+// --- Compressed textures ------------------------------------------------------------------------
+
+/// The bytes of a block of 4 by 4 texels, or 0 for formats that aren't known.
+priv fn Gl.block_bytes(g: Gl, format: u32) -> u32 {
+    if !g.has("webgl_compressed_texture_s3tc") { return 0 }
+    match format { 0x83F0 | 0x83F1 => 8, 0x83F2 | 0x83F3 => 16, _ => 0 }
+}
+
+/// `compressedTexImage2D`, or `compressedTexSubImage2D` if `is_part`.
+pub fn Gl.compressed_image(mut g: Gl, target: u32, level: i32, format: u32, r: Region, data: Vec<u8>, is_part: bool) {
+    let (t, face) = g.texture_at(target) ?? return g.wrong(INVALID_ENUM)
+    let size = g.block_bytes(format)
+    let place = format_place(format) ?? 0
+    if size == 0 { return g.wrong(INVALID_ENUM) }
+    if !g.size_fits(target, level, r.width, r.height, r.depth) { return }
+    let (w, h) = (r.width.to_u32(), r.height.to_u32())
+    if data.len() != ((w + 3) / 4).to_u64() * ((h + 3) / 4).to_u64() * size.to_u64() * r.depth.to_u64() { return g.wrong(INVALID_VALUE) }
+    if t == 0 { return g.wrong(INVALID_OPERATION) }
+    if is_part {
+        let i = g.world.textures[t].image(level.to_u32(), face) ?? return g.wrong(INVALID_OPERATION)
+        let (iw, ih) = (g.world.textures[t].images[i].width.to_i32(), g.world.textures[t].images[i].height.to_i32())
+        if r.x < 0 || r.y < 0 || r.x + r.width > iw || r.y + r.height > ih { return g.wrong(INVALID_VALUE) }
+        if g.world.textures[t].images[i].format != place || r.x % 4 != 0 || r.y % 4 != 0 || r.width % 4 != 0 && r.x + r.width != iw || r.height % 4 != 0 && r.y + r.height != ih { return g.wrong(INVALID_OPERATION) }
+        let x = std.mem.take(mut g.world.textures[t].images[i])
+        unpack_blocks(mut x, r, data, format)
+        g.world.textures[t].images[i] = move x
+        return
+    }
+    // Only the smallest levels may have sizes that aren't made of whole blocks.
+    if g.world.textures[t].levels > 0 || level == 0 && (w % 4 != 0 || h % 4 != 0) || level > 0 && (w > 2 && w % 4 != 0 || h > 2 && h % 4 != 0) { return g.wrong(INVALID_OPERATION) }
+    if !g.takes(g.level_bytes(t, level.to_u32(), face), image_bytes(w, h, r.depth.to_u32(), place)) { return }
+    let x = if w == 0 || h == 0 { Image { format: place, ..Image.default() } } else { Image.blank(w, h, r.depth.to_u32(), place) }
+    unpack_blocks(mut x, Region { x: 0, y: 0, z: 0, ..r }, data, format)
+    g.place_image(t, level.to_u32(), face, move x)
+}
+
+/// Unpacks S3TC: in each block two colours in 565 and what is between them, and for two of the kinds the alpha before that.
+priv fn unpack_blocks(mut x: Image, r: Region, data: [u8], format: u32) {
+    let size: u64 = if format is 0x83F0 | 0x83F1 { 8 } else { 16 }
+    let (w, h) = (r.width.to_u64(), r.height.to_u64())
+    let at: u64 = 0
+    for z in 0..r.depth.to_u64() {
+        for by in 0..(h + 3) / 4 {
+            for bx in 0..(w + 3) / 4 {
+                let c = at + size - 8
+                let (p, q) = (std.bytes.load_u16_le(data, c).to_u32(), std.bytes.load_u16_le(data, c + 2).to_u32())
+                let bits = std.bytes.load_u32_le(data, c + 4)
+                let has_four = p > q || size == 16
+                let ends = [color_565(p), color_565(q)]
+                for i in 0..16u64 {
+                    let (px, py) = (bx * 4 + i % 4, by * 4 + i / 4)
+                    if px >= w || py >= h { continue }
+                    let k = bits >> (i * 2).to_u32() & 3
+                    let out: u32 = 0
+                    for s in 0..3u32 {
+                        let (a, b) = (ends[0] >> (s * 8) & 255, ends[1] >> (s * 8) & 255)
+                        out = out | (match k { 0 => a, 1 => b, 2 => if has_four { (2 * a + b) / 3 } else { (a + b) / 2 }, _ => if has_four { (a + 2 * b) / 3 } else { 0 } }) << (s * 8)
+                    }
+                    let alpha: u32 = match format {
+                        0x83F0 => 255
+                        0x83F1 => if k == 3 && !has_four { 0 } else { 255 }
+                        0x83F2 => (std.bytes.load_u64_le(data, at) >> (i * 4) & 15).to_u32() * 17
+                        _ => alpha_between(data[at].to_u32(), data[at + 1].to_u32(), (std.bytes.load_u64_le(data, at) >> (16 + i * 3) & 7).to_u32())
+                    }
+                    let to = ((r.z.to_u64() + z) * x.height.to_u64() + r.y.to_u64() + py) * x.width.to_u64() + r.x.to_u64() + px
+                    std.bytes.store_u32_le_slice(mut x.data, to * 4, out | alpha << 24)
+                }
+                at += size
+            }
+        }
+    }
+}
+
+priv fn color_565(c: u32) -> u32 {
+    let (r, g, b) = (c >> 11, c >> 5 & 63, c & 31)
+    (r << 3 | r >> 2) | (g << 2 | g >> 4) << 8 | (b << 3 | b >> 2) << 16
+}
+
+priv fn alpha_between(a: u32, b: u32, k: u32) -> u32 {
+    if k < 2 { return if k == 0 { a } else { b } }
+    if a > b { return ((8 - k) * a + (k - 1) * b) / 7 }
+    if k == 6 { 0 } else if k == 7 { 255 } else { ((6 - k) * a + (k - 1) * b) / 5 }
+}
+
+// --- Clearing -----------------------------------------------------------------------------------
+
+/// The part of an image that clearing goes for.
+priv fn Gl.clear_area(g: Gl, w: u32, h: u32) -> [u64; 4] {
+    let s = g.state.scissor
+    if !g.state.has_scissor { return [0, 0, w.to_u64(), h.to_u64()] }
+    let (x0, y0) = (std.num.min(std.num.max(s[0], 0), w.to_i32()), std.num.min(std.num.max(s[1], 0), h.to_i32()))
+    let (x1, y1) = (std.num.min(std.num.max(s[0].saturating_add(s[2]), x0), w.to_i32()), std.num.min(std.num.max(s[1].saturating_add(s[3]), y0), h.to_i32()))
+    [x0.to_u64(), y0.to_u64(), x1.to_u64(), y1.to_u64()]
+}
+
+/// Fills an area with a colour, as bits of floats or whole numbers, where the mask allows it.
+priv fn Surface.clear(mut s: Surface, area: [u64; 4], color: [u32; 4], mask: [bool; 4]) {
+    let f = format_at(s.image.format)
+    let width = s.image.width.to_u64()
+    if f.kept == .Bytes {
+        let (value, changes): (u32, u32) = (0, 0)
+        for c in 0..4u64 {
+            let v = std.f32.from_bits(color[c])
+            value = value | to_byte(if f.is_srgb && c < 3 { to_srgb(std.num.max(v, 0.0)) } else { v }).to_u32() << (c.to_u32() * 8)
+            if mask[c] { changes = changes | 255 << (c.to_u32() * 8) }
+        }
+        let (keep, fill) = lacks(f)
+        value = value & keep | fill
+        for y in area[1]..area[3] {
+            let (from, to) = (s.from + y * width + area[0], s.from + y * width + area[2])
+            let i = from
+            if changes == 0xFFFFFFFF { while i + 8 <= to {
+                std.simd.u32x8.store(std.simd.u32x8.splat(value), mut s.image.data, i * 4)
+                i += 8
+            } }
+            while i < to {
+                let old = std.bytes.load_u32_le(s.image.data, i * 4)
+                std.bytes.store_u32_le_slice(mut s.image.data, i * 4, value & changes | old & ~changes)
+                i += 1
+            }
+        }
+        return
+    }
+    for y in area[1]..area[3] {
+        for x in area[0]..area[2] {
+            let at = s.from + y * width + x
+            let v = s.image.texel(at)
+            for c in 0..4u64 { if mask[c] { v[c] = color[c] } }
+            s.image.set_texel(at, v)
+        }
+    }
+}
+
+priv fn Surface.clear_depth(mut s: Surface, area: [u64; 4], depth: Option<f32>, stencil: Option<(i32, u32)>) {
+    let width = s.image.width.to_u64()
+    for y in area[1]..area[3] {
+        for x in area[0]..area[2] {
+            let at = s.from + y * width + x
+            if depth is .Some(d) { std.bytes.store_u32_le_slice(mut s.image.data, at * 4, d.to_bits()) }
+            if stencil is .Some((v, mask)) { s.image.stencil[at] = (s.image.stencil[at].to_u32() & ~mask | v.to_u32() & mask & 255).to_u8() }
+        }
+    }
+}
+
+pub fn Gl.clear(mut g: Gl, what: u32) {
+    if g.is_lost { return }
+    if what & ~0x4500 != 0 { return g.wrong(INVALID_VALUE) }
+    if g.frame_status(g.state.draw_frame) != COMPLETE { return g.wrong(INVALID_FRAMEBUFFER_OPERATION) }
+    if g.state.has_discard { return }
+    let (colors, depth) = g.take_surfaces()
+    let is_wrong = false
+    if what & 0x4000 != 0 {
+        for i in 0..colors.len() { is_wrong = is_wrong || format_at(colors[i].image.format).kept == .Wholes }
+        if !is_wrong {
+            let c = g.state.clear_color
+            let bits = [c[0].to_bits(), c[1].to_bits(), c[2].to_bits(), c[3].to_bits()]
+            for i in 0..colors.len() {
+                let area = g.clear_area(colors[i].image.width, colors[i].image.height)
+                colors[i].clear(area, bits, g.state.color_mask)
+            }
+        }
+    }
+    let f = format_at(depth.image.format)
+    if !is_wrong && depth.image.is_there() {
+        let area = g.clear_area(depth.image.width, depth.image.height)
+        let has_depth = what & 0x100 != 0 && g.state.depth_mask && f.bits[4] > 0
+        let has_stencil = what & 0x400 != 0 && f.bits[5] > 0
+        depth.clear_depth(area, if has_depth { .Some(g.state.clear_depth) } else { .None }, if has_stencil { .Some((g.state.clear_stencil, g.state.stencil[0].write)) } else { .None })
+    }
+    g.give_back(move colors, move depth)
+    if is_wrong { g.wrong(INVALID_OPERATION) }
+}
+
+/// `clearBuffer…`: one of the images. `kind` is the type of the numbers, or `DEPTH_STENCIL`.
+pub fn Gl.clear_one(mut g: Gl, buffer: u32, i: i32, kind: u32, v: [u32; 4]) {
+    let is_known = match kind { INT_TYPE => buffer is 0x1800 | 0x1802, UNSIGNED_INT => buffer == 0x1800, FLOAT_TYPE => buffer is 0x1800 | 0x1801, _ => buffer == DEPTH_STENCIL }
+    if !is_known { return g.wrong(INVALID_ENUM) }
+    if i < 0 || buffer == 0x1800 && i >= MAX_COLORS.to_i32() || buffer != 0x1800 && i != 0 { return g.wrong(INVALID_VALUE) }
+    if g.frame_status(g.state.draw_frame) != COMPLETE { return g.wrong(INVALID_FRAMEBUFFER_OPERATION) }
+    if g.state.has_discard { return }
+    let (colors, depth) = g.take_surfaces()
+    let is_wrong = false
+    if buffer == 0x1800 {
+        for k in 0..colors.len() {
+            if colors[k].location != i.to_u32() { continue }
+            let f = format_at(colors[k].image.format)
+            is_wrong = (match f.kind { .Int => INT_TYPE, .Uint => UNSIGNED_INT, _ => FLOAT_TYPE }) != kind
+            let area = g.clear_area(colors[k].image.width, colors[k].image.height)
+            if !is_wrong { colors[k].clear(area, v, g.state.color_mask) }
+        }
+    } else if depth.image.is_there() {
+        let f = format_at(depth.image.format)
+        let area = g.clear_area(depth.image.width, depth.image.height)
+        let has_depth = buffer != 0x1802 && g.state.depth_mask && f.bits[4] > 0
+        let has_stencil = buffer != 0x1801 && f.bits[5] > 0
+        let d = std.f32.from_bits(v[0])
+        depth.clear_depth(area, if has_depth { .Some(if f.kind == .Float { d } else { std.num.min(std.num.max(d, 0.0), 1.0) }) } else { .None }, if has_stencil { .Some((v[if buffer == 0x1802 { 0u64 } else { 1 }].to_i32(), g.state.stencil[0].write)) } else { .None })
+    }
+    g.give_back(move colors, move depth)
+    if is_wrong { g.wrong(INVALID_OPERATION) }
+}
+
+// --- From images to others, and to scripts ------------------------------------------------------
+
+/// The image to read from, if the framebuffer allows it. Remembers what is wrong if not.
+priv fn Gl.source_image(mut g: Gl) -> Option<(Owner, u32)> {
+    if g.frame_status(g.state.read_frame) != COMPLETE {
+        g.wrong(INVALID_FRAMEBUFFER_OPERATION)
+        return .None
+    }
+    let f = g.state.read_frame
+    let o = g.reads_from() ?? {
+        g.wrong(INVALID_OPERATION)
+        return .None
+    }
+    if f != 0 { if g.frames.items[f].colors[g.frames.items[f].reads] is .Renderbuffer(r) { if g.renderbuffers.items[r].samples > 0 {
+        g.wrong(INVALID_OPERATION)
+        return .None
+    } } }
+    .Some(o)
+}
+
+/// `readPixels`: writes the pixels in `out`, where some bytes are already. Pixels outside of the image leave them as they are.
+pub fn Gl.read_pixels(mut g: Gl, x: i32, y: i32, width: i32, height: i32, format: u32, kind: u32, view_kind: u32, mut out: Vec<u8>) {
+    let (o, layer) = g.source_image() ?? return
+    let n = channels(format)
+    let is_known = n > 0 && unit_bytes(kind) > 0 && !(format is DEPTH_COMPONENT | DEPTH_STENCIL) && (!g.is_old || format is RGBA | RGB | ALPHA && (kind is UNSIGNED_BYTE | 0x8033 | 0x8034 | 0x8363 || kind == FLOAT_TYPE && g.has("oes_texture_float") || kind == HALF_FLOAT_OES && g.has("oes_texture_half_float")))
+    if !is_known { return g.wrong(INVALID_ENUM) }
+    if width < 0 || height < 0 { return g.wrong(INVALID_VALUE) }
+    let f = format_at(g.image_at(o).format)
+    let is_whole = format is RED_INTEGER | RG_INTEGER | RGB_INTEGER | RGBA_INTEGER
+    let is_fine = match f.kind {
+        .Int => is_whole && kind == INT_TYPE || is_whole && f.comes_as() == format && f.takes(kind)
+        .Uint => is_whole && kind == UNSIGNED_INT || is_whole && f.comes_as() == format && f.takes(kind)
+        .Float => !is_whole && (kind is FLOAT_TYPE | HALF_FLOAT | HALF_FLOAT_OES && (format == RGBA || format == f.base) || f.base == format && f.takes(kind))
+        _ => !is_whole && (format == RGBA && kind == UNSIGNED_BYTE || f.base == format && f.takes(kind))
+    }
+    if !is_fine || view_kind != 0 && !views_fit(view_kind, kind) { return g.wrong(INVALID_OPERATION) }
+    let r = Region { x, y, z: 0, width, height, depth: 1 }
+    let size = pixel_bytes(format, kind)
+    let (step, _, from, end) = g.state.pack.layout(r, size)
+    if end > out.len() || g.state.pack.row > 0 && g.state.pack.row < g.state.pack.skip_pixels + width.to_u32() { return g.wrong(INVALID_OPERATION) }
+    let image = g.image_at(o)
+    let start = layer.to_u64() * image.width.to_u64() * image.height.to_u64()
+    for dy in 0..height {
+        let sy = y.to_i64() + dy.to_i64()
+        if sy < 0 || sy >= image.height.to_i64() { continue }
+        let left = std.num.max(-x.to_i64(), 0)
+        let right = std.num.min(width.to_i64(), image.width.to_i64() - x.to_i64())
+        if left >= right { continue }
+        let row = start + sy.to_u64() * image.width.to_u64()
+        let to = from + dy.to_u64() * step
+        if f.kept == .Bytes && format == RGBA && kind == UNSIGNED_BYTE {
+            let (a, b) = ((row + (x.to_i64() + left).to_u64()) * 4, (row + (x.to_i64() + right).to_u64()) * 4)
+            let _ = std.slice.copy_from(mut out.slice_mut(to + left.to_u64() * 4, to + right.to_u64() * 4), image.data.view_of()[a..b])
+            continue
+        }
+        for dx in left..right { write_pixel(mut out, to + dx.to_u64() * size.to_u64(), format, kind, image.texel(row + (x.to_i64() + dx).to_u64())) }
+    }
+}
+
+/// `readPixels` into the buffer that is bound for it.
+pub fn Gl.read_to_buffer(mut g: Gl, x: i32, y: i32, width: i32, height: i32, format: u32, kind: u32, offset: i64) {
+    let b = g.state.pixel_pack
+    if b == 0 { return g.wrong(INVALID_OPERATION) }
+    if offset < 0 { return g.wrong(INVALID_VALUE) }
+    if offset.to_u64() > g.buffers.items[b].data.len() || unit_bytes(kind) > 0 && offset % unit_bytes(kind).to_i64() != 0 { return g.wrong(INVALID_OPERATION) }
+    let data = std.mem.take(mut g.buffers.items[b].data)
+    let some = data.slice(offset.to_u64(), data.len())
+    g.read_pixels(x, y, width, height, format, kind, 0, mut some)
+    let _ = std.slice.copy_from(mut data.slice_mut(offset.to_u64(), data.len()), some)
+    g.buffers.items[b].data = move data
+    g.buffers.items[b].version += 1
+}
+
+/// The format and type that `readPixels` also takes, for `getParameter`.
+fn Gl.read_format(mut g: Gl) -> (u32, u32) {
+    let (o, _) = g.reads_from() ?? return (RGBA, UNSIGNED_BYTE)
+    let f = format_at(g.image_at(o).format)
+    match f.kind { .Int => (RGBA_INTEGER, INT_TYPE), .Uint => (RGBA_INTEGER, UNSIGNED_INT), .Float => (RGBA, FLOAT_TYPE), _ => (RGBA, UNSIGNED_BYTE) }
+}
+
+/// Copies part of what is read into an image, from (x, y) of the one to `r` of the other.
+priv fn copy_pixels(from: Image, layer: u32, x: i32, y: i32, mut to: Image, r: Region) {
+    let start = layer.to_u64() * from.width.to_u64() * from.height.to_u64()
+    let base = r.z.to_u64() * to.width.to_u64() * to.height.to_u64()
+    let (f, t) = (format_at(from.format), format_at(to.format))
+    for dy in 0..r.height {
+        let sy = y.to_i64() + dy.to_i64()
+        if sy < 0 || sy >= from.height.to_i64() { continue }
+        for dx in 0..r.width {
+            let sx = x.to_i64() + dx.to_i64()
+            if sx < 0 || sx >= from.width.to_i64() { continue }
+            let v = from.texel(start + sy.to_u64() * from.width.to_u64() + sx.to_u64())
+            // One colour becomes how bright it is.
+            if t.base is LUMINANCE | LUMINANCE_ALPHA { v = [v[0], v[0], v[0], v[3]] }
+            if f.is_srgb != t.is_srgb { for c in 0..3u64 { v[c] = (if f.is_srgb { from_srgb(std.f32.from_bits(v[c])) } else { to_srgb(std.f32.from_bits(v[c])) }).to_bits() } }
+            to.set_texel(base + (r.y + dy).to_u64() * to.width.to_u64() + (r.x + dx).to_u64(), v)
+        }
+    }
+}
+
+/// Whether pixels of one format can go to another: every channel must be there, of the same kind.
+priv fn can_copy(from: Format, to: Format) -> bool {
+    let has = [from.bits[0] > 0, from.bits[1] > 0, from.bits[2] > 0, from.bits[3] > 0]
+    for c in 0..4u64 { if to.bits[c] > 0 && !has[c] { return false } }
+    from.kept != .Depth && to.kept != .Depth && (from.kept == .Wholes) == (to.kept == .Wholes) && (from.kept != .Wholes || from.kind == to.kind) && (from.kind == .Float) == (to.kind == .Float)
+}
+
+/// `copyTexImage2D`
+pub fn Gl.copy_to_texture(mut g: Gl, target: u32, level: i32, internal: u32, x: i32, y: i32, width: i32, height: i32, border: i32) {
+    let (t, face) = g.texture_at(target) ?? return g.wrong(INVALID_ENUM)
+    if target is TEXTURE_3D | TEXTURE_2D_ARRAY { return g.wrong(INVALID_ENUM) }
+    let is_unsized = internal is RGBA | RGB | ALPHA | LUMINANCE | LUMINANCE_ALPHA
+    if !is_unsized && (g.is_old || format_place(internal).is_none()) { return g.wrong(INVALID_ENUM) }
+    if border != 0 || !g.size_fits(target, level, width, height, 1) { return g.wrong(INVALID_VALUE) }
+    let (o, layer) = g.source_image() ?? return
+    let source = format_at(g.image_at(o).format)
+    let place = if is_unsized { unsized_format(internal, if source.kind == .Float { if source.bits[0] == 32 { FLOAT_TYPE } else { HALF_FLOAT_OES } } else { UNSIGNED_BYTE }) } else { format_place(internal) }
+    let format = place ?? return g.wrong(INVALID_OPERATION)
+    if t == 0 || g.world.textures[t].levels > 0 || !can_copy(source, format_at(format)) || source.is_srgb && is_unsized { return g.wrong(INVALID_OPERATION) }
+    let (w, h) = (width.to_u32(), height.to_u32())
+    if !g.takes(g.level_bytes(t, level.to_u32(), face), image_bytes(w, h, 1, format)) { return }
+    let to = if w == 0 || h == 0 { Image { format, ..Image.default() } } else { Image.blank(w, h, 1, format) }
+    copy_pixels(g.image_at(o), layer, x, y, mut to, Region { x: 0, y: 0, z: 0, width, height, depth: 1 })
+    g.place_image(t, level.to_u32(), face, move to)
+}
+
+/// `copyTexSubImage2D` and `copyTexSubImage3D`
+pub fn Gl.copy_to_part(mut g: Gl, target: u32, level: i32, r: Region, x: i32, y: i32) {
+    let (t, face) = g.texture_at(target) ?? return g.wrong(INVALID_ENUM)
+    if level < 0 || level > 13 || r.x < 0 || r.y < 0 || r.z < 0 || r.width < 0 || r.height < 0 { return g.wrong(INVALID_VALUE) }
+    if t == 0 { return g.wrong(INVALID_OPERATION) }
+    let i = g.world.textures[t].image(level.to_u32(), face) ?? return g.wrong(INVALID_OPERATION)
+    let (w, h, d) = (g.world.textures[t].images[i].width, g.world.textures[t].images[i].height, g.world.textures[t].images[i].depth)
+    if r.x.to_i64() + r.width.to_i64() > w.to_i64() || r.y.to_i64() + r.height.to_i64() > h.to_i64() || r.z >= d.to_i32() { return g.wrong(INVALID_VALUE) }
+    let (o, layer) = g.source_image() ?? return
+    if !can_copy(format_at(g.image_at(o).format), format_at(g.world.textures[t].images[i].format)) || o == .Texture(t, i) { return g.wrong(INVALID_OPERATION) }
+    let to = std.mem.take(mut g.world.textures[t].images[i])
+    copy_pixels(g.image_at(o), layer, x, y, mut to, r)
+    g.world.textures[t].images[i] = move to
+}
+
+/// `blitFramebuffer`: from one rectangle to another, which may be larger, smaller or turned around.
+pub fn Gl.blit(mut g: Gl, from: [i32; 4], to: [i32; 4], what: u32, filter: u32) {
+    if what & ~0x4500 != 0 { return g.wrong(INVALID_VALUE) }
+    if !(filter is NEAREST | LINEAR) { return g.wrong(INVALID_ENUM) }
+    if what & 0x500 != 0 && filter != NEAREST { return g.wrong(INVALID_OPERATION) }
+    if g.frame_status(g.state.read_frame) != COMPLETE || g.frame_status(g.state.draw_frame) != COMPLETE { return g.wrong(INVALID_FRAMEBUFFER_OPERATION) }
+    if g.state.read_frame == g.state.draw_frame { return g.wrong(INVALID_OPERATION) }
+    let read: Option<(Owner, u32)> = if what & 0x4000 != 0 { g.reads_from() } else { .None }
+    let (depth_from, depth_layer) = g.depth_of(g.state.read_frame)
+    let old: Option<Image> = if read is .Some((o, _)) { .Some(g.image_at(o).to_owned()) } else { .None }
+    let has_depth = what & 0x500 != 0 && depth_from != .Nobody
+    let old_depth: Option<Image> = if has_depth { .Some(if depth_from == .Canvas { g.screen_depth.clone() } else { g.image_at(depth_from).to_owned() }) } else { .None }
+    let (colors, depth) = g.take_surfaces()
+    let is_wrong = what & 0x4000 != 0 && old is .None && !colors.is_empty()
+    if old is .Some(x) {
+        let f = format_at(x.format)
+        for i in 0..colors.len() {
+            let t = format_at(colors[i].image.format)
+            is_wrong = is_wrong || (f.kept == .Wholes) != (t.kept == .Wholes) || f.kept == .Wholes && (f.kind != t.kind || filter == LINEAR)
+        }
+        let layer = if read is .Some((_, l)) { l } else { 0 }
+        if !is_wrong { for i in 0..colors.len() {
+            let area = g.clear_area(colors[i].image.width, colors[i].image.height)
+            stretch(x, layer, from, mut colors[i], to, area, filter == LINEAR, 0)
+        } }
+    }
+    if old_depth is .Some(x) {
+        is_wrong = is_wrong || depth.image.is_there() && x.format != depth.image.format
+        if !is_wrong && depth.image.is_there() {
+            let area = g.clear_area(depth.image.width, depth.image.height)
+            if what & 0x100 != 0 { stretch(x, depth_layer, from, mut depth, to, area, false, 1) }
+            if what & 0x400 != 0 && !x.stencil.is_empty() { stretch(x, depth_layer, from, mut depth, to, area, false, 2) }
+        }
+    }
+    g.give_back(move colors, move depth)
+    if is_wrong { g.wrong(INVALID_OPERATION) }
+}
+
+fn Gl.depth_of(g: Gl, f: u32) -> (Owner, u32) {
+    if f == 0 { return (if g.screen_depth.is_there() { .Canvas } else { .Nobody }, 0) }
+    let x: view Framebuffer = g.frames.items[f]
+    g.owner_of(if x.both != .Nothing { x.both } else if x.depth != .Nothing { x.depth } else { x.stencil })
+}
+
+/// Copies a rectangle to another. `what` is 0 for colours, 1 for the depth and 2 for the stencil.
+priv fn stretch(x: Image, layer: u32, from: [i32; 4], mut s: Surface, to: [i32; 4], area: [u64; 4], is_linear: bool, what: u32) {
+    let (left, right) = (std.num.min(to[0], to[2]).to_i64(), std.num.max(to[0], to[2]).to_i64())
+    let (low, high) = (std.num.min(to[1], to[3]).to_i64(), std.num.max(to[1], to[3]).to_i64())
+    if left == right || low == high || from[0] == from[2] || from[1] == from[3] { return }
+    let (w, h) = (x.width.to_i64(), x.height.to_i64())
+    let start = layer.to_u64() * x.width.to_u64() * x.height.to_u64()
+    let (sx, sy) = ((from[2].to_f64() - from[0].to_f64()) / (to[2].to_f64() - to[0].to_f64()), (from[3].to_f64() - from[1].to_f64()) / (to[3].to_f64() - to[1].to_f64()))
+    let (f, t) = (format_at(x.format), format_at(s.image.format))
+    for y in std.num.max(low, area[1].to_i64())..std.num.min(high, area[3].to_i64()) {
+        let v = from[1].to_f64() + (y.to_f64() + 0.5 - to[1].to_f64()) * sy
+        if v < 0.0 || v >= h.to_f64() { continue }
+        for k in std.num.max(left, area[0].to_i64())..std.num.min(right, area[2].to_i64()) {
+            let u = from[0].to_f64() + (k.to_f64() + 0.5 - to[0].to_f64()) * sx
+            if u < 0.0 || u >= w.to_f64() { continue }
+            let at = s.from + y.to_u64() * s.image.width.to_u64() + k.to_u64()
+            let near = start + v.floor().to_u64() * x.width.to_u64() + u.floor().to_u64()
+            if what == 2 {
+                s.image.stencil[at] = x.stencil[near]
+                continue
+            }
+            if what == 1 {
+                std.bytes.store_u32_le_slice(mut s.image.data, at * 4, std.bytes.load_u32_le(x.data, near * 4))
+                continue
+            }
+            let c = x.texel(near)
+            if is_linear {
+                let (a, b) = ((u - 0.5).floor(), (v - 0.5).floor())
+                let (p, q) = ((u - 0.5 - a).to_f32(), (v - 0.5 - b).to_f32())
+                let sum: [f32; 4] = [0.0; 4]
+                for i in 0..4i64 {
+                    let (tx, ty) = (std.num.min(std.num.max(a.to_i64() + (i & 1), 0), w - 1), std.num.min(std.num.max(b.to_i64() + (i >> 1), 0), h - 1))
+                    let one = x.texel(start + (ty * w + tx).to_u64())
+                    let share = (if i & 1 == 1 { p } else { 1.0 - p }) * (if i >> 1 == 1 { q } else { 1.0 - q })
+                    for z in 0..4u64 { sum[z] += std.f32.from_bits(one[z]) * share }
+                }
+                for z in 0..4u64 { c[z] = sum[z].to_bits() }
+            }
+            if f.is_srgb != t.is_srgb { for z in 0..3u64 { c[z] = (if f.is_srgb { from_srgb(std.f32.from_bits(c[z])) } else { to_srgb(std.f32.from_bits(c[z])) }).to_bits() } }
+            s.image.set_texel(at, c)
+        }
+    }
+}

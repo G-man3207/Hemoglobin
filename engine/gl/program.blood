@@ -1,0 +1,484 @@
+/// Programs: two shaders that go together, and what goes in and out of them.
+namespace gl
+
+/// A shader as scripts have it.
+struct ShaderBox {
+    is_fragment: bool
+    source: str
+    /// What `compileShader` made of it.
+    done: Option<Shader>
+    log: str
+    is_deleted: bool
+    /// How many programs have it.
+    uses: u32
+}
+
+/// A uniform the way scripts ask for it: no struct, but maybe an array.
+struct Uniform {
+    name: str
+    ty: Type
+    /// Its first word in `Linked.words`, and from one of an array to the next.
+    at: u32
+    stride: u32
+    /// Its block, or `NONE`; and there the place in bytes and how matrices are laid out.
+    block: u32
+    offset: u32
+    matrix_stride: u32
+    is_row_major: bool
+}
+
+struct Attribute { name: str, ty: Type, location: u32, r: u32 }
+
+/// What goes from one shader to the other: registers there and here, and how many.
+@derive(Copy)
+struct Varying { from: u32, to: u32, count: u32, is_flat: bool }
+
+struct UniformBlock {
+    name: str
+    /// Its first word, and how many there are.
+    at: u32
+    size: u32
+    /// Which of the bound buffers it is read from.
+    binding: u32
+    in_vertex: bool
+    in_fragment: bool
+}
+
+/// A word that says which texture unit a sampler reads, and its kind.
+@derive(Copy)
+struct Slot { word: u32, kind: u32 }
+
+/// A colour that a fragment shader gives.
+@derive(Copy)
+struct Output { r: u32, base: Base, count: u32, location: u32 }
+
+/// What is written to a buffer while vertices go through.
+struct Captured { name: str, ty: Type, len: u32, r: u32, count: u32 }
+
+/// The registers of a shader between draws. The fixed ones stay.
+struct Runner { stage: Stage, regs: Vec<Reg>, has_constants: bool }
+
+struct Linked {
+    vertex: Runner
+    fragment: Runner
+    words: Vec<u32>
+    /// Something in `words` changed since the last draw.
+    is_fresh: bool
+    uniforms: Vec<Uniform>
+    /// The uniform and the number in its array of each location.
+    locations: Vec<(u32, u32)>
+    blocks: Vec<UniformBlock>
+    slots: Vec<Slot>
+    slot_of: Vec<u16>
+    attributes: Vec<Attribute>
+    varyings: Vec<Varying>
+    outputs: Vec<Output>
+    captured: Vec<Captured>
+    /// Registers of what the machine gives and takes, or `NONE` where nobody asks.
+    vertex_id: u32
+    instance_id: u32
+    has_point_size: bool
+    frag_coord: u32
+    front_facing: u32
+    point_coord: u32
+    frag_depth: u32
+    can_kill: bool
+    /// Where the words of `gl_DepthRange` are.
+    depth_range: u32
+    /// For the buffers of blocks: which version of which buffer the words are from.
+    from: Vec<(u32, u64, u64)>
+}
+
+struct Program {
+    vertex: u32
+    fragment: u32
+    is_linked: bool
+    log: str
+    is_deleted: bool
+    /// It is the current one somewhere.
+    uses: u32
+    /// What `bindAttribLocation` said.
+    asked: std.Map<str, u32>
+    captures: Vec<str>
+    is_interleaved: bool
+    is_valid: bool
+    /// What it was linked to: one, or none.
+    linked: Vec<Linked>
+    /// Counts links, so that locations of earlier ones are known as such.
+    round: u32
+}
+
+impl std.Default for ShaderBox {
+    fn default() -> ShaderBox { ShaderBox { is_fragment: false, source: "", done: .None, log: "", is_deleted: false, uses: 0 } }
+}
+
+impl std.Default for Program {
+    fn default() -> Program {
+        Program { vertex: NONE, fragment: NONE, is_linked: false, log: "", is_deleted: false, uses: 0, asked: std.Map.new(), captures: [], is_interleaved: true, is_valid: false, linked: [], round: 0 }
+    }
+}
+
+const POSITION: u32 = 0
+const POINT_SIZE: u32 = 4
+
+/// Whether a type of one shader is the same as one of another.
+priv fn same_type(a: Shader, t: Type, b: Shader, u: Type, with_precision: bool) -> bool {
+    if t.base != u.base || t.cols != u.cols || t.rows != u.rows || t.len != u.len { return false }
+    if t.base != .Struct { return t.which == u.which || t.base != .Sampler }
+    let (x, y): (view Struct, view Struct) = (a.structs[t.which], b.structs[u.which])
+    if x.name != y.name || x.fields.len() != y.fields.len() { return false }
+    for i in 0..x.fields.len() {
+        let (f, g): (view Field, view Field) = (x.fields[i], y.fields[i])
+        if f.name != g.name || f.is_row_major != g.is_row_major || with_precision && f.precision != g.precision || !same_type(a, f.ty, b, g.ty, with_precision) { return false }
+    }
+    true
+}
+
+priv fn word_spot(at: u32) -> Spot { Spot { is_word: true, at, is_same: true, is_steady: true, is_fixed: true, ..own_spot(at, NONE) } }
+
+priv fn input_spot(r: u32) -> Spot { Spot { is_steady: true, ..own_spot(r, NONE) } }
+
+/// What is being put together.
+priv struct Joiner {
+    vertex: Shader
+    fragment: Shader
+    homes: (Vec<Home>, Vec<Home>)
+    uniforms: Vec<Uniform>
+    slots: Vec<Slot>
+    blocks: Vec<UniformBlock>
+    words: u32
+}
+
+/// Names what is in a uniform one by one.
+priv fn Joiner.spread(mut j: Joiner, s: Shader, name: str, t: Type, x: Spot, block: u32, start: u32) fails { Wrong } {
+    if j.uniforms.len() > 8192 { fail wrong(0, "too many uniforms") }
+    if t.base == .Struct {
+        for k in 0..std.num.max(t.len, 1) {
+            let one = t.element()
+            let at = x.at + (if t.len > 0 { k * s.stride(t, x.in_block, false, x.is_row_major) } else { 0 })
+            let called = if t.len > 0 { "$name[$k]" } else { name.clone() }
+            for i in 0..s.structs[t.which].fields.len() {
+                let f: view Field = s.structs[t.which].fields[i]
+                let place = Spot { at: at + s.field_at(one, i.to_u32(), x.in_block, x.is_row_major), ..x }
+                j.spread(s, "$called.${f.name}", f.ty, place, block, start)?
+            }
+        }
+        return
+    }
+    let stride = if t.len > 0 { s.stride(t, x.in_block, false, x.is_row_major) } else { 0 }
+    if t.base == .Sampler { for k in 0..std.num.max(t.len, 1) { j.slots.push(Slot { word: x.at + k * stride, kind: t.which }) } }
+    if name.len() > 1024 { fail wrong(0, "'$name' : name too long") }
+    j.uniforms.push(Uniform {
+        name: if t.len > 0 { "$name[0]" } else { name.clone() }, ty: t, at: x.at, stride, block, offset: (x.at - start) * 4,
+        matrix_stride: if x.in_block && t.cols > 1 { 16 } else { 0 }, is_row_major: x.in_block && t.cols > 1 && x.is_row_major,
+    })
+}
+
+/// Which symbols of a shader have a role and are used.
+priv fn Shader.used(s: Shader, role: Role) -> Vec<u32> { [i.to_u32() for i in 0..s.symbols.len() if s.symbols[i].role == role && s.symbols[i].is_used] }
+
+priv fn Joiner.all_uniforms(mut j: Joiner) fails { Wrong } {
+    let first = j.vertex.used(.Uniform)
+    for (is_fragment, ids) in [(false, first), (true, j.fragment.used(.Uniform))] {
+        for id in ids {
+            let s: Shader = if is_fragment { j.fragment.clone() } else { j.vertex.clone() }
+            let x: view Symbol = s.symbols[id]
+            if x.block != NONE { continue }
+            if is_fragment {
+                // The other may have it already.
+                let same = j.vertex.used(.Uniform).find({ k => j.vertex.symbols[k].name == x.name && j.vertex.symbols[k].block == NONE })
+                if same is .Some(k) {
+                    let y: view Symbol = j.vertex.symbols[k]
+                    if !same_type(j.vertex, y.ty, s, x.ty, true) { fail wrong(0, "Types of uniform '${x.name}' differ between VERTEX and FRAGMENT shaders.") }
+                    if x.precision != y.precision { fail wrong(0, "Precisions of uniform '${x.name}' differ between VERTEX and FRAGMENT shaders.") }
+                    let home = j.homes.0[k]
+                    j.homes.1[id] = home
+                    continue
+                }
+            }
+            let spot = word_spot(j.words)
+            if is_fragment { j.homes.1[id] = .At(spot) } else { j.homes.0[id] = .At(spot) }
+            j.words += s.size(x.ty)
+            if j.words > 1 << 20 { fail wrong(0, "too many uniforms") }
+            if x.name != "gl_DepthRange" { j.spread(s, x.name, x.ty, spot, NONE, 0)? }
+        }
+    }
+}
+
+priv fn Joiner.all_blocks(mut j: Joiner) fails { Wrong } {
+    for is_fragment in [false, true] {
+        let s: Shader = if is_fragment { j.fragment.clone() } else { j.vertex.clone() }
+        for b in 0..s.blocks.len() {
+            let x: view Block = s.blocks[b]
+            // Those of a fixed layout are there even if nobody reads them.
+            if !x.is_used && !x.is_std140 { continue }
+            let first = if x.len > 0 { "${x.name}[0]" } else { x.name.clone() }
+            let known = j.blocks.find({ k => k.name == first })
+            let size = s.space(x.ty, false).1
+            let at = j.words
+            if known is .Some(k) {
+                at = k.at
+                for y in j.vertex.blocks {
+                    if y.name == x.name && (y.len != x.len || (y.instance == "") != (x.instance == "") || y.is_std140 != x.is_std140 || !same_type(j.vertex, y.ty, s, x.ty, false)) { fail wrong(0, "Uniform block '${x.name}' differs between VERTEX and FRAGMENT shaders.") }
+                }
+                for i in 0..j.blocks.len() { if j.blocks[i].name == x.name || j.blocks[i].name.starts_with("${x.name}[") { j.blocks[i].in_fragment = true } }
+            } else {
+                for i in 0..std.num.max(x.len, 1) {
+                    j.blocks.push(UniformBlock { name: if x.len > 0 { "${x.name}[$i]" } else { x.name.clone() }, at: at + i * size, size, binding: 0, in_vertex: !is_fragment, in_fragment: is_fragment })
+                }
+                j.words += size * std.num.max(x.len, 1)
+                if j.words > 1 << 20 { fail wrong(0, "uniform blocks are too large") }
+                // Members go by the name of the block if they go by any in the shader.
+                let root = Spot { in_block: true, ..word_spot(at) }
+                let fields: view Vec<Field> = s.structs[x.ty.which].fields
+                for i in 0..fields.len() {
+                    let f: view Field = fields[i]
+                    let place = Spot { at: at + s.field_at(x.ty, i.to_u32(), true, false), is_row_major: f.is_row_major, ..root }
+                    j.spread(s, if x.instance == "" { f.name.clone() } else { "${x.name}.${f.name}" }, f.ty, place, (j.blocks.len() - std.num.max(x.len, 1).to_u64()).to_u32(), at)?
+                }
+            }
+            let root = Spot { in_block: true, is_root: true, ..word_spot(at) }
+            for id in 0..s.symbols.len() {
+                let y: view Symbol = s.symbols[id]
+                if y.block != b.to_u32() { continue }
+                let home: Home = .At(if y.member == NONE { root } else {
+                    Spot { at: at + s.field_at(x.ty, y.member, true, false), is_row_major: s.structs[x.ty.which].fields[y.member].is_row_major, is_root: false, ..root }
+                })
+                if is_fragment { j.homes.1[id] = home } else { j.homes.0[id] = home }
+            }
+        }
+    }
+}
+
+/// Whether so many vectors hold these variables, as they are packed in appendix A of GLSL ES 1.00.
+fn fits_in(types: [Type], vectors: u32) -> bool {
+    // How many columns and rows each takes.
+    let all: Vec<(u32, u32)> = []
+    for t in types {
+        let (across, down): (u32, u32) = if t.cols == 2 && t.rows == 2 { (4, 2) } else { (t.rows.to_u32(), t.cols.to_u32()) }
+        all.push((across, down.saturating_mul(std.num.max(t.len, 1))))
+    }
+    all.sort_by_key({ x => (4 - x.0, 0xFFFFFFFF - x.1) })
+    // The rows that are free in each column: from here to there.
+    let (from, to): ([u32; 4], [u32; 4]) = ([0; 4], [vectors; 4])
+    for (across, down) in all {
+        let place: Option<u64> = if across > 2 { .Some(0) } else if across == 2 {
+            if to[0] - from[0] >= down { .Some(0) } else { .Some(2) }
+        } else {
+            // The column with the least room that is enough.
+            let best: Option<u64> = .None
+            for c in 0..4u64 { if to[c] - from[c] >= down && (best is .None || to[c] - from[c] < to[best ?? 0] - from[best ?? 0]) { best = .Some(c) } }
+            best
+        }
+        let c = place ?? return false
+        for i in c..c + across.to_u64() { if to[i] - std.num.min(from[i], to[i]) < down { return false } }
+        // Pairs at the right come from below.
+        for i in c..c + across.to_u64() { if across == 2 && c == 2 { to[i] -= down } else { from[i] += down } }
+    }
+    true
+}
+
+/// Whether the uniforms outside of blocks fit in so many vectors.
+priv fn Shader.uniforms_fit(s: Shader, most: u32) -> bool {
+    let types: Vec<Type> = []
+    for id in s.used(.Uniform) { if s.symbols[id].block == NONE { s.leaves(s.symbols[id].ty, mut types) } }
+    types.retain({ t => t.base != .Sampler })
+    fits_in(types, most)
+}
+
+/// Puts two shaders together.
+fn join_shaders(vertex: Shader, fragment: Shader, asked: std.Map<str, u32>, captures: [str], limits: Limits, is_apart: bool) -> Linked fails { Wrong } {
+    if vertex.version != fragment.version { fail wrong(0, "Versions of linked shaders have to match.") }
+    let j = Joiner { vertex: vertex.clone(), fragment: fragment.clone(), homes: (Vec.filled(vertex.symbols.len(), .Nowhere), Vec.filled(fragment.symbols.len(), .Nowhere)), uniforms: [], slots: [], blocks: [], words: 0 }
+    j.all_uniforms()?
+    j.all_blocks()?
+    if !vertex.uniforms_fit(limits.vertex_uniforms) { fail wrong(0, "VERTEX shader uniforms exceed the limit of ${limits.vertex_uniforms} vectors.") }
+    if !fragment.uniforms_fit(limits.fragment_uniforms) { fail wrong(0, "FRAGMENT shader uniforms exceed the limit of ${limits.fragment_uniforms} vectors.") }
+    let slots = j.slots.clone()
+    if slots.len() > (limits.units * 2).to_u64() { fail wrong(0, "too many samplers") }
+
+    // What goes in at the top.
+    let (r, f) = (POINT_SIZE + 1, 0u32)
+    let attributes: Vec<Attribute> = []
+    let taken: [bool; 32] = [false; 32]
+    let waits: Vec<u32> = []
+    for id in vertex.used(.Attribute) {
+        let x: view Symbol = vertex.symbols[id]
+        let location = if x.location != NONE { x.location } else { asked.get_cloned(x.name) ?? NONE }
+        j.homes.0[id] = .At(input_spot(r))
+        attributes.push(Attribute { name: x.name.clone(), ty: x.ty, location, r })
+        r += x.ty.numbers()
+        if location == NONE {
+            waits.push((attributes.len() - 1).to_u32())
+            continue
+        }
+        for c in 0..x.ty.cols.to_u32() {
+            if location + c >= limits.attributes { fail wrong(0, "Attribute '${x.name}' is out of range.") }
+            if taken[location + c] { fail wrong(0, "Attribute '${x.name}' aliases another attribute at location ${location + c}.") }
+            taken[location + c] = true
+        }
+    }
+    // The widest first, so that they find room.
+    waits.sort_by({ a, b => attributes[b].ty.cols.cmp(attributes[a].ty.cols) })
+    for i in waits {
+        let cols = attributes[i].ty.cols.to_u32()
+        let found = NONE
+        for l in 0..limits.attributes {
+            let is_free = l + cols <= limits.attributes
+            for c in 0..cols { is_free = is_free && !taken[l + c] }
+            if found == NONE && is_free { found = l }
+        }
+        if found == NONE { fail wrong(0, "Too many attributes (${attributes[i].name}).") }
+        attributes[i].location = found
+        for c in 0..cols { taken[found + c] = true }
+    }
+    let vertex_id = NONE
+    let instance_id = NONE
+    let has_point_size = false
+    for id in 0..vertex.symbols.len() {
+        let x: view Symbol = vertex.symbols[id]
+        if x.role == .Given {
+            if x.name == "gl_VertexID" { vertex_id = r } else { instance_id = r }
+            j.homes.0[id] = .At(input_spot(r))
+            r += 1
+        }
+        if x.role == .Taken {
+            has_point_size = has_point_size || x.name == "gl_PointSize"
+            j.homes.0[id] = .At(own_spot(if x.name == "gl_Position" { POSITION } else { POINT_SIZE }, NONE))
+        }
+    }
+
+    // What goes from the first shader to the second.
+    let varyings: Vec<Varying> = []
+    let sent: Vec<(str, u32, Type)> = []
+    let captured: Vec<Captured> = []
+    for id in 0..vertex.symbols.len() {
+        let x: view Symbol = vertex.symbols[id]
+        if x.role != .Varying { continue }
+        j.homes.0[id] = .At(own_spot(r, NONE))
+        sent.push((x.name.clone(), r, x.ty))
+        r += vertex.size(x.ty)
+        if r > 4096 { fail wrong(0, "too many varyings") }
+    }
+    let types: Vec<Type> = []
+    for id in 0..fragment.symbols.len() {
+        let x: view Symbol = fragment.symbols[id]
+        if x.role != .Varying { continue }
+        let other = [k for k in 0..vertex.symbols.len() if vertex.symbols[k].role == .Varying && vertex.symbols[k].name == x.name]
+        if other.is_empty() {
+            if x.is_used { fail wrong(0, "Fragment shader varying '${x.name}' does not match any VERTEX shader varying.") }
+            continue
+        }
+        let y: view Symbol = vertex.symbols[other[0]]
+        if !same_type(vertex, y.ty, fragment, x.ty, false) { fail wrong(0, "Types of varying '${x.name}' differ between VERTEX and FRAGMENT shaders.") }
+        if x.is_flat != y.is_flat { fail wrong(0, "Interpolation types of varying '${x.name}' differ between VERTEX and FRAGMENT shaders.") }
+        if fragment.version < 300 && x.is_invariant != y.is_invariant { fail wrong(0, "Invariance of varying '${x.name}' differs between VERTEX and FRAGMENT shaders.") }
+        if !x.is_used { continue }
+        fragment.leaves(x.ty, mut types)
+        let from = if j.homes.0[other[0]] is .At(spot) { spot.at } else { 0 }
+        let n = fragment.size(x.ty)
+        j.homes.1[id] = .At(input_spot(f))
+        varyings.push(Varying { from, to: f, count: n, is_flat: x.is_flat })
+        f += n
+        if f > 4096 { fail wrong(0, "too many varyings") }
+    }
+    if !fits_in(types, limits.varyings) { fail wrong(0, "Varyings over maximum register limit.") }
+
+    // What scripts want to have in buffers.
+    let total: u32 = 0
+    for name in captures {
+        if captured.any({ c => c.name == name }) { fail wrong(0, "Two transform feedback varyings specify the same output variable ($name).") }
+        let (at, ty, len): (u32, Type, u32) = if name == "gl_Position" { (POSITION, vec(.Float, 4), 1) } else if name == "gl_PointSize" { (POINT_SIZE, FLOAT, 1) } else {
+            let (bare, i): (str, Option<u32>) = if name.ends_with("]") && name.contains("[") {
+                let k = std.text.find(name, "[") ?? 0
+                (name[..k].clone(), .Some(read_whole(name[k + 1..name.len() - 1].clone()) ?? 0xFFFF))
+            } else { (name.clone(), .None) }
+            let found = sent.find({ s => s.0 == bare }) ?? fail wrong(0, "Transform feedback varying '$name' does not exist in the vertex shader.")
+            let (_, at, ty) = found
+            if ty.base == .Struct { fail wrong(0, "Struct cannot be captured directly ($name).") }
+            if i is .Some(k) {
+                if k >= ty.len { fail wrong(0, "Cannot capture array element that is out of range ($name).") }
+                (at + k * ty.numbers(), ty.element(), 1)
+            } else { (at, ty.element(), std.num.max(ty.len, 1)) }
+        }
+        let count = ty.numbers() * len
+        total += count
+        if is_apart && count > 4 || total > 64 { fail wrong(0, "Transform feedback varying's total components ($total) exceed the maximum.") }
+        captured.push(Captured { name: name.clone(), ty, len, r: at, count })
+    }
+
+    // What comes out at the bottom.
+    let (frag_coord, front_facing, point_coord, frag_depth) = (NONE, NONE, NONE, NONE)
+    let outputs: Vec<Output> = []
+    for id in 0..fragment.symbols.len() {
+        let x: view Symbol = fragment.symbols[id]
+        match x.role {
+            .Given => {
+                j.homes.1[id] = .At(input_spot(f))
+                if x.is_used {
+                    match x.name { "gl_FragCoord" => { frag_coord = f }, "gl_FrontFacing" => { front_facing = f }, _ => { point_coord = f } }
+                }
+                f += x.ty.numbers()
+            }
+            .Taken => {
+                j.homes.1[id] = .At(own_spot(f, NONE))
+                if x.writes > 0 { frag_depth = f }
+                f += 1
+            }
+            .Color => {
+                j.homes.1[id] = .At(own_spot(f, NONE))
+                let n = x.ty.element().numbers()
+                let first = if x.location == NONE { 0 } else { x.location }
+                // `gl_FragColor` goes to all.
+                if x.is_used || x.writes > 0 {
+                    for i in 0..std.num.max(x.ty.len, 1) { outputs.push(Output { r: f + i * n, base: x.ty.base, count: n, location: if x.name == "gl_FragColor" { NONE } else { first + i } }) }
+                }
+                f += n * std.num.max(x.ty.len, 1)
+            }
+            _ => {}
+        }
+    }
+    let first = make_stage(vertex, j.homes.0, r) catch { w => fail wrong(0, "VERTEX: ${w.line}: ${w.text}") }
+    let second = make_stage(fragment, j.homes.1, f) catch { w => fail wrong(0, "FRAGMENT: ${w.line}: ${w.text}") }
+    let slot_of = Vec.filled<u16>(j.words.to_u64(), 0)
+    for i in 0..slots.len() { slot_of[slots[i].word] = i.to_u16() }
+    let locations: Vec<(u32, u32)> = []
+    for i in 0..j.uniforms.len() {
+        if j.uniforms[i].block != NONE { continue }
+        for k in 0..std.num.max(j.uniforms[i].ty.len, 1) { locations.push((i.to_u32(), k)) }
+    }
+    let depth_range = NONE
+    for id in vertex.used(.Uniform) { if vertex.symbols[id].name == "gl_DepthRange" { if j.homes.0[id] is .At(spot) { depth_range = spot.at } } }
+    for id in fragment.used(.Uniform) { if fragment.symbols[id].name == "gl_DepthRange" { if j.homes.1[id] is .At(spot) { depth_range = spot.at } } }
+    Linked {
+        can_kill: second.code.any({ x => x.op == .Kill }), vertex: Runner.new(first), fragment: Runner.new(second), words: Vec.filled(j.words.to_u64(), 0), is_fresh: true,
+        uniforms: std.mem.take(mut j.uniforms), locations: move locations, blocks: std.mem.take(mut j.blocks), slots: move slots, slot_of: move slot_of, attributes: move attributes,
+        varyings: move varyings, outputs: move outputs, captured: move captured, vertex_id, instance_id, has_point_size, frag_coord, front_facing, point_coord, frag_depth, depth_range,
+        from: [],
+    }
+}
+
+fn Runner.new(stage: Stage) -> Runner { Runner { regs: Vec.filled(stage.regs.to_u64(), EMPTY), stage: stage.clone(), has_constants: false } }
+
+/// The variables that a type is made of, without structs.
+priv fn Shader.leaves(s: Shader, t: Type, mut out: Vec<Type>) {
+    if t.base != .Struct {
+        out.push(t)
+        return
+    }
+    for _ in 0..std.num.min(std.num.max(t.len, 1), 65536) { for f in s.structs[t.which].fields { s.leaves(f.ty, mut out) } }
+}
+
+/// Gets the fixed registers of a shader ready for a draw.
+fn Runner.prepare(mut x: Runner, w: World, is_fresh: bool) {
+    if x.has_constants && !is_fresh { return }
+    for f in x.stage.fills {
+        if f.is_word {
+            let v = w.words[f.value]
+            x.regs[f.r] = filled(if f.is_bool && v != 0 { 0xFFFFFFFF } else { v })
+        } else if !x.has_constants { x.regs[f.r] = filled(f.value) }
+    }
+    x.has_constants = true
+    let course = Course { killed: EMPTY, covered: EMPTY, fuel: 1 << 20 }
+    let _ = run(x.stage.setup, mut x.regs, w, mut course)
+}

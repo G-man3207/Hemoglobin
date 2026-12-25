@@ -1,0 +1,1031 @@
+/// Reads a shader and checks that everything in it fits: declarations and statements. Expressions are in
+/// `expr.blood`.
+namespace gl
+
+/// How much a shader may use, and what its constants say.
+@derive(Copy)
+pub struct Limits {
+    pub attributes: u32
+    pub vertex_uniforms: u32
+    pub fragment_uniforms: u32
+    pub varyings: u32
+    pub units: u32
+    pub colors: u32
+}
+
+/// What a name stands for.
+@derive(Copy, Eq)
+enum Meaning { Symbol(u32), Struct(u32), Function, Block }
+
+/// What stands before the type in a declaration.
+@derive(Copy)
+struct Qualifiers {
+    role: Role
+    /// A word that gave the role, or any other but a precision.
+    has_role: bool
+    has_any: bool
+    is_const: bool
+    is_invariant: bool
+    is_centroid: bool
+    is_flat: bool
+    is_smooth: bool
+    has_layout: bool
+    location: u32
+    /// For uniform blocks: what `layout` says, or nothing.
+    is_std140: Option<bool>
+    is_row_major: Option<bool>
+    precision: u8
+}
+
+const PLAIN: Qualifiers = Qualifiers {
+    role: .Local, has_role: false, has_any: false, is_const: false, is_invariant: false, is_centroid: false, is_flat: false, is_smooth: false, has_layout: false,
+    location: NONE, is_std140: .None, is_row_major: .None, precision: 0,
+}
+
+struct Reader {
+    t: Vec<Token>
+    at: u64
+    s: Shader
+    limits: Limits
+    /// What names mean, from the outside in.
+    scopes: Vec<std.Map<str, Meaning>>
+    /// The precisions that hold without a word: of whole numbers, of floats, and of each kind of sampler.
+    precisions: Vec<[u8; 17]>
+    /// All functions of a name.
+    functions: std.Map<str, Vec<u32>>
+    /// The one that is read now, or `NONE`.
+    function: u32
+    /// How many loops and `switch` are around this.
+    loops: u32
+    switches: u32
+    depth: u32
+    /// What counts in the loops around this. In 1.00 nothing else may change it.
+    counters: Vec<u32>
+    is_invariant: bool
+    /// Uniform blocks without words of their own.
+    is_std140: bool
+    is_row_major: bool
+    machine: Machine
+}
+
+/// Words that only mean something to other versions, or will one day.
+const RESERVED: str = " asm class union enum typedef template this goto inline noinline volatile public static extern external interface long short double half fixed unsigned superp input output hvec2 hvec3 hvec4 dvec2 dvec3 dvec4 fvec2 fvec3 fvec4 sampler1D sampler1DShadow sampler2DRect sampler3DRect sampler2DRectShadow sizeof cast namespace using "
+const RESERVED_100: str = " packed switch default flat sampler3D sampler2DShadow "
+const RESERVED_300: str = " attribute varying coherent restrict readonly writeonly resource atomic_uint noperspective patch sample subroutine common partition active filter image1D image2D image3D imageCube iimage1D iimage2D iimage3D iimageCube uimage1D uimage2D uimage3D uimageCube image1DArray image2DArray iimage1DArray iimage2DArray uimage1DArray uimage2DArray imageBuffer iimageBuffer uimageBuffer sampler1DArray sampler1DArrayShadow isampler1D isampler1DArray usampler1D usampler1DArray isampler2DRect usampler2DRect samplerBuffer isamplerBuffer usamplerBuffer sampler2DMS isampler2DMS usampler2DMS sampler2DMSArray isampler2DMSArray usampler2DMSArray "
+const KEYWORDS: str = " const uniform break continue do for while if else in out inout true false lowp mediump highp precision invariant discard return struct "
+const KEYWORDS_100: str = " attribute varying "
+const KEYWORDS_300: str = " layout centroid flat smooth switch case default "
+
+const MAX_DEPTH: u32 = 200
+const MAX_STRUCT_DEPTH: u32 = 4
+
+/// Reads a shader. `limit` is the newest version that may be used, and `offers` are the extensions.
+pub fn read_shader(source: str, is_fragment: bool, limit: u32, offers: [str], limits: Limits) -> Shader fails { Wrong } {
+    let ready = prepare(source, limit, offers)?
+    let s = Shader.new(is_fragment)
+    s.version = ready.version
+    s.has_many_colors = ready.version >= 300 || ready.wants.contains("GL_EXT_draw_buffers")
+    let first: [u8; 17] = [0; 17]
+    first[0] = if is_fragment { 2 } else { 3 }
+    first[1] = if is_fragment { 0 } else { 3 }
+    first[2] = 1
+    first[3] = 1
+    let r = Reader {
+        t: std.mem.take(mut ready.tokens), at: 0, s: move s, limits, scopes: [std.Map.new()], precisions: [first], functions: std.Map.new(), function: NONE, loops: 0,
+        switches: 0, depth: 0, counters: [], is_invariant: ready.is_invariant, is_std140: false, is_row_major: false, machine: Machine.new(),
+    }
+    r.s.wants = std.mem.take(mut ready.wants)
+    while r.word().kind != .End { r.outer()? }
+    r.finish()?
+    let out = r.s
+    move out
+}
+
+// --- Words --------------------------------------------------------------------------------------
+
+fn Reader.word(r: Reader) -> view Token { r.t[r.at] }
+
+fn Reader.line(r: Reader) -> u32 { r.t[r.at].line }
+
+fn Reader.is(r: Reader, text: str) -> bool { r.t[r.at].text == text && r.t[r.at].kind != .End }
+
+/// The word after this one.
+fn Reader.next_is(r: Reader, text: str) -> bool { r.at + 1 < r.t.len() && r.t[r.at + 1].text == text }
+
+fn Reader.skip(mut r: Reader) { if r.at + 1 < r.t.len() { r.at += 1 } }
+
+fn Reader.takes(mut r: Reader, text: str) -> bool {
+    let is_it = r.is(text)
+    if is_it { r.skip() }
+    is_it
+}
+
+fn Reader.wrong(r: Reader, text: str) -> Wrong { wrong(r.line(), text) }
+
+/// This word is out of place.
+fn Reader.stray(r: Reader) -> Wrong {
+    let t = r.word()
+    if t.kind == .End { return wrong(t.line, "'' : syntax error: the shader ends too early") }
+    let is_reserved = t.kind == .Name && r.is_reserved(t.text)
+    wrong(t.line, if is_reserved { "'${t.text}' : Illegal use of reserved word" } else { "'${t.text}' : syntax error" })
+}
+
+fn Reader.needs(mut r: Reader, text: str) fails { Wrong } { if !r.takes(text) { fail r.stray() } }
+
+fn Reader.is_reserved(r: Reader, name: str) -> bool {
+    let w = " $name "
+    RESERVED.contains(w) || (if r.s.version >= 300 { RESERVED_300.contains(w) } else { RESERVED_100.contains(w) })
+}
+
+fn Reader.is_keyword(r: Reader, name: str) -> bool {
+    let w = " $name "
+    KEYWORDS.contains(w) || (if r.s.version >= 300 { KEYWORDS_300.contains(w) } else { KEYWORDS_100.contains(w) }) || r.is_reserved(name) || type_named(name, r.s.version).is_some()
+}
+
+/// A new name for something.
+fn Reader.new_name(mut r: Reader) -> str fails { Wrong } {
+    let t = r.word()
+    if t.kind != .Name || r.is_keyword(t.text) { fail r.stray() }
+    let name = t.text.clone()
+    if name.starts_with("gl_") || name.starts_with("webgl_") || name.starts_with("_webgl_") { fail r.wrong("'$name' : reserved built-in name") }
+    r.skip()
+    name
+}
+
+// --- Names --------------------------------------------------------------------------------------
+
+fn Reader.open(mut r: Reader) {
+    r.scopes.push(std.Map.new())
+    r.precisions.push(r.precisions[r.precisions.len() - 1])
+}
+
+fn Reader.close(mut r: Reader) {
+    let _ = r.scopes.try_pop()
+    let _ = r.precisions.try_pop()
+}
+
+/// What a name means here. Those that start with `gl_` come up when they are asked for.
+fn Reader.meaning(mut r: Reader, name: str) -> Option<Meaning> {
+    let i = r.scopes.len()
+    while i > 0 {
+        i -= 1
+        if r.scopes[i].get_cloned(name) is .Some(m) { return .Some(m) }
+    }
+    if name.starts_with("gl_") { r.given(name) } else { .None }
+}
+
+fn Reader.declare(mut r: Reader, name: str, m: Meaning, line: u32) fails { Wrong } {
+    if r.scopes[r.scopes.len() - 1].contains(name) { fail wrong(line, "'$name' : redefinition") }
+    r.scopes[r.scopes.len() - 1].insert(name.clone(), m)
+}
+
+fn Symbol.new(name: str, ty: Type, role: Role, line: u32) -> Symbol {
+    Symbol {
+        name: name.clone(), ty, role, line, precision: 0, value: NONE, writes: 0, is_used: false, is_flat: false, is_centroid: false, is_invariant: false, location: NONE,
+        block: NONE, member: NONE,
+    }
+}
+
+fn Reader.add_symbol(mut r: Reader, x: Symbol) -> u32 {
+    r.s.symbols.push(x.clone())
+    (r.s.symbols.len() - 1).to_u32()
+}
+
+/// What the machine takes and gives, and the constants that tell its limits.
+fn Reader.given(mut r: Reader, name: str) -> Option<Meaning> {
+    let (new, fragment) = (r.s.version >= 300, r.s.is_fragment)
+    let four = vec(.Float, 4)
+    let (ty, role, precision): (Type, Role, u8) = match name {
+        "gl_Position" if !fragment => (four, .Taken, 3)
+        "gl_PointSize" if !fragment => (FLOAT, .Taken, if new { 3 } else { 2 })
+        "gl_VertexID" | "gl_InstanceID" if !fragment && new => (INT, .Given, 3)
+        "gl_FragCoord" if fragment => (four, .Given, if new { 3 } else { 2 })
+        "gl_FrontFacing" if fragment => (BOOL, .Given, 0)
+        "gl_PointCoord" if fragment => (vec(.Float, 2), .Given, 2)
+        "gl_FragColor" if fragment && !new => (four, .Color, 2)
+        "gl_FragData" if fragment && !new => (Type { len: if r.s.has_many_colors { r.limits.colors } else { 1 }, ..four }, .Color, 2)
+        "gl_FragDepth" if fragment && new => (FLOAT, .Taken, 3)
+        "gl_FragDepthEXT" if fragment && !new && r.s.wants.contains("GL_EXT_frag_depth") => (FLOAT, .Taken, 3)
+        "gl_DepthRange" => {
+            let field = Field { name: "", ty: FLOAT, precision: 3, is_row_major: false }
+            r.s.structs.push(Struct { name: "gl_DepthRangeParameters", fields: [Field { name: "near", ..field.clone() }, Field { name: "far", ..field.clone() }, Field { name: "diff", ..field.clone() }], depth: 1 })
+            (Type { base: .Struct, which: (r.s.structs.len() - 1).to_u32(), cols: 1, rows: 1, len: 0 }, .Uniform, 3)
+        }
+        _ => {
+            let l = r.limits
+            let n: i32 = match name {
+                "gl_MaxVertexAttribs" => l.attributes.to_i32()
+                "gl_MaxVertexUniformVectors" => l.vertex_uniforms.to_i32()
+                "gl_MaxFragmentUniformVectors" => l.fragment_uniforms.to_i32()
+                "gl_MaxVertexTextureImageUnits" | "gl_MaxTextureImageUnits" => l.units.to_i32()
+                "gl_MaxCombinedTextureImageUnits" => l.units.to_i32() * 2
+                "gl_MaxDrawBuffers" => if r.s.has_many_colors { l.colors.to_i32() } else { 1 }
+                "gl_MaxVaryingVectors" if !new => l.varyings.to_i32()
+                "gl_MaxVertexOutputVectors" if new => l.varyings.to_i32() + 1
+                "gl_MaxFragmentInputVectors" if new => l.varyings.to_i32()
+                "gl_MinProgramTexelOffset" if new => -8
+                "gl_MaxProgramTexelOffset" if new => 7
+                _ => return .None
+            }
+            let x = Symbol.new(name, INT, .Const, 0)
+            x.precision = 2
+            x.value = r.s.numbers.len().to_u32()
+            r.s.numbers.push(n.to_u32())
+            let id = r.add_symbol(x)
+            r.scopes[0].insert(name.clone(), .Symbol(id))
+            return .Some(.Symbol(id))
+        }
+    }
+    let x = Symbol.new(name, ty, role, 0)
+    x.precision = precision
+    let id = r.add_symbol(x)
+    r.scopes[0].insert(name.clone(), .Symbol(id))
+    .Some(.Symbol(id))
+}
+
+// --- Types --------------------------------------------------------------------------------------
+
+/// Whether a type starts here.
+fn Reader.at_type(mut r: Reader) -> bool {
+    let t = r.word()
+    if t.kind != .Name { return false }
+    if t.text is "struct" | "lowp" | "mediump" | "highp" { return true }
+    let name = t.text.clone()
+    if type_named(name, r.s.version).is_some() { return true }
+    r.meaning(name) is .Some(.Struct(_))
+}
+
+/// A number above 0 between square brackets, the first of which is read already.
+fn Reader.length(mut r: Reader) -> u32 fails { Wrong } {
+    let line = r.line()
+    let e = r.condition()?
+    let n = r.s.known_whole(e) ?? fail wrong(line, "'' : array size must be a constant integer expression")
+    if n <= 0 { fail wrong(line, "'' : array size must be greater than zero") }
+    if n > 65536 { fail wrong(line, "'' : array size too large") }
+    r.needs("]")?
+    n.to_u32()
+}
+
+/// A type. An array without a length has the length `NONE`: what it starts with tells.
+fn Reader.a_type(mut r: Reader) -> Type fails { Wrong } {
+    let t = r.word()
+    if t.kind != .Name { fail r.stray() }
+    let name = t.text.clone()
+    let ty: Type = if name == "struct" { r.a_struct()? } else if type_named(name, r.s.version) is .Some(known) {
+        r.skip()
+        known
+    } else if r.meaning(name) is .Some(.Struct(i)) {
+        r.skip()
+        Type { base: .Struct, which: i, cols: 1, rows: 1, len: 0 }
+    } else { fail r.stray() }
+    if r.s.version >= 300 && r.takes("[") {
+        ty.len = if r.takes("]") { NONE } else { r.length()? }
+    }
+    ty
+}
+
+fn Reader.a_precision(mut r: Reader) -> u8 {
+    let p: u8 = match r.word().text {
+        "lowp" => 1
+        "mediump" => 2
+        "highp" => 3
+        _ => 0
+    }
+    if p > 0 { r.skip() }
+    p
+}
+
+/// The precision of something of this type: what was said, or what holds here.
+fn Reader.precision_of(mut r: Reader, ty: Type, said: u8, line: u32) -> u8 fails { Wrong } {
+    let place: u64 = match ty.base {
+        .Int | .Uint => 0
+        .Float => 1
+        .Sampler => 2 + ty.which.to_u64()
+        _ => {
+            if said > 0 { fail wrong(line, "'${r.s.type_name(ty)}' : precision qualifiers don't go with this type") }
+            return 0
+        }
+    }
+    let p = if said > 0 { said } else { r.precisions[r.precisions.len() - 1][place] }
+    if p == 0 { fail wrong(line, "'${r.s.type_name(ty.element())}' : No precision specified") }
+    p
+}
+
+fn Reader.a_struct(mut r: Reader) -> Type fails { Wrong } {
+    let line = r.line()
+    r.needs("struct")?
+    let name: str = if r.is("{") { "" } else { r.new_name()? }
+    r.needs("{")?
+    let fields = r.fields(false)?
+    let depth: u32 = 1
+    for f in fields { if f.ty.base == .Struct { depth = std.num.max(depth, r.s.structs[f.ty.which].depth + 1) } }
+    if depth > MAX_STRUCT_DEPTH { fail wrong(line, "'$name' : structs in structs go too deep") }
+    r.s.structs.push(Struct { name: name.clone(), fields: move fields, depth })
+    let i = (r.s.structs.len() - 1).to_u32()
+    if name != "" { r.declare(name, .Struct(i), line)? }
+    Type { base: .Struct, which: i, cols: 1, rows: 1, len: 0 }
+}
+
+/// What a struct or a uniform block holds, to its last bracket.
+fn Reader.fields(mut r: Reader, is_block: bool) -> Vec<Field> fails { Wrong } {
+    let out: Vec<Field> = []
+    let is_row_major = r.is_row_major
+    while !r.takes("}") {
+        let line = r.line()
+        let rows = is_row_major
+        if is_block {
+            let q = r.qualifiers()?
+            if q.has_role && q.role != .Uniform || q.is_invariant || q.is_centroid || q.is_flat || q.is_smooth || q.is_const { fail wrong(line, "'' : invalid qualifier in a uniform block") }
+            if q.location != NONE || q.is_std140.is_some() { fail wrong(line, "'layout' : invalid layout qualifier in a uniform block") }
+            rows = q.is_row_major ?? is_row_major
+            if q.precision > 0 { r.at -= 1 }
+        }
+        let said = r.a_precision()
+        if r.is("struct") { fail wrong(line, "'struct' : a struct can't be declared in another") }
+        let base = r.a_type()?
+        if base.base == .Void { fail wrong(line, "'void' : illegal use of type 'void'") }
+        if is_block && r.s.has_sampler(base) { fail wrong(line, "'${r.s.type_name(base)}' : samplers can't be in a uniform block") }
+        let precision = r.precision_of(base, said, line)?
+        loop {
+            let name = r.new_name()?
+            let ty = base
+            if r.takes("[") {
+                if ty.len > 0 { fail wrong(line, "'$name' : arrays of arrays aren't allowed") }
+                ty.len = if r.is("]") { NONE } else { r.length()? }
+            }
+            if ty.len == NONE { fail wrong(line, "'$name' : array without a size") }
+            if out.any({ f => f.name == name }) { fail wrong(line, "'$name' : duplicate field name") }
+            out.push(Field { name: move name, ty, precision, is_row_major: rows })
+            if out.len() > 4096 { fail wrong(line, "'' : too many fields") }
+            if !r.takes(",") { break }
+        }
+        r.needs(";")?
+    }
+    if out.is_empty() { fail r.wrong("'' : a struct without fields") }
+    move out
+}
+
+// --- Outside of functions -----------------------------------------------------------------------
+
+/// Words before a type. In 3.00 they have an order.
+fn Reader.qualifiers(mut r: Reader) -> Qualifiers fails { Wrong } {
+    let q = PLAIN
+    let last: u32 = 0
+    let new = r.s.version >= 300
+    loop {
+        let line = r.line()
+        let word = r.word().text.clone()
+        let place: u32 = match word {
+            "invariant" => 1
+            "flat" | "smooth" if new => 2
+            "layout" if new => 3
+            "centroid" if new => 4
+            "const" => 5
+            "in" | "out" | "inout" | "uniform" => 6
+            "attribute" | "varying" if !new => 6
+            "lowp" | "mediump" | "highp" => 7
+            _ => break
+        }
+        if place < last || place == last && place != 3 { fail wrong(line, "'$word' : qualifiers in the wrong order") }
+        last = place
+        r.skip()
+        if place < 7 { q.has_any = true }
+        match word {
+            "invariant" => { q.is_invariant = true }
+            "flat" => { q.is_flat = true }
+            "smooth" => { q.is_smooth = true }
+            "layout" => r.layout(mut q)?
+            "centroid" => { q.is_centroid = true }
+            "const" => { q.is_const = true }
+            "lowp" => { q.precision = 1 }
+            "mediump" => { q.precision = 2 }
+            "highp" => { q.precision = 3 }
+            _ => {
+                q.has_role = true
+                q.role = match word {
+                    "in" => .In
+                    "out" => .Out
+                    "inout" => .InOut
+                    "uniform" => .Uniform
+                    "attribute" => .Attribute
+                    _ => .Varying
+                }
+            }
+        }
+    }
+    q
+}
+
+fn Reader.layout(mut r: Reader, mut q: Qualifiers) fails { Wrong } {
+    q.has_layout = true
+    r.needs("(")?
+    loop {
+        let line = r.line()
+        if r.word().kind != .Name { fail r.stray() }
+        let word = r.word().text.clone()
+        r.skip()
+        match word {
+            "location" => {
+                r.needs("=")?
+                if r.word().kind != .Number { fail r.stray() }
+                let text = r.word().text.clone()
+                r.skip()
+                q.location = read_whole(text.replace("u", "").replace("U", "")) ?? fail wrong(line, "'location' : invalid number")
+                if q.location > 0xFFFF { fail wrong(line, "'location' : out of range") }
+            }
+            "std140" => { q.is_std140 = .Some(true) }
+            "shared" | "packed" => { q.is_std140 = .Some(false) }
+            "row_major" => { q.is_row_major = .Some(true) }
+            "column_major" => { q.is_row_major = .Some(false) }
+            _ => fail wrong(line, "'$word' : invalid layout qualifier")
+        }
+        if !r.takes(",") { break }
+    }
+    r.needs(")")?
+}
+
+fn Reader.outer(mut r: Reader) fails { Wrong } {
+    if r.takes(";") { return }
+    let line = r.line()
+    if r.is("precision") { return r.a_default()? }
+    let q = r.qualifiers()?
+    if q.is_const && q.has_role { fail wrong(line, "'const' : invalid qualifier here") }
+    // `invariant` for names that are there already.
+    if q.is_invariant && !q.has_role && r.word().kind == .Name && !r.at_type() {
+        loop {
+            let name = r.word().text.clone()
+            let m = r.meaning(name) ?? fail wrong(line, "'$name' : undeclared identifier")
+            let .Symbol(id) = m else { fail wrong(line, "'$name' : can't be invariant") }
+            let x = r.s.symbols[id].clone()
+            let is_fine = if r.s.version >= 300 { x.role is .Varying | .Color | .Taken && !(r.s.is_fragment && x.role == .Varying) } else { x.role is .Varying | .Taken | .Color || x.name is "gl_FragCoord" | "gl_PointCoord" }
+            if !is_fine { fail wrong(line, "'$name' : can't be invariant") }
+            if x.is_used { fail wrong(line, "'$name' : invariant after it was used") }
+            r.s.symbols[id].is_invariant = true
+            r.skip()
+            if !r.takes(",") { break }
+        }
+        return r.needs(";")?
+    }
+    if q.role == .Uniform && r.s.version >= 300 {
+        if q.has_layout && r.takes(";") {
+            if q.location != NONE { fail wrong(line, "'layout' : invalid layout qualifier for uniforms") }
+            r.is_std140 = q.is_std140 ?? r.is_std140
+            r.is_row_major = q.is_row_major ?? r.is_row_major
+            return
+        }
+        if r.word().kind == .Name && r.next_is("{") && !r.is("struct") { return r.a_block(q, line)? }
+    }
+    let is_struct = r.is("struct")
+    let ty = r.a_type()?
+    if r.takes(";") {
+        if is_struct && r.s.structs[ty.which].name == "" { fail wrong(line, "'' : a struct without a name") }
+        if ty.len == NONE { fail wrong(line, "'' : array without a size") }
+        return
+    }
+    if r.next_is("(") {
+        if q.has_any { fail wrong(line, "'' : invalid qualifier of a function") }
+        return r.a_function(ty, q.precision, line)?
+    }
+    r.variables(q, ty, true, line)?
+    r.needs(";")?
+}
+
+fn Reader.a_default(mut r: Reader) fails { Wrong } {
+    r.skip()
+    let line = r.line()
+    let p = r.a_precision()
+    if p == 0 { fail r.stray() }
+    let ty = r.a_type()?
+    let place: u64 = if ty == INT { 0 } else if ty == FLOAT { 1 } else if ty.base == .Sampler && ty.len == 0 { 2 + ty.which.to_u64() } else {
+        fail wrong(line, "'${r.s.type_name(ty)}' : illegal type for a default precision")
+    }
+    r.precisions[r.precisions.len() - 1][place] = p
+    r.needs(";")?
+}
+
+fn Reader.a_block(mut r: Reader, q: Qualifiers, line: u32) fails { Wrong } {
+    if q.location != NONE { fail wrong(line, "'layout' : invalid layout qualifier for uniform blocks") }
+    if q.is_invariant || q.is_centroid || q.is_flat || q.is_smooth || q.precision > 0 { fail wrong(line, "'uniform' : invalid qualifier of a uniform block") }
+    let name = r.new_name()?
+    if r.scopes[0].contains(name) { fail wrong(line, "'$name' : redefinition") }
+    r.scopes[0].insert(name.clone(), .Block)
+    r.needs("{")?
+    let was = r.is_row_major
+    r.is_row_major = q.is_row_major ?? was
+    let fields = r.fields(true)?
+    r.is_row_major = was
+    let depth: u32 = 1
+    r.s.structs.push(Struct { name: name.clone(), fields: fields.clone(), depth })
+    let ty = Type { base: .Struct, which: (r.s.structs.len() - 1).to_u32(), cols: 1, rows: 1, len: 0 }
+    let block = r.s.blocks.len().to_u32()
+    let made = Block { name: move name, ty, len: 0, instance: "", is_std140: q.is_std140 ?? r.is_std140, is_used: false, line }
+    if r.word().kind == .Name {
+        let instance = r.new_name()?
+        if r.takes("[") { made.len = r.length()? }
+        let x = Symbol.new(instance, Type { len: made.len, ..ty }, .Uniform, line)
+        x.block = block
+        let id = r.add_symbol(x)
+        r.declare(instance, .Symbol(id), line)?
+        made.instance = move instance
+    } else {
+        for i in 0..fields.len() {
+            let f: view Field = fields[i]
+            let x = Symbol.new(f.name, f.ty, .Uniform, line)
+            x.precision = f.precision
+            x.block = block
+            x.member = i.to_u32()
+            let id = r.add_symbol(x)
+            r.declare(f.name.clone(), .Symbol(id), line)?
+        }
+    }
+    r.s.blocks.push(move made)
+    r.needs(";")?
+}
+
+/// What a global variable with these words is, once they are found to fit.
+fn Reader.role_of(mut r: Reader, q: Qualifiers, ty: Type, name: str, line: u32) -> Role fails { Wrong } {
+    let (new, fragment) = (r.s.version >= 300, r.s.is_fragment)
+    let role: Role = match q.role {
+        .In if fragment => .Varying
+        .In => .Attribute
+        .Out if fragment => .Color
+        .Out => .Varying
+        .InOut => fail wrong(line, "'inout' : invalid qualifier of a global variable")
+        .Local => if q.is_const { .Const } else { .Global }
+        x => x
+    }
+    if q.role is .In | .Out && !new { fail wrong(line, "'$name' : in and out are only for parameters") }
+    if role == .Attribute && fragment { fail wrong(line, "'attribute' : only in vertex shaders") }
+    if (q.is_centroid || q.is_flat || q.is_smooth) && role != .Varying { fail wrong(line, "'$name' : invalid interpolation qualifier") }
+    if q.is_invariant && !(role == .Varying && !(new && fragment) || role == .Color) { fail wrong(line, "'$name' : can't be invariant") }
+    if q.location != NONE && !(role is .Attribute | .Color && new) { fail wrong(line, "'location' : invalid layout qualifier here") }
+    if q.is_std140.is_some() || q.is_row_major.is_some() || q.has_layout && q.location == NONE { fail wrong(line, "'layout' : only uniform blocks have a layout") }
+    if ty.base == .Void { fail wrong(line, "'$name' : illegal use of type 'void'") }
+    let has_struct = ty.base == .Struct
+    let fields: Vec<Type> = if has_struct { [f.ty for f in r.s.structs[ty.which].fields] } else { [] }
+    match role {
+        .Attribute => if !(ty.is_plain() && ty.base != .Bool && (new || ty.base == .Float)) { fail wrong(line, "'$name' : an attribute can't have the type ${r.s.type_name(ty)}") }
+        .Color => if ty.base is .Bool | .Struct | .Sampler || ty.cols > 1 { fail wrong(line, "'$name' : an output can't have the type ${r.s.type_name(ty)}") }
+        .Varying => {
+            let is_fine = !r.s.has_sampler(ty) && (if new {
+                !(ty.base == .Bool || has_struct && ty.len > 0 || fields.any({ f => f.base is .Bool | .Struct || f.len > 0 }))
+            } else { ty.base == .Float })
+            if !is_fine { fail wrong(line, "'$name' : a varying can't have the type ${r.s.type_name(ty)}") }
+            if !q.is_flat && (ty.is_whole() || fields.any({ f => f.is_whole() })) { fail wrong(line, "'$name' : whole numbers must be flat") }
+        }
+        .Uniform => {}
+        _ => if r.s.has_sampler(ty) { fail wrong(line, "'$name' : samplers must be uniform") }
+    }
+    role
+}
+
+/// Variables of one type, to the last. Answers the statements that make them, and how many.
+fn Reader.variables(mut r: Reader, q: Qualifiers, ty: Type, is_outer: bool, line: u32) -> Vec<u32> fails { Wrong } {
+    let made: Vec<u32> = []
+    let base = ty
+    let new = r.s.version >= 300
+    let precision = r.precision_of(base, q.precision, line)?
+    loop {
+        let line = r.line()
+        let name = r.new_name()?
+        let ty = base
+        if r.takes("[") {
+            if ty.len > 0 { fail wrong(line, "'$name' : arrays of arrays aren't allowed") }
+            ty.len = if new && r.takes("]") { NONE } else { r.length()? }
+        }
+        let role: Role = if is_outer { r.role_of(q, ty, name, line)? } else if q.is_const { .Const } else { .Local }
+        if ty.base == .Void { fail wrong(line, "'$name' : illegal use of type 'void'") }
+        if !is_outer && r.s.has_sampler(ty) { fail wrong(line, "'$name' : samplers must be uniform") }
+        let first = NONE
+        if r.takes("=") {
+            if role is .Attribute | .Varying | .Uniform | .Color { fail wrong(line, "'$name' : can't have a value of its own") }
+            if ty.len > 0 && !new { fail wrong(line, "'$name' : arrays can't start with a value") }
+            first = r.assignment()?
+            let given = r.s.ty(first)
+            if ty.len == NONE && given.element() == ty.element() { ty.len = given.len }
+            if given != ty { fail wrong(line, "'=' : can't put a value of type ${r.s.type_name(given)} in '$name' of type ${r.s.type_name(ty)}") }
+            if role == .Const {
+                if r.s.known(first).is_none() { fail wrong(line, "'$name' : a const needs a constant expression") }
+            } else if role == .Global && r.s.known(first).is_none() && (new || !r.is_steady(first)) { fail wrong(line, "'$name' : a global variable needs a constant expression") }
+        } else if role == .Const { fail wrong(line, "'$name' : a const needs a value") }
+        if ty.len == NONE { fail wrong(line, "'$name' : array without a size") }
+        if r.s.size(ty) > 65536 { fail wrong(line, "'$name' : too large") }
+        let x = Symbol.new(name, ty, role, line)
+        x.precision = precision
+        x.is_flat = q.is_flat
+        x.is_centroid = q.is_centroid
+        x.is_invariant = q.is_invariant || r.is_invariant && role is .Varying | .Taken && !r.s.is_fragment
+        x.location = q.location
+        if role == .Const { x.value = (r.s.known(first) ?? 0).to_u32() }
+        let id = r.add_symbol(x)
+        r.declare(name, .Symbol(id), line)?
+        if role == .Global { r.s.globals.push((id, first)) }
+        if role == .Local { made.push(r.add(.Let(id, first), 0)) }
+        if !r.takes(",") { break }
+    }
+    move made
+}
+
+/// Whether a global variable of 1.00 can start with it: with uniforms and other globals, but no attributes and
+/// functions.
+fn Reader.is_steady(r: Reader, e: u32) -> bool {
+    let x = r.s.exprs[e]
+    if x.acts || x.calls { return false }
+    match x.node {
+        .Known(_) => true
+        .Name(id) => r.s.symbols[id].role is .Global | .Uniform | .Const
+        .At(a, b) => r.is_steady(a) && r.is_steady(b)
+        .Field(a, _) | .Pick(a, _) => r.is_steady(a)
+        .Do(act, at, n) => !(act is .Texture(_)) && r.are_steady(at, n)
+        .Make(at, n) => r.are_steady(at, n)
+        .Choose(a, b, c) => r.is_steady(a) && r.is_steady(b) && r.is_steady(c)
+        .And(a, b) | .Or(a, b) | .Then(a, b) => r.is_steady(a) && r.is_steady(b)
+        _ => false
+    }
+}
+
+fn Reader.are_steady(r: Reader, at: u32, n: u32) -> bool {
+    for i in at..at + n { if !r.is_steady(r.s.lists[i]) { return false } }
+    true
+}
+
+fn Reader.a_function(mut r: Reader, gives: Type, said: u8, line: u32) fails { Wrong } {
+    let name = r.new_name()?
+    if r.s.has_sampler(gives) || gives.len > 0 && r.s.version < 300 || gives.len == NONE { fail wrong(line, "'$name' : a function can't give the type ${r.s.type_name(gives)}") }
+    if gives.base == .Struct && r.s.version < 300 && r.s.has_array(gives) { fail wrong(line, "'$name' : a function can't give a struct with arrays") }
+    let _ = r.precision_of(gives, said, line)?
+    if r.s.version >= 300 && is_known_function(name, r.s) { fail wrong(line, "'$name' : built-in functions can't be redefined") }
+    r.needs("(")?
+    r.open()
+    let params: Vec<u32> = []
+    if r.is("void") && r.next_is(")") { r.skip() }
+    while !r.is(")") {
+        if !params.is_empty() { r.needs(",")? }
+        let line = r.line()
+        let q = r.qualifiers()?
+        let role: Role = if q.has_role { q.role } else { .In }
+        if !(role is .In | .Out | .InOut) || q.is_invariant || q.is_centroid || q.is_flat || q.is_smooth || q.has_layout || q.is_const && role != .In { fail wrong(line, "'' : invalid qualifier of a parameter") }
+        if r.is("struct") { fail wrong(line, "'struct' : can't be declared in parameters") }
+        let ty = r.a_type()?
+        let called: str = if r.word().kind == .Name { r.new_name()? } else { "" }
+        if r.takes("[") {
+            if ty.len > 0 { fail wrong(line, "'$called' : arrays of arrays aren't allowed") }
+            ty.len = if r.is("]") { NONE } else { r.length()? }
+        }
+        if ty.len == NONE { fail wrong(line, "'$called' : array without a size") }
+        if ty.base == .Void { fail wrong(line, "'void' : a parameter can't be void") }
+        if role != .In && r.s.has_sampler(ty) { fail wrong(line, "'$called' : samplers can't be output parameters") }
+        let x = Symbol.new(called, ty, role, line)
+        x.precision = r.precision_of(ty, q.precision, line)?
+        // One that is `const` can't be written: that is what uniforms are like, too.
+        x.is_invariant = q.is_const
+        let id = r.add_symbol(x)
+        if called != "" { r.declare(called, .Symbol(id), line)? }
+        params.push(id)
+        if params.len() > 1024 { fail wrong(line, "'$name' : too many parameters") }
+    }
+    r.needs(")")?
+    let types = [r.s.symbols[p].ty for p in params]
+    // The same function may be there already.
+    let all = r.functions.get_cloned(name) ?? []
+    let id = NONE
+    for i in all { if [r.s.symbols[p].ty for p in r.s.functions[i].params] == types { id = i } }
+    if r.scopes[0].get_cloned(name) is .Some(m) { if m != .Function { fail wrong(line, "'$name' : redefinition") } }
+    if id != NONE {
+        let old: view Function = r.s.functions[id]
+        if old.gives != gives { fail wrong(line, "'$name' : overloaded functions must have the same return type") }
+        for i in 0..params.len() { if r.s.symbols[old.params[i]].role != r.s.symbols[params[i]].role { fail wrong(line, "'$name' : overloaded functions must have the same parameter qualifiers") } }
+        if r.s.version < 300 && r.is(";") && old.body == NONE { fail wrong(line, "'$name' : declared twice") }
+    } else {
+        r.s.functions.push(Function { name: name.clone(), gives, params: params.clone(), body: NONE, line, calls: [], has_loop: false })
+        id = (r.s.functions.len() - 1).to_u32()
+        all.push(id)
+        r.functions.insert(name.clone(), move all)
+        r.scopes[0].insert(name.clone(), .Function)
+    }
+    if name == "main" && (gives != VOID || !params.is_empty()) { fail wrong(line, "'main' : must be void main()") }
+    if r.takes(";") {
+        r.close()
+        return
+    }
+    if r.s.functions[id].body != NONE { fail wrong(line, "'$name' : function already has a body") }
+    r.s.functions[id].params = move params
+    r.function = id
+    r.needs("{")?
+    let body = r.block()?
+    r.s.functions[id].body = body
+    r.function = NONE
+    r.close()
+    if name == "main" { r.s.main = id }
+}
+
+/// What can only be told at the end.
+fn Reader.finish(mut r: Reader) fails { Wrong } {
+    if r.s.main == NONE { fail wrong(r.line(), "'' : missing main()") }
+    // 0 for functions that weren't looked at, 1 for those that are, and 2 for those that are fine.
+    let state = Vec.filled<u8>(r.s.functions.len(), 0)
+    for i in 0..r.s.functions.len() { r.check_calls(i.to_u32(), mut state, 0)? }
+    let colors = [x.clone() for x in r.s.symbols if x.role == .Color]
+    if r.s.version < 300 {
+        if colors.count({ x => x.is_used }) > 1 { fail wrong(r.line(), "'gl_FragData' : a shader can't write to gl_FragColor and gl_FragData") }
+        return
+    }
+    let taken: u32 = 0
+    for x in colors {
+        if x.location == NONE && colors.len() > 1 { fail wrong(x.line, "'${x.name}' : must have a location, since there are more outputs") }
+        for i in 0..std.num.max(x.ty.len, 1) {
+            let at = (if x.location == NONE { 0 } else { x.location }) + i
+            if at >= r.limits.colors { fail wrong(x.line, "'${x.name}' : its location is out of range") }
+            if taken >> at & 1 != 0 { fail wrong(x.line, "'${x.name}' : another output has the same location") }
+            taken = taken | 1 << at
+        }
+    }
+}
+
+fn Reader.check_calls(mut r: Reader, i: u32, mut state: Vec<u8>, depth: u32) fails { Wrong } {
+    let f: view Function = r.s.functions[i]
+    if state[i] == 2 { return }
+    if state[i] == 1 { fail wrong(f.line, "'${f.name}' : Recursive function call") }
+    if depth > MAX_DEPTH { fail wrong(f.line, "'${f.name}' : functions call each other too deeply") }
+    state[i] = 1
+    for c in f.calls.clone() {
+        if r.s.functions[c].body == NONE { fail wrong(r.s.functions[i].line, "'${r.s.functions[c].name}' : function is called, but it has no body") }
+        r.check_calls(c, mut state, depth + 1)?
+        if r.s.functions[c].has_loop { r.s.functions[i].has_loop = true }
+    }
+    state[i] = 2
+}
+
+// --- Statements ---------------------------------------------------------------------------------
+
+fn Reader.add(mut r: Reader, step: Step, leaves: u8) -> u32 {
+    r.s.statements.push(Statement { step, leaves })
+    (r.s.statements.len() - 1).to_u32()
+}
+
+fn Reader.leaves(r: Reader, s: u32) -> u8 { if s == NONE { 0 } else { r.s.statements[s].leaves } }
+
+/// So many of them as one.
+fn Reader.join(mut r: Reader, some: Vec<u32>) -> u32 {
+    if some.len() == 1 { return some[0] }
+    let leaves: u8 = 0
+    let at = r.s.lists.len().to_u32()
+    for s in some {
+        leaves = leaves | r.leaves(s)
+        r.s.lists.push(s)
+    }
+    r.add(.Block(at, some.len().to_u32()), leaves)
+}
+
+/// Statements up to a bracket. The scope is there already.
+fn Reader.block(mut r: Reader) -> u32 fails { Wrong } {
+    let some: Vec<u32> = []
+    while !r.takes("}") { some.push(r.statement()?) }
+    r.join(some)
+}
+
+/// One that has its own scope.
+fn Reader.inner(mut r: Reader) -> u32 fails { Wrong } {
+    r.open()
+    let s = r.statement()?
+    r.close()
+    s
+}
+
+/// The body of a loop, in whose scope the names in its brackets are.
+fn Reader.body(mut r: Reader) -> u32 fails { Wrong } {
+    r.loops += 1
+    let s = if r.takes("{") { r.block()? } else { r.statement()? }
+    r.loops -= 1
+    if r.function != NONE { r.s.functions[r.function].has_loop = true }
+    s
+}
+
+fn Reader.a_condition(mut r: Reader) -> u32 fails { Wrong } {
+    let line = r.line()
+    let e = r.expression()?
+    if r.s.ty(e) != BOOL { fail wrong(line, "'' : boolean expression expected") }
+    e
+}
+
+/// A declaration with a value, as the condition of a loop. Answers an expression that puts it there.
+fn Reader.condition_with_name(mut r: Reader) -> u32 fails { Wrong } {
+    if !r.at_type() { return r.a_condition()? }
+    let line = r.line()
+    let said = r.a_precision()
+    let ty = r.a_type()?
+    if ty != BOOL || said > 0 { fail wrong(line, "'' : boolean expression expected") }
+    let name = r.new_name()?
+    r.needs("=")?
+    let v = r.assignment()?
+    if r.s.ty(v) != BOOL { fail wrong(line, "'' : boolean expression expected") }
+    let id = r.add_symbol(Symbol.new(name, BOOL, .Local, line))
+    r.s.symbols[id].writes = 1
+    r.declare(name, .Symbol(id), line)?
+    let place = r.make(.Name(id), BOOL, line, [])
+    r.make(.Put(place, v), BOOL, line, [v])
+}
+
+fn Reader.statement(mut r: Reader) -> u32 fails { Wrong } {
+    r.depth += 1
+    if r.depth > MAX_DEPTH { fail r.wrong("'' : statements in each other go too deep") }
+    let s = r.a_statement()?
+    r.depth -= 1
+    s
+}
+
+fn Reader.a_statement(mut r: Reader) -> u32 fails { Wrong } {
+    let line = r.line()
+    let new = r.s.version >= 300
+    if r.word().kind == .Mark {
+        if r.takes(";") { return r.add(.Nothing, 0) }
+        if r.takes("{") {
+            r.open()
+            let b = r.block()?
+            r.close()
+            return b
+        }
+    }
+    let word = r.word().text.clone()
+    match word {
+        "precision" => {
+            r.a_default()?
+            return r.add(.Nothing, 0)
+        }
+        "if" => {
+            r.skip()
+            r.needs("(")?
+            let c = r.a_condition()?
+            r.needs(")")?
+            let yes = r.inner()?
+            let no = if r.takes("else") { r.inner()? } else { NONE }
+            return r.add(.If(c, yes, no), r.leaves(yes) | r.leaves(no))
+        }
+        "for" => return r.a_for(line)?
+        "while" => {
+            if !new { fail wrong(line, "'while' : This type of loop is not allowed") }
+            r.skip()
+            r.needs("(")?
+            r.open()
+            let c = r.condition_with_name()?
+            r.needs(")")?
+            let b = r.body()?
+            r.close()
+            return r.add(.For(NONE, c, NONE, b), r.leaves(b) & ~(BREAKS | CONTINUES))
+        }
+        "do" => {
+            if !new { fail wrong(line, "'do' : This type of loop is not allowed") }
+            r.skip()
+            r.open()
+            let b = r.body()?
+            r.close()
+            r.needs("while")?
+            r.needs("(")?
+            let c = r.a_condition()?
+            r.needs(")")?
+            r.needs(";")?
+            return r.add(.DoWhile(b, c), r.leaves(b) & ~(BREAKS | CONTINUES))
+        }
+        "switch" if new => return r.a_switch(line)?
+        "break" | "continue" => {
+            r.skip()
+            if r.loops == 0 && (word == "continue" || r.switches == 0) { fail wrong(line, "'$word' : only allowed in loops") }
+            r.needs(";")?
+            return if word == "break" { r.add(.Break, BREAKS) } else { r.add(.Continue, CONTINUES) }
+        }
+        "discard" => {
+            r.skip()
+            if !r.s.is_fragment { fail wrong(line, "'discard' : only allowed in fragment shaders") }
+            r.needs(";")?
+            return r.add(.Discard, DISCARDS)
+        }
+        "return" => {
+            r.skip()
+            let gives = r.s.functions[r.function].gives
+            let e = if r.is(";") { NONE } else { r.expression()? }
+            let given = if e == NONE { VOID } else { r.s.ty(e) }
+            if given != gives || e != NONE && gives == VOID { fail wrong(line, "'return' : function return is not matching type") }
+            r.needs(";")?
+            return r.add(.Return(e), RETURNS)
+        }
+        _ => {}
+    }
+    // A constructor starts like a declaration.
+    let is_made = r.word().kind == .Name && r.next_is("(") && !(word is "struct" | "lowp" | "mediump" | "highp" | "layout")
+    let has_words = r.word().kind == .Name && (word is "const" | "invariant" | "uniform" | "in" | "out" | "inout" | "layout" | "centroid" | "flat" | "smooth" | "attribute" | "varying") && r.is_keyword(word)
+    if has_words || !is_made && r.at_type() && !r.is_array_maker() {
+        let q = r.qualifiers()?
+        if q.has_role || q.is_invariant || q.is_centroid || q.is_flat || q.is_smooth || q.has_layout { fail wrong(line, "'$word' : invalid qualifier of a local variable") }
+        let ty = r.a_type()?
+        if r.takes(";") {
+            if ty.len == NONE { fail wrong(line, "'' : array without a size") }
+            return r.add(.Nothing, 0)
+        }
+        if r.next_is("(") { fail wrong(line, "'${r.word().text}' : functions can't be declared in functions") }
+        let made = r.variables(q, ty, false, line)?
+        r.needs(";")?
+        return r.join(made)
+    }
+    let e = r.expression()?
+    r.needs(";")?
+    r.add(.Do(e), 0)
+}
+
+/// Whether this is the likes of `float[2](1.0, 2.0)`, which is no declaration.
+fn Reader.is_array_maker(r: Reader) -> bool {
+    let i = r.at + 1
+    if i >= r.t.len() || r.t[i].text != "[" { return false }
+    let open: u32 = 0
+    while i < r.t.len() {
+        if r.t[i].text == "[" { open += 1 }
+        if r.t[i].text == "]" { open -= 1 }
+        i += 1
+        if open == 0 { break }
+    }
+    i < r.t.len() && r.t[i].text == "("
+}
+
+fn Reader.a_for(mut r: Reader, line: u32) -> u32 fails { Wrong } {
+    r.skip()
+    r.needs("(")?
+    r.open()
+    let new = r.s.version >= 300
+    let first = r.statement()?
+    if !(r.s.statements[first].step is .Nothing | .Let(_, _) | .Do(_) | .Block(_, _)) { fail wrong(line, "'for' : invalid start of a loop") }
+    let c = if r.is(";") { NONE } else { r.condition_with_name()? }
+    r.needs(";")?
+    let next = if r.is(")") { NONE } else { r.expression()? }
+    r.needs(")")?
+    let counter = if new { NONE } else { r.counter_of(first, c, next, line)? }
+    if counter != NONE { r.counters.push(counter) }
+    let b = r.body()?
+    if counter != NONE { let _ = r.counters.try_pop() }
+    r.close()
+    r.add(.For(first, c, next, b), r.leaves(b) & ~(BREAKS | CONTINUES))
+}
+
+/// In 1.00 a loop has one variable that counts from a constant to a constant by a constant. Answers which.
+fn Reader.counter_of(r: Reader, first: u32, c: u32, next: u32, line: u32) -> u32 fails { Wrong } {
+    let bad = "'for' : This type of loop is not allowed"
+    let .Let(id, from) = r.s.statements[first].step else { fail wrong(line, bad) }
+    let ty = r.s.symbols[id].ty
+    if !(ty == INT || ty == FLOAT) || from == NONE || c == NONE || next == NONE { fail wrong(line, bad) }
+    if r.s.known(from).is_none() { fail wrong(line, "'for' : a loop must start with a constant expression") }
+    let .Do(act, at, 2) = r.s.exprs[c].node else { fail wrong(line, bad) }
+    let is_compared = act is .Less | .LessEqual | .Greater | .GreaterEqual | .Equal | .NotEqual
+    if !is_compared || r.s.exprs[r.s.lists[at]].node != .Name(id) { fail wrong(line, bad) }
+    if r.s.known(r.s.lists[at + 1]).is_none() { fail wrong(line, "'for' : a loop must end at a constant expression") }
+    let .Change(place, by, amount, _) = r.s.exprs[next].node else { fail wrong(line, bad) }
+    if r.s.exprs[place].node != .Name(id) || !(by is .Add | .Sub) || r.s.known(amount).is_none() { fail wrong(line, bad) }
+    id
+}
+
+fn Reader.a_switch(mut r: Reader, line: u32) -> u32 fails { Wrong } {
+    r.skip()
+    r.needs("(")?
+    let on = r.expression()?
+    let ty = r.s.ty(on)
+    if ty != INT && ty != UINT { fail wrong(line, "'switch' : needs a whole number") }
+    r.needs(")")?
+    r.needs("{")?
+    r.open()
+    r.switches += 1
+    let some: Vec<u32> = []
+    let seen: Vec<u32> = []
+    let (has_default, is_label) = (false, false)
+    while !r.takes("}") {
+        let at = r.line()
+        if r.takes("case") {
+            let e = r.condition()?
+            let known = r.s.known(e) ?? fail wrong(at, "'case' : needs a constant expression")
+            if r.s.ty(e) != ty { fail wrong(at, "'case' : must have the type of the switch") }
+            if seen.contains(r.s.numbers[known]) { fail wrong(at, "'case' : duplicate case label") }
+            seen.push(r.s.numbers[known])
+            r.needs(":")?
+            some.push(r.add(.Case(known.to_u32()), 0))
+            is_label = true
+        } else if r.takes("default") {
+            if has_default { fail wrong(at, "'default' : duplicate default label") }
+            has_default = true
+            r.needs(":")?
+            some.push(r.add(.Case(NONE), 0))
+            is_label = true
+        } else {
+            if some.is_empty() { fail wrong(at, "'switch' : statement before the first label") }
+            some.push(r.statement()?)
+            is_label = false
+        }
+    }
+    if is_label { fail wrong(line, "'switch' : a label at the end needs a statement") }
+    r.switches -= 1
+    r.close()
+    // Never a single statement without its list, since the machine looks for labels in it.
+    let leaves: u8 = 0
+    let at = r.s.lists.len().to_u32()
+    for s in some {
+        leaves = leaves | r.leaves(s)
+        r.s.lists.push(s)
+    }
+    let b = r.add(.Block(at, some.len().to_u32()), leaves)
+    r.add(.Switch(on, b), leaves & ~BREAKS)
+}

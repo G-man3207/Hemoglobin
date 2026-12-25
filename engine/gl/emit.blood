@@ -1,0 +1,1079 @@
+/// Turns what a shader says into code for the machine: statements, places and calls. What becomes of operations is
+/// in `acts.blood`.
+///
+/// Functions are written out where they are called. What only depends on constants and uniforms goes in `setup`,
+/// which runs once for each draw; the registers it fills are called fixed.
+namespace gl
+
+/// Fixed registers are named from here on, until it is known how many others there are.
+const FIXED: u32 = 0x8000
+priv const MAX_REGS: u32 = 0x6000
+priv const MAX_CODE: u64 = 1 << 17
+priv const MAX_STEPS: u32 = 1 << 21
+
+/// Where a value is.
+@derive(Copy)
+struct Val {
+    /// Its first register.
+    r: u32
+    /// Which register after that each number of a vector is in.
+    w: u8
+    /// It stays the same for a whole draw.
+    is_fixed: bool
+    /// All 64 have the same.
+    is_same: bool
+    /// Nothing writes to its registers any more, as long as its name can be used.
+    is_steady: bool
+}
+
+/// Where something is that has a name, or part of it.
+@derive(Copy)
+struct Spot {
+    /// In the words of the uniforms, not in registers.
+    is_word: bool
+    at: u32
+    /// A register with how much further on it is, or `NONE`.
+    by: u32
+    w: u8
+    /// The mask when it was declared: who isn't in it doesn't care.
+    mask: u32
+    is_same: bool
+    is_steady: bool
+    is_fixed: bool
+    /// Laid out like in the buffer of a uniform block. `is_root` is the block itself.
+    in_block: bool
+    is_root: bool
+    is_row_major: bool
+    /// From one number of a vector to the next.
+    step: u32
+}
+
+@derive(Copy)
+enum Home { Nowhere, At(Spot) }
+
+@derive(Copy, Eq)
+priv enum Around { Branch, Loop, Body, Call, Choice }
+
+/// Something around a statement that some of the 64 may leave.
+struct Level {
+    kind: Around
+    /// Who is in it, or `NONE` when that is whoever was there outside.
+    mask: u32
+    /// Not all that were there outside are in it.
+    is_cut: bool
+    /// The jumps to its end, as places in the code.
+    exits: Vec<u64>
+}
+
+/// A number that is put in a register before a draw: a word of the uniforms, or a constant.
+@derive(Copy)
+struct Fill { r: u32, value: u32, is_word: bool, is_bool: bool }
+
+/// What an instruction that reads a texture goes by.
+@derive(Copy)
+struct Lookup {
+    read: Read
+    kind: u32
+    /// The word of the uniforms that says which unit, and a register with how much further on.
+    word: u32
+    by: u32
+    place: Val
+    level: Val
+    slope_x: Val
+    slope_y: Val
+    bias: Val
+    offset: [i32; 3]
+    is_fragment: bool
+}
+
+/// The code of one shader.
+struct Stage {
+    setup: Vec<Ins>
+    code: Vec<Ins>
+    fills: Vec<Fill>
+    lookups: Vec<Lookup>
+    regs: u32
+}
+
+struct Maker {
+    setup: Vec<Ins>
+    code: Vec<Ins>
+    /// Instructions go in `setup` now.
+    is_setup: bool
+    fills: Vec<Fill>
+    /// The fixed registers of constants and uniforms that were asked for.
+    constants: std.Map<u32, u32>
+    uniforms: std.Map<(u32, u32, bool), u32>
+    lookups: Vec<Lookup>
+    /// The next free register, and how many there are at most.
+    top: u32
+    most: u32
+    fixed: u32
+    homes: Vec<Home>
+    levels: Vec<Level>
+    /// Where the running calls put what they give, and the mask when they were called.
+    returns: Vec<(u32, u32)>
+    steps: u32
+    depth: u32
+    line: u32
+}
+
+fn Maker.new() -> Maker {
+    Maker {
+        setup: [], code: [], is_setup: false, fills: [], constants: std.Map.new(), uniforms: std.Map.new(), lookups: [], top: 0, most: 0, fixed: 0, homes: [],
+        levels: [], returns: [], steps: 0, depth: 0, line: 0,
+    }
+}
+
+// --- Registers and instructions -----------------------------------------------------------------
+
+fn val(r: u32) -> Val { Val { r, w: PLAIN_ORDER, is_fixed: r >= FIXED, is_same: r >= FIXED, is_steady: r >= FIXED } }
+
+/// One number of a vector.
+fn Val.part(v: Val, i: u32) -> Val { Val { r: v.r + (v.w >> (i * 2).to_u8() & 3).to_u32(), w: PLAIN_ORDER, ..v } }
+
+/// One number as often as needed.
+fn Val.spread(v: Val) -> Val { Val { w: (v.w & 3) * 0x55, ..v } }
+
+/// The numbers from here on, of something longer than a vector.
+fn Val.on(v: Val, i: u32) -> Val { Val { r: v.r + i, ..v } }
+
+fn Maker.too_much(m: Maker) -> Wrong { wrong(m.line, "'' : the shader is too complex") }
+
+/// Some registers until the statement ends.
+fn Maker.temp(mut m: Maker, n: u32) -> u32 fails { Wrong } {
+    let r = m.top
+    if n > MAX_REGS || m.top + n > MAX_REGS { fail m.too_much() }
+    m.top += n
+    m.most = std.num.max(m.most, m.top)
+    r
+}
+
+fn Maker.fix(mut m: Maker, n: u32) -> u32 fails { Wrong } {
+    let r = m.fixed
+    if n > MAX_REGS || m.fixed + n > MAX_REGS { fail m.too_much() }
+    m.fixed += n
+    r + FIXED
+}
+
+fn Maker.constant(mut m: Maker, v: u32) -> Val fails { Wrong } {
+    if m.constants.get_cloned(v) is .Some(r) { return val(r) }
+    let r = m.fix(1)?
+    m.constants.insert(v, r)
+    m.fills.push(Fill { r, value: v, is_word: false, is_bool: false })
+    val(r)
+}
+
+fn Maker.float(mut m: Maker, v: f32) -> Val fails { Wrong } { m.constant(v.to_bits())?.spread() }
+
+fn Maker.emit(mut m: Maker, x: Ins) fails { Wrong } {
+    if m.is_setup { m.setup.push(x) } else { m.code.push(x) }
+    if m.code.len() + m.setup.len() > MAX_CODE { fail m.too_much() }
+}
+
+/// d = a op b op c, for `n` numbers.
+fn Maker.ins(mut m: Maker, op: Op, n: u32, d: u32, a: Val, b: Val, c: Val) fails { Wrong } {
+    m.emit(Ins { op, n: n.to_u8(), dw: PLAIN_ORDER, aw: a.w, bw: b.w, cw: c.w, d: d.to_u16(), a: a.r.to_u16(), b: b.r.to_u16(), c: c.r.to_u16() })?
+}
+
+fn Maker.one(mut m: Maker, op: Op, n: u32, d: u32, a: Val) fails { Wrong } { m.ins(op, n, d, a, a, a)? }
+
+fn Maker.two(mut m: Maker, op: Op, n: u32, d: u32, a: Val, b: Val) fails { Wrong } { m.ins(op, n, d, a, b, a)? }
+
+/// Copies so many registers.
+fn Maker.moves(mut m: Maker, n: u32, d: u32, a: Val) fails { Wrong } {
+    let i: u32 = 0
+    while i < n {
+        m.one(.Move, std.num.min(n - i, 4), d + i, a.on(i))?
+        i += 4
+    }
+}
+
+fn Maker.zero(mut m: Maker, n: u32, d: u32) fails { Wrong } {
+    let zero = m.float(0.0)?
+    let i: u32 = 0
+    while i < n {
+        m.one(.Move, std.num.min(n - i, 4), d + i, zero)?
+        i += 4
+    }
+}
+
+/// A jump, whose target comes later. Answers its place.
+fn Maker.jump(mut m: Maker, op: Op, c: Val) -> u64 fails { Wrong } {
+    m.emit(Ins { op, n: 0, dw: 0, aw: 0, bw: 0, cw: 0, d: 0, a: 0, b: 0, c: c.r.to_u16() })?
+    m.code.len() - 1
+}
+
+fn Maker.aim(mut m: Maker, jump: u64, to: u64) {
+    m.code[jump].a = (to & 0xFFFF).to_u16()
+    m.code[jump].b = (to >> 16).to_u16()
+}
+
+/// Jumps to here.
+fn Maker.land(mut m: Maker, jump: u64) {
+    let here = m.code.len()
+    m.aim(jump, here)
+}
+
+/// Everybody.
+fn Maker.ones(mut m: Maker) -> Val fails { Wrong } { m.constant(0xFFFFFFFF)? }
+
+// --- Who is where -------------------------------------------------------------------------------
+
+/// The mask of those that are in the first `n` levels, or `NONE` if all are.
+fn Maker.mask_in(m: Maker, n: u64) -> u32 {
+    let i = n
+    while i > 0 {
+        i -= 1
+        if m.levels[i].mask != NONE && m.levels[i].is_cut { return m.levels[i].mask }
+    }
+    NONE
+}
+
+fn Maker.mask(m: Maker) -> u32 { m.mask_in(m.levels.len()) }
+
+fn Maker.mask_or_ones(mut m: Maker) -> Val fails { Wrong } {
+    let now = m.mask()
+    if now == NONE { m.ones()? } else { val(now) }
+}
+
+fn Maker.enter(mut m: Maker, kind: Around, mask: u32, is_cut: bool) { m.levels.push(Level { kind, mask, is_cut, exits: [] }) }
+
+/// Ends the innermost level: its jumps come here.
+fn Maker.close(mut m: Maker) {
+    let l = m.levels.try_pop() ?? return
+    for j in l.exits { m.land(j) }
+}
+
+/// Whoever is here goes to the end of a level.
+fn Maker.leave(mut m: Maker, to: u64) fails { Wrong } {
+    let now = m.mask()
+    // Others may still wait for a later label of a `switch`.
+    if m.mask_in(to + 1) == now && !m.levels.slice(to, m.levels.len()).any({ l => l.kind == .Choice }) {
+        // That is everybody in there.
+        let c = m.ones()?
+        let j = m.jump(.Jump, c)?
+        m.levels[to].exits.push(j)
+        return
+    }
+    for i in to..m.levels.len() {
+        let mask = m.levels[i].mask
+        if mask == NONE { continue }
+        m.two(.AndNot, 1, mask, val(mask), val(now))?
+        m.levels[i].is_cut = true
+    }
+}
+
+/// After some may have left: if nobody is left in the innermost loop or call, goes to its end.
+fn Maker.skip_if_none(mut m: Maker) fails { Wrong } {
+    let now = m.mask()
+    if now == NONE { return }
+    let i = m.levels.len()
+    while i > 0 {
+        i -= 1
+        if m.levels[i].mask == now && m.levels[i].kind is .Loop | .Body | .Call {
+            let j = m.jump(.JumpIfNone, val(now))?
+            m.levels[i].exits.push(j)
+            return
+        }
+        if m.levels[i].mask != NONE { return }
+    }
+}
+
+// --- Uniforms -----------------------------------------------------------------------------------
+
+fn round_up(n: u32, to: u32) -> u32 { (n + to - 1) / to * to }
+
+/// How something is laid out in the buffer of a uniform block: the step it starts at, and its size, in words of 4
+/// bytes.
+// shortcut: `shared` and `packed` are laid out like `std140`, pack them once memory matters
+fn Shader.space(s: Shader, t: Type, is_row_major: bool) -> (u32, u32) {
+    let (align, size): (u32, u32) = if t.base == .Struct {
+        let at: u32 = 0
+        for f in s.structs[t.which].fields {
+            let (a, n) = s.space(f.ty, f.is_row_major || is_row_major)
+            at = round_up(at, a).saturating_add(n)
+        }
+        (4, round_up(std.num.min(at, 1 << 30), 4))
+    } else if t.cols > 1 { (4, 4 * (if is_row_major { t.rows } else { t.cols }).to_u32()) } else {
+        match t.rows { 1 => (1, 1), 2 => (2, 2), n => (4, n.to_u32()) }
+    }
+    if t.len > 0 { (4, round_up(size, 4).saturating_mul(t.len)) } else { (align, size) }
+}
+
+/// Where a field is in its struct, in words of a block or in registers.
+fn Shader.field_at(s: Shader, t: Type, i: u32, in_block: bool, is_row_major: bool) -> u32 {
+    let at: u32 = 0
+    for k in 0..i + 1 {
+        let f: view Field = s.structs[t.which].fields[k]
+        let (align, size): (u32, u32) = if in_block { s.space(f.ty, f.is_row_major || is_row_major) } else { (1, s.size(f.ty)) }
+        at = round_up(at, align)
+        if k < i { at += size }
+    }
+    at
+}
+
+/// From one of an array to the next, or from one column to the next.
+fn Shader.stride(s: Shader, t: Type, in_block: bool, is_root: bool, is_row_major: bool) -> u32 {
+    if t.len > 0 {
+        if !in_block { return s.size(t.element()) }
+        return round_up(s.space(t.element(), is_row_major).1, 4)
+    }
+    if !in_block { return t.rows.to_u32() }
+    if is_row_major { 1 } else { 4 }
+}
+
+/// The words of all numbers of something, in the order of registers.
+priv fn Shader.words_of(s: Shader, t: Type, x: Spot, mut out: Vec<u32>) {
+    if t.len > 0 {
+        let step = s.stride(t, x.in_block, x.is_root, x.is_row_major)
+        for i in 0..t.len { s.words_of(t.element(), Spot { at: x.at + i * step, ..x }, mut out) }
+    } else if t.base == .Struct {
+        for i in 0..s.structs[t.which].fields.len() {
+            let f: view Field = s.structs[t.which].fields[i]
+            let is_row_major = if x.is_root { f.is_row_major } else { x.is_row_major }
+            s.words_of(f.ty, Spot { at: x.at + s.field_at(t, i.to_u32(), x.in_block, x.is_row_major), is_row_major, is_root: false, ..x }, mut out)
+        }
+    } else {
+        let step = s.stride(Type { cols: 2, ..t }, x.in_block, false, x.is_row_major)
+        let across: u32 = if t.cols > 1 && x.in_block && x.is_row_major { 4 } else { x.step }
+        for c in 0..t.cols.to_u32() { for r in 0..t.rows.to_u32() { out.push(x.at + c * step + r * across) } }
+    }
+}
+
+/// Fixed registers with something from the uniforms.
+fn Maker.uniform(mut m: Maker, s: Shader, t: Type, x: Spot) -> u32 fails { Wrong } {
+    let n = s.size(t)
+    let key = (x.at, n * 8 + x.step, x.is_row_major)
+    if m.uniforms.get_cloned(key) is .Some(r) { return r }
+    if n > MAX_REGS { fail m.too_much() }
+    let words: Vec<u32> = []
+    s.words_of(t, x, mut words)
+    let is_bool = [b == .Bool for b in s.bases(t)]
+    let r = m.fix(n)?
+    for i in 0..words.len() { m.fills.push(Fill { r: r + i.to_u32(), value: words[i], is_word: true, is_bool: x.in_block && is_bool[i] }) }
+    m.uniforms.insert(key, r)
+    r
+}
+
+/// What each number of something is.
+fn Shader.bases(s: Shader, t: Type) -> Vec<Base> {
+    let one: Vec<Base> = if t.base == .Struct {
+        let out: Vec<Base> = []
+        for f in s.structs[t.which].fields { std.Vec.append_copy(mut out, s.bases(f.ty)) }
+        out
+    } else { Vec.filled<Base>(t.numbers().to_u64(), t.base) }
+    let out: Vec<Base> = []
+    for _ in 0..std.num.max(t.len, 1) { std.Vec.append_copy(mut out, one) }
+    out
+}
+
+// --- Places -------------------------------------------------------------------------------------
+
+fn own_spot(r: u32, mask: u32) -> Spot {
+    Spot { is_word: false, at: r, by: NONE, w: PLAIN_ORDER, mask, is_same: false, is_steady: false, is_fixed: false, in_block: false, is_root: false, is_row_major: false, step: 1 }
+}
+
+/// The spot of a value, which isn't written any more.
+fn spot_of(v: Val) -> Spot { Spot { w: v.w, is_same: v.is_same, is_steady: v.is_steady, is_fixed: v.is_fixed, ..own_spot(v.r, NONE) } }
+
+/// Where a place is.
+fn Maker.spot(mut m: Maker, s: Shader, e: u32) -> Spot fails { Wrong } {
+    let x = s.exprs[e]
+    match x.node {
+        .Name(id) => if m.homes[id] is .At(spot) { spot } else { fail wrong(x.line, "'${s.symbols[id].name}' : is nowhere") }
+        .Field(a, i) => {
+            let on = m.spot(s, a)?
+            let t = s.ty(a)
+            let at = on.at + s.field_at(t, i, on.in_block, on.is_row_major)
+            Spot { at, is_row_major: if on.is_root { s.structs[t.which].fields[i].is_row_major } else { on.is_row_major }, is_root: false, ..on }
+        }
+        .At(a, i) => {
+            let on = m.spot(s, a)?
+            let t = s.ty(a)
+            let is_one = t.len == 0 && t.cols == 1
+            let step = if is_one { on.step } else { s.stride(t, on.in_block, on.is_root, on.is_row_major) }
+            let out = on
+            if !is_one && t.len == 0 && on.in_block && on.is_row_major { out.step = 4 }
+            if s.known_whole(i) is .Some(n) {
+                out.at = if is_one && !on.is_word { val(on.at).r + (on.w >> (n.to_u8() * 2) & 3).to_u32() } else { on.at + n.to_u32() * step }
+                if is_one { out.w = PLAIN_ORDER }
+                return out
+            }
+            if is_one && on.w != PLAIN_ORDER {
+                // One of numbers that aren't in order: they are brought in order first.
+                let r = m.temp(t.rows.to_u32())?
+                m.one(.Move, t.rows.to_u32(), r, m.load(s, on, t)?)?
+                on = own_spot(r, m.mask())
+                out = on
+            }
+            let v = m.value(s, i, NONE)?
+            let len = if t.len > 0 { t.len } else if is_one { t.rows.to_u32() } else { t.cols.to_u32() }
+            let by = m.temp(1)?
+            if step > 0xFFFF || len > 0xFFFF { fail m.too_much() }
+            m.emit(Ins { op: .Reach, n: 1, dw: 0, aw: v.w, bw: 0, cw: 0, d: by.to_u16(), a: v.r.to_u16(), b: len.to_u16(), c: step.to_u16() })?
+            if on.by != NONE { m.two(.IntAdd, 1, by, val(by), val(on.by))? }
+            out.by = by
+            out.is_same = on.is_same && v.is_same
+            out.is_steady = false
+            out.is_fixed = false
+            out
+        }
+        .Pick(a, picks) => {
+            let on = m.spot(s, a)?
+            if on.is_word { on = spot_of(m.load(s, on, s.ty(a))?) }
+            let w: u8 = 0
+            for i in 0..x.ty.rows { w = w | (on.w >> ((picks >> (i * 2) & 3) * 2) & 3) << (i * 2) }
+            // One number has its own register.
+            if x.ty.rows == 1 { Spot { at: on.at + w.to_u32(), w: PLAIN_ORDER, ..on } } else { Spot { w, ..on } }
+        }
+        _ => spot_of(m.value(s, e, NONE)?)
+    }
+}
+
+/// What is in a place. It is copied only if it must be.
+fn Maker.load(mut m: Maker, s: Shader, x: Spot, t: Type) -> Val fails { Wrong } {
+    if x.by == NONE {
+        if x.is_word { return val(m.uniform(s, t, x)?) }
+        return Val { r: x.at, w: x.w, is_fixed: x.is_fixed, is_same: x.is_same, is_steady: x.is_steady }
+    }
+    let n = s.size(t)
+    let d = m.temp(n)?
+    if !x.is_word {
+        let i: u32 = 0
+        while i < n {
+            m.emit(Ins { op: .Take, n: std.num.min(n - i, 4).to_u8(), dw: PLAIN_ORDER, aw: x.w, bw: 0, cw: 0, d: (d + i).to_u16(), a: (x.at + i).to_u16(), b: x.by.to_u16(), c: 0 })?
+            i += 4
+        }
+        return Val { is_same: x.is_same, ..val(d) }
+    }
+    let words: Vec<u32> = []
+    s.words_of(t, x, mut words)
+    let i: u64 = 0
+    while i < words.len() {
+        // As many as are equally far apart.
+        let step = if i + 1 < words.len() { words[i + 1] - words[i] } else { 1 }
+        let k: u64 = 1
+        while k < 4 && i + k < words.len() && step < 256 && words[i + k] == words[i] + k.to_u32() * step { k += 1 }
+        m.emit(Ins { op: .Word, n: k.to_u8(), dw: PLAIN_ORDER, aw: 0, bw: 0, cw: step.to_u8(), d: d.to_u16() + i.to_u16(), a: (words[i] & 0xFFFF).to_u16(), b: x.by.to_u16(), c: (words[i] >> 16).to_u16() })?
+        i += k
+    }
+    if x.in_block {
+        let zero = m.float(0.0)?
+        let bases = s.bases(t)
+        for k in 0..n { if bases[k] == .Bool { m.two(.IntDiffers, 1, d + k, val(d + k), zero)? } }
+    }
+    Val { is_same: x.is_same, ..val(d) }
+}
+
+/// Puts a value in a place, for whoever is here.
+fn Maker.store(mut m: Maker, x: Spot, n: u32, given: Val) fails { Wrong } {
+    let v = given
+    let now = m.mask()
+    let is_free = now == x.mask || x.is_same
+    let long = std.num.max(n, 4)
+    if !x.is_word && x.at < v.r + long && v.r < x.at + long && (x.at != v.r || x.w != v.w) {
+        // It would be written before it is read.
+        let t = m.temp(n)?
+        m.moves(n, t, v)?
+        v = val(t)
+    }
+    let i: u32 = 0
+    while i < n {
+        let k = std.num.min(n - i, 4)
+        let (d, a) = (x.at + i, v.on(i))
+        let c = if is_free { val(0) } else { m.mask_or_ones()? }
+        if x.by != NONE {
+            let c = if is_free { m.ones()? } else { c }
+            m.emit(Ins { op: .Give, n: k.to_u8(), dw: x.w, aw: a.w, bw: 0, cw: c.w, d: d.to_u16(), a: a.r.to_u16(), b: x.by.to_u16(), c: c.r.to_u16() })?
+        } else { m.emit(Ins { op: if is_free { .Move } else { .MoveIf }, n: k.to_u8(), dw: x.w, aw: a.w, bw: a.w, cw: 0, d: d.to_u16(), a: a.r.to_u16(), b: a.r.to_u16(), c: c.r.to_u16() })? }
+        i += k
+    }
+}
+
+// --- Values -------------------------------------------------------------------------------------
+
+/// Works out an expression. If `wish` isn't `NONE`, the registers from there on are where the caller would like it,
+/// one number after the other; the answer says where it really is.
+fn Maker.value(mut m: Maker, s: Shader, e: u32, wish: u32) -> Val fails { Wrong } {
+    m.steps += 1
+    m.depth += 1
+    m.line = s.exprs[e].line
+    if m.steps > MAX_STEPS || m.depth > 1500 { fail m.too_much() }
+    let v = m.a_value(s, e, wish)?
+    m.depth -= 1
+    v
+}
+
+priv fn Maker.a_value(mut m: Maker, s: Shader, e: u32, wish: u32) -> Val fails { Wrong } {
+    let x = s.exprs[e]
+    let n = s.size(x.ty)
+    match x.node {
+        .Known(at) => m.known(s, at, x.ty)?
+        .Name(_) | .Field(_, _) | .At(_, _) | .Pick(_, _) => {
+            let spot = m.spot(s, e)?
+            m.load(s, spot, x.ty)?
+        }
+        .Do(act, at, count) => m.act(s, act, at, count, x.ty, wish)?
+        .Make(at, count) => m.make(s, at, count, x.ty, wish)?
+        .Call(id, at) => m.call(s, id, at)?
+        .Put(place, v) => {
+            let spot = m.spot(s, place)?
+            let is_free = !spot.is_word && spot.by == NONE && spot.w == PLAIN_ORDER && (m.mask() == spot.mask || spot.is_same) && !s.exprs[v].calls
+            let got = m.value(s, v, if is_free { spot.at } else { NONE })?
+            if !(is_free && got.r == spot.at && got.w == PLAIN_ORDER) { m.store(spot, n, got)? }
+            m.load(s, spot, x.ty)?
+        }
+        .Change(place, act, v, is_old) => {
+            let spot = m.spot(s, place)?
+            let was = m.load(s, spot, x.ty)?
+            if is_old {
+                let kept = m.temp(n)?
+                m.moves(n, kept, was)?
+                was = val(kept)
+            }
+            m.change(s, spot, act, was, v, x.ty)?
+            if is_old { was } else { m.load(s, spot, x.ty)? }
+        }
+        .Choose(c, a, b) => m.choose(s, c, a, b, x.ty)?
+        .And(a, b) | .Or(a, b) => {
+            let is_and = x.node is .And(_, _)
+            let v = m.value(s, a, NONE)?
+            if !s.exprs[b].acts {
+                let w = m.value(s, b, NONE)?
+                return m.simple(if is_and { .And } else { .Or }, 1, [v, w])?
+            }
+            // The other side only counts, and only happens, where this one doesn't tell.
+            let d = m.temp(1)?
+            m.one(.Move, 1, d, v)?
+            let mask = m.temp(1)?
+            let around = m.mask_or_ones()?
+            if is_and { m.two(.And, 1, mask, around, val(d))? } else { m.two(.AndNot, 1, mask, around, val(d))? }
+            let j = m.jump(.JumpIfNone, val(mask))?
+            m.enter(.Branch, mask, true)
+            let w = m.value(s, b, NONE)?
+            m.ins(.MoveIf, 1, d, w, w, val(mask).spread())?
+            m.close()
+            m.land(j)
+            val(d)
+        }
+        .Then(a, b) => {
+            m.effect(s, a)?
+            m.value(s, b, wish)?
+        }
+    }
+}
+
+/// Puts what comes out of the old value `was` and an expression in a place.
+priv fn Maker.change(mut m: Maker, s: Shader, spot: Spot, act: Act, was: Val, e: u32, t: Type) fails { Wrong } {
+    let n = s.size(t)
+    let by = m.value(s, e, NONE)?
+    let is_free = spot.by == NONE && spot.w == PLAIN_ORDER && (m.mask() == spot.mask || spot.is_same)
+    let is_clear = act.is_single() && !(is_free && clashes(spot.at, n, by, s.size(s.ty(e))))
+    let d = if is_free && is_clear { spot.at } else { m.temp(n)? }
+    m.perform(s, act, [was, by], [t, s.ty(e)], t, d)?
+    if d != spot.at { m.store(spot, n, val(d))? }
+}
+
+/// An instruction on values that aren't needed after it, in `setup` if they are fixed.
+fn Maker.simple(mut m: Maker, op: Op, n: u32, some: [Val]) -> Val fails { Wrong } {
+    let (is_fixed, is_same) = (some.all({ v => v.is_fixed }), some.all({ v => v.is_same }))
+    let d = if is_fixed { m.fix(n)? } else { m.temp(n)? }
+    m.is_setup = is_fixed
+    m.ins(op, n, d, some[0], some[std.num.min(1, some.len - 1)], some[some.len - 1])?
+    m.is_setup = false
+    Val { is_same, ..val(d) }
+}
+
+/// Numbers that are known, in fixed registers one after the other.
+priv fn Maker.known(mut m: Maker, s: Shader, at: u32, t: Type) -> Val fails { Wrong } {
+    let n = s.size(t)
+    if n == 1 { return m.constant(s.numbers[at])? }
+    let first = s.numbers[at]
+    if t.len == 0 && t.cols == 1 && n <= 4 {
+        // Vectors of one number, or of two that are neighbours by chance.
+        let is_even = true
+        for i in 1..n { is_even = is_even && s.numbers[at + i] == first }
+        if is_even { return m.constant(first)?.spread() }
+    }
+    let r = m.fix(n)?
+    for i in 0..n { m.fills.push(Fill { r: r + i, value: s.numbers[at + i], is_word: false, is_bool: false }) }
+    val(r)
+}
+
+/// Works out an expression only for what it does.
+fn Maker.effect(mut m: Maker, s: Shader, e: u32) fails { Wrong } {
+    if !s.exprs[e].acts { return }
+    match s.exprs[e].node {
+        // Nobody asks for the old value.
+        .Change(place, act, v, true) => {
+            let spot = m.spot(s, place)?
+            let was = m.load(s, spot, s.ty(e))?
+            m.change(s, spot, act, was, v, s.ty(e))?
+        }
+        .Then(a, b) => {
+            m.effect(s, a)?
+            m.effect(s, b)?
+        }
+        _ => { let _ = m.value(s, e, NONE)? }
+    }
+}
+
+/// What operands an operation has. One that a later one may change is copied.
+fn Maker.operands(mut m: Maker, s: Shader, at: u32, count: u32) -> Vec<Val> fails { Wrong } {
+    let out: Vec<Val> = []
+    for i in at..at + count {
+        let e = s.lists[i]
+        let v = m.value(s, e, NONE)?
+        let later = [s.exprs[s.lists[k]].acts for k in i + 1..at + count]
+        if !v.is_steady && later.any({ x => x }) {
+            let n = s.size(s.ty(e))
+            let d = m.temp(n)?
+            m.moves(n, d, v)?
+            v = Val { is_same: v.is_same, ..val(d) }
+        }
+        out.push(v)
+    }
+    move out
+}
+
+/// `c ? a : b`
+priv fn Maker.choose(mut m: Maker, s: Shader, c: u32, a: u32, b: u32, t: Type) -> Val fails { Wrong } {
+    let n = s.size(t)
+    let d = m.temp(n)?
+    let mark = m.top
+    let v = m.value(s, c, NONE)?
+    let has_effects = s.exprs[a].acts || s.exprs[b].acts
+    if !has_effects && (!v.is_same || n <= 4) {
+        let (x, y) = (m.value(s, a, NONE)?, m.value(s, b, NONE)?)
+        let is_fixed = v.is_fixed && x.is_fixed && y.is_fixed
+        let to = if is_fixed { m.fix(n)? } else { d }
+        m.is_setup = is_fixed
+        let i: u32 = 0
+        while i < n {
+            m.ins(.Select, std.num.min(n - i, 4), to + i, x.on(i), y.on(i), v.spread())?
+            i += 4
+        }
+        m.is_setup = false
+        m.top = mark
+        return Val { is_same: v.is_same && x.is_same && y.is_same, ..val(to) }
+    }
+    if v.is_same {
+        // All go the same way.
+        let no = m.jump(.JumpIfNot, v.part(0))?
+        let x = m.value(s, a, d)?
+        if x.r != d || x.w != PLAIN_ORDER { m.moves(n, d, x)? }
+        let end = m.jump(.Jump, v)?
+        m.land(no)
+        let y = m.value(s, b, d)?
+        if y.r != d || y.w != PLAIN_ORDER { m.moves(n, d, y)? }
+        m.land(end)
+        m.top = mark
+        return val(d)
+    }
+    let (yes, no) = (m.temp(1)?, m.temp(1)?)
+    let around = m.mask_or_ones()?
+    m.two(.AndNot, 1, no, around, v)?
+    m.two(.And, 1, yes, around, v)?
+    for (mask, e) in [(yes, a), (no, b)] {
+        let j = m.jump(.JumpIfNone, val(mask))?
+        m.enter(.Branch, mask, true)
+        let x = m.value(s, e, NONE)?
+        m.store(own_spot(d, NONE), n, x)?
+        m.close()
+        m.land(j)
+    }
+    m.top = mark
+    val(d)
+}
+
+/// Whether some may return from a function while others go on in it.
+priv fn returns_early(s: Shader, body: u32) -> bool {
+    let x = s.statements[body]
+    if x.leaves & RETURNS == 0 { return false }
+    match x.step {
+        .Return(_) => false
+        .Block(at, n) => {
+            for i in at..at + n - 1 { if s.statements[s.lists[i]].leaves & RETURNS != 0 { return true } }
+            returns_early(s, s.lists[at + n - 1])
+        }
+        _ => true
+    }
+}
+
+priv fn Maker.call(mut m: Maker, s: Shader, id: u32, at: u32) -> Val fails { Wrong } {
+    let f: view Function = s.functions[id]
+    if f.body == NONE { fail wrong(m.line, "'${f.name}' : function has no body") }
+    let d = m.temp(s.size(f.gives))?
+    let mark = m.top
+    let count = f.params.len().to_u32()
+    let now = m.mask()
+    let homes: Vec<Home> = []
+    // Where outputs go in the end.
+    let outs: Vec<(u32, Spot, u32)> = []
+    for i in 0..count {
+        let (e, p) = (s.lists[at + i], f.params[i])
+        let x: view Symbol = s.symbols[p]
+        if s.has_sampler(x.ty) {
+            homes.push(.At(m.spot(s, e)?))
+            continue
+        }
+        let n = s.size(x.ty)
+        let r = m.temp(n)?
+        if x.role == .In {
+            let v = m.value(s, e, r)?
+            if x.writes == 0 && v.is_steady {
+                homes.push(.At(spot_of(v)))
+                continue
+            }
+            if v.r != r || v.w != PLAIN_ORDER { m.moves(n, r, v)? }
+        } else {
+            let spot = m.spot(s, e)?
+            if x.role == .InOut {
+                let v = m.load(s, spot, x.ty)?
+                m.moves(n, r, v)?
+            } else { m.zero(n, r)? }
+            outs.push((r, spot, n))
+        }
+        homes.push(.At(own_spot(r, now)))
+    }
+    for i in 0..count { m.homes[f.params[i]] = homes[i] }
+    let mask = NONE
+    if returns_early(s, f.body) {
+        mask = m.temp(1)?
+        m.one(.Move, 1, mask, m.mask_or_ones()?)?
+    }
+    m.enter(.Call, mask, false)
+    m.returns.push((d, now))
+    m.statement(s, f.body)?
+    let _ = m.returns.try_pop()
+    m.close()
+    for (r, spot, n) in outs { m.store(spot, n, val(r))? }
+    m.top = mark
+    val(d)
+}
+
+// --- Statements ---------------------------------------------------------------------------------
+
+fn Maker.statement(mut m: Maker, s: Shader, i: u32) fails { Wrong } {
+    m.steps += 1
+    m.depth += 1
+    if m.steps > MAX_STEPS || m.depth > 1500 { fail m.too_much() }
+    let mark = m.top
+    let x = s.statements[i]
+    match x.step {
+        .Nothing | .Case(_) => {}
+        .Do(e) => m.effect(s, e)?
+        .Let(id, first) => {
+            m.declare(s, id, first)?
+            m.depth -= 1
+            return
+        }
+        .Block(at, n) => {
+            // Variables that came with one statement, like `int a, b;`, stay.
+            let is_names = n > 0 && s.statements[s.lists[at]].step is .Let(_, _) && s.statements[s.lists[at + n - 1]].step is .Let(_, _)
+            for k in at..at + n {
+                m.statement(s, s.lists[k])?
+                if s.statements[s.lists[k]].step is .Break | .Continue | .Return(_) | .Discard { break }
+            }
+            if is_names {
+                m.depth -= 1
+                return
+            }
+        }
+        .If(c, yes, no) => {
+            m.branch(s, c, yes, no)?
+            if x.leaves != 0 { m.skip_if_none()? }
+        }
+        .For(first, c, next, body) => m.a_loop(s, first, c, next, body, false)?
+        .DoWhile(body, c) => m.a_loop(s, NONE, c, NONE, body, true)?
+        .Switch(on, body) => m.choice(s, on, body)?
+        .Break => {
+            let i = m.levels.len() - 1
+            while !(m.levels[i].kind is .Loop | .Choice) { i -= 1 }
+            m.leave(i)?
+        }
+        .Continue => {
+            let i = m.levels.len() - 1
+            while m.levels[i].kind != .Body { i -= 1 }
+            m.leave(i)?
+        }
+        .Return(e) => {
+            if e != NONE {
+                let (d, mask) = m.returns[m.returns.len() - 1]
+                let is_free = m.mask() == mask
+                let v = m.value(s, e, if is_free { d } else { NONE })?
+                if !is_free || v.r != d || v.w != PLAIN_ORDER { m.store(own_spot(d, mask), s.size(s.ty(e)), v)? }
+            }
+            let i = m.levels.len() - 1
+            while m.levels[i].kind != .Call { i -= 1 }
+            // At the end of the function it has come to an end anyway.
+            if m.levels[i].mask != NONE || i + 1 < m.levels.len() { m.leave(i)? }
+        }
+        .Discard => {
+            let who = m.mask_or_ones()?
+            let _ = m.jump(.Kill, who)?
+            m.leave(0)?
+        }
+    }
+    m.top = mark
+    m.depth -= 1
+}
+
+fn Maker.declare(mut m: Maker, s: Shader, id: u32, first: u32) fails { Wrong } {
+    let x: view Symbol = s.symbols[id]
+    let n = s.size(x.ty)
+    let r = m.temp(n)?
+    let mark = m.top
+    if first == NONE { m.zero(n, r)? } else {
+        let v = m.value(s, first, r)?
+        if x.writes == 0 && v.is_steady && v.r != r {
+            // It is another name for the same thing.
+            m.homes[id] = .At(spot_of(v))
+            m.top = r
+            return
+        }
+        if v.r != r || v.w != PLAIN_ORDER { m.moves(n, r, v)? }
+    }
+    m.homes[id] = .At(Spot { is_steady: x.writes == 0, ..own_spot(r, m.mask()) })
+    m.top = mark
+}
+
+priv fn Maker.branch(mut m: Maker, s: Shader, c: u32, yes: u32, no: u32) fails { Wrong } {
+    if s.known(c) is .Some(at) {
+        let e = if s.numbers[at] != 0 { yes } else { no }
+        if e != NONE { m.statement(s, e)? }
+        return
+    }
+    let v = m.value(s, c, NONE)?
+    if v.is_same {
+        let j = m.jump(.JumpIfNot, v.part(0))?
+        m.statement(s, yes)?
+        if no == NONE {
+            m.land(j)
+            return
+        }
+        let end = m.jump(.Jump, v)?
+        m.land(j)
+        m.statement(s, no)?
+        m.land(end)
+        return
+    }
+    let around = m.mask_or_ones()?
+    let (a, b) = (m.temp(1)?, m.temp(1)?)
+    if no != NONE { m.two(.AndNot, 1, b, around, v)? }
+    m.two(.And, 1, a, around, v)?
+    for (mask, e) in [(a, yes), (b, no)] {
+        if e == NONE { continue }
+        let j = m.jump(.JumpIfNone, val(mask))?
+        m.enter(.Branch, mask, true)
+        m.statement(s, e)?
+        m.close()
+        m.land(j)
+    }
+}
+
+/// Whether all 64 will have the same value, as far as that shows without working it out.
+priv fn Maker.will_be_same(m: Maker, s: Shader, e: u32) -> bool {
+    match s.exprs[e].node {
+        .Known(_) => true
+        .Name(id) => if m.homes[id] is .At(x) { x.is_word || x.is_same } else { false }
+        .At(a, b) | .And(a, b) | .Or(a, b) => m.will_be_same(s, a) && m.will_be_same(s, b)
+        .Field(a, _) | .Pick(a, _) => m.will_be_same(s, a)
+        .Do(act, at, n) => !(act is .Texture(_) | .Dfdx | .Dfdy | .Fwidth | .Modf) && m.will_all_be_same(s, at, n)
+        .Make(at, n) => m.will_all_be_same(s, at, n)
+        _ => false
+    }
+}
+
+priv fn Maker.will_all_be_same(m: Maker, s: Shader, at: u32, n: u32) -> bool {
+    for i in at..at + n { if !m.will_be_same(s, s.lists[i]) { return false } }
+    true
+}
+
+/// A loop. With `is_after` the condition comes after the body.
+priv fn Maker.a_loop(mut m: Maker, s: Shader, first: u32, c: u32, next: u32, body: u32, is_after: bool) fails { Wrong } {
+    if first != NONE { m.statement(s, first)? }
+    // What only counts the rounds is the same for all that are still in, and the others don't care.
+    if first != NONE && next != NONE {
+        if s.statements[first].step is .Let(id, from) && from != NONE && s.symbols[id].writes == 1 && m.will_be_same(s, from) {
+            let counts = match s.exprs[next].node {
+                .Change(place, _, by, _) => s.exprs[place].node == .Name(id) && m.will_be_same(s, by)
+                _ => false
+            }
+            if counts && m.homes[id] is .At(x) { m.homes[id] = .At(Spot { is_same: true, ..x }) }
+        }
+    }
+    if c != NONE { if s.known(c) is .Some(at) { if s.numbers[at] == 0 && !is_after { return } } }
+    let leaves = s.statements[body].leaves
+    let is_same = c == NONE || m.will_be_same(s, c)
+    let alive = NONE
+    if leaves & (BREAKS | RETURNS | DISCARDS) != 0 || !is_same {
+        alive = m.temp(1)?
+        m.one(.Move, 1, alive, m.mask_or_ones()?)?
+    }
+    let start = m.code.len()
+    m.enter(.Loop, alive, alive != NONE)
+    let level = m.levels.len() - 1
+    if c != NONE && !is_after { m.go_on(s, c, alive, level)? }
+    let round = NONE
+    if leaves & CONTINUES != 0 {
+        round = m.temp(1)?
+        m.one(.Move, 1, round, m.mask_or_ones()?)?
+    }
+    m.enter(.Body, round, false)
+    m.statement(s, body)?
+    m.close()
+    if next != NONE {
+        let mark = m.top
+        m.effect(s, next)?
+        m.top = mark
+    }
+    let again: Val = if c != NONE && is_after { m.go_on(s, c, alive, level)? } else if alive != NONE { val(alive) } else { m.ones()? }
+    let j = m.jump(.Again, again)?
+    m.aim(j, start)
+    m.close()
+}
+
+/// Works out the condition of a loop, and leaves it if nobody goes on. Answers who does.
+priv fn Maker.go_on(mut m: Maker, s: Shader, c: u32, alive: u32, level: u64) -> Val fails { Wrong } {
+    let mark = m.top
+    let v = m.value(s, c, NONE)?
+    m.top = mark
+    if v.is_same {
+        let j = m.jump(.JumpIfNot, v.part(0))?
+        m.levels[level].exits.push(j)
+        return if alive == NONE { m.ones()? } else { val(alive) }
+    }
+    if alive == NONE { fail wrong(m.line, "'' : a loop that some leave without a mask") }
+    m.two(.And, 1, alive, val(alive), v)?
+    let j = m.jump(.JumpIfNone, val(alive))?
+    m.levels[level].exits.push(j)
+    val(alive)
+}
+
+priv fn Maker.choice(mut m: Maker, s: Shader, on: u32, body: u32) fails { Wrong } {
+    let .Block(at, n) = s.statements[body].step else { return }
+    let v = m.temp(1)?
+    m.one(.Move, 1, v, m.value(s, on, NONE)?)?
+    let around = m.temp(1)?
+    m.one(.Move, 1, around, m.mask_or_ones()?)?
+    let labels = [k for k in at..at + n if s.statements[s.lists[k]].step is .Case(_)]
+    // Who goes to `default`: those that no other label is for.
+    let rest = m.temp(1)?
+    m.one(.Move, 1, rest, val(around))?
+    let hit = m.temp(1)?
+    for k in labels {
+        if s.statements[s.lists[k]].step is .Case(value) && value != NONE {
+            m.two(.IntSame, 1, hit, val(v), m.constant(s.numbers[value])?)?
+            m.two(.AndNot, 1, rest, val(rest), val(hit))?
+        }
+    }
+    let active = m.temp(1)?
+    m.zero(1, active)?
+    m.enter(.Choice, active, true)
+    let skip: Option<u64> = .None
+    let is_over = false
+    for k in at..at + n {
+        let step = s.statements[s.lists[k]].step
+        if step is .Case(value) {
+            if skip is .Some(j) { m.land(j) }
+            if value == NONE { m.two(.Or, 1, active, val(active), val(rest))? } else {
+                m.two(.IntSame, 1, hit, val(v), m.constant(s.numbers[value])?)?
+                m.two(.And, 1, hit, val(hit), val(around))?
+                m.two(.Or, 1, active, val(active), val(hit))?
+            }
+            skip = .Some(m.jump(.JumpIfNone, val(active))?)
+            is_over = false
+            continue
+        }
+        if is_over { continue }
+        m.statement(s, s.lists[k])?
+        is_over = step is .Break | .Continue | .Return(_) | .Discard
+    }
+    if skip is .Some(j) { m.land(j) }
+    m.close()
+}
+
+// --- Done ---------------------------------------------------------------------------------------
+
+/// The code of a whole shader. The homes of what comes from outside are known.
+fn make_stage(s: Shader, homes: Vec<Home>, used: u32) -> Stage fails { Wrong } {
+    let m = Maker.new()
+    m.homes = homes.clone()
+    m.top = used
+    m.most = used
+    for (id, first) in s.globals {
+        if s.symbols[id].is_used { m.declare(s, id, first)? }
+        if m.homes[id] is .At(x) { m.homes[id] = .At(Spot { mask: NONE, ..x }) }
+    }
+    let body = s.functions[s.main].body
+    let mask = NONE
+    if returns_early(s, body) {
+        mask = m.temp(1)?
+        m.one(.Move, 1, mask, m.ones()?)?
+    }
+    m.enter(.Call, mask, false)
+    m.returns.push((0, NONE))
+    m.statement(s, body)?
+    m.close()
+    m.finish()
+}
+
+fn Maker.finish(mut m: Maker) -> Stage {
+    let end = Ins { op: .End, n: 0, dw: 0, aw: 0, bw: 0, cw: 0, d: 0, a: 0, b: 0, c: 0 }
+    m.code.push(end)
+    m.setup.push(end)
+    let more = m.most
+    let out = Stage { setup: std.mem.take(mut m.setup), code: std.mem.take(mut m.code), fills: std.mem.take(mut m.fills), lookups: std.mem.take(mut m.lookups), regs: more + m.fixed }
+    settle(mut out.setup, more)
+    settle(mut out.code, more)
+    for i in 0..out.fills.len() { out.fills[i].r = settled(out.fills[i].r, more) }
+    for i in 0..out.lookups.len() {
+        let l = out.lookups[i]
+        out.lookups[i] = Lookup {
+            by: if l.by == NONE { NONE } else { settled(l.by, more) }, place: settled_val(l.place, more), level: settled_val(l.level, more), slope_x: settled_val(l.slope_x, more),
+            slope_y: settled_val(l.slope_y, more), bias: settled_val(l.bias, more), ..l
+        }
+    }
+    move out
+}
+
+/// The number that a register has in the end.
+fn settled(r: u32, more: u32) -> u32 { if r >= FIXED { r - FIXED + more } else { r } }
+
+priv fn settled_val(v: Val, more: u32) -> Val { Val { r: settled(v.r, more), ..v } }
+
+/// Gives fixed registers their numbers.
+priv fn settle(mut code: Vec<Ins>, more: u32) {
+    for i in 0..code.len() {
+        let x = code[i]
+        if x.op is .Jump { continue }
+        let c = settled(x.c.to_u32(), more).to_u16()
+        code[i] = match x.op {
+            .JumpIfNot | .JumpIfNone | .Again | .Kill => Ins { c, ..x }
+            .Reach => Ins { d: settled(x.d.to_u32(), more).to_u16(), a: settled(x.a.to_u32(), more).to_u16(), ..x }
+            .Word => Ins { d: settled(x.d.to_u32(), more).to_u16(), b: settled(x.b.to_u32(), more).to_u16(), ..x }
+            .Texture => Ins { d: settled(x.d.to_u32(), more).to_u16(), ..x }
+            _ => Ins { d: settled(x.d.to_u32(), more).to_u16(), a: settled(x.a.to_u32(), more).to_u16(), b: settled(x.b.to_u32(), more).to_u16(), c, ..x }
+        }
+    }
+}
+
+fn Machine.new() -> Machine { Machine { maker: Maker.new(), regs: [] } }
+
+/// The numbers of an expression that only has constants in it.
+fn work_out(s: Shader, e: u32, mut machine: Machine) -> Vec<u32> fails { Wrong } {
+    let m = Maker.new()
+    m.line = s.exprs[e].line
+    let v = m.value(s, e, NONE)?
+    let n = s.size(s.ty(e))
+    let stage = m.finish()
+    let more = stage.regs - m.fixed
+    while machine.regs.len() < stage.regs.to_u64() { machine.regs.push(EMPTY) }
+    for f in stage.fills { machine.regs[f.r] = filled(f.value) }
+    let course = Course { killed: EMPTY, covered: EMPTY, fuel: 1 << 16 }
+    let world = World { words: [], lookups: [], slots: [], views: [], textures: [] }
+    let _ = run(stage.setup, mut machine.regs, world, mut course)
+    [machine.regs[settled(if n <= 4 { v.part(i).r } else { v.r + i }, more)].at(0) for i in 0..n]
+}

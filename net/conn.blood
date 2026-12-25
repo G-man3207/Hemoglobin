@@ -25,10 +25,14 @@ enum Wake {
 
 priv const SERVER: std.sys.Token = std.sys.Token { raw: 1 }
 const CALL: std.sys.Token = std.sys.Token { raw: 2 }
+/// Connections that are on their way count from here.
+priv const RACERS: u64 = 16
 
 const SECOND: u64 = 1_000_000_000
 /// For finding a server, connecting, and the TLS handshake.
 const CONNECT_TIME: u64 = 30 * SECOND
+/// How long an address may take to answer before the next one is tried, too.
+const HEAD_START: u64 = SECOND / 4
 /// How long a server may stay silent.
 const SILENCE: u64 = 300 * SECOND
 const FOREVER: u64 = std.u64.MAX
@@ -104,31 +108,40 @@ fn Net.connect(n: Net, mut h: Hand, u: url.Url, from: Space, many: bool) -> Conn
     let port: u16 = u.port ?? if secure { 443 } else { 80 }
     let host = bare_host(u.host ?? "")
     let name = if u.port is .Some(_) { u.authority() } else { host.clone() }
-    let addresses = find_host(host)?
     let trouble = ""
-    for i in 0..addresses.len() {
-        let space = space_of(addresses[i])
+    let places: Vec<(std.sys.SocketAddr, Space)> = []
+    for text in take_turns(find_host(host)?) {
+        let space = space_of(text)
         if space < from {
             trouble = "it is ${if space is .Local { "on this computer" } else { "in a private network" }}, and pages from the ${if from is .Public { "internet" } else { "network" }} may not go there"
             continue
         }
-        let address = std.sys.SocketAddr.parse_ip(addresses[i], port) catch { std.Malformed { .. } => continue }
-        // shortcut: one address after the other; race them (RFC 8305) when IPv6 that leads nowhere is slow for somebody.
-        let limit = if i + 1 < addresses.len() { std.num.min(until, std.sys.Clock.now() + 3 * SECOND) } else { until }
-        match try n.dial(mut h, address, limit) {
-            .Ok(fd) => {
-                if !secure { return Conn { line: .Plain(tls.io.Wire.new(move fd)), to: destination(u), space } }
-                let shared = many && n.has_trunk_room(destination(u))
-                let c = Conn { line: n.secure(mut h, move fd, address, host, until, shared)?, to: destination(u), space }
-                if !(c.line is .Secure(s) && s.alpn() == .Some("h2")) { return c }
-                n.lay_trunk(move c, u.authority())
-                return n.join_trunk(destination(u), space, true) ?? fail .Failed("The connection to $name broke")
-            }
-            .Err(Error.Aborted) => fail .Aborted
-            .Err(Error.Failed(why)) => trouble = move why
-        }
+        places.push((std.sys.SocketAddr.parse_ip(text, port) catch { std.Malformed { .. } => continue }, space))
     }
-    fail .Failed("Could not connect to $name: $trouble")
+    if places.is_empty() { fail .Failed("Could not connect to $name: $trouble") }
+    let (fd, i) = n.race(mut h, [p.0 for p in places], until) catch {
+        Error.Aborted => fail .Aborted
+        Error.Failed(why) => fail .Failed("Could not connect to $name: $why")
+    }
+    let (address, space) = places[i]
+    if !secure { return Conn { line: .Plain(tls.io.Wire.new(move fd)), to: destination(u), space } }
+    let shared = many && n.has_trunk_room(destination(u))
+    let c = Conn { line: n.secure(mut h, move fd, address, host, until, shared)?, to: destination(u), space }
+    if !(c.line is .Secure(s) && s.alpn() == .Some("h2")) { return c }
+    n.lay_trunk(move c, u.authority())
+    n.join_trunk(destination(u), space, true) ?? fail .Failed("The connection to $name broke")
+}
+
+/// Addresses of both kinds in turn, as often only one kind works. The first one stays first.
+priv fn take_turns(all: Vec<str>) -> Vec<str> {
+    let is_six = all.len() > 0 && all[0].contains(":")
+    let (one, two) = ([x.clone() for x in all if x.contains(":") == is_six], [x.clone() for x in all if x.contains(":") != is_six])
+    let out: Vec<str> = []
+    for i in 0..std.num.max(one.len(), two.len()) {
+        if i < one.len() { out.push(one[i].clone()) }
+        if i < two.len() { out.push(two[i].clone()) }
+    }
+    out
 }
 
 /// The addresses of a host.
@@ -142,25 +155,71 @@ priv fn find_host(host: str) -> Vec<str> needs { Outside } fails { Error } {
     }
 }
 
-priv fn Net.dial(n: Net, mut h: Hand, address: std.sys.SocketAddr, until: u64) -> std.os.Fd from {} needs { Outside } fails { Error } {
-    let begun = std.sys.Net.connect_start(address) catch { e => fail io_error(e) }
-    match move begun {
-        .Connected { fd } => fd
-        .InProgress { fd } => {
-            let done: Result<(), Error> = try {
-                if h.wait_ready(n, fd.borrow(), .Writable, until)? {
-                    std.sys.Net.connect_finish(fd) catch { e => fail io_error(e) }
-                } else {
-                    fail Error.Failed("it doesn't answer")
+/// Connects to whichever of these addresses answers first, and says which one that was. Each has a head start over the
+/// next: some lead nowhere, and only their silence tells. This is what RFC 8305 asks for.
+fn Net.race(n: Net, mut h: Hand, addresses: Vec<std.sys.SocketAddr>, until: u64) -> (std.os.Fd, u64) from {}
+    needs { Outside } fails { Error } {
+    let open: Vec<(u64, std.os.Fd)> = []
+    let (next, start) = (0u64, 0u64)
+    let trouble = "it doesn't answer"
+    let done: Result<u64, Error> = try {
+        loop {
+            let now = std.sys.Clock.now()
+            if now >= until { fail Error.Failed("it doesn't answer") }
+            if next < addresses.len() && (open.is_empty() || now >= start) {
+                let i = next
+                next += 1
+                start = now + HEAD_START
+                match try std.sys.Net.connect_start(addresses[i]) {
+                    .Ok(.Connected { fd }) => {
+                        open.push((i, move fd))
+                        break i
+                    }
+                    .Ok(.InProgress { fd }) => {
+                        std.sys.Poll.register_fd(mut h.poll, fd.borrow(), std.sys.Token { raw: RACERS + i }, std.sys.Interest.of(.Writable)) ?? ()
+                        open.push((i, move fd))
+                    }
+                    .Err(e) => trouble = lower_first(e.kind.message())
+                }
+                continue
+            }
+            if open.is_empty() { fail Error.Failed(trouble.clone()) }
+            h.check(n)?
+            let late = if next < addresses.len() { std.num.min(until, start) } else { until }
+            let count = std.sys.Poll.wait(mut h.poll, mut h.events, .Some(late - now)) catch { e => fail io_error(e) }
+            let first: Option<u64> = .None
+            for k in 0..count {
+                let at = open.find_index({ o => o.0 + RACERS == h.events[k].token.raw }) ?? continue
+                if (try std.sys.Net.connect_finish(open[at].1)) is .Err(e) {
+                    trouble = lower_first(e.kind.message())
+                    start = 0
+                    let (_, fd) = open.swap_remove(at) ?? continue
+                    h.let_go(move fd)
+                } else if first.is_none() {
+                    first = .Some(open[at].0)
                 }
             }
-            if done is .Err(e) {
-                std.sys.Net.close(move fd) ?? ()
-                fail e
-            }
-            fd
+            if first is .Some(i) { break i }
         }
     }
+    let winner = if done is .Ok(i) { open.find_index({ o => o.0 == i }) ?? open.len() } else { open.len() }
+    let won: Option<(u64, std.os.Fd)> = match try open.swap_remove(winner) { .Ok(x) => .Some(move x), .Err(_) => .None }
+    for (_, fd) in move open { h.let_go(move fd) }
+    match move won {
+        .Some((i, fd)) => {
+            std.sys.Poll.deregister_fd(mut h.poll, fd.borrow()) ?? ()
+            (fd, i)
+        }
+        .None => {
+            let _ = done?
+            fail .Failed(trouble)
+        }
+    }
+}
+
+priv fn Hand.let_go(mut h: Hand, move fd: std.os.Fd) needs { Outside } {
+    std.sys.Poll.deregister_fd(mut h.poll, fd.borrow()) ?? ()
+    std.sys.Net.close(move fd) ?? ()
 }
 
 /// Waits for the server whatever the loop calls. Answers false when it's too late.
@@ -181,7 +240,7 @@ priv fn Net.secure(n: Net, mut h: Hand, move fd: std.os.Fd, address: std.sys.Soc
     let line = move fd
     if !std.sync.Shared.with_mutex(n.state, { mut s => s.older.contains(host) }) {
         if n.encrypt(mut h, move line, host, until, shared)? is .Some(s) { return .Secure(s) }
-        line = n.dial(mut h, address, until)?
+        line = n.race(mut h, [address], until)?.0
     }
     let r = try n.encrypt_older(mut h, move line, host, until)
     // Should it be a newer server by now, the next try starts with that.

@@ -1,0 +1,901 @@
+namespace media
+
+// What a VP9 picture says about each of its blocks: its size, how it is predicted, and its coefficients.
+
+// --- Bits ---------------------------------------------------------------------------------------
+
+/// The arithmetic decoder of clause 9.2. The bytes themselves are with whoever asks.
+@derive(Copy)
+struct Bools {
+    /// `BoolValue` in the first eight bits, and what comes next below.
+    value: u64
+    /// How many bits there are below the first eight. Less than none when some are missing.
+    spare: i64
+    range: u64
+    /// The next byte to read, and where they end.
+    at: u64
+    end: u64
+}
+
+/// Starts to read the bytes from `at` to `end`.
+fn Bools.start(mut b: Bools, data: [u8], at: u64, end: u64) fails { Broken } {
+    b = Bools { value: 0, spare: -8, range: 255, at, end }
+    if at >= end || b.read(data, 128) != 0 { fail Broken { why: "a part of a picture without a start" } }
+}
+
+@inline
+@overflow(wrap)
+priv fn Bools.fill(mut b: Bools, data: [u8]) {
+    let next = if b.at + 8 <= data.len { std.bytes.load_u64_be(data, b.at) } else { 0 }
+    // Whole bytes count, and what is there of one more will come once more.
+    b.value |= next >> (b.spare + 8).to_u64()
+    let bytes = 56 - b.spare >> 3
+    b.at += bytes.to_u64()
+    b.spare += bytes * 8
+}
+
+/// The next bit, which is 0 with a chance of `chance` in 256: clause 9.2.2.
+@inline
+@overflow(wrap)
+fn Bools.read(mut b: Bools, data: [u8], chance: u8) -> u64 {
+    if b.spare < 0 { b.fill(data) }
+    let split = 1 + ((b.range - 1) * chance.to_u64() >> 8)
+    let edge = split << 56
+    let is_one = b.value >= edge
+    let range = if is_one { b.range - split } else { split }
+    let by = range.leading_zeros() - 56
+    b.value = (if is_one { b.value - edge } else { b.value }) << by
+    b.range = range << by
+    b.spare -= by.to_i64()
+    if is_one { 1 } else { 0 }
+}
+
+/// A number with `n` bits.
+fn Bools.take(mut b: Bools, data: [u8], n: u64) -> u64 {
+    let x: u64 = 0
+    for _ in 0..n { x = x << 1 | b.read(data, 128) }
+    x
+}
+
+/// It has read beyond the end, so what it gives means nothing.
+@overflow(wrap)
+fn Bools.is_over(b: Bools) -> bool { b.at.to_i64() - (b.spare + 8 >> 3) > b.end.to_i64() }
+
+/// Goes down a tree: clause 9.3.3. What isn't above 0 is the end of a branch.
+@overflow(wrap)
+priv fn Bools.tree(mut b: Bools, data: [u8], tree: [i8], chances: [u8]) -> u64 {
+    let n: u64 = 0
+    loop {
+        let next = tree[n + b.read(data, chances[n >> 1])]
+        if next <= 0 { return (-next).to_u64() }
+        n = next.to_u64()
+    }
+}
+
+priv const MODE_TREE: [i8; 18] = [0, 2, -9, 4, -1, 6, 8, 12, -2, 10, -4, -5, -3, 14, -8, 16, -6, -7]
+priv const SEGMENT_TREE: [i8; 14] = [2, 4, 6, 8, 10, 12, 0, -1, -2, -3, -4, -5, -6, -7]
+priv const MOTION_TREE: [i8; 6] = [-2, 2, 0, 4, -1, -3]
+priv const FILTER_TREE: [i8; 4] = [0, 2, -1, -2]
+/// Four in a row, for cuts, parts of samples, and in which directions a motion differs.
+priv const LINE_TREE: [i8; 6] = [0, 2, -1, 4, -2, -3]
+priv const CLASS_TREE: [i8; 20] = [0, 2, -1, 4, 6, 8, -2, -3, 10, 12, -4, -5, -6, 14, 16, 18, -7, -8, -9, -10]
+
+// --- Blocks -------------------------------------------------------------------------------------
+
+/// A block of a picture, with what those that come after it want to know. Sizes go from 4x4, 4x8 and 8x4 up to 64x64.
+@derive(Copy)
+priv struct Vp9Block {
+    size: u8
+    /// `tx_size`: coefficients come in squares of `4 << squares`.
+    squares: u8
+    /// `y_mode`: from 10 on it is taken from other pictures.
+    mode: u8
+    filter: u8
+    segment: u8
+    /// How strong its edges are smoothed.
+    level: u8
+    /// It has no coefficients.
+    skip: bool
+    /// `ref_frame`: 0 for none.
+    refs: [u8; 2]
+    /// `sub_modes`, and motion for each quarter in eighths of a sample, by picture.
+    modes: [u8; 4]
+    moves: [[Move; 4]; 2]
+}
+
+priv const NOBODY: Vp9Block = Vp9Block { size: 0, squares: 0, mode: 0, filter: 3, segment: 0, level: 0, skip: false, refs: [0; 2], modes: [0; 4], moves: [[STILL; 4]; 2] }
+
+/// How many blocks of 8x8 a size has next to each other, and below each other.
+@inline
+@overflow(wrap)
+fn across8(size: u64) -> u64 { if size < 3 { 1 } else { 1 << ((size + 1) / 3 - 1) } }
+
+@inline
+@overflow(wrap)
+fn down8(size: u64) -> u64 { if size < 3 { 1 } else { 1 << (tall4(size) - 1) } }
+
+/// The same with 4x4, as powers of 2.
+@inline
+@overflow(wrap)
+priv fn wide4(size: u64) -> u64 { (size + 1) / 3 }
+
+@inline
+@overflow(wrap)
+priv fn tall4(size: u64) -> u64 { size / 3 + (if size % 3 == 1 { 1 } else { 0 }) }
+
+/// The largest squares of coefficients that fit, and those of colours for blocks with `squares`.
+@inline
+@overflow(wrap)
+priv fn most_squares(size: u64) -> u64 { std.num.min(size / 3, 3) }
+
+@inline
+@overflow(wrap)
+fn colour_squares(size: u64, squares: u64) -> u64 { if size < 3 { 0 } else { std.num.min(squares, std.num.min(size / 3 - 1, 3)) } }
+
+/// Reads a tile, which has its own bits: clause 6.4.2. It goes from the row `top` to `bottom`, and between `Vp9.edges`.
+fn Vp9.read_tile(mut v: Vp9, top: u64, bottom: u64) fails { Broken } {
+    let row = top
+    while row < bottom {
+        v.left_partition = [0; 8]
+        v.left_guess = [0; 8]
+        v.left_filled = [[0; 24]; 3]
+        let col = v.edges.0
+        while col < v.edges.1 {
+            v.read_partition(row, col, 12)?
+            col += 8
+        }
+        if v.bools.is_over() { fail Broken { why: "a picture that ends too early" } }
+        row += 8
+    }
+}
+
+/// Reads how a square is cut into blocks, and those: clause 6.4.3.
+@overflow(wrap)
+priv fn Vp9.read_partition(mut v: Vp9, row: u64, col: u64, size: u64) fails { Broken } {
+    if row >= v.rows || col >= v.cols { return }
+    let wide = across8(size)
+    let half = wide / 2
+    let (has_rows, has_cols) = (row + half < v.rows, col + half < v.cols)
+    let log = size / 3 - 1
+    let (above, left) = (0u8, 0u8)
+    for i in 0..wide {
+        above |= v.above_partition[col + i]
+        left |= v.left_partition[(row & 7) + i]
+    }
+    let bit = 1u8 << (3 - log).to_u8()
+    let context = log * 4 + (if left & bit != 0 { 2u64 } else { 0 }) + (if above & bit != 0 { 1u64 } else { 0 })
+    let chances = if v.head.is_intra { KEY_PARTITION[context] } else { v.chances.partitions[context] }
+    let cut: u64 = if has_rows && has_cols { v.bools.tree(v.bytes, LINE_TREE[..], chances) } else if has_cols { 1 + 2 * v.bools.read(v.bytes, chances[1]) } else if has_rows { 2 + v.bools.read(v.bytes, chances[2]) } else { 3 }
+    v.counts.partitions[context][cut] += 1
+    // Halves, one above the other or side by side, or quarters.
+    let part = size - cut
+    if part < 3 || cut == 0 { v.read_block(row, col, part)? } else if cut == 1 {
+        v.read_block(row, col, part)?
+        if has_rows { v.read_block(row + half, col, part)? }
+    } else if cut == 2 {
+        v.read_block(row, col, part)?
+        if has_cols { v.read_block(row, col + half, part)? }
+    } else {
+        for i in 0..4 { v.read_partition(row + i / 2 * half, col + i % 2 * half, part)? }
+    }
+    if size == 3 || cut != 3 {
+        for i in 0..wide {
+            v.above_partition[col + i] = 15 >> wide4(part).to_u8()
+            v.left_partition[(row & 7) + i] = 15 >> tall4(part).to_u8()
+        }
+    }
+}
+
+/// Who is around a block, as far as it may know. Those above are there in other tiles, too.
+@derive(Copy)
+priv struct Beside {
+    has_above: bool
+    has_left: bool
+    above: Vp9Block
+    left: Vp9Block
+}
+
+/// Reads a block, and makes its samples: clause 6.4.4.
+@overflow(wrap)
+priv fn Vp9.read_block(mut v: Vp9, row: u64, col: u64, size: u64) fails { Broken } {
+    let at = row * v.cols + col
+    let n = Beside { has_above: row > 0, has_left: col > v.edges.0, above: NOBODY, left: NOBODY }
+    if n.has_above { n.above = v.blocks[v.grid[at - v.cols].to_u64()] }
+    if n.has_left { n.left = v.blocks[v.grid[at - 1].to_u64()] }
+    let b = NOBODY
+    b.size = size.to_u8()
+    let colour_mode = if v.head.is_intra { v.read_still(row, col, mut b, n) } else { v.read_moving(row, col, mut b, n)? }
+    b.level = v.levels[b.segment.to_u64()][b.refs[0].to_u64()][one_if(b.mode is 10 | 11 | 13)]
+    let index = v.blocks.len()
+    v.blocks.push(b)
+    let (wide, tall) = (std.num.min(across8(size), v.cols - col), std.num.min(down8(size), v.rows - row))
+    for y in 0..tall { for x in 0..wide { v.grid[at + y * v.cols + x] = index.to_u32() } }
+    if b.refs[0] > 0 { v.compensate(row, col, b)? }
+    let any = v.read_squares(row, col, b, colour_mode, n)
+    // A block without any is as good as one that said so.
+    if b.refs[0] > 0 && size >= 3 && !any { v.blocks[index].skip = true }
+}
+
+/// Whether a segment has a feature: 0 for how coarse it is, 1 for smoothing, 2 for the picture it points into, and 3 for no
+/// coefficients.
+@inline
+priv fn Vp9.has_feature(v: Vp9, segment: u8, feature: u64) -> bool { v.segments.is_on && v.segments.has[segment.to_u64()][feature] }
+
+/// `skip`
+priv fn Vp9.read_skip(mut v: Vp9, segment: u8, n: Beside) -> bool {
+    if v.has_feature(segment, 3) { return true }
+    let context = (if n.above.skip { 1u64 } else { 0 }) + (if n.left.skip { 1u64 } else { 0 })
+    let x = v.bools.read(v.bytes, v.chances.skip[context])
+    v.counts.skip[context][x] += 1
+    x != 0
+}
+
+/// `tx_size`
+priv fn Vp9.read_size(mut v: Vp9, size: u64, may_choose: bool, n: Beside) -> u8 {
+    let most = most_squares(size)
+    if !may_choose || v.head.squares != 4 || size < 3 { return std.num.min(most, std.num.min(v.head.squares, 3)).to_u8() }
+    let above = if n.has_above && !n.above.skip { n.above.squares.to_u64() } else { most }
+    let left = if n.has_left && !n.left.skip { n.left.squares.to_u64() } else { most }
+    if !n.has_left { left = above }
+    if !n.has_above { above = left }
+    let context: u64 = if above + left > most { 1 } else { 0 }
+    let chances: [u8; 3] = match most {
+        1 => [v.chances.squares8[context][0], 0, 0]
+        2 => [v.chances.squares16[context][0], v.chances.squares16[context][1], 0]
+        _ => v.chances.squares32[context]
+    }
+    let x: u64 = 0
+    while x < most && v.bools.read(v.bytes, chances[x]) != 0 { x += 1 }
+    v.counts.squares[most - 1][context][x] += 1
+    x.to_u8()
+}
+
+/// What a block says in a picture that stands alone: clause 6.4.6. Answers the mode of its colours.
+@overflow(wrap)
+priv fn Vp9.read_still(mut v: Vp9, row: u64, col: u64, mut b: Vp9Block, n: Beside) -> u8 {
+    if v.segments.is_on && v.segments.has_map {
+        b.segment = v.bools.tree(v.bytes, SEGMENT_TREE[..], v.segments.tree).to_u8()
+        v.keep_segment(row, col, b)
+    }
+    b.skip = v.read_skip(b.segment, n)
+    b.squares = v.read_size(b.size.to_u64(), true, n)
+    let (wide, tall) = quarters(b.size)
+    let y: u64 = 0
+    while y < 2 {
+        let x: u64 = 0
+        while x < 2 {
+            let above = if y > 0 { b.modes[x] } else { n.above.modes[2 + x] }
+            let left = if x > 0 { b.modes[y * 2] } else { n.left.modes[1 + y * 2] }
+            b.mode = v.bools.tree(v.bytes, MODE_TREE[..], KEY_MODES[above.to_u64()][left.to_u64()]).to_u8()
+            for i in y..y + tall { for k in x..x + wide { b.modes[i * 2 + k] = b.mode } }
+            x += wide
+        }
+        y += tall
+    }
+    v.bools.tree(v.bytes, MODE_TREE[..], KEY_COLOUR_MODES[b.mode.to_u64()]).to_u8()
+}
+
+/// How many quarters of a block of 8x8 go together: one for 4x4, and both ways for those that aren't cut.
+@inline
+priv fn quarters(size: u8) -> (u64, u64) { (if size < 2 { 1 } else { 2 }, if size is 0 | 2 { 1 } else { 2 }) }
+
+/// Writes down the segment of a block for the pictures that come after.
+@overflow(wrap)
+priv fn Vp9.keep_segment(mut v: Vp9, row: u64, col: u64, b: Vp9Block) {
+    let size = b.size.to_u64()
+    for y in row..std.num.min(row + down8(size), v.rows) { for x in col..std.num.min(col + across8(size), v.cols) { v.map[y * v.cols + x] = b.segment } }
+}
+
+/// `inter_segment_id`: clause 6.4.12.
+@overflow(wrap)
+priv fn Vp9.read_segment(mut v: Vp9, row: u64, col: u64, mut b: Vp9Block) {
+    if !v.segments.is_on { return }
+    let size = b.size.to_u64()
+    let likely: u8 = 7
+    for y in row..std.num.min(row + down8(size), v.rows) { for x in col..std.num.min(col + across8(size), v.cols) { likely = std.num.min(likely, v.last_map[y * v.cols + x]) } }
+    b.segment = likely
+    if !v.segments.has_map { return }
+    let is_likely = false
+    if v.segments.is_guessed {
+        let context = v.left_guess[row & 7].to_u64() + v.above_guess[col].to_u64()
+        let x = v.bools.read(v.bytes, v.segments.guess[context]).to_u8()
+        is_likely = x != 0
+        for i in 0..across8(size) { v.above_guess[col + i] = x }
+        for i in 0..down8(size) { v.left_guess[(row & 7) + i] = x }
+    }
+    if !is_likely { b.segment = v.bools.tree(v.bytes, SEGMENT_TREE[..], v.segments.tree).to_u8() }
+    v.keep_segment(row, col, b)
+}
+
+/// What a block says in a picture that is made from others: clause 6.4.11. Answers the mode of its colours.
+priv fn Vp9.read_moving(mut v: Vp9, row: u64, col: u64, mut b: Vp9Block, n: Beside) -> u8 fails { Broken } {
+    let size = b.size.to_u64()
+    v.read_segment(row, col, mut b)
+    b.skip = v.read_skip(b.segment, n)
+    // Whether it is taken from other pictures.
+    let moves = if v.has_feature(b.segment, 2) { v.segments.data[b.segment.to_u64()][2] != 0 } else {
+        let (a, l) = (if n.above.refs[0] == 0 { 1u64 } else { 0 }, if n.left.refs[0] == 0 { 1u64 } else { 0 })
+        let context = if n.has_above && n.has_left { if a & l != 0 { 3 } else { a | l } } else if n.has_above { a * 2 } else if n.has_left { l * 2 } else { 0 }
+        let x = v.bools.read(v.bytes, v.chances.moves[context])
+        v.counts.moves[context][x] += 1
+        x != 0
+    }
+    b.squares = v.read_size(size, !b.skip || !moves, n)
+    if moves {
+        v.read_motion(row, col, mut b, n)?
+        return 0
+    }
+    let (wide, tall) = quarters(b.size)
+    let context = most_squares(size)
+    let y: u64 = 0
+    while y < 2 {
+        let x: u64 = 0
+        while x < 2 {
+            b.mode = v.bools.tree(v.bytes, MODE_TREE[..], v.chances.modes[context]).to_u8()
+            v.counts.modes[context][b.mode.to_u64()] += 1
+            for i in y..y + tall { for k in x..x + wide { b.modes[i * 2 + k] = b.mode } }
+            x += wide
+        }
+        y += tall
+    }
+    let mode = v.bools.tree(v.bytes, MODE_TREE[..], v.chances.colour_modes[b.mode.to_u64()])
+    v.counts.colour_modes[b.mode.to_u64()][mode] += 1
+    mode.to_u8()
+}
+
+// --- Motion -------------------------------------------------------------------------------------
+
+/// What a block says that is taken from other pictures: clause 6.4.16.
+@overflow(wrap)
+priv fn Vp9.read_motion(mut v: Vp9, row: u64, col: u64, mut b: Vp9Block, n: Beside) fails { Broken } {
+    let size = b.size.to_u64()
+    v.read_refs(mut b, n)
+    let both = b.refs[1] > 0
+    let count: u64 = if both { 2 } else { 1 }
+    // How the first two blocks around move says how this one does.
+    let kinds: u64 = 0
+    for i in 0..2 { if v.near(row, col, size, i) is .Some(a) { kinds += if a.mode < 10 { 9 } else if a.mode == 12 { 3 } else if a.mode == 13 { 1 } else { 0 } } }
+    let context = MOTION_CONTEXTS[kinds].to_u64()
+    if v.has_feature(b.segment, 3) {
+        b.mode = 12
+        if size < 3 { fail Broken { why: "a block that can't be" } }
+    } else if size >= 3 { b.mode = v.read_motion_mode(context) }
+    if v.head.filter == 4 {
+        let (left, above) = (if n.left.refs[0] > 0 { n.left.filter.to_u64() } else { 3 }, if n.above.refs[0] > 0 { n.above.filter.to_u64() } else { 3 })
+        let context = if left == above { left } else if left == 3 { above } else if above == 3 { left } else { 3 }
+        let x = v.bools.tree(v.bytes, FILTER_TREE[..], v.chances.filters[context])
+        v.counts.filters[context][x] += 1
+        b.filter = x.to_u8()
+    } else { b.filter = v.head.filter }
+    // The likely ones: the nearest, the next, and what differences are to.
+    let (likely, best) = ([[STILL; 2]; 2], [STILL; 2])
+    if b.mode != 12 || size < 3 {
+        for i in 0..count {
+            let found = v.likely(row, col, size, b.refs[i], 4)
+            for k in 0..2 { found[k] = v.exact_or_not(found[k], row, col, size) }
+            likely[i] = found
+            best[i] = found[0]
+        }
+    }
+    if size >= 3 {
+        for i in 0..count { b.moves[i] = [v.read_move(b.mode, likely[i], best[i]); 4] }
+        return
+    }
+    let (wide, tall) = quarters(b.size)
+    let y: u64 = 0
+    while y < 2 {
+        let x: u64 = 0
+        while x < 2 {
+            b.mode = v.read_motion_mode(context)
+            let part = y * 2 + x
+            if b.mode is 10 | 11 { for i in 0..count { likely[i] = v.likely_part(row, col, b, i, part) } }
+            for i in 0..count {
+                let m = v.read_move(b.mode, likely[i], best[i])
+                for h in y..y + tall { for k in x..x + wide { b.moves[i][h * 2 + k] = m } }
+            }
+            x += wide
+        }
+        y += tall
+    }
+}
+
+/// `counter_to_context`: how two blocks around move, of which one that is still counts 3, one with motion of its own 1, and
+/// one that isn't taken from other pictures 9.
+priv const MOTION_CONTEXTS: [u8; 19] = [2, 3, 4, 1, 3, 0, 0, 0, 0, 5, 5, 0, 5, 0, 0, 0, 0, 0, 6]
+
+/// `inter_mode`: 10 for the nearest motion around, 11 for the next, 12 for none, and 13 for one of its own.
+priv fn Vp9.read_motion_mode(mut v: Vp9, context: u64) -> u8 {
+    let x = v.bools.tree(v.bytes, MOTION_TREE[..], v.chances.motions[context])
+    v.counts.motions[context][x] += 1
+    10 + x.to_u8()
+}
+
+/// The block around one that is the `i`th to be asked about motion.
+@inline
+@overflow(wrap)
+priv fn Vp9.near(v: Vp9, row: u64, col: u64, size: u64, i: u64) -> Option<Vp9Block> {
+    let (r, c) = (row + NEAR[size][i][0].to_i64().to_u64(), col + NEAR[size][i][1].to_i64().to_u64())
+    // What is before the picture is far behind it.
+    if r >= v.rows || c < v.edges.0 || c >= v.edges.1 { .None } else { .Some(v.blocks[v.grid[r * v.cols + c].to_u64()]) }
+}
+
+/// Up to two motions, of which none is there twice.
+@derive(Copy)
+priv struct Found {
+    all: [Move; 2]
+    count: u64
+}
+
+@inline
+priv fn Found.add(mut f: Found, m: Move) {
+    if f.count == 2 || f.count == 1 && f.all[0] == m { return }
+    f.all[f.count] = m
+    f.count += 1
+}
+
+/// Looks for motion around a block into the picture `ref`: clause 6.5.1. `part` is the quarter that asks in small blocks, or 4.
+@overflow(wrap)
+priv fn Vp9.likely(v: Vp9, row: u64, col: u64, size: u64, ref: u8, part: u64) -> [Move; 2] {
+    let f = Found { all: [STILL; 2], count: 0 }
+    for i in 0..8 {
+        let .Some(a) = v.near(row, col, size, i) else { continue }
+        // The two that are the closest answer for the quarter that is next to it.
+        let q: u64 = if part == 4 || i > 1 { 3 } else if NEAR[size][i][1] == 0 { if part & 1 == 0 { 2 } else { 3 } } else if part < 2 { 1 } else { 3 }
+        if a.refs[0] == ref { f.add(a.moves[0][q]) } else if a.refs[1] == ref { f.add(a.moves[1][q]) }
+        if f.count == 2 && i > 0 { break }
+    }
+    let before: Option<Vp9Block> = if v.has_last { .Some(v.last_blocks[v.last_grid[row * v.cols + col].to_u64()]) } else { .None }
+    if f.count < 2 && before is .Some(a) { if a.refs[0] == ref { f.add(a.moves[0][3]) } else if a.refs[1] == ref { f.add(a.moves[1][3]) } }
+    // Then those into other pictures. Into one on the other side in time they go the other way.
+    if f.count < 2 {
+        for i in 0..8 { if v.near(row, col, size, i) is .Some(a) { v.add_other(mut f, a, ref) } }
+        if before is .Some(a) { v.add_other(mut f, a, ref) }
+    }
+    [v.kept_near(f.all[0], row, col, size, 128), v.kept_near(f.all[1], row, col, size, 128)]
+}
+
+@overflow(wrap)
+priv fn Vp9.add_other(v: Vp9, mut f: Found, a: Vp9Block, ref: u8) {
+    let same = a.moves[0][3] == a.moves[1][3]
+    for i in 0..2 {
+        let other = a.refs[i]
+        if other == 0 || other == ref || i == 1 && same { continue }
+        let m = a.moves[i][3]
+        f.add(if v.head.after[other.to_u64()] != v.head.after[ref.to_u64()] { Move { x: 0 - m.x, y: 0 - m.y } } else { m })
+    }
+}
+
+/// Keeps a motion from leaving the picture by more than `most` eighths of a sample: clauses 6.5.4 and 6.5.5.
+@overflow(wrap)
+priv fn Vp9.kept_near(v: Vp9, m: Move, row: u64, col: u64, size: u64, most: i64) -> Move {
+    let (r, c) = (row.to_i64(), col.to_i64())
+    let (below, right) = (v.rows.to_i64() - r - down8(size).to_i64(), v.cols.to_i64() - c - across8(size).to_i64())
+    Move { x: std.num.clamp(m.x.to_i64(), -(c * 64) - most, right * 64 + most).to_i16(), y: std.num.clamp(m.y.to_i64(), -(r * 64) - most, below * 64 + most).to_i16() }
+}
+
+/// Large motions, or all of a picture, are only known to a quarter of a sample: clause 6.5.12.
+@overflow(wrap)
+priv fn Vp9.exact_or_not(v: Vp9, m: Move, row: u64, col: u64, size: u64) -> Move {
+    let m = m
+    if !v.head.is_exact || !is_small(m) {
+        if m.x & 1 != 0 { m.x += if m.x > 0 { -1 } else { 1 } }
+        if m.y & 1 != 0 { m.y += if m.y > 0 { -1 } else { 1 } }
+    }
+    v.kept_near(m, row, col, size, 1248)
+}
+
+/// `use_mv_hp`
+@inline
+priv fn is_small(m: Move) -> bool { m.x.to_i32().abs() < 64 && m.y.to_i32().abs() < 64 }
+
+/// The two likely motions for a quarter of a small block: clause 6.5.14.
+priv fn Vp9.likely_part(v: Vp9, row: u64, col: u64, b: Vp9Block, i: u64, part: u64) -> [Move; 2] {
+    let around = v.likely(row, col, b.size.to_u64(), b.refs[i], part)
+    if part == 0 { return around }
+    let f = Found { all: [STILL; 2], count: 0 }
+    let m = b.moves[i]
+    f.add(m[if part == 3 { 2u64 } else { 0 }])
+    if part == 3 {
+        f.add(m[1])
+        f.add(m[0])
+    }
+    f.add(around[0])
+    f.add(around[1])
+    f.all
+}
+
+/// `assign_mv`: clause 6.4.18.
+@overflow(wrap)
+priv fn Vp9.read_move(mut v: Vp9, mode: u8, likely: [Move; 2], best: Move) -> Move {
+    if mode != 13 { return if mode == 12 { STILL } else { likely[mode.to_u64() - 10] } }
+    let is_exact = v.head.is_exact && is_small(best)
+    let which = v.bools.tree(v.bytes, LINE_TREE[..], v.chances.lines)
+    v.counts.lines[which] += 1
+    let (x, y) = (best.x, best.y)
+    if which > 1 { y += v.read_change(0, is_exact) }
+    if which & 1 != 0 { x += v.read_change(1, is_exact) }
+    Move { x, y }
+}
+
+/// How much a motion differs, down (0) or across (1): clause 6.4.20.
+@overflow(wrap)
+priv fn Vp9.read_change(mut v: Vp9, way: u64, is_exact: bool) -> i16 {
+    let sign = v.bools.read(v.bytes, v.chances.signs[way])
+    v.counts.signs[way][sign] += 1
+    let class = v.bools.tree(v.bytes, CLASS_TREE[..], v.chances.classes[way])
+    v.counts.classes[way][class] += 1
+    let (whole, part, fine) = (0u64, 0u64, 1u64)
+    if class == 0 {
+        whole = v.bools.read(v.bytes, v.chances.first_bits[way])
+        v.counts.first_bits[way][whole] += 1
+        part = v.bools.tree(v.bytes, LINE_TREE[..], v.chances.first_parts[way][whole])
+        v.counts.first_parts[way][whole][part] += 1
+        // What isn't there counts, too.
+        if is_exact { fine = v.bools.read(v.bytes, v.chances.first_fine[way]) }
+        v.counts.first_fine[way][fine] += 1
+    } else {
+        for i in 0..class {
+            let bit = v.bools.read(v.bytes, v.chances.bits[way][i])
+            v.counts.bits[way][i][bit] += 1
+            whole |= bit << i
+        }
+        part = v.bools.tree(v.bytes, LINE_TREE[..], v.chances.parts[way])
+        v.counts.parts[way][part] += 1
+        if is_exact { fine = v.bools.read(v.bytes, v.chances.fine[way]) }
+        v.counts.fine[way][fine] += 1
+        whole += 1 << class
+    }
+    let x = (whole << 3 | part << 1 | fine).to_i64() + 1
+    (if sign != 0 { -x } else { x }).to_i16()
+}
+
+/// Which pictures a block points into: clause 6.4.17.
+priv fn Vp9.read_refs(mut v: Vp9, mut b: Vp9Block, n: Beside) {
+    if v.has_feature(b.segment, 2) {
+        b.refs = [v.segments.data[b.segment.to_u64()][2].to_u8() & 3, 0]
+        return
+    }
+    let both = v.head.refs_kind == 1
+    if v.head.refs_kind == 2 {
+        let context = v.both_context(n)
+        let x = v.bools.read(v.bytes, v.chances.both[context])
+        v.counts.both[context][x] += 1
+        both = x != 0
+    }
+    let (fixed, others) = (v.head.fixed, v.head.others)
+    if both {
+        let context = v.other_context(n)
+        let x = v.bools.read(v.bytes, v.chances.others[context])
+        v.counts.others[context][x] += 1
+        let i: u64 = if v.head.after[fixed.to_u64()] { 1 } else { 0 }
+        b.refs[i] = fixed
+        b.refs[1 - i] = others[x]
+        return
+    }
+    let context = first_context(n)
+    let x = v.bools.read(v.bytes, v.chances.refs[context][0])
+    v.counts.refs[context][0][x] += 1
+    if x == 0 {
+        b.refs = [1, 0]
+        return
+    }
+    let context = second_context(n)
+    let x = v.bools.read(v.bytes, v.chances.refs[context][1])
+    v.counts.refs[context][1][x] += 1
+    b.refs = [2 + x.to_u8(), 0]
+}
+
+/// The blocks around, for the contexts of clause 9.3.2: whether each is there, takes nothing from other pictures, and takes from
+/// one only.
+@inline
+priv fn is_intra(b: Vp9Block) -> bool { b.refs[0] == 0 }
+
+@inline
+priv fn is_single(b: Vp9Block) -> bool { b.refs[1] == 0 }
+
+@inline
+priv fn has_ref(b: Vp9Block, ref: u8) -> bool { b.refs[0] == ref || b.refs[1] == ref }
+
+@inline
+priv fn one_if(x: bool) -> u64 { if x { 1 } else { 0 } }
+
+/// `comp_mode`
+@overflow(wrap)
+priv fn Vp9.both_context(v: Vp9, n: Beside) -> u64 {
+    let (a, l, fixed) = (n.above, n.left, v.head.fixed)
+    if n.has_above && n.has_left {
+        if is_single(a) && is_single(l) { return one_if((a.refs[0] == fixed) != (l.refs[0] == fixed)) }
+        if is_single(a) { return 2 + one_if(a.refs[0] == fixed || is_intra(a)) }
+        if is_single(l) { return 2 + one_if(l.refs[0] == fixed || is_intra(l)) }
+        return 4
+    }
+    if !n.has_above && !n.has_left { return 1 }
+    let b = if n.has_above { a } else { l }
+    if is_single(b) { one_if(b.refs[0] == fixed) } else { 3 }
+}
+
+/// `comp_ref`
+@overflow(wrap)
+priv fn Vp9.other_context(v: Vp9, n: Beside) -> u64 {
+    let (a, l, fixed, first, second) = (n.above, n.left, v.head.fixed, v.head.others[0], v.head.others[1])
+    // The one of two that isn't always the same.
+    let k: u64 = if v.head.after[fixed.to_u64()] { 0 } else { 1 }
+    let (ra, rl) = (a.refs[if is_single(a) { 0 } else { k }], l.refs[if is_single(l) { 0 } else { k }])
+    if n.has_above && n.has_left {
+        if is_intra(a) && is_intra(l) { return 2 }
+        if is_intra(l) { return 1 + 2 * one_if(ra != second) }
+        if is_intra(a) { return 1 + 2 * one_if(rl != second) }
+        if ra == rl && ra == second { return 0 }
+        if is_single(l) && is_single(a) {
+            if ra == fixed && rl == first || rl == fixed && ra == first { return 4 }
+            return if ra == rl { 3 } else { 1 }
+        }
+        if is_single(l) || is_single(a) {
+            let (of_two, of_one) = if is_single(l) { (ra, rl) } else { (rl, ra) }
+            return if of_two == second && of_one != second { 1 } else if of_one == second && of_two != second { 2 } else { 4 }
+        }
+        return if ra == rl { 4 } else { 2 }
+    }
+    if !n.has_above && !n.has_left { return 2 }
+    let (b, r) = if n.has_above { (a, ra) } else { (l, rl) }
+    if is_intra(b) { 2 } else { (if is_single(b) { 3 } else { 4 }) * one_if(r != second) }
+}
+
+/// `single_ref_p1`
+@overflow(wrap)
+priv fn first_context(n: Beside) -> u64 {
+    let (a, l) = (n.above, n.left)
+    if n.has_above && n.has_left && !(is_intra(a) && is_intra(l)) {
+        if is_intra(a) || is_intra(l) {
+            let b = if is_intra(a) { l } else { a }
+            return if is_single(b) { 4 * one_if(b.refs[0] == 1) } else { 1 + one_if(has_ref(b, 1)) }
+        }
+        if is_single(a) && is_single(l) { return 2 * one_if(a.refs[0] == 1) + 2 * one_if(l.refs[0] == 1) }
+        if !is_single(a) && !is_single(l) { return 1 + one_if(has_ref(a, 1) || has_ref(l, 1)) }
+        let (one, two) = if is_single(a) { (a, l) } else { (l, a) }
+        return if one.refs[0] == 1 { 3 + one_if(has_ref(two, 1)) } else { one_if(has_ref(two, 1)) }
+    }
+    if n.has_above == n.has_left { return 2 }
+    let b = if n.has_above { a } else { l }
+    if is_intra(b) { 2 } else if is_single(b) { 4 * one_if(b.refs[0] == 1) } else { 1 + one_if(has_ref(b, 1)) }
+}
+
+/// `single_ref_p2`
+@overflow(wrap)
+priv fn second_context(n: Beside) -> u64 {
+    let (a, l) = (n.above, n.left)
+    if n.has_above && n.has_left && !(is_intra(a) && is_intra(l)) {
+        if is_intra(a) || is_intra(l) {
+            let b = if is_intra(a) { l } else { a }
+            return if !is_single(b) { 1 + 2 * one_if(has_ref(b, 2)) } else if b.refs[0] == 1 { 3 } else { 4 * one_if(b.refs[0] == 2) }
+        }
+        if is_single(a) && is_single(l) {
+            if a.refs[0] == 1 && l.refs[0] == 1 { return 3 }
+            if a.refs[0] == 1 { return 4 * one_if(l.refs[0] == 2) }
+            if l.refs[0] == 1 { return 4 * one_if(a.refs[0] == 2) }
+            return 2 * one_if(a.refs[0] == 2) + 2 * one_if(l.refs[0] == 2)
+        }
+        if !is_single(a) && !is_single(l) { return if a.refs[0] == l.refs[0] && a.refs[1] == l.refs[1] { 3 * one_if(has_ref(a, 2)) } else { 2 } }
+        let (one, two) = if is_single(a) { (a, l) } else { (l, a) }
+        let x = one_if(has_ref(two, 2))
+        return if one.refs[0] == 2 { 3 + x } else if one.refs[0] == 3 { x } else { 1 + 2 * x }
+    }
+    if n.has_above == n.has_left { return 2 }
+    let b = if n.has_above { a } else { l }
+    if is_intra(b) || b.refs[0] == 1 && is_single(b) { 2 } else if is_single(b) { 4 * one_if(b.refs[0] == 2) } else { 3 * one_if(has_ref(b, 2)) }
+}
+
+// --- Coefficients -------------------------------------------------------------------------------
+
+/// The order in which a kind of square has its coefficients.
+@derive(Copy)
+priv struct Step {
+    /// The place, row by row, and where it goes: column by column, as `add_square` wants it.
+    at: u16
+    to: u16
+    /// Two places before it that say how large it is likely to be.
+    near: (u16, u16)
+}
+
+/// The orders for squares with sides of 4, 8 and 16: both ways, across first, down first, and both ways again; and then the one for
+/// squares of 32. By that they are the same as the kinds of transforms.
+fn orders() -> Vec<Vec<Step>> {
+    let all: Vec<Vec<Step>> = []
+    for order in [SCAN_4[..], ACROSS_4[..], DOWN_4[..], SCAN_4[..]] { all.push(steps_of(order, 4, all.len() % 4)) }
+    for order in [SCAN_8[..], ACROSS_8[..], DOWN_8[..], SCAN_8[..]] { all.push(steps_of(order, 8, all.len() % 4)) }
+    for order in [SCAN_16[..], ACROSS_16[..], DOWN_16[..], SCAN_16[..]] { all.push(steps_of(order, 16, all.len() % 4)) }
+    all.push(steps_of(SCAN_32[..], 32, 0))
+    all
+}
+
+/// The neighbours are those of clause 9.3.2.
+priv fn steps_of(order: [u16], n: u64, kind: u64) -> Vec<Step> {
+    let out: Vec<Step> = []
+    for at in order {
+        let (i, j) = (at.to_u64() / n, at.to_u64() % n)
+        let above = if i > 0 { (i - 1) * n + j } else { j.saturating_sub(1) }
+        let left = if j > 0 { i * n + j - 1 } else { i.saturating_sub(1) * n }
+        let near = if kind == 1 && j > 0 { (left, left) } else if kind == 2 && i > 0 { (above, above) } else { (above, left) }
+        out.push(Step { at, to: (j * std.num.max(n, 8) + i).to_u16(), near: (near.0.to_u16(), near.1.to_u16()) })
+    }
+    out
+}
+
+/// How each mode is transformed, as in `add_square`: 1 for sines down, and 2 for sines across.
+priv const KINDS: [u8; 14] = [0, 1, 2, 0, 3, 1, 2, 2, 1, 3, 0, 0, 0, 0]
+
+/// Reads the coefficients of a block and makes its samples, square by square: clause 6.4.21. Answers whether there are any.
+@overflow(wrap)
+priv fn Vp9.read_squares(mut v: Vp9, row: u64, col: u64, b: Vp9Block, colour_mode: u8, n: Beside) -> bool {
+    let size = b.size.to_u64()
+    let moves = b.refs[0] > 0
+    let any = false
+    for p in 0..3 {
+        let s: u64 = if p == 0 { 0 } else { 1 }
+        let squares = if p == 0 { b.squares.to_u64() } else { colour_squares(size, b.squares.to_u64()) }
+        // All in units of four samples: the place, the size, how much of it is in the picture, and one square.
+        let (x4, y4) = (col * 2 >> s, row * 2 >> s)
+        let (wide, tall) = (across8(size) * 2 >> s, down8(size) * 2 >> s)
+        let (most_x, most_y) = ((v.cols * 2 >> s) - x4, (v.rows * 2 >> s) - y4)
+        let step: u64 = 1 << squares
+        let side = (y4 & (15 >> s))
+        if b.skip {
+            for i in 0..wide { v.above_filled[p][x4 + i] = 0 }
+            for i in 0..tall { v.left_filled[p][side + i] = 0 }
+            if moves { continue }
+        }
+        let steps = v.steps[b.segment.to_u64()][s]
+        let stride = v.now.stride(p)
+        let y: u64 = 0
+        while y < std.num.min(tall, most_y) {
+            let x: u64 = 0
+            while x < std.num.min(wide, most_x) {
+                let at = v.now.place(p, (x4 + x) * 4, (y4 + y) * 4)
+                let mode = if p > 0 { colour_mode } else if size < 3 { b.modes[y * 2 + x] } else { b.mode }
+                if !moves {
+                    let around = Around { left: n.has_left || x > 0, up: n.has_above || y > 0, right: x + step < wide, wide: (most_x - x) * 4, high: (most_y - y) * 4 }
+                    guess_vp9(mut v.now.planes[p], at, stride, 4 << squares, mode, around)
+                }
+                if !b.skip {
+                    let kind: u64 = if p > 0 || squares == 3 || squares == 0 && (v.head.is_lossless || moves) { 0 } else { KINDS[mode.to_u64()].to_u64() }
+                    let filled = context_of(v.above_filled[p], x4 + x, step) + context_of(v.left_filled[p], side + y, step)
+                    let set = (squares * 4 + s * 2 + one_if(moves)) * 36
+                    let r = Levels { count: 0, spread: 0 }
+                    r = read_levels(mut v.bools, v.bytes, v.chances.levels, set, mut v.counts.more, mut v.counts.levels, v.orders[squares * 4 + kind], squares, filled, steps, mut v.cache, mut v.levels_now)
+                    // Whether there are any, but not for those beyond the edge.
+                    let has: u8 = if r.count > 0 { 1 } else { 0 }
+                    for i in 0..step {
+                        v.above_filled[p][x4 + x + i] = if x + i < most_x { has } else { 0 }
+                        v.left_filled[p][side + y + i] = if y + i < most_y { has } else { 0 }
+                    }
+                    if r.count > 0 {
+                        any = true
+                        add_square(mut v.now.planes[p], at, stride, mut v.levels_now, squares, if v.head.is_lossless { 4 } else { kind }, r.count, r.spread, mut v.room)
+                    }
+                }
+                x += step
+            }
+            // Squares that are outside have none.
+            while x < wide && !b.skip {
+                for i in 0..step { v.above_filled[p][x4 + x + i] = 0 }
+                x += step
+            }
+            y += step
+        }
+        while y < tall && !b.skip {
+            for i in 0..step { v.left_filled[p][side + y + i] = 0 }
+            y += step
+        }
+    }
+    any
+}
+
+@inline
+@overflow(wrap)
+priv fn context_of(filled: [u8], at: u64, step: u64) -> u64 {
+    let any: u8 = 0
+    for i in 0..step { any |= filled[at + i] }
+    any.to_u64()
+}
+
+/// How many coefficients a square has, up to the last, and all their places in one.
+@derive(Copy)
+priv struct Levels {
+    count: u64
+    spread: u64
+}
+
+/// Which chances are for the first coefficients, by their number. All others are 5.
+priv const LEVEL_BANDS_4: [u8; 16] = [0, 1, 1, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 5, 5, 5]
+priv const LEVEL_BANDS: [u8; 32] = [0, 1, 1, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5]
+
+/// How likely each bit of numbers from 67 on is 0.
+priv const LARGE_BITS: [u8; 14] = [254, 254, 254, 252, 249, 243, 230, 196, 177, 153, 140, 133, 130, 129]
+
+/// Reads the coefficients of a square: clause 6.4.24. `set` is where its chances start, and `steps` is how coarse the first one
+/// is, and the others.
+@overflow(wrap)
+priv fn read_levels(
+    mut from: Bools, data: [u8], chances: [[u8; 3]; 576], set: u64, mut more: [[u32; 2]; 576], mut sizes: [[u32; 3]; 576], order: Vec<Step>, squares: u64, filled: u64,
+    steps: (i32, i32), mut cache: [u8; 1024], mut out: Vec<i32>,
+) -> Levels {
+    let n: u64 = 16 << squares * 2
+    // In a variable of its own the state needn't go through memory.
+    let b = from
+    let (c, spread, context, by) = (0u64, 0u64, filled, steps.0)
+    let step = order[0]
+    // After a 0 there is always one more.
+    let asks = true
+    loop {
+        let k = set + band_of(c, squares) * 6 + context
+        if asks {
+            let has_more = b.read(data, chances[k][0])
+            more[k][has_more] += 1
+            if has_more == 0 { break }
+        }
+        let class: u8 = 0
+        asks = b.read(data, chances[k][1]) != 0
+        if asks {
+            let x: u64 = 1
+            class = 1
+            if b.read(data, chances[k][2]) != 0 {
+                let found = read_large(mut b, data, chances[k][2])
+                x = found.0
+                class = found.1
+            }
+            let x = x.to_i32() * by >> (if squares == 3 { 1 } else { 0 })
+            out[step.to.to_u64()] = if b.read(data, 128) != 0 { -x } else { x }
+            spread |= step.to.to_u64()
+        }
+        sizes[k][std.num.min(class, 2).to_u64()] += 1
+        cache[(step.at & 1023).to_u64()] = class
+        by = steps.1
+        c += 1
+        if c == n { break }
+        step = order[c]
+        context = 1 + cache[(step.near.0 & 1023).to_u64()].to_u64() + cache[(step.near.1 & 1023).to_u64()].to_u64() >> 1
+    }
+    from = b
+    Levels { count: c, spread }
+}
+
+@inline
+@overflow(wrap)
+priv fn band_of(c: u64, squares: u64) -> u64 { if squares == 0 { LEVEL_BANDS_4[c & 15].to_u64() } else if c < 32 { LEVEL_BANDS[c].to_u64() } else { 5 } }
+
+/// Reads a coefficient of 2 or more, and the class of its size. Its chances all follow from one.
+@overflow(wrap)
+priv fn read_large(mut b: Bools, data: [u8], chance: u8) -> (u64, u8) {
+    let i = (chance.to_u64() - 1) / 2
+    let p = LARGER[i]
+    if chance & 1 == 0 { for k in 0..8 { p[k] = (p[k].to_u32() + LARGER[i + 1][k].to_u32() >> 1).to_u8() } }
+    if b.read(data, p[0]) == 0 {
+        if b.read(data, p[1]) == 0 { return (2, 2) }
+        return (3 + b.read(data, p[2]), 3)
+    }
+    if b.read(data, p[3]) == 0 {
+        if b.read(data, p[4]) == 0 { return (5 + b.read(data, 159), 4) }
+        let x = b.read(data, 165) << 1
+        return (7 + (x | b.read(data, 145)), 4)
+    }
+    let bits: [u8; 14] = LARGE_BITS
+    let (count, from) = (14u64, 67u64)
+    if b.read(data, p[5]) == 0 {
+        if b.read(data, p[6]) == 0 {
+            bits = [173, 148, 140, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            count = 3
+            from = 11
+        } else {
+            bits = [176, 155, 140, 135, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            count = 4
+            from = 19
+        }
+    } else if b.read(data, p[7]) == 0 {
+        bits = [180, 157, 141, 134, 130, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        count = 5
+        from = 35
+    }
+    let x: u64 = 0
+    for k in 0..count { x = x << 1 | b.read(data, bits[k]) }
+    (from + x, 5)
+}

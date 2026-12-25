@@ -1,0 +1,934 @@
+namespace media
+
+// How the samples of a VP9 picture come about: from other pictures, from the samples around them, and from
+// coefficients. When all are there, the edges between blocks are smoothed.
+
+// --- From other pictures ------------------------------------------------------------------------
+
+/// Takes the samples of a block from the one or two pictures it points into: clause 8.5.2.
+@overflow(wrap)
+fn Vp9.compensate(mut v: Vp9, row: u64, col: u64, b: Vp9Block) fails { Broken } {
+    let size = b.size.to_u64()
+    let small = size < 3
+    let count: u64 = if b.refs[1] > 0 { 2 } else { 1 }
+    for i in 0..count { if v.scales[b.refs[i].to_u64() - 1].0 == 0 { fail Broken { why: "a picture made from one of a very different size" } } }
+    for p in 0..3 {
+        let s: u64 = if p == 0 { 0 } else { 1 }
+        let (x, y) = (col * 8 >> s, row * 8 >> s)
+        let (wide, tall) = (across8(size) * 8 >> s, down8(size) * 8 >> s)
+        // Motion ends a bit outside of the picture, where all looks like its edge.
+        let (most_x, most_y) = ((v.cols * 8 >> s).to_i64(), (v.rows * 8 >> s).to_i64())
+        let low = (-(x + wide + 4).to_i64() * 16, -(y + tall + 4).to_i64() * 16)
+        let high = ((most_x - x.to_i64() + 4) * 16 - 16, (most_y - y.to_i64() + 4) * 16 - 16)
+        let stride = v.now.stride(p)
+        // Small blocks have a motion for each quarter, of which colours take the mean. Each has to be ready before the next one, since
+        // samples come by 16.
+        let parts: u64 = if small && p == 0 { 4 } else { 1 }
+        for k in 0..parts {
+            let (x, y) = (x + k % 2 * 4, y + k / 2 * 4)
+            // Nobody sees what is beyond the edge.
+            let w = std.num.min(if parts == 4 { 4 } else { wide }, most_x.to_u64() - x)
+            let h = std.num.min(if parts == 4 { 4 } else { tall }, most_y.to_u64() - y)
+            let to = v.now.place(p, x, y)
+            for i in 0..count {
+                let r = b.refs[i].to_u64() - 1
+                let (from, (scale_x, scale_y)) = (v.head.refs[r], v.scales[r])
+                let m = if small && p > 0 { mean_move(b.moves[i]) } else { b.moves[i][if small { k } else { 3 }] }
+                let mx = std.num.clamp(m.x.to_i64() * 2 >> s.to_i64(), low.0, high.0)
+                let my = std.num.clamp(m.y.to_i64() * 2 >> s.to_i64(), low.1, high.1)
+                if scale_x == SAME && scale_y == SAME {
+                    let at = to + ((my >> 4) * stride.to_i64() + (mx >> 4)).to_u64()
+                    moved(v.kept[from].planes[p], stride, at, (mx & 15).to_u64(), (my & 15).to_u64(), b.filter.to_u64(), w, h, mut v.now.planes[p], to, i > 0, mut v.room)
+                } else {
+                    let start = (scaled_place(x, s, scale_x, mx), scaled_place(y, s, scale_y, my))
+                    let step = (16 * scale_x >> 14, 16 * scale_y >> 14)
+                    stretched(v.kept[from], p, start, step, b.filter.to_u64(), w, h, mut v.now.planes[p], to, stride, i > 0, mut v.room)
+                }
+            }
+        }
+    }
+}
+
+/// The scale of a picture of the same size.
+priv const SAME: u64 = 16384
+
+/// Where a part comes from in a picture of another size, in sixteenths of a sample: clause 8.5.2.3. The fraction is that of
+/// brightness, for colours too.
+@overflow(wrap)
+priv fn scaled_place(at: u64, s: u64, scale: u64, by: i64) -> i64 {
+    let whole = (at * scale >> 14).to_i64() * 16
+    whole + (by * scale.to_i64() >> 14) + ((16 * (at << s) * scale >> 14) & 15).to_i64()
+}
+
+@overflow(wrap)
+priv fn mean_move(m: [Move; 4]) -> Move {
+    let (x, y) = (0i32, 0i32)
+    for a in m {
+        x += a.x.to_i32()
+        y += a.y.to_i32()
+    }
+    Move { x: ((if x < 0 { x - 2 } else { x + 2 }) / 4).to_i16(), y: ((if y < 0 { y - 2 } else { y + 2 }) / 4).to_i16() }
+}
+
+/// What eight samples in a row, or below each other, say about a place between the middle ones. Their sum doesn't always
+/// fit, but it does once the mean is taken from it, and until then it wraps around.
+@inline(always)
+@overflow(wrap)
+priv fn between_eight(x: [simd<i16, 16>; 8], f: [simd<i16, 16>; 8]) -> simd<i16, 16> {
+    let sum = x[0] * f[0] + x[1] * f[1] + (x[2] * f[2] + x[3] * f[3]) + (x[4] * f[4] + x[5] * f[5]) + (x[6] * f[6] + x[7] * f[7])
+    limited_row((sum + many(64 - 16384) >> 7) + many(128))
+}
+
+/// Puts 16 samples into a picture. With `joins` it is the mean of them and those that are there.
+@inline(always)
+@overflow(wrap)
+priv fn lay(mut to: [u8], at: u64, v: simd<i16, 16>, joins: bool) { bytes_of(if joins { mean(v, row(to, at)) } else { v }).store(mut to, at) }
+
+/// Takes a part from another picture, `fx` and `fy` sixteenths of a sample from the one at `at`: clause 8.5.2.4. Samples
+/// come by 16, so that some to the right of the part are written, too: they are for blocks that are still to come.
+@overflow(wrap)
+priv fn moved(p: [u8], stride: u64, at: u64, fx: u64, fy: u64, kind: u64, wide: u64, tall: u64, mut to: [u8], start: u64, joins: bool, mut room: [u8]) {
+    if fx == 0 && fy == 0 {
+        for y in 0..tall {
+            let x: u64 = 0
+            while x < wide {
+                lay(mut to, start + y * stride + x, row(p, at + y * stride + x), joins)
+                x += 16
+            }
+        }
+    } else if fy == 0 {
+        eight_across(p, stride, at, FILTERS[kind][fx], wide, tall, mut to, stride, start, joins)
+    } else if fx == 0 {
+        eight_down(p, stride, at, FILTERS[kind][fy], wide, tall, mut to, stride, start, joins)
+    } else {
+        eight_across(p, stride, at - stride * 3, FILTERS[kind][fx], wide, tall + 7, mut room, 64, 0, false)
+        eight_down(room, 64, 192, FILTERS[kind][fy], wide, tall, mut to, stride, start, joins)
+    }
+}
+
+@inline(always)
+priv fn factors_of(f: [i16; 8]) -> [simd<i16, 16>; 8] {
+    let s = std.simd.i16x16.splat(0)
+    let out = [s; 8]
+    for i in 0..8 { out[i] = std.simd.i16x16.splat(f[i]) }
+    out
+}
+
+@overflow(wrap)
+priv fn eight_across(p: [u8], stride: u64, at: u64, by: [i16; 8], wide: u64, tall: u64, mut to: [u8], to_stride: u64, start: u64, joins: bool) {
+    let f = factors_of(by)
+    for y in 0..tall {
+        let x: u64 = 0
+        while x < wide {
+            let i = at + y * stride + x - 3
+            let v = [row(p, i), row(p, i + 1), row(p, i + 2), row(p, i + 3), row(p, i + 4), row(p, i + 5), row(p, i + 6), row(p, i + 7)]
+            lay(mut to, start + y * to_stride + x, between_eight(v, f), joins)
+            x += 16
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn eight_down(p: [u8], stride: u64, at: u64, by: [i16; 8], wide: u64, tall: u64, mut to: [u8], to_stride: u64, start: u64, joins: bool) {
+    let f = factors_of(by)
+    let x: u64 = 0
+    while x < wide {
+        let i = at + x - stride * 3
+        let (a, b, c, d) = (row(p, i), row(p, i + stride), row(p, i + stride * 2), row(p, i + stride * 3))
+        let (e, g, h) = (row(p, i + stride * 4), row(p, i + stride * 5), row(p, i + stride * 6))
+        for y in 0..tall {
+            let last = row(p, i + (y + 7) * stride)
+            lay(mut to, start + y * to_stride + x, between_eight([a, b, c, d, e, g, h, last], f), joins)
+            a = b
+            b = c
+            c = d
+            d = e
+            e = g
+            g = h
+            h = last
+        }
+        x += 16
+    }
+}
+
+/// The same from a picture of another size. `start` and `step` are in sixteenths of a sample.
+/// shortcut: one sample at a time, by 16 when streams that change their size all the time are to be fast.
+@overflow(wrap)
+priv fn stretched(from: Shot, p: u64, start: (i64, i64), step: (u64, u64), kind: u64, wide: u64, tall: u64, mut to: [u8], at: u64, stride: u64, joins: bool, mut room: [u8]) {
+    let s: u64 = if p == 0 { 0 } else { 1 }
+    let (last_x, last_y) = (((from.wide + s >> s) - 1).to_i64(), ((from.high + s >> s) - 1).to_i64())
+    let plane = from.planes[p].view_of()
+    let rows = ((tall - 1) * step.1 + 15 >> 4) + 8
+    for r in 0..rows {
+        let line = from.place(p, 0, std.num.clamp<i64>((start.1 >> 4) + r.to_i64() - 3, 0, last_y).to_u64())
+        for c in 0..wide {
+            let q = start.0 + (step.0 * c).to_i64()
+            let sum: i32 = 0
+            for t in 0..8 { sum += FILTERS[kind][(q & 15).to_u64()][t].to_i32() * plane[line + std.num.clamp<i64>((q >> 4) + t.to_i64() - 3, 0, last_x).to_u64()].to_i32() }
+            room[r * 64 + c] = limited_byte(sum + 64 >> 7)
+        }
+    }
+    for r in 0..tall {
+        let q = (start.1 & 15).to_u64() + step.1 * r
+        for c in 0..wide {
+            let sum: i32 = 0
+            for t in 0..8 { sum += FILTERS[kind][q & 15][t].to_i32() * room[((q >> 4) + t) * 64 + c].to_i32() }
+            let x = limited_byte(sum + 64 >> 7)
+            let i = at + r * stride + c
+            to[i] = if joins { (to[i].to_u32() + x.to_u32() + 1 >> 1).to_u8() } else { x }
+        }
+    }
+}
+
+// --- From the samples around --------------------------------------------------------------------
+
+/// Where the corner is in an edge: those above come after it, and those on the left before it, the lowest first.
+priv const CORNER: u64 = 64
+
+/// What is known about the samples around a square.
+@derive(Copy)
+priv struct Around {
+    left: bool
+    up: bool
+    /// More of the same block comes on the right.
+    right: bool
+    /// How many samples there are up to the edge of the picture.
+    wide: u64
+    high: u64
+}
+
+/// Fills a square with a guess from the samples around it: clause 8.5.1.
+@overflow(wrap)
+fn guess_vp9(mut p: [u8], at: u64, stride: u64, size: u64, mode: u8, a: Around) {
+    let e = [0u8; 160]
+    let above = at - stride
+    // Above, and on to the right: what isn't there looks like the last one that is.
+    let n = std.num.min(if a.right && size == 4 { 8 } else { size }, a.wide)
+    let last = std.simd.u8x16.splat(if a.up { p[above + n - 1] } else { 127 })
+    for i in 0..5 { last.store(mut e, CORNER + i * 16) }
+    if a.up {
+        for i in 0..n { e[CORNER + 1 + i] = p[above + i] }
+        e[CORNER] = if a.left { p[above - 1] } else { 129 }
+    }
+    for i in 0..size { e[CORNER - 1 - i] = if a.left { p[at + std.num.min(i, a.high - 1) * stride - 1] } else { 129 } }
+    match mode {
+        0 => {
+            let sum: u32 = 0
+            for i in 0..size {
+                if a.up { sum += e[CORNER + 1 + i].to_u32() }
+                if a.left { sum += e[CORNER - 1 - i].to_u32() }
+            }
+            let n = size.to_u32()
+            let v = if a.up && a.left { (sum + n) / (n * 2) } else if a.up || a.left { (sum + n / 2) / n } else { 128 }
+            for y in 0..size { fill_row(mut p, at + y * stride, size, v.to_u8()) }
+            return
+        }
+        1 => {
+            for y in 0..size { copy_row(mut p, at + y * stride, size, e, CORNER + 1) }
+            return
+        }
+        2 => {
+            for y in 0..size { fill_row(mut p, at + y * stride, size, e[CORNER - 1 - y]) }
+            return
+        }
+        9 => {
+            let corner = many(e[CORNER].to_i32())
+            let (first, second) = (row(e, CORNER + 1) - corner, row(e, CORNER + 17) - corner)
+            for y in 0..size {
+                let side = many(e[CORNER - 1 - y].to_i32())
+                let i = at + y * stride
+                bytes_of(limited_row(first + side)).store(mut p, i)
+                if size == 32 { bytes_of(limited_row(second + side)).store(mut p, i + 16) }
+            }
+            return
+        }
+        _ => {}
+    }
+    // The others go in a direction. They are made of the means of each two samples in a row, the one at the place and the next,
+    // and of each three, with the one at the place twice.
+    for i in 0..2 { e[CORNER - 1 - size - i] = e[CORNER - size] }
+    let (two, three) = ([0u8; 160], [0u8; 160])
+    let k = CORNER - 2 - size
+    while k <= CORNER + size * 2 {
+        let (x, y, z) = (row(e, k - 1), row(e, k), row(e, k + 1))
+        bytes_of(mean(y, z)).store(mut two, k)
+        bytes_of(x + y * many(2) + z + many(2) >> 2).store(mut three, k)
+        k += 16
+    }
+    // Lines of which each row takes a part.
+    let (even, odd) = ([0u8; 128], [0u8; 128])
+    let half = size / 2
+    match mode {
+        3 => {
+            three[CORNER + size * 2] = e[CORNER + size * 2]
+            for y in 0..size { copy_row(mut p, at + y * stride, size, three, CORNER + 2 + y) }
+        }
+        4 => for y in 0..size { copy_row(mut p, at + y * stride, size, three, CORNER - y) }
+        5 => {
+            for i in 0..2 {
+                std.simd.u8x16.load(two, CORNER + i * 16).store(mut even, 16 + i * 16)
+                std.simd.u8x16.load(three, CORNER + i * 16).store(mut odd, 16 + i * 16)
+            }
+            for i in 1..half {
+                even[16 - i] = three[CORNER + 1 - i * 2]
+                odd[16 - i] = three[CORNER - i * 2]
+            }
+            for y in 0..half {
+                copy_row(mut p, at + y * 2 * stride, size, even, 16 - y)
+                copy_row(mut p, at + (y * 2 + 1) * stride, size, odd, 16 - y)
+            }
+        }
+        6 => {
+            std.simd.u8x16.load(three, CORNER + 1).store(mut even, 66)
+            std.simd.u8x16.load(three, CORNER + 17).store(mut even, 82)
+            for y in 0..size {
+                even[64 - y * 2] = two[CORNER - 1 - y]
+                even[65 - y * 2] = three[CORNER - y]
+            }
+            for y in 0..size { copy_row(mut p, at + y * stride, size, even, 64 - y * 2) }
+        }
+        7 => {
+            for y in 0..size {
+                even[y * 2] = two[CORNER - 2 - y]
+                even[y * 2 + 1] = three[CORNER - 2 - y]
+            }
+            for i in size * 2..size * 3 { even[i] = e[CORNER - size] }
+            for y in 0..size { copy_row(mut p, at + y * stride, size, even, y * 2) }
+        }
+        _ => for y in 0..half {
+            copy_row(mut p, at + y * 2 * stride, size, two, CORNER + 1 + y)
+            copy_row(mut p, at + (y * 2 + 1) * stride, size, three, CORNER + 2 + y)
+        }
+    }
+}
+
+/// Puts a row of a square there, and more to the right of narrow ones: that is still to come.
+@inline(always)
+@overflow(wrap)
+priv fn copy_row(mut p: [u8], at: u64, size: u64, from: [u8], start: u64) {
+    std.simd.u8x16.load(from, start).store(mut p, at)
+    if size == 32 { std.simd.u8x16.load(from, start + 16).store(mut p, at + 16) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fill_row(mut p: [u8], at: u64, size: u64, v: u8) {
+    std.simd.u8x16.splat(v).store(mut p, at)
+    if size == 32 { std.simd.u8x16.splat(v).store(mut p, at + 16) }
+}
+
+// --- From coefficients --------------------------------------------------------------------------
+
+/// `round(16384 * cos(angle * pi / 64))`
+priv const COSINES_64: [i32; 33] = [
+    16384, 16364, 16305, 16207, 16069, 15893, 15679, 15426, 15137, 14811, 14449, 14053, 13623, 13160, 12665, 12140, 11585, 11003, 10394, 9760, 9102, 8423, 7723, 7005, 6270, 5520, 4756, 3981, 3196, 2404, 1606, 804, 0,
+]
+
+@inline(always)
+@overflow(wrap)
+priv fn cosine64(angle: u64) -> i32 {
+    let a = angle & 127
+    if a <= 32 { COSINES_64[a] } else if a <= 64 { -COSINES_64[64 - a] } else if a <= 96 { -COSINES_64[a - 64] } else { COSINES_64[128 - a] }
+}
+
+@inline(always)
+priv fn lots(x: i32) -> simd<i32, 8> { std.simd.i32x8.splat(x) }
+
+@inline(always)
+@overflow(wrap)
+priv fn rounded14(x: simd<i32, 8>) -> simd<i32, 8> { x + lots(8192) >> 14 }
+
+/// Turns two numbers by an angle: `B(a, b, angle, 0)` of clause 8.7.1.1.
+@inline(always)
+@overflow(wrap)
+priv fn rotate(mut t: [simd<i32, 8>; 32], a: u64, b: u64, angle: u64) {
+    let (x, y) = (t[a], t[b])
+    let (c, s) = (lots(cosine64(angle)), lots(cosine64(angle - 32)))
+    t[a] = rounded14(x * c - y * s)
+    t[b] = rounded14(x * s + y * c)
+}
+
+/// The same with the two in each other's place: `B(a, b, angle, 1)`.
+@inline(always)
+@overflow(wrap)
+priv fn rotate_over(mut t: [simd<i32, 8>; 32], a: u64, b: u64, angle: u64) {
+    let (x, y) = (t[a], t[b])
+    let (c, s) = (lots(cosine64(angle)), lots(cosine64(angle - 32)))
+    t[b] = rounded14(x * c - y * s)
+    t[a] = rounded14(x * s + y * c)
+}
+
+/// The sum of two, and their difference: `H(a, b, 0)`.
+@inline(always)
+@overflow(wrap)
+priv fn cross(mut t: [simd<i32, 8>; 32], a: u64, b: u64) {
+    let (x, y) = (t[a], t[b])
+    t[a] = x + y
+    t[b] = x - y
+}
+
+/// The inverse cosine transforms of clause 8.7.1.3, each made of the one half as long. What goes in is in the order of
+/// reversed bits.
+@inline(always)
+priv fn cosines4(mut t: [simd<i32, 8>; 32]) {
+    rotate_over(mut t, 0, 1, 16)
+    rotate(mut t, 2, 3, 24)
+    cross(mut t, 0, 3)
+    cross(mut t, 1, 2)
+}
+
+@inline(always)
+priv fn cosines8(mut t: [simd<i32, 8>; 32]) {
+    cosines4(mut t)
+    rotate(mut t, 4, 7, 28)
+    rotate(mut t, 5, 6, 12)
+    cross(mut t, 4, 5)
+    cross(mut t, 7, 6)
+    rotate_over(mut t, 6, 5, 16)
+    for i in 0..4 { cross(mut t, i, 7 - i) }
+}
+
+@inline(always)
+priv fn cosines16(mut t: [simd<i32, 8>; 32]) {
+    cosines8(mut t)
+    rotate(mut t, 8, 15, 30)
+    rotate(mut t, 9, 14, 14)
+    rotate(mut t, 10, 13, 22)
+    rotate(mut t, 11, 12, 6)
+    cross(mut t, 8, 9)
+    cross(mut t, 11, 10)
+    cross(mut t, 12, 13)
+    cross(mut t, 15, 14)
+    rotate_over(mut t, 14, 9, 24)
+    rotate_over(mut t, 10, 13, 72)
+    cross(mut t, 8, 11)
+    cross(mut t, 9, 10)
+    cross(mut t, 15, 12)
+    cross(mut t, 14, 13)
+    rotate_over(mut t, 13, 10, 16)
+    rotate_over(mut t, 12, 11, 16)
+    for i in 0..8 { cross(mut t, i, 15 - i) }
+}
+
+@inline(always)
+priv fn cosines32(mut t: [simd<i32, 8>; 32]) {
+    cosines16(mut t)
+    rotate(mut t, 16, 31, 31)
+    rotate(mut t, 17, 30, 15)
+    rotate(mut t, 18, 29, 23)
+    rotate(mut t, 19, 28, 7)
+    rotate(mut t, 20, 27, 27)
+    rotate(mut t, 21, 26, 11)
+    rotate(mut t, 22, 25, 19)
+    rotate(mut t, 23, 24, 3)
+    for i in 0..4 {
+        cross(mut t, 16 + i * 4, 17 + i * 4)
+        cross(mut t, 19 + i * 4, 18 + i * 4)
+    }
+    rotate_over(mut t, 30, 17, 28)
+    rotate_over(mut t, 26, 21, 12)
+    rotate_over(mut t, 22, 25, 84)
+    rotate_over(mut t, 18, 29, 68)
+    for i in 0..2 {
+        cross(mut t, 16 + i * 8, 19 + i * 8)
+        cross(mut t, 17 + i * 8, 18 + i * 8)
+        cross(mut t, 23 + i * 8, 20 + i * 8)
+        cross(mut t, 22 + i * 8, 21 + i * 8)
+    }
+    rotate_over(mut t, 29, 18, 24)
+    rotate_over(mut t, 28, 19, 24)
+    rotate_over(mut t, 21, 26, 72)
+    rotate_over(mut t, 20, 27, 72)
+    for i in 0..4 {
+        cross(mut t, 16 + i, 23 - i)
+        cross(mut t, 31 - i, 24 + i)
+    }
+    for i in 0..4 { rotate_over(mut t, 27 - i, 20 + i, 16) }
+    for i in 0..16 { cross(mut t, i, 31 - i) }
+}
+
+/// Two turns whose results are added before they are rounded: `SB(a, b, angle, 1)` for both, and then `SH` for each.
+@inline(always)
+@overflow(wrap)
+priv fn rotate_both(mut t: [simd<i32, 8>; 32], a: u64, b: u64, angle: u64, c: u64, d: u64, other: u64) {
+    let (x, y, z, w) = (t[a], t[b], t[c], t[d])
+    let (cos, sin) = (lots(cosine64(angle)), lots(cosine64(angle - 32)))
+    let (cos2, sin2) = (lots(cosine64(other)), lots(cosine64(other - 32)))
+    let (first, second) = (x * sin + y * cos, x * cos - y * sin)
+    let (third, fourth) = (z * sin2 + w * cos2, z * cos2 - w * sin2)
+    t[a] = rounded14(first + third)
+    t[c] = rounded14(first - third)
+    t[b] = rounded14(second + fourth)
+    t[d] = rounded14(second - fourth)
+}
+
+/// The inverse sine transforms of clauses 8.7.1.6 to 8.7.1.8.
+@inline(always)
+@overflow(wrap)
+priv fn sines4(mut t: [simd<i32, 8>; 32]) {
+    let (a, b, c, d) = (t[0], t[1] * lots(13377), t[2], t[3])
+    let x = a * lots(5283) + c * lots(15212) + d * lots(9929)
+    let y = a * lots(9929) - c * lots(5283) - d * lots(15212)
+    t[0] = rounded14(x + b)
+    t[1] = rounded14(y + b)
+    t[2] = rounded14((a - c + d) * lots(13377))
+    t[3] = rounded14(x + y - b)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sines8(mut t: [simd<i32, 8>; 32]) {
+    let x = t
+    for i in 0..4 {
+        t[i * 2] = x[7 - i * 2]
+        t[i * 2 + 1] = x[i * 2]
+    }
+    rotate_both(mut t, 0, 1, 30, 4, 5, 14)
+    rotate_both(mut t, 2, 3, 22, 6, 7, 6)
+    rotate_both(mut t, 4, 5, 24, 6, 7, 120)
+    cross(mut t, 0, 2)
+    cross(mut t, 1, 3)
+    rotate_over(mut t, 2, 3, 16)
+    rotate_over(mut t, 6, 7, 16)
+    let none = lots(0)
+    let y = t
+    t[1] = none - y[4]
+    t[2] = y[6]
+    t[3] = none - y[2]
+    t[4] = y[3]
+    t[5] = none - y[7]
+    t[6] = y[5]
+    t[7] = none - y[1]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sines16(mut t: [simd<i32, 8>; 32]) {
+    let x = t
+    for i in 0..8 {
+        t[i * 2] = x[15 - i * 2]
+        t[i * 2 + 1] = x[i * 2]
+    }
+    rotate_both(mut t, 0, 1, 31, 8, 9, 15)
+    rotate_both(mut t, 2, 3, 27, 10, 11, 11)
+    rotate_both(mut t, 4, 5, 23, 12, 13, 7)
+    rotate_both(mut t, 6, 7, 19, 14, 15, 3)
+    rotate_both(mut t, 8, 9, 28, 12, 13, 124)
+    rotate_both(mut t, 10, 11, 12, 14, 15, 108)
+    for i in 0..4 { cross(mut t, i, 4 + i) }
+    rotate_both(mut t, 4, 5, 24, 6, 7, 120)
+    rotate_both(mut t, 12, 13, 24, 14, 15, 120)
+    for i in 0..2 {
+        cross(mut t, i, 2 + i)
+        cross(mut t, 8 + i, 10 + i)
+    }
+    rotate(mut t, 2, 3, 48)
+    rotate(mut t, 6, 7, 112)
+    rotate(mut t, 10, 11, 112)
+    rotate(mut t, 14, 15, 48)
+    let none = lots(0)
+    let y = t
+    t[1] = none - y[8]
+    t[2] = y[12]
+    t[3] = none - y[4]
+    t[4] = y[6]
+    t[5] = y[14]
+    t[6] = y[10]
+    t[7] = y[2]
+    t[8] = y[3]
+    t[9] = y[11]
+    t[10] = y[15]
+    t[11] = y[7]
+    t[12] = y[5]
+    t[13] = none - y[13]
+    t[14] = y[9]
+    t[15] = none - y[1]
+}
+
+/// Transforms eight rows or columns with `n` numbers each.
+@overflow(wrap)
+priv fn transform(mut t: [simd<i32, 8>; 32], n: u64, is_sine: bool) {
+    // In a variable of its own the numbers needn't go through memory.
+    let x = t
+    if is_sine {
+        match n {
+            4 => sines4(mut x)
+            8 => sines8(mut x)
+            _ => sines16(mut x)
+        }
+    } else {
+        match n {
+            4 => {
+                x[1] = t[2]
+                x[2] = t[1]
+                cosines4(mut x)
+            }
+            8 => {
+                for i in 0..8 { x[i] = t[REVERSED[i] >> 2] }
+                cosines8(mut x)
+            }
+            16 => {
+                for i in 0..16 { x[i] = t[REVERSED[i] >> 1] }
+                cosines16(mut x)
+            }
+            _ => {
+                for i in 0..32 { x[i] = t[REVERSED[i]] }
+                cosines32(mut x)
+            }
+        }
+    }
+    t = x
+}
+
+/// The numbers up to 31 with their five bits the other way round.
+priv const REVERSED: [u64; 32] = [0, 16, 8, 24, 4, 20, 12, 28, 2, 18, 10, 26, 6, 22, 14, 30, 1, 17, 9, 25, 5, 21, 13, 29, 3, 19, 11, 27, 7, 23, 15, 31]
+
+/// Adds what the coefficients of a square make, and clears them: clause 8.6.2. `levels` has them column by column, with
+/// eight places for each column of four. `kind` has bit 0 for sines down the columns, and bit 1 for sines along the rows;
+/// 4 is for pictures without loss. `count` is how many there are, and `spread` all of their places in one.
+@overflow(wrap)
+fn add_square(mut p: [u8], at: u64, stride: u64, mut levels: [i32], squares: u64, kind: u64, count: u64, spread: u64, mut room: [u8]) {
+    let n: u64 = 4 << squares
+    let shift: i32 = if squares == 0 { 4 } else if squares == 1 { 5 } else { 6 }
+    if kind == 4 {
+        add_lossless(mut p, at, stride, mut levels)
+        return
+    }
+    if count == 1 && kind == 0 {
+        // Only the mean differs.
+        let x = levels[0] * 11585 + 8192 >> 14
+        let by = many((x * 11585 + 8192 >> 14) + (1 << (shift - 1)) >> shift)
+        levels[0] = 0
+        let inside = std.simd.i16x16.select(before(n), by, many(0))
+        for y in 0..n {
+            let i = at + y * stride
+            bytes_of(limited_row(row(p, i) + inside)).store(mut p, i)
+            if n == 32 { bytes_of(limited_row(row(p, i + 16) + inside)).store(mut p, i + 16) }
+        }
+        return
+    }
+    let across = std.num.max(n, 8)
+    let none = lots(0)
+    let t = [none; 32]
+    // The rows, as far down as there are any, eight at once.
+    let groups = ((spread & (across - 1)) >> 3) + 1
+    for g in 0..groups {
+        for j in 0..n {
+            t[j] = std.simd.i32x8.load_slice(levels, j * across + g * 8)
+            none.store_slice(mut levels, j * across + g * 8)
+        }
+        transform(mut t, n, kind & 2 != 0)
+        // Turned around, they are ready for the columns.
+        for j in 0..n / 4 { turned(t[j * 4], t[j * 4 + 1], t[j * 4 + 2], t[j * 4 + 3], mut room, (g * 8 * across + j * 4) * 4, across * 4) }
+    }
+    for g in 0..across / 8 {
+        for i in 0..std.num.min(groups * 8, n) { t[i] = std.simd.i32x8.load(room, (i * across + g * 8) * 4) }
+        for i in groups * 8..n { t[i] = none }
+        transform(mut t, n, kind & 1 != 0)
+        let round = lots(1 << (shift - 1))
+        for i in 0..n {
+            let to = at + i * stride + g * 8
+            add_eight(mut p, to, t[i] + round >> shift, n)
+        }
+    }
+}
+
+/// Adds eight numbers to samples, or four.
+@inline(always)
+@overflow(wrap)
+priv fn add_eight(mut p: [u8], at: u64, by: simd<i32, 8>, n: u64) {
+    let x = by.to_array()
+    let v = [0i16; 16]
+    for i in 0..8 { v[i] = x[i].to_i16() }
+    let v = std.simd.i16x16.from_array(v)
+    if n == 4 { v = std.simd.i16x16.select(before(4), v, many(0)) }
+    bytes_of(limited_row(row(p, at) + v)).store(mut p, at)
+}
+
+/// Turns four rows of eight numbers into eight rows of four, `stride` bytes apart.
+@inline(always)
+@overflow(wrap)
+priv fn turned(a: simd<i32, 8>, b: simd<i32, 8>, c: simd<i32, 8>, d: simd<i32, 8>, mut to: [u8], at: u64, stride: u64) {
+    let rows = [0u8; 128]
+    a.store(mut rows, 0)
+    b.store(mut rows, 32)
+    c.store(mut rows, 64)
+    d.store(mut rows, 96)
+    for h in 0..2 {
+        let (a, b) = (std.simd.u8x16.load(rows, h * 16), std.simd.u8x16.load(rows, 32 + h * 16))
+        let (c, d) = (std.simd.u8x16.load(rows, 64 + h * 16), std.simd.u8x16.load(rows, 96 + h * 16))
+        let (x, y) = (woven4(a, c), woven4(b, d))
+        let (z, w) = (woven4(end(a), end(c)), woven4(end(b), end(d)))
+        let out = [woven4(x, y), woven4(end(x), end(y)), woven4(z, w), woven4(end(z), end(w))]
+        for i in 0..4 { out[i].store(mut to, at + (h * 4 + i) * stride) }
+    }
+}
+
+/// The first two numbers of four bytes of `a` and of `b`, in turns.
+@inline(always)
+priv fn woven4(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    let twice = std.simd.u8x16.from_array([0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 6, 7, 4, 5, 6, 7])
+    let second = std.simd.u8x16.from_array([0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1]) > std.simd.u8x16.splat(0)
+    std.simd.u8x16.select(second, std.simd.u8x16.swizzle(b, twice), std.simd.u8x16.swizzle(a, twice))
+}
+
+/// The transform for pictures without loss, always of 4x4: clause 8.7.1.10.
+@overflow(wrap)
+priv fn add_lossless(mut p: [u8], at: u64, stride: u64, mut levels: [i32]) {
+    let x = [0i32; 16]
+    for i in 0..4 {
+        for j in 0..4 {
+            x[i * 4 + j] = levels[j * 8 + i] >> 2
+            levels[j * 8 + i] = 0
+        }
+        walsh(mut x, i * 4, 1)
+    }
+    for j in 0..4 { walsh(mut x, j, 4) }
+    for i in 0..4 { for j in 0..4 { p[at + i * stride + j] = limited_byte(p[at + i * stride + j].to_i32() + x[i * 4 + j]) } }
+}
+
+@inline
+@overflow(wrap)
+priv fn walsh(mut x: [i32; 16], at: u64, by: u64) {
+    let (a, c, d, b) = (x[at], x[at + by], x[at + by * 2], x[at + by * 3])
+    a += c
+    d -= b
+    let e = a - d >> 1
+    b = e - b
+    c = e - c
+    x[at] = a - b
+    x[at + by] = b
+    x[at + by * 2] = c
+    x[at + by * 3] = d + c
+}
+
+// --- Edges --------------------------------------------------------------------------------------
+
+/// How strong an edge of eight samples is smoothed: how many on each side may change (0 for none, 1 for two, 2 for three
+/// and 3 for seven), and the level.
+@derive(Copy)
+priv struct Vp9Edge {
+    reach: u8
+    level: u8
+}
+
+priv const NO_EDGE: Vp9Edge = Vp9Edge { reach: 0, level: 0 }
+
+/// Smooths the edges between the blocks of the whole picture, in squares of 64 samples: clause 8.8.
+@overflow(wrap)
+fn Vp9.smooth_edges(mut v: Vp9) {
+    let row: u64 = 0
+    while row < v.rows {
+        let col: u64 = 0
+        while col < v.cols {
+            for p in 0..3 { v.smooth_square(p, row, col) }
+            col += 8
+        }
+        row += 8
+    }
+}
+
+/// Smooths one plane of a square: first all edges that go down, and then those that go across. It goes by parts of 8x8
+/// samples, which are blocks of 8x8 in brightness, and four of those in colours, where the first speaks for the others.
+@overflow(wrap)
+priv fn Vp9.smooth_square(mut v: Vp9, p: u64, row: u64, col: u64) {
+    let s: u64 = if p == 0 { 0 } else { 1 }
+    let side: u64 = 8 >> s
+    let (tall, wide) = (std.num.min(v.rows - row + s >> s, side), std.num.min(v.cols - col + s >> s, side))
+    // By part, the edge at its start, and the one in its middle: those that go down, and those that go across.
+    let (down, across) = ([[NO_EDGE; 2]; 64], [[NO_EDGE; 2]; 64])
+    let (any_down, any_across) = (false, false)
+    for i in 0..tall {
+        for k in 0..wide {
+            let (r, c) = (row + (i << s), col + (k << s))
+            let b = v.blocks[v.grid[r * v.cols + c].to_u64()]
+            if b.level == 0 { continue }
+            let size = b.size.to_u64()
+            let squares = if s == 0 { b.squares.to_u64() } else { colour_squares(size, b.squares.to_u64()) }
+            let block = if s == 0 { size } else { std.num.max(size, 6) }
+            // Within blocks that only took others along there are no edges.
+            let inner = b.refs[0] == 0 || !b.skip
+            let reach = if squares == 0 { 1u8 } else if squares == 1 { 2 } else { 3 }
+            let mask = (1u64 << squares) - 1
+            let here = i * 8 + k
+            if c > 0 && (c & (across8(block) - 1) == 0 || k * 2 & mask == 0 && inner) {
+                let x = if squares == 0 && k * 2 & 7 == 0 { 2 } else if s == 1 && reach == 3 && c + 1 == v.cols { 2 } else { reach }
+                down[here][0] = Vp9Edge { reach: x, level: b.level }
+                any_down = true
+            }
+            if r > 0 && (r & (down8(block) - 1) == 0 || i * 2 & mask == 0 && inner) {
+                let x = if squares == 0 && i * 2 & 7 == 0 { 2 } else if s == 1 && reach == 3 && r + 1 == v.rows { 2 } else { reach }
+                across[here][0] = Vp9Edge { reach: x, level: b.level }
+                any_across = true
+            }
+            if squares == 0 && inner {
+                if s == 0 || c + 1 < v.cols {
+                    down[here][1] = Vp9Edge { reach: 1, level: b.level }
+                    any_down = true
+                    if s == 0 || r + 1 < v.rows {
+                        across[here][1] = Vp9Edge { reach: 1, level: b.level }
+                        any_across = true
+                    }
+                }
+            }
+        }
+    }
+    let stride = v.now.stride(p)
+    let start = v.now.place(p, col * 8 >> s, row * 8 >> s)
+    // Two parts at once.
+    if any_down {
+        let i: u64 = 0
+        while i < tall {
+            for k in 0..wide * 2 {
+                let (a, b) = (down[i * 8 + k / 2][k % 2], if i + 1 < tall { down[i * 8 + 8 + k / 2][k % 2] } else { NO_EDGE })
+                if a.reach | b.reach != 0 { smooth_down(mut v.now.planes[p], start + i * 8 * stride + k * 4, stride, a, b, v.limits) }
+            }
+            i += 2
+        }
+    }
+    if any_across {
+        for i in 0..tall * 2 {
+            let k: u64 = 0
+            while k < wide {
+                let here = i / 2 * 8 + k
+                let (a, b) = (across[here][i % 2], if k + 1 < wide { across[here + 1][i % 2] } else { NO_EDGE })
+                if a.reach | b.reach != 0 { smooth_across(mut v.now.planes[p], start + i * 4 * stride + k * 8, stride, a, b, v.limits) }
+                k += 2
+            }
+        }
+    }
+}
+
+/// Smooths 16 rows across an edge that goes down, of which the first sample behind it is at `at`.
+@overflow(wrap)
+priv fn smooth_down(mut p: [u8], at: u64, stride: u64, a: Vp9Edge, b: Vp9Edge, limits: [[i16; 3]; 64]) {
+    let none = std.simd.u8x16.splat(0)
+    let x = [none; 16]
+    let far = std.num.max(a.reach, b.reach) == 3
+    let near = columns(p, at - 4, stride)
+    for i in 0..8 { x[4 + i] = near[i] }
+    if far {
+        let (first, last) = (columns(p, at - 8, stride), columns(p, at, stride))
+        for i in 0..4 {
+            x[i] = first[i]
+            x[12 + i] = last[4 + i]
+        }
+    }
+    let changed = smooth_sixteen(mut x, a, b, limits)
+    if changed == 0 { return }
+    if changed == 3 {
+        let (first, last) = ([none; 8], [none; 8])
+        for i in 0..8 {
+            first[i] = x[i]
+            last[i] = x[8 + i]
+        }
+        put_columns(mut p, at - 8, stride, first)
+        put_columns(mut p, at, stride, last)
+    } else {
+        for i in 0..8 { near[i] = x[4 + i] }
+        put_columns(mut p, at - 4, stride, near)
+    }
+}
+
+/// Eight columns of 16 samples each.
+@inline(always)
+@overflow(wrap)
+priv fn columns(p: [u8], at: u64, stride: u64) -> [simd<u8, 16>; 8] {
+    let x = [std.simd.u8x16.splat(0); 8]
+    for i in 0..8 { x[i] = woven(std.simd.u8x16.load(p, at + i * stride), std.simd.u8x16.load(p, at + (i + 8) * stride)) }
+    weave(weave(weave(x)))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn put_columns(mut p: [u8], at: u64, stride: u64, x: [simd<u8, 16>; 8]) {
+    let x = weave(weave(weave(x)))
+    for i in 0..8 {
+        for h in 0..2 {
+            let to = at + (i * 2 + h) * stride
+            std.simd.u8x16.select(before(8), if h == 0 { x[i] } else { end(x[i]) }, std.simd.u8x16.load(p, to)).store(mut p, to)
+        }
+    }
+}
+
+/// Smooths 16 columns across an edge that goes across.
+@overflow(wrap)
+priv fn smooth_across(mut p: [u8], at: u64, stride: u64, a: Vp9Edge, b: Vp9Edge, limits: [[i16; 3]; 64]) {
+    let x = [std.simd.u8x16.splat(0); 16]
+    let far = std.num.max(a.reach, b.reach) == 3
+    let start = at - stride * 8
+    for i in 4..12 { x[i] = std.simd.u8x16.load(p, start + i * stride) }
+    if far {
+        for i in 0..4 {
+            x[i] = std.simd.u8x16.load(p, start + i * stride)
+            x[12 + i] = std.simd.u8x16.load(p, start + (12 + i) * stride)
+        }
+    }
+    let changed = smooth_sixteen(mut x, a, b, limits)
+    if changed == 0 { return }
+    let reach: u64 = if changed == 3 { 7 } else if changed == 2 { 3 } else { 2 }
+    for i in 8 - reach..8 + reach { x[i].store(mut p, start + i * stride) }
+}
+
+/// Smooths 16 lines of 16 samples, of which the edge is in the middle, the first eight as `a` says and the others as `b`:
+/// clause 8.8.5. Answers how far the changes reach, as in `Vp9Edge`.
+@inline(always)
+@overflow(wrap)
+priv fn smooth_sixteen(mut x: [simd<u8, 16>; 16], a: Vp9Edge, b: Vp9Edge, limits: [[i16; 3]; 64]) -> u8 {
+    let (la, lb) = (limits[(a.level & 63).to_u64()], limits[(b.level & 63).to_u64()])
+    let limit = halves(la[0].to_i32(), lb[0].to_i32())
+    // Nothing is below -1.
+    let edge = halves(if a.reach == 0 { -1 } else { la[1].to_i32() }, if b.reach == 0 { -1 } else { lb[1].to_i32() })
+    let rough = halves(la[2].to_i32(), lb[2].to_i32())
+    let (p3, p2, p1, p0) = (wide16(x[4]), wide16(x[5]), wide16(x[6]), wide16(x[7]))
+    let (q0, q1, q2, q3) = (wide16(x[8]), wide16(x[9]), wide16(x[10]), wide16(x[11]))
+    let (dp, dq) = (apart(p1, p0), apart(q1, q0))
+    let most = apart(p3, p2).max(apart(p2, p1)).max(dp.max(dq)).max(apart(q2, q1).max(apart(q3, q2)))
+    let there = (most <= limit) & (apart(p0, q0) * many(2) + (apart(p1, q1) >> 1) <= edge)
+    if !there.any() { return 0 }
+    // Where it is flat already, it gets smoother: four samples on each side, or eight.
+    let one = many(1)
+    let reach = halves(a.reach.to_i32(), b.reach.to_i32())
+    let flat = there & (dp.max(dq).max(apart(p2, p0).max(apart(q2, q0))).max(apart(p3, p0).max(apart(q3, q0))) <= one) & (reach > one)
+    let changed: u8 = 1
+    // Otherwise only the two next to the edge change, or one if they differ much.
+    let is_rough = dp.max(dq) > rough
+    let by = signed_byte(choose(is_rough, signed_byte(p1 - q1), many(0)) + (q0 - p0) * many(3))
+    let (f1, f2) = (signed_byte(by + many(4)) >> 3, signed_byte(by + many(3)) >> 3)
+    let less = choose(is_rough, many(0), f1 + one >> 1)
+    let out = [p2, p1 + less, p0 + f2, q0 - f1, q1 - less, q2]
+    if flat.any() {
+        changed = 2
+        let sum = p3 * many(3) + p2 * many(2) + p1 + p0 + q0 + many(4)
+        let wide = [sum; 6]
+        wide[1] = sum - p3 - p2 + p1 + q1
+        wide[2] = wide[1] - p3 - p1 + p0 + q2
+        wide[3] = wide[2] - p3 - p0 + q0 + q3
+        wide[4] = wide[3] - p2 - q0 + q1 + q3
+        wide[5] = wide[4] - p1 - q1 + q2 + q3
+        for i in 0..6 { out[i] = choose(flat, wide[i] >> 3, out[i]) }
+    }
+    if flat.any() && (a.reach == 3 || b.reach == 3) {
+        let (p7, p6, p5, p4) = (wide16(x[0]), wide16(x[1]), wide16(x[2]), wide16(x[3]))
+        let (q4, q5, q6, q7) = (wide16(x[12]), wide16(x[13]), wide16(x[14]), wide16(x[15]))
+        let far = apart(p7, p0).max(apart(p6, p0)).max(apart(p5, p0).max(apart(p4, p0))).max(apart(q7, q0).max(apart(q6, q0)).max(apart(q5, q0).max(apart(q4, q0))))
+        let deep = flat & (far <= one) & (reach > many(2))
+        if deep.any() {
+            changed = 3
+            let y = [p7, p6, p5, p4, p3, p2, p1, p0, q0, q1, q2, q3, q4, q5, q6, q7]
+            let sum = p7 * many(7) + p6 * many(2) + p5 + p4 + p3 + p2 + p1 + p0 + q0 + many(8)
+            for i in 1..15 {
+                let v = choose(deep, sum >> 4, if i >= 5 && i < 11 { limited_row(out[i - 5]) } else { y[i] })
+                if i < 14 { sum = sum - y[if i < 8 { 0 } else { i - 7 }] - y[i] + y[i + 1] + y[if i < 7 { i + 8 } else { 15 }] }
+                x[i] = std.simd.u8x16.select(there, bytes_of(v), x[i])
+            }
+            return changed
+        }
+    }
+    for i in 0..6 { x[5 + i] = std.simd.u8x16.select(there, bytes_of(limited_row(out[i])), x[5 + i]) }
+    changed
+}
+
+/// Limited to what fits in a byte with a sign.
+@inline(always)
+priv fn signed_byte(v: simd<i16, 16>) -> simd<i16, 16> { v.max(many(-128)).min(many(127)) }

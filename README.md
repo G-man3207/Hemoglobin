@@ -17,12 +17,19 @@ Needs [Blood](https://blood-lang.org) 0.0.22; `workspace.blood` picks the versio
     blood pkg fetch
     blood build hemo.main -o ./hemo
 
+`tools/appimage.py ./hemo` puts that into an AppImage of 9 MB, which runs on any Linux for x86-64 with glibc 2.36 or later. The desktop file and what software centres show are in `packaging`.
+
 ## Browse
 
     ./hemo                          # opens a window
     ./hemo news.ycombinator.com
 
-PDF files open like pages.
+<picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/window-dark.png">
+    <img src="docs/assets/window-light.png" alt="An empty tab in the Hemoglobin window: the logo, the address bar in the middle, and below it five sites that the user often goes to.">
+</picture>
+
+An empty tab lists where you often go. It is drawn by the window, so no website can open or read it. PDF files open like pages.
 
 `Ctrl+L` address, `Ctrl+T` new tab, `Ctrl+W` close, `Ctrl+Shift+T` open it again, `Ctrl+F` find, `Ctrl` with `+` and `-` zoom, `Alt+Left` back, `F5` reload, `F11` full screen.
 

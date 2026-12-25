@@ -176,6 +176,12 @@ test "ports go from page to page, and what is said to them follows" {
             let last = if here[0] is .PortPosted { ports, .. } { ports[0] } else { 0 }
             b.say(two, .PortOpen(last))
             assert b.sent(two).any({ m => m is .PortPosted { data, .. } && data == [6] }) && b.lines.len() == 2
+            // What was said before the end arrives, even if nobody listens yet.
+            b.say(top, .Post { to: 5, data: [1], target: "*", ports: [9] })
+            b.say(top, .PortPost { port: 9, data: [7], ports: [] })
+            b.say(top, .PortClose(9))
+            let got = b.sent(one)
+            assert got.len() == 3 && got[1] is .PortPosted { data, .. } && data == [7] && got[2] is .PortClosed(_)
             b.drop_page(two)
             assert b.lines.is_empty() && b.sent(top).count({ m => m is .PortClosed(_) }) == 2
         }
@@ -406,6 +412,202 @@ test "what is behind a blob: address comes from the page that made it" {
             let _ = b.sent(worker)
             b.say(nobody, .Broadcast { name: "c", data: [1] })
             assert b.sent(worker).len() == 1 && !b.sent(stranger).any({ m => m is .Broadcast { .. } })
+        }
+    } }
+}
+
+/// The answer of a page's caches.
+priv fn cached(mut b: Browser, number: u32, ask: page.CacheAsk) -> page.CacheAnswer needs { Machine } {
+    let _ = b.sent(number)
+    b.say(number, .Cache { id: 1, ask: ask.clone() })
+    for m in b.sent(number) { if m is .Cached { answer, .. } { return answer.clone() } }
+    .Full
+}
+
+test "caches are those of their origin, and are there again the next time" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(false) { mut b =>
+            let (_, one) = b.pretend_tab("https://a.example/")
+            let (_, other) = b.pretend_tab("https://b.example/")
+            let entry = page.CacheEntry { url: "https://a.example/x", asked: [("accept", "a")], kind: "basic", address: "https://a.example/x", redirected: false, status: 200, status_text: "", headers: [("vary", "accept")], body: [1, 2, 3] }
+            let like = page.CacheMatch { url: .Some("https://a.example/x"), headers: [("accept", "a")] }
+            assert cached(mut b, one, .Has("v")) is .Number(0)
+            let id = if cached(mut b, one, .Open("v")) is .Number(n) { n } else { 0 }
+            assert id != 0 && cached(mut b, one, .Open("v")) is .Number(n) && n == id && cached(mut b, other, .Names) is .Names(all) && all.is_empty()
+            // The same request takes the place of the old one, another `accept` doesn't.
+            for (accept, byte) in [("a", 1u8), ("b", 2), ("a", 3)] {
+                assert cached(mut b, one, .Put { cache: id, entries: [page.CacheEntry { asked: [("accept", accept.clone())], body: [byte], ..entry.clone() }] }) is .Number(1)
+            }
+            let folder = "${b.profile.folder}/caches/${file_name("https://a.example")}"
+            assert (std.sys.Fs.list(folder) ?? []).len() == 2
+            for round in 0..2u64 {
+                // The second time all of it comes from the disk, without a file that nobody knows.
+                if round == 1 {
+                    std.sys.Fs.write_atomic("$folder/99", "x") ?? ()
+                    b.save_caches()
+                    b.caches = []
+                    id = if cached(mut b, one, .Open("v")) is .Number(n) { n } else { 0 }
+                    assert (std.sys.Fs.list(folder) ?? []).len() == 3
+                }
+                let found = cached(mut b, one, .Find { cache: id, name: .None, like: like.clone(), all: true, bodies: true })
+                assert found is .Entries(all) && all.len() == 1 && all[0].body == [3] && all[0].address == entry.address
+                assert cached(mut b, one, .Find { cache: 0, name: .Some("w"), like: like.clone(), all: true, bodies: true }) is .Entries(all) && all.is_empty()
+                assert cached(mut b, one, .Find { cache: 0, name: .None, like: page.CacheMatch { url: .None }, all: true, bodies: false }) is .Entries(all) && all.len() == 2
+            }
+            assert cached(mut b, one, .Put { cache: id, entries: [page.CacheEntry { body: Vec.zeroed_u8(1000), ..entry.clone() }] }) is .Number(1) && b.caches[0].size > 1000
+            assert cached(mut b, one, .Remove { cache: id, like: page.CacheMatch { any_vary: true, ..like.clone() } }) is .Number(2) && b.caches[0].size == 0
+            assert cached(mut b, one, .Delete("v")) is .Number(1) && cached(mut b, one, .Delete("v")) is .Number(0)
+            b.save_caches()
+            assert (std.sys.Fs.list(folder) ?? []).is_empty()
+        }
+    } }
+}
+
+/// The number of the event of this kind that a service worker got since the last time.
+priv fn Browser.event_for(mut b: Browser, number: u32, kind: str) -> u32 {
+    for m in b.sent(number) {
+        let .Event { id, event } = m else { continue }
+        if (match event { .Install => "install", .Activate => "activate", .Fetch { request, .. } => request.url.clone(), .Message { .. } => "message" }) == kind { return id }
+    }
+    0
+}
+
+/// The server has this script for the service worker that is on its way.
+priv fn Browser.answer_script(mut b: Browser, script: str) -> u32 needs { Machine } {
+    let runner = b.jobs[0].runner
+    b.hear_for(runner, .Head(page.Head { id: 0, url: "https://a.example/js/sw.js", redirected: false, status: 200, status_text: "", headers: [("content-type", "text/javascript"), ("service-worker-allowed", "/")], visibility: .Basic }))
+    b.hear_for(runner, .Body { id: 0, data: std.bytes.of_str(script), done: true })
+    runner
+}
+
+test "a service worker comes, answers for the network, and makes way for the next" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(false) { mut b =>
+            let (_, one) = b.pretend_tab("https://a.example/")
+            let (_, other) = b.pretend_tab("https://b.example/")
+            let register = page.ServiceAsk.Register { url: "https://a.example/js/sw.js", scope: "https://a.example/", module: false, imports: "imports" }
+            // Only where the server lets it, and only for its own origin.
+            b.say(one, .Service { id: 5, ask: register.clone() })
+            let runner = b.jobs[0].runner
+            b.hear_for(runner, .Head(page.Head { id: 0, url: "https://a.example/js/sw.js", redirected: false, status: 200, status_text: "", headers: [("content-type", "text/javascript")], visibility: .Basic }))
+            assert b.sent(one).any({ m => m is .Serviced { id: 5, answer: .Failed { why, .. } } && why.contains("max scope allowed ('https://a.example/js/')") }) && b.page(runner).is_none() && b.jobs.is_empty()
+            b.say(other, .Service { id: 4, ask: register.clone() })
+            assert b.sent(other)[0] is .Serviced { id: 4, answer: .Failed { name: "SecurityError", .. } }
+
+            b.say(one, .Service { id: 6, ask: register.clone() })
+            let runner = b.answer_script("one")
+            assert b.sent(runner).any({ m => m is .Open(o) && o.kind is .Worker && o.worker != 0 && o.origin == "https://a.example" })
+            assert b.sent(one).is_empty()
+            b.say(runner, .Service { id: 0, ask: .Ready { fetches: true } })
+            assert b.sent(one).any({ m => m is .Serviced { id: 6, answer: .Registrations(all) } && all[0].workers.len() == 1 && all[0].workers[0].state is .Installing })
+            let install = b.event_for(runner, "install")
+            b.say(runner, .EventDone { id: install, ok: true })
+            let activate = b.event_for(runner, "activate")
+            assert install != 0 && activate != 0 && b.jobs.is_empty()
+            // What is there already goes on without it, until it claims its pages.
+            let wanted = page.Request {
+                id: 7, url: "https://a.example/x", method: "GET", headers: [], body: [], purpose: .Fetch, mode: .Cors, credentials: .SameOrigin,
+                redirect: .Follow, cache: .Default, referrer: "", referrer_policy: "", integrity: "",
+            }
+            b.say(one, .Fetch(wanted.clone()))
+            assert b.servings.is_empty()
+            b.say(runner, .Service { id: 8, ask: .Claim })
+            assert b.sent(one).any({ m => m is .Registration { controls: true, .. } }) && b.pages[b.page(one) ?? 0].controller != 0 && b.pages[b.page(other) ?? 0].controller == 0
+            // Requests wait until it is active.
+            b.say(one, .Fetch(wanted.clone()))
+            assert b.event_for(runner, "https://a.example/x") == 0
+            b.say(runner, .EventDone { id: activate, ok: true })
+            let ask = b.event_for(runner, "https://a.example/x")
+            assert ask != 0
+            let _ = b.sent(one)
+            let head = page.Head { id: 0, url: "", redirected: false, status: 201, status_text: "", headers: [("content-type", "text/x")], visibility: .Basic }
+            // Nobody else can answer, and nobody twice.
+            b.say(one, .Serve { id: ask, part: .Head(head.clone()) })
+            b.say(runner, .Serve { id: ask, part: .Head(head.clone()) })
+            b.say(runner, .Serve { id: ask, part: .Pass })
+            b.say(runner, .Serve { id: ask, part: .Body { data: [1], done: false } })
+            b.say(runner, .Serve { id: ask, part: .Body { data: [2], done: true } })
+            b.say(runner, .Serve { id: ask, part: .Body { data: [3], done: true } })
+            let got = b.sent(one)
+            assert got.len() == 3 && got[0] is .Head(h) && h.id == 7 && h.status == 201 && h.url == wanted.url && got[2] is .Body { id: 7, data, done: true } && data == [2]
+            b.say(runner, .EventDone { id: ask, ok: true })
+            // It sends a request elsewhere, and hears of that one, too. Then the page is no longer interested.
+            b.say(one, .Fetch(page.Request { id: 8, url: "https://a.example/old", method: "POST", body: [1], ..wanted.clone() }))
+            let ask = b.event_for(runner, "https://a.example/old")
+            b.say(runner, .Serve { id: ask, part: .Head(page.Head { status: 302, headers: [("location", "https://a.example/new")], ..head.clone() }) })
+            let ask = b.event_for(runner, "https://a.example/new")
+            assert b.servings.len() == 1 && b.servings[0].request.method == "GET" && b.servings[0].request.body.is_empty()
+            b.say(runner, .Serve { id: ask, part: .Head(head.clone()) })
+            assert b.sent(one)[0] is .Head(h) && h.id == 8 && h.redirected && h.url == "https://a.example/new"
+            b.say(one, .Abort(8))
+            assert b.servings.is_empty() && b.sent(runner).any({ m => m is .Unwanted(x) && x == ask })
+            // What it can't see itself is only for those who don't have to see it either.
+            for (mode, gets) in [(page.RequestMode.NoCors, true), (.Cors, false)] {
+                b.say(one, .Fetch(page.Request { mode, ..wanted.clone() }))
+                b.say(runner, .Serve { id: b.event_for(runner, "https://a.example/x"), part: .Unseen { id: 1, url: "https://b.example/" } })
+                assert b.sent(one)[0] is .Head(page.Head { visibility: .Opaque, status: 0, .. }) == gets
+            }
+            b.calls = []
+
+            // A document that it makes, at the address that was asked for.
+            let tab = b.open_tab("https://a.example/deep/page", true)
+            let ask = b.event_for(runner, "https://a.example/deep/page")
+            b.say(runner, .Serve { id: ask, part: .Head(page.Head { url: "https://a.example/index.html", headers: [("content-type", "text/html")], ..head.clone() }) })
+            let t = b.tab(tab) ?? 0
+            let live = b.tabs[t].live
+            assert b.tabs[t].url == "https://a.example/deep/page" && b.net.origin(live) == "https://a.example" && b.pages[b.page(live) ?? 0].controller != 0
+            b.say(runner, .Serve { id: ask, part: .Body { data: std.bytes.of_str("<p>x"), done: true } })
+            assert b.sent(live).any({ m => m is .Open(o) && o.controller is .Some(r) && r.workers[0].state is .Activated })
+
+            // Its process ends, and another one comes when somebody needs it. Then it has the script that is kept.
+            b.drop_page(runner)
+            b.say(one, .Fetch(wanted.clone()))
+            let again = b.pages[b.pages.find_index({ p => p.role is .Service(_) }) ?? 0].number
+            assert again != runner && b.sent(again).any({ m => m is .Body { data, done: true, .. } && data == std.bytes.of_str("one") })
+            // It crashes with the request: the network answers instead.
+            b.lose_page(again, "x")
+            assert b.servings.is_empty() && b.calls.is_empty()
+
+            // The same scripts again change nothing. With another one the next worker comes, and waits until no page needs the old one.
+            let id = b.pages[b.page(one) ?? 0].controller
+            b.services[0].all[0].workers[0].files.push(page.ServiceFile { url: "https://a.example/more.js", media_type: "text/javascript", data: std.bytes.of_str("more") })
+            let next: u32 = 0
+            for text in ["more", "less"] {
+                b.say(one, .Service { id: 9, ask: .Update(id) })
+                next = b.answer_script("one")
+                b.hear_for(next, .Head(text_head("https://a.example/more.js", "text/javascript")))
+                b.hear_for(next, .Body { id: 0, data: std.bytes.of_str(text), done: true })
+                assert b.services[0].all[0].workers.len() == (if text == "more" { 1 } else { 2 })
+            }
+            b.say(next, .Service { id: 0, ask: .Ready { fetches: false } })
+            let install = b.event_for(next, "install")
+            b.say(next, .EventDone { id: install, ok: true })
+            assert b.services[0].all[0].workers.len() == 2 && b.event_for(next, "activate") == 0
+            b.close_tab(tab)
+            assert b.services[0].all[0].workers.len() == 2
+            // Nor before the old one is through with what it does.
+            let old = b.services[0].all[0].workers[0].id
+            b.say(one, .Service { id: 0, ask: .Tell { worker: old, data: [], ports: [] } })
+            b.drop_page(one)
+            assert b.services[0].all[0].workers.len() == 2
+            let busy = b.service_page(old) ?? 0
+            b.say(busy, .EventDone { id: b.event_for(busy, "message"), ok: true })
+            assert b.services[0].all[0].workers.len() == 1 && b.page(busy).is_none()
+            let activate = b.event_for(next, "activate")
+            b.say(next, .EventDone { id: activate, ok: true })
+            // It is there again after a new start, and gone after somebody wants that.
+            b.services = []
+            let (_, two) = b.pretend_tab("https://a.example/z")
+            let _ = b.sent(two)
+            b.say(two, .Service { id: 10, ask: .Find("https://a.example/z") })
+            let got = b.sent(two)
+            assert got[0] is .Serviced { answer: .Registrations(all), .. } && all.len() == 1 && all[0].workers[0].state is .Activated
+            assert b.services[0].all[0].workers[0].files.len() == 1
+            b.say(two, .Service { id: 11, ask: .Unregister(b.services[0].all[0].id) })
+            assert b.services[0].all.is_empty() && b.sent(two).any({ m => m is .Serviced { id: 11, answer: .Done(true) } })
+            b.services = []
+            b.say(two, .Service { id: 12, ask: .All })
+            assert b.sent(two)[0] is .Serviced { answer: .Registrations(all), .. } && all.is_empty()
         }
     } }
 }

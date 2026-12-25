@@ -1,0 +1,251 @@
+/// `caches`: answers that the scripts of an origin keep for later. What they are is in memory, and the bodies are in files if the
+/// profile has a name.
+namespace hemo
+
+struct CacheStore {
+    /// `Page.storage` of those who share it.
+    owner: str
+    caches: Vec<StoredCache> = []
+    size: u64 = 0
+    /// The number of the last file.
+    last: u64 = 0
+    /// The index on the disk is an old one.
+    changed: bool = false
+}
+
+struct StoredCache {
+    id: u32
+    name: str
+    entries: Vec<StoredEntry> = []
+}
+
+@derive(bind.Pack)
+struct StoredEntry {
+    /// Without its body, if that is in a file.
+    about: page.CacheEntry
+    size: u64
+    file: u64 = 0
+}
+
+@derive(bind.Pack)
+priv struct CacheIndex { format: u32, owner: str, last: u64, caches: Vec<(str, Vec<StoredEntry>)> }
+
+/// Another one when `CacheIndex` changes. Then what is on the disk doesn't count any more.
+priv const CACHE_FORMAT: u32 = 1
+/// How much one origin may keep in its caches, in bytes, and all of them together: as far as they are in memory, and on the disk.
+priv const MAX_CACHE: u64 = 512 * 1024 * 1024
+priv const MAX_CACHES: u64 = 2 * MAX_CACHE
+priv const MAX_CACHES_ON_DISK: u64 = 8 * MAX_CACHE
+/// An answer to a page has to fit in a message.
+priv const MAX_FOUND: u64 = MAX_MESSAGE - 16 * 1024 * 1024
+
+/// `Out.Cache`
+fn Browser.ask_cache(mut b: Browser, number: u32, id: u32, move ask: page.CacheAsk) needs { Machine } {
+    let k = b.cache_store(number) ?? return
+    let fresh = b.last + 1
+    let kept: u64 = 0
+    for s in b.caches { kept += s.size }
+    let (folder, room) = (b.cache_folder(k), std.num.min(MAX_CACHE.saturating_sub(b.caches[k].size), MAX_CACHES.saturating_sub(kept)))
+    if ask is .Open(_) { let _ = b.take_number() }
+    let answer = b.caches[k].answer(move ask, fresh, folder, room)
+    if b.caches[k].changed { b.save_soon() }
+    if b.page(number) is .Some(i) { b.pages[i].send(.Cached { id, answer }) }
+}
+
+/// The caches of the origin of a page. They are read from the disk when somebody wants them for the first time.
+priv fn Browser.cache_store(mut b: Browser, number: u32) -> Option<u64> needs { Machine } {
+    let owner = b.pages[b.page(number)?].storage.clone()
+    if owner == "" { return .None }
+    if b.caches.find_index({ s => s.owner == owner }) is .Some(k) { return .Some(k) }
+    if b.profile.folder != "" && b.caches.is_empty() { tidy_caches("${b.profile.folder}/caches") }
+    let s = CacheStore { owner: owner.clone() }
+    b.caches.push(move s)
+    let k = b.caches.len() - 1
+    let folder = b.cache_folder(k)
+    if folder == "" { return .Some(k) }
+    if (try unpack<CacheIndex>(std.sys.Fs.read("$folder/index") ?? [])) is .Ok(x) && x.format == CACHE_FORMAT && x.owner == owner {
+        b.caches[k].last = x.last
+        for (name, entries) in x.caches {
+            let id = b.take_number()
+            for e in entries { b.caches[k].size += e.size }
+            b.caches[k].caches.push(StoredCache { id, name: name.clone(), entries: entries.clone() })
+        }
+    }
+    // What was written after the index is of nobody.
+    for f in std.sys.Fs.list(folder) ?? [] {
+        let file = std.num.parse_u64(f.name) ?? continue
+        if !b.caches[k].caches.any({ c => c.entries.any({ e => e.file == file }) }) { std.sys.Fs.remove("$folder/$file") ?? () }
+    }
+    .Some(k)
+}
+
+/// Where the files of an origin are, or nothing when nothing is kept.
+priv fn Browser.cache_folder(b: Browser, k: u64) -> str { if b.profile.folder == "" { "" } else { "${b.profile.folder}/caches/${file_name(b.caches[k].owner)}" } }
+
+/// Does what a script asks. `fresh` is the number for a new cache, and `room` how many more bytes fit.
+priv fn CacheStore.answer(mut s: CacheStore, move ask: page.CacheAsk, fresh: u32, folder: str, room: u64) -> page.CacheAnswer needs { std.sys.Fs, std.os.Libc } {
+    match move ask {
+        .Open(name) => {
+            if s.named(name) is .Some(i) { return .Number(s.caches[i].id) }
+            if s.caches.len() >= 10_000 || name.len() > room { return .Full }
+            s.caches.push(StoredCache { id: fresh, name: move name })
+            s.changed = true
+            .Number(fresh)
+        }
+        .Has(name) => .Number(if s.named(name) is .Some(i) { s.caches[i].id } else { 0 })
+        .Delete(name) => {
+            let i = s.named(name) ?? return .Number(0)
+            s.remove(i, page.CacheMatch { url: .None }, folder)
+            let _ = s.caches.try_remove(i)
+            s.changed = true
+            .Number(1)
+        }
+        .Names => .Names([c.name.clone() for c in s.caches])
+        .Find { cache, name, like, all, bodies } => {
+            let out: Vec<page.CacheEntry> = []
+            let size: u64 = 0
+            for c in s.caches {
+                if cache != 0 && c.id != cache || cache == 0 && name is .Some(n) && c.name != n { continue }
+                for e in c.entries {
+                    if !is_answer(e.about, like) { continue }
+                    let about = e.about.clone()
+                    if bodies {
+                        size += e.size
+                        if size > MAX_FOUND { return .Full }
+                        // Somebody may have cleaned up.
+                        if e.file != 0 { about.body = std.sys.Fs.read("$folder/${e.file}") ?? continue }
+                    }
+                    out.push(move about)
+                    if !all { return .Entries(move out) }
+                }
+            }
+            .Entries(move out)
+        }
+        .Put { cache, entries } => {
+            let i = s.caches.find_index({ c => c.id == cache }) ?? return .Number(0)
+            let size: u64 = 0
+            for e in entries { size += weight_of(e) }
+            if size > room { return .Full }
+            if folder != "" { make_private(folder) }
+            for e in move entries {
+                s.remove(i, page.CacheMatch { url: .Some(e.url.clone()), headers: e.asked.clone() }, folder)
+                let stored = StoredEntry { size: weight_of(e), about: move e }
+                if folder != "" && !stored.about.body.is_empty() {
+                    s.last += 1
+                    if (try std.sys.Fs.write_atomic("$folder/${s.last}", stored.about.body)).is_err() { return .Full }
+                    stored.file = s.last
+                    stored.about.body = []
+                }
+                s.size += stored.size
+                s.caches[i].entries.push(move stored)
+            }
+            s.changed = true
+            .Number(1)
+        }
+        .Remove { cache, like } => {
+            let i = s.caches.find_index({ c => c.id == cache }) ?? return .Number(0)
+            .Number(s.remove(i, like, folder).to_u32())
+        }
+    }
+}
+
+priv fn CacheStore.named(s: CacheStore, name: str) -> Option<u64> { s.caches.find_index({ c => c.name == name }) }
+
+/// Takes what is kept for such requests out of a cache. Answers how many that were.
+priv fn CacheStore.remove(mut s: CacheStore, i: u64, like: page.CacheMatch, folder: str) -> u64 needs { std.sys.Fs } {
+    let before = s.caches[i].entries.len()
+    for e in s.caches[i].entries {
+        if !is_answer(e.about, like) { continue }
+        s.size -= e.size
+        if e.file != 0 { std.sys.Fs.remove("$folder/${e.file}") ?? () }
+    }
+    s.caches[i].entries.retain { e => !is_answer(e.about, like) }
+    let count = before - s.caches[i].entries.len()
+    if count != 0 { s.changed = true }
+    count
+}
+
+priv fn weight_of(e: page.CacheEntry) -> u64 {
+    let size: u64 = 200 + e.url.len() + e.address.len() + e.status_text.len() + e.kind.len() + e.body.len()
+    for (name, value) in e.asked { size += 50 + name.len() + value.len() }
+    for (name, value) in e.headers { size += 50 + name.len() + value.len() }
+    size
+}
+
+/// Whether an entry is for such a request.
+priv fn is_answer(e: page.CacheEntry, like: page.CacheMatch) -> bool {
+    let .Some(address) = like.url else { return true }
+    if bare(e.url, like.any_search) != bare(address, like.any_search) { return false }
+    if like.any_vary { return true }
+    for (name, value) in e.headers {
+        if !std.text.eq_ignore_ascii_case(name, "vary") { continue }
+        for field in value.split(",") { if value_of(e.asked, field.trim()) != value_of(like.headers, field.trim()) { return false } }
+    }
+    true
+}
+
+priv fn value_of(headers: Vec<(str, str)>, name: str) -> str {
+    let all = [x.1.clone() for x in headers if std.text.eq_ignore_ascii_case(x.0, name)]
+    std.text.join(all, ", ")
+}
+
+/// An address without its fragment, or also without what is after the `?`.
+priv fn bare(address: str, no_search: bool) -> str {
+    let end = address.find("#") ?? address.len()
+    if no_search { end = std.num.min(end, address.find("?") ?? end) }
+    address[..end].clone()
+}
+
+test "what counts as the same request" {
+    let e = page.CacheEntry {
+        url: "https://a.example/x?1", asked: [("Accept", "a")], kind: "basic", address: "", redirected: false, status: 200, status_text: "",
+        headers: [("Vary", "accept, X-Other")], body: [],
+    }
+    for (url, accept, any_search, any_vary, want) in [
+        ("https://a.example/x?1", "a", false, false, true), ("https://a.example/x?1#y", "a", false, false, true), ("https://a.example/x?2", "a", false, false, false),
+        ("https://a.example/x", "a", true, false, true), ("https://a.example/x?1", "b", false, false, false), ("https://a.example/x?1", "b", false, true, true),
+        ("https://a.example/xy", "a", true, true, false),
+    ] { assert is_answer(e, page.CacheMatch { url: .Some(url.clone()), headers: [("accept", accept.clone())], any_search, any_vary }) == want }
+    assert is_answer(e, page.CacheMatch { url: .None })
+}
+
+// --- On the disk --------------------------------------------------------------------------------
+
+/// Writes down what is in the caches that changed.
+fn Browser.save_caches(mut b: Browser) needs { std.sys.Fs, std.os.Libc } {
+    for k in 0..b.caches.len() {
+        let folder = b.cache_folder(k)
+        if !b.caches[k].changed || folder == "" { continue }
+        b.caches[k].changed = false
+        if b.caches[k].caches.is_empty() {
+            std.sys.Fs.remove_tree(folder) ?? ()
+            continue
+        }
+        make_private(folder)
+        let index = CacheIndex { format: CACHE_FORMAT, owner: b.caches[k].owner.clone(), last: b.caches[k].last, caches: [(c.name.clone(), c.entries.clone()) for c in b.caches[k].caches] }
+        std.sys.Fs.write_atomic("$folder/index", pack(index)) ?? ()
+    }
+}
+
+/// Takes away what nobody changed for the longest time, when all together is too much.
+priv fn tidy_caches(folder: str) needs { std.sys.Fs } {
+    let all: Vec<(i64, u64, str)> = []
+    let sum: u64 = 0
+    for owner in std.sys.Fs.list(folder) ?? [] {
+        let path = "$folder/${owner.name}"
+        let (size, last) = (0u64, 0i64)
+        for f in std.sys.Fs.list(path) ?? [] {
+            let about = std.sys.Fs.stat("$path/${f.name}") ?? continue
+            size += about.len
+            last = std.num.max(last, about.modified.ns)
+        }
+        sum += size
+        all.push((last, size, move path))
+    }
+    all.sort_by({ a, b => a.0.cmp(b.0) })
+    for (_, size, path) in all {
+        if sum <= MAX_CACHES_ON_DISK { return }
+        std.sys.Fs.remove_tree(path) ?? ()
+        sum -= size
+    }
+}

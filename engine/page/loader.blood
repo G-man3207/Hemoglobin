@@ -9,6 +9,8 @@ pub struct Loader {
     /// How the document is shown, and its bytes if it isn't read as it comes.
     shape: Shape
     whole: Vec<u8>
+    /// The server had no document: `Out.Missing`.
+    pub is_missing: bool = false
     loads: Vec<Load>
     /// Loads that have ended and wait for their turn.
     arrived: std.VecDeque<Load>
@@ -47,9 +49,15 @@ pub struct Loader {
     blocking: Vec<dom.NodeId>
     /// `@import`s on their way, by the element whose sheet needs them.
     imports: Vec<(u32, dom.NodeId)>
-    /// The address of the picture that an element shows or waits for, and how it is with that address.
+    /// The elements whose sheet misses one of them.
+    lacking: Vec<dom.NodeId> = []
+    /// The address of the picture that an element shows or waits for, empty if there was none, and how it is with that address.
     shown: Map<u32, str>
     pictures: Map<str, PictureState>
+    /// How it asked for that: whoever wants to do it in another way loads it again.
+    asked_as: Map<u32, (RequestMode, Credentials, u8)> = Map.new()
+    /// The `<img>`s that a script changed, which look what to show once it is through, and whether they load it again anyway.
+    due: Vec<(dom.NodeId, bool)> = []
     /// `<img loading=lazy>` that nobody has come near yet.
     lazy: Vec<dom.NodeId>
     /// The whole page is wanted now, not only what is near the view.
@@ -193,6 +201,8 @@ pub fn Loader.holds(l: Loader) -> Vec<dom.NodeId> {
 pub fn Page.forget_gone(mut p: Page) {
     let d: view dom.Dom = p.dom
     p.loader.shown.retain { n, _ => d.kind(dom.NodeId { i: n }) != .Free }
+    p.loader.asked_as.retain { n, _ => d.kind(dom.NodeId { i: n }) != .Free }
+    p.loader.due.retain { x => d.kind(x.0) != .Free }
     p.loader.links.retain { n, _ => d.kind(dom.NodeId { i: n }) != .Free }
     p.loader.sources.retain { n, _ => d.kind(dom.NodeId { i: n }) != .Free }
     p.loader.lazy.retain { n => d.kind(n) != .Free }
@@ -237,12 +247,14 @@ fn Page.open(mut p: Page, move o: Opening) {
     p.vm.zone_name = o.zone_name.clone()
     p.css.told = o.costume.features.clone()
     if o.languages.len() > 0 { p.vm.locale = o.languages[0].clone() }
+    p.fonts.set_language(p.vm.locale)
     p.loader.scroll = if o.scroll_y > 0.0 { .Some(o.scroll_y) } else { .None }
     p.started = p.now - o.waited.max(0.0).min(600000.0)
     p.loader.loads.push(Load {
         id: 0, what: .Document, asked: o.url.clone(), url: o.url.clone(), head: .None, data: [], problem: .None, holds: true,
     })
     p.opening = move o
+    if p.opening.seen is .Some(all) { for mark in all { let _ = p.dom.seen.insert(mark) } }
     p.note_request(0, p.opening.url, "navigation")
     p.inherit(p.opening.policies)
     // The page around a frame gives it the focus.
@@ -481,7 +493,13 @@ priv fn Page.arrive(mut p: Page, move l: Load) {
     // Policies have said why themselves.
     if l.problem is .Some(why) && why != "" && !(l.what is .Hint(_) | .Document | .Map(_)) { p.say(.Error, "Failed to load ${shortest(l.url)}: $why") }
     match l.what {
-        .Document => p.end_document(l.head)
+        .Document => {
+            if p.opening.kind == .Frame && (l.problem.is_some() || l.head is .Some(h) && h.status >= 400) {
+                p.loader.is_missing = true
+                p.out.push(.Missing)
+            }
+            p.end_document(l.head)
+        }
         .Script(n, terms) => p.script_came(n, terms, l)
         .Module(key, _, terms) => p.module_came(key, terms, l)
         .Sheet(n) => p.sheet_came(n, l)
@@ -614,9 +632,10 @@ priv fn Page.end_document(mut p: Page, h: Option<Head>) {
         if h is .Some(x) && x.url.starts_with("blob:") { p.begin_picture("data:${type_in(x.headers)};base64,${std.enc.base64_str(p.loader.whole, .Standard)}") }
         p.loader.whole = []
     } else if p.loader.shape == .Xml {
+        let is_text = std.bytes.is_valid_utf8(p.loader.whole)
         let text = p.loader.decoder.push(p.loader.whole, true)
         p.loader.whole = []
-        let ok = try { p.dom.parse_xml(dom.DOCUMENT, text)?; true } catch { dom.BadXml { .. } => false }
+        let ok = (is_text || p.encoding() != "UTF-8") && try { p.dom.parse_xml(dom.DOCUMENT, text)?; true } catch { dom.BadXml { .. } => false }
         if !ok {
             p.dom.nodes[dom.DOCUMENT.i].text = ""
             p.loader.parser.feed("<pre>${escaped(text)}</pre>")
@@ -688,7 +707,7 @@ fn Page.parse(mut p: Page) {
 }
 
 /// Hands on what the parser or a script did to the document.
-priv fn Page.took_news(mut p: Page, by_parser: bool) {
+fn Page.took_news(mut p: Page, by_parser: bool) {
     p.loader_parses = by_parser
     if (try web.react(mut p)) is .Err(e) { p.report(e.value) }
     if (try web.close_films(mut p)) is .Err(e) { p.report(e.value) }
@@ -747,6 +766,12 @@ priv fn Page.next_phase(mut p: Page) -> bool {
             p.loader.ahead = []
             p.ready = .Complete
             web.note_moment(mut p, .Complete)
+            // Drawings with scripts start with this.
+            // shortcut: those that come into the page later don't, tell them when a website waits for it
+            for i in 0..p.dom.nodes.len() {
+                let n = dom.NodeId { i: i.to_u32() }
+                if p.dom.is_tag(n, .Svg) && p.dom.has_attr(n, "onload") && p.dom.is_connected(n) { p.tell(n, "load") }
+            }
             let window = p.vm.global.value()
             for type in ["pageshow", "load"] {
                 let name = web.text_value(mut p, type.clone())
@@ -849,7 +874,18 @@ pub fn Page.leave(mut p: Page, move n: Navigation) {
     if (try url.parse(n.url, .None)) is .Ok(to) && (try url.parse(web.known_address(p), .None)) is .Ok(own) && to.host == own.host && to.port == own.port { n.url = p.upgraded(n.url) }
     // Only this page knows what is there.
     if n.url.starts_with("blob:") && (try url.parse(n.url, .None)) is .Ok(u) { n.source = p.own_made(u) }
+    if n.method == "GET" { p.note_went(n.url) }
     p.out.push(.Navigate(move n))
+}
+
+/// The user goes there from here, so links to it look visited.
+pub fn Page.note_went(mut p: Page, address: str) {
+    if p.opening.seen.is_none() || !p.dom.seen.insert(dom.mark_of(address)) { return }
+    let n = p.dom.following(dom.DOCUMENT, dom.DOCUMENT)
+    while n.is_some() {
+        if p.dom.is_tag(n, .A) || p.dom.is_tag(n, .Area) { p.dom.touch(n, .Own) }
+        n = p.dom.following(n, dom.DOCUMENT)
+    }
 }
 
 /// `document.write(text)`: the parser reads it before the rest of its input.
@@ -914,7 +950,8 @@ pub fn Page.close_written(mut p: Page) {
 
 /// Whether the picture, script or stylesheet of `n` is still on its way.
 pub fn Page.is_loading(p: Page, n: dom.NodeId) -> bool {
-    if p.loader.lazy.contains(n) { return true }
+    if p.picture_of(n) == .Some("") { return false }
+    if p.loader.lazy.contains(n) || p.loader.due.any({ x => x.0 == n }) { return true }
     if p.loader.shown.get_view(n.i) is .Some(url) { return p.loader.pictures.get_cloned(url) is .Some(.Loading) }
     p.loader.loads.any { l => l.node() == n }
 }
@@ -925,7 +962,7 @@ pub fn Page.react(mut p: Page, styles: [dom.NodeId]) fails { js.Throw } {
     let by_parser = p.loader_parses
     // What runs here can cause more.
     let news = std.mem.take(mut p.dom.news)
-    for n in std.mem.take(mut p.dom.again) { if p.dom.is_tag(n, .Img) { let _ = p.loader.shown.remove(n.i) } }
+    let again = std.mem.take(mut p.dom.again)
     for i in 0..news.len() {
         let n = news[i]
         if p.dom.kind(n) != .Element || p.dom.is_frame(n) && news[i + 1..].any({ x => x == n }) { continue }
@@ -934,25 +971,30 @@ pub fn Page.react(mut p: Page, styles: [dom.NodeId]) fails { js.Throw } {
             // The parser hands its own over when they are complete.
             .Script => { if on && !by_parser { p.prepare(n, false) } }
             .Link => p.took_link(n, on, by_parser)
-            .Img | .Input => p.took_picture(n)
+            .Img | .Input => {
+                let anew = again.contains(n)
+                if anew { again.retain { x => x != n } }
+                p.took_picture(n, anew)
+            }
             .Source => {
                 let around = p.dom.nodes[n.i].parent
                 if around.is_some() && (p.dom.is_tag(around, .Video) || p.dom.is_tag(around, .Audio)) { web.film_changed(mut p, around)? }
-                if around.is_some() && p.dom.is_tag(around, .Picture) {
-                    for x in p.dom.children(around) { if p.dom.is_tag(x, .Img) { p.took_picture(x) } }
-                }
             }
             .Track => web.track_changed(mut p, n, by_parser)?
             .Meta => {
                 if on { p.took_meta(n) }
                 if p.dom.attr_or_empty(n, "name").eq_ignore_ascii_case("color-scheme") { p.note_schemes() }
             }
-            .Iframe | .Frame | .Embed | .Object => p.took_frame(n, on && p.dom.is_frame(n))
+            .Iframe | .Frame => p.took_frame(n, on)
+            .Embed | .Object => {
+                p.took_frame(n, on && p.dom.is_frame(n))
+                p.took_picture(n, false)
+            }
             .Video | .Audio => {
-                if p.dom.is_tag(n, .Video) { p.took_picture(n) }
+                if p.dom.is_tag(n, .Video) { p.took_picture(n, false) }
                 web.film_changed(mut p, n)?
             }
-            .Other if p.dom.tag_name(n) is "image" | "use" => p.took_picture(n)
+            .Other if p.dom.tag_name(n) is "image" | "use" | "feImage" => p.took_picture(n, false)
             .Other if p.dom.tag_name(n) == "script" => { if on && !by_parser { p.prepare(n, false) } }
             _ => {}
         }

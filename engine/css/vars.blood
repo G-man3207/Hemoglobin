@@ -8,8 +8,12 @@ pub struct Vars {
     /// Set 0 is empty.
     pub sets: Vec<VarSet>
     priv known_sets: Map<u64, u32>
-    /// What `@property` says about a name.
+    /// What `@property` or a script says about a name.
     pub registered: Map<dom.Word, Registered>
+    /// What `syntax` allows, by the numbers in `Registered`. The first one takes anything.
+    pub syntaxes: Vec<Vec<Allowed>>
+    /// Whether some length in a typed value was a share of a container.
+    pub shares: bool
 }
 
 /// A value that is ready to use: every `var()` in it is replaced.
@@ -34,12 +38,13 @@ pub struct VarItem {
     pub value: u32
 }
 
-// shortcut: values aren't checked against `syntax`, nor worked out by it, so `2em` stays that for the children
 @derive(Copy, Eq)
 pub struct Registered {
     pub inherits: bool
     /// The value where nothing sets one, or 0.
     pub initial: u32
+    /// In `Vars.syntaxes`.
+    pub syntax: u32
 }
 
 /// The declaration of a custom property that won, on the way to its value.
@@ -51,18 +56,20 @@ pub struct Won {
     /// In `Sheet.texts`.
     text: u32
     decl: Decl
-    state: WonState
+    done: bool
+    /// When it waits for itself, and so has no value: the outermost one in the circle, in `VarScope.won`.
+    circle: Option<u64>
     value: u32
 }
 
-@derive(Copy, Eq)
-pub enum WonState { New, Busy, Done }
+/// For values that no declaration gives.
+priv const NO_DECL: Decl = Decl { prop: .Custom, important: false, value: .Plain, name: dom.NO_WORD, tokens: Span { from: 0, to: 0 } }
 
 /// Where `var()` finds the values of an element's custom properties.
 pub struct VarScope {
     /// Those it declares itself, sorted by name, as long as they are being worked out.
     pub won: Vec<Won>
-    /// Which of them wait for others, the first one first.
+    /// Which of them wait for others, the outermost first.
     pub busy: Vec<u64>
     /// Of the parent, and what of that is inherited. Or the finished set, twice.
     pub parent: u32
@@ -84,7 +91,7 @@ priv const MAX_CHAIN: u64 = 100
 pub fn Vars.new() -> Vars {
     Vars {
         values: [Known { text: "", tokens: [] }], known: Map.new(), sets: [VarSet { items: [], inherited: 0 }],
-        known_sets: Map.new(), registered: Map.new(),
+        known_sets: Map.new(), registered: Map.new(), syntaxes: [[]], shares: false,
     }
 }
 
@@ -101,7 +108,7 @@ pub fn Vars.value(mut s: Vars, text: str, tokens: [Token]) -> u32 {
 }
 
 /// The value that a set has for a name, or 0.
-priv fn Vars.find(s: Vars, set: u32, name: dom.Word) -> u32 {
+pub fn Vars.find(s: Vars, set: u32, name: dom.Word) -> u32 {
     let items: view Vec<VarItem> = s.sets[set].items
     let low: u64 = 0
     let high = items.len()
@@ -118,6 +125,8 @@ pub fn Vars.get(s: Vars, set: u32, name: dom.Word) -> u32 {
     if found != 0 { return found }
     if s.registered.get_cloned(name) is .Some(r) { r.initial } else { 0 }
 }
+
+pub fn Vars.is_typed(s: Vars, name: dom.Word) -> bool { s.registered.get_cloned(name) is .Some(r) && r.syntax != 0 }
 
 /// The number of a set. Equal ones have the same.
 priv fn Vars.keep(mut s: Vars, items: Vec<VarItem>) -> u32 {
@@ -153,18 +162,23 @@ pub fn Css.variable(c: Css, s: Style, name: str) -> str {
 
 // --- The custom properties of an element --------------------------------------------------------
 
-/// The set of an element from what matched. `parent` is the set of its parent.
-pub fn Cascade.vars_for(mut k: Cascade, c: Css, ranks: Span, parent: u32) -> u32 {
+/// The set of an element from what matched. `parent` is the set of its parent, and lengths are worked out
+/// in `x`.
+pub fn Cascade.vars_for(mut k: Cascade, mut c: Css, ranks: Vec<u64>, parent: u32, x: Cx) -> u32 {
     let start = k.vars.sets[parent].inherited
     let all: Vec<Won> = []
-    for i in ranks.from..ranks.to {
-        let rank = k.ranks[i]
+    let normal = ranks.find_index({ r => r >> LEVEL >= PAGE_IMPORTANT }) ?? ranks.len()
+    for i in 0..=ranks.len() {
+        // What moves is stronger than everything but `!important`.
+        if i == normal { for f in k.forced { all.push(Won { name: f.name, rank: POSE, sheet: 0, text: 0, decl: NO_DECL, done: true, circle: .None, value: f.value }) } }
+        if i == ranks.len() { break }
+        let rank = ranks[i]
         let block = k.block(rank)
         if block.flags & CUSTOM == 0 { continue }
         for j in block.decls.from..block.decls.to {
             let decl = k.sheets[block.sheet].decls[j]
             if decl.prop != .Custom || decl.important != (rank >> LEVEL >= PAGE_IMPORTANT) { continue }
-            all.push(Won { name: decl.name, rank, sheet: block.sheet, text: block.text, decl, state: .New, value: 0 })
+            all.push(Won { name: decl.name, rank, sheet: block.sheet, text: block.text, decl, done: false, circle: .None, value: 0 })
         }
     }
     if all.is_empty() { return start }
@@ -186,7 +200,7 @@ pub fn Cascade.vars_for(mut k: Cascade, c: Css, ranks: Span, parent: u32) -> u32
         scope.won.push(all[last])
         i = end
     }
-    for j in 0..scope.won.len() { let _ = k.vars.settle(k.sheets, c.words, mut scope, j) }
+    for j in 0..scope.won.len() { let _ = k.vars.settle(k.sheets, mut c, x, mut scope, j) }
 
     // Both lists are sorted by name.
     let old = k.vars.sets[start].items.clone()
@@ -212,14 +226,15 @@ pub fn Cascade.vars_for(mut k: Cascade, c: Css, ranks: Span, parent: u32) -> u32
 }
 
 /// Works out the value of `won[i]`, after those it refers to.
-priv fn Vars.settle(mut s: Vars, sheets: Vec<Sheet>, words: dom.Words, mut scope: VarScope, i: u64) -> u32 {
+priv fn Vars.settle(mut s: Vars, sheets: Vec<Sheet>, mut c: Css, x: Cx, mut scope: VarScope, i: u64) -> u32 {
     let w = scope.won[i]
-    if w.state == .Done { return w.value }
-    if w.state == .Busy {
-        // Everything from there to here waits for itself, so none of it has a value.
-        for j in scope.busy.index_of(i) ?? 0..scope.busy.len() { scope.won[scope.busy[j]].state = .Done }
+    let first = w.circle ?? i
+    if scope.busy.find_index({ b => b == first }) is .Some(place) {
+        // Everything from there to here waits for itself. It goes on nevertheless, since there may be more circles.
+        for j in place..scope.busy.len() { scope.won[scope.busy[j]].circle = .Some(first) }
         return 0
     }
+    if w.done { return w.value }
     if scope.busy.len() >= MAX_CHAIN { return 0 }
     let value: u32 = match w.decl.value {
         .Common(word) => s.common(scope, w.name, word)
@@ -228,17 +243,18 @@ priv fn Vars.settle(mut s: Vars, sheets: Vec<Sheet>, words: dom.Words, mut scope
             s.value(sheet.text_of(w.text, w.decl.tokens), sheet.tokens.view_of()[w.decl.tokens.from..w.decl.tokens.to])
         }
         .Open => {
-            scope.won[i].state = .Busy
             scope.busy.push(i)
             let out = Filled { tokens: [], text: "" }
-            let ok = s.fill_decl(sheets, words, w.sheet, w.text, w.decl, mut scope, mut out)
+            let ok = s.fill_decl(sheets, mut c, x, w.sheet, w.text, w.decl, mut scope, mut out)
             scope.busy.truncate(scope.busy.len() - 1)
-            // Part of a circle, as it turned out.
-            if scope.won[i].state == .Done { return 0 }
+            if scope.won[i].circle is .Some(_) {
+                scope.won[i].done = true
+                return 0
+            }
             let (a, b) = trim(out.tokens, 0, out.tokens.len())
             let v: [Token] = out.tokens.view_of()[a..b]
             // shortcut: `revert-layer` out of a `var()` doesn't find the layers below, and counts as `unset`
-            if ok && v.len() == 1 && v[0].kind == .Name && keyword<Common>(words.text(v[0].word)) is .Some(word) {
+            if ok && v.len() == 1 && v[0].kind == .Name && keyword<Common>(c.words.text(v[0].word)) is .Some(word) {
                 s.common(scope, w.name, word)
             } else if ok {
                 s.value(out.text.trim(), v)
@@ -247,7 +263,12 @@ priv fn Vars.settle(mut s: Vars, sheets: Vec<Sheet>, words: dom.Words, mut scope
             }
         }
     }
-    scope.won[i].state = .Done
+    // A value that the type doesn't allow is as good as none.
+    if value != 0 && s.registered.get_cloned(w.name) is .Some(r) && r.syntax != 0 {
+        value = s.type_value(mut c, x, r.syntax, value)
+        if value == 0 && r.inherits { value = s.find(scope.start, w.name) }
+    }
+    scope.won[i].done = true
     scope.won[i].value = value
     value
 }
@@ -262,26 +283,30 @@ priv fn Vars.common(s: Vars, scope: VarScope, name: dom.Word, word: Common) -> u
 }
 
 /// The value of a declaration with every `var()` and `env()` replaced. `false` when one has no value.
-pub fn Vars.fill_decl(mut s: Vars, sheets: Vec<Sheet>, words: dom.Words, sheet: u32, text: u32, decl: Decl, mut scope: VarScope, mut out: Filled) -> bool {
+pub fn Vars.fill_decl(
+    mut s: Vars, sheets: Vec<Sheet>, mut c: Css, x: Cx, sheet: u32, text: u32, decl: Decl, mut scope: VarScope, mut out: Filled,
+) -> bool {
     let from = decl.tokens.from.to_u64()
     let to = decl.tokens.to.to_u64()
     let own: view Sheet = sheets[sheet]
-    s.fill(sheets, words, own.texts[text], own.tokens, from, to, own.end_of(text, decl.tokens), mut scope, mut out, 0)
+    s.fill(sheets, mut c, x, own.texts[text], own.tokens, from, to, own.end_of(text, decl.tokens), mut scope, mut out, 0)
 }
 
-/// The tokens of an attribute with every `var()` replaced, as the set `set` has them.
-pub fn Vars.fill_text(mut s: Vars, words: dom.Words, text: str, v: [Token], set: u32) -> Option<Vec<Token>> {
-    let scope = VarScope { won: [], busy: [], parent: set, start: set }
+/// The tokens of an attribute with every `var()` replaced, as the style of `x` has them.
+pub fn Vars.fill_text(mut s: Vars, mut c: Css, x: Cx, text: str, v: [Token]) -> Option<Vec<Token>> {
+    let scope = VarScope { won: [], busy: [], parent: x.s.vars, start: x.s.vars }
     let out = Filled { tokens: [], text: "" }
-    if !s.fill([], words, text, v, 0, v.len(), text.len(), mut scope, mut out, 0) { return .None }
+    if !s.fill([], mut c, x, text, v, 0, v.len(), text.len(), mut scope, mut out, 0) { return .None }
     .Some(out.tokens.clone())
 }
 
-/// Copies the tokens `from..to` of a text, which end at its byte `stop`.
+/// Copies the tokens `from..to` of a text, which end at its byte `stop`. It goes on after something without a
+/// value, since what follows may lead back here.
 priv fn Vars.fill(
-    mut s: Vars, sheets: Vec<Sheet>, words: dom.Words, text: str, v: [Token], from: u64, to: u64, stop: u64, mut scope: VarScope, mut out: Filled, depth: u32,
+    mut s: Vars, sheets: Vec<Sheet>, mut c: Css, x: Cx, text: str, v: [Token], from: u64, to: u64, stop: u64, mut scope: VarScope, mut out: Filled, depth: u32,
 ) -> bool {
     if depth > NESTING { return false }
+    let ok = true
     let i = from
     // The text is copied up to here.
     let done = if from < to { v[from].at.to_u64() } else { stop }
@@ -294,24 +319,24 @@ priv fn Vars.fill(
         }
         let close = std.num.min(i + t.n.to_u64(), to)
         let end = if close < to { v[close].at.to_u64() } else { stop }
-        if t.kind == .Function && is_open(words.text(t.word)) {
+        if t.kind == .Function && is_open(c.words.text(t.word)) {
             glue(mut out.text, text[done..t.at])
             let name = skip_space(v, i + 1, close)
             let comma = find_kind(v, i + 1, close, .Comma)
             if name >= close { return false }
-            let value = if words.text(t.word).eq_ignore_ascii_case("env") {
-                if words.text(v[name].word).starts_with("safe-area-inset") { s.zero() } else { 0 }
+            let value = if c.words.text(t.word).eq_ignore_ascii_case("env") {
+                if c.words.text(v[name].word).starts_with("safe-area-inset") { s.zero() } else { 0 }
             } else {
-                s.look_up(sheets, words, v[name].word, mut scope)
+                s.look_up(sheets, mut c, x, v[name].word, mut scope)
             }
             if value != 0 {
                 glue(mut out.text, s.values[value].text)
-                for x in s.values[value].tokens { out.tokens.push(x) }
+                for y in s.values[value].tokens { out.tokens.push(y) }
             } else if comma < close {
                 let (a, b) = trim(v, comma + 1, close)
-                if !s.fill(sheets, words, text, v, a, b, if b < close { v[b].at.to_u64() } else { end }, mut scope, mut out, depth + 1) { return false }
+                ok = s.fill(sheets, mut c, x, text, v, a, b, if b < close { v[b].at.to_u64() } else { end }, mut scope, mut out, depth + 1) && ok
             } else {
-                return false
+                ok = false
             }
             done = if close < to { end + 1 } else { stop }
         } else {
@@ -319,7 +344,7 @@ priv fn Vars.fill(
             out.tokens.push(t)
             let inside = if i + 1 < to { v[i + 1].at.to_u64() } else { stop }
             glue(mut out.text, text[done..inside])
-            if !s.fill(sheets, words, text, v, i + 1, close, end, mut scope, mut out, depth + 1) { return false }
+            ok = s.fill(sheets, mut c, x, text, v, i + 1, close, end, mut scope, mut out, depth + 1) && ok
             out.tokens[open].n = (out.tokens.len() - open).to_u32()
             if close < to { out.tokens.push(v[close]) }
             done = end
@@ -328,11 +353,11 @@ priv fn Vars.fill(
         i = close + 1
     }
     glue(mut out.text, text[std.num.min(done, stop)..stop])
-    true
+    ok
 }
 
 /// The value that `var(name)` stands for, or 0.
-priv fn Vars.look_up(mut s: Vars, sheets: Vec<Sheet>, words: dom.Words, name: dom.Word, mut scope: VarScope) -> u32 {
+priv fn Vars.look_up(mut s: Vars, sheets: Vec<Sheet>, mut c: Css, x: Cx, name: dom.Word, mut scope: VarScope) -> u32 {
     let low: u64 = 0
     let high = scope.won.len()
     while low < high {
@@ -340,7 +365,7 @@ priv fn Vars.look_up(mut s: Vars, sheets: Vec<Sheet>, words: dom.Words, name: do
         if scope.won[middle].name.id < name.id { low = middle + 1 } else { high = middle }
     }
     if low >= scope.won.len() || scope.won[low].name != name { return s.get(scope.start, name) }
-    let found = s.settle(sheets, words, mut scope, low)
+    let found = s.settle(sheets, mut c, x, mut scope, low)
     if found != 0 { return found }
     if s.registered.get_cloned(name) is .Some(r) { r.initial } else { 0 }
 }

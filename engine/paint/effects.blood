@@ -1,5 +1,4 @@
 /// SVG filters: what a `<filter>` makes of a picture. Each element in it is a step, and takes what others made.
-// shortcut: light, `feConvolveMatrix` and `feImage` pass on what they get, until a page shows the difference
 namespace paint
 
 /// What happens to a layer before it is put down.
@@ -47,6 +46,10 @@ priv enum Does {
     /// Moves every pixel by what two channels of another picture say.
     Displace { by: f32, x: u32, y: u32 }
     Tile
+    Light(Light)
+    Convolve(Kernel)
+    /// A picture, and where all of it goes.
+    Picture { b: Bitmap, to: Rect }
     Pass
 }
 
@@ -60,36 +63,54 @@ priv const MOST_STEPS: u64 = 100
 pub struct Units {
     pub box: Rect
     pub view: Rect
+    /// How many pixels one of theirs will be.
+    pub scale: f32 = 1.0
 }
 
-/// What `filters` ask for on element `n`.
-pub fn effects_of(d: dom.Dom, s: css.Css, n: dom.NodeId, filters: [css.Filter], u: Units) -> Vec<Effect> {
+/// What `filters` ask for on element `n`. `pictures`: what an `feImage` shows, by node.
+pub fn effects_of(d: dom.Dom, s: css.Css, mut fonts: font.Fonts, pictures: Map<u32, Bitmap>, n: dom.NodeId, filters: [css.Filter], u: Units) -> Vec<Effect> {
     let out: Vec<Effect> = []
     for f in filters {
         let .Url(link) = f else {
             out.push(.Plain(f))
             continue
         }
-        let at = pointed(d, n, s.strings[link])
-        if at.is_some() && d.is_element(at) && d.tag_name(at) == "filter" { out.push(.Steps(steps_of(d, s, at, u))) }
+        let at = filter_at(d, n, s.strings[link])
+        if at.is_some() { out.push(.Steps(steps_of(d, s, mut fonts, pictures, at, u))) }
     }
     out
 }
 
-priv fn steps_of(d: dom.Dom, s: css.Css, at: dom.NodeId, u: Units) -> Steps {
+/// The `<filter>` that an address names on element `n`.
+priv fn filter_at(d: dom.Dom, n: dom.NodeId, link: str) -> dom.NodeId {
+    let at = pointed(d, n, link)
+    if at.is_some() && d.is_element(at) && d.tag_name(at) == "filter" { at } else { dom.NONE }
+}
+
+/// Where the filter with this address, in `Css.strings`, lets anything show, if there is one.
+pub fn filter_place(d: dom.Dom, s: css.Css, n: dom.NodeId, link: u32, u: Units) -> Option<Rect> {
+    let at = filter_at(d, n, s.strings[link])
+    if at.is_some() { .Some(within_of(d, at, u)) } else { .None }
+}
+
+priv fn within_of(d: dom.Dom, at: dom.NodeId, u: Units) -> Rect {
     let shares = d.attr_or_empty(at, "filterUnits") != "userSpaceOnUse"
     let b = if shares { u.box } else { u.view }
-    let within = place_in(d, at, u, shares, Rect { x: b.x - b.w * 0.1, y: b.y - b.h * 0.1, w: b.w * 1.2, h: b.h * 1.2 })
+    place_in(d, at, u, shares, Rect { x: b.x - b.w * 0.1, y: b.y - b.h * 0.1, w: b.w * 1.2, h: b.h * 1.2 })
+}
+
+priv fn steps_of(d: dom.Dom, s: css.Css, mut fonts: font.Fonts, pictures: Map<u32, Bitmap>, at: dom.NodeId, u: Units) -> Steps {
+    let within = within_of(d, at, u)
     let inner = d.attr_or_empty(at, "primitiveUnits") == "objectBoundingBox"
-    let (kx, ky) = if inner { (u.box.w, u.box.h) } else { (1.0f32, 1.0f32) }
     let out = Steps { within, all: [] }
-    // What the results are called.
+    // What the results are called, and whether the colour of the text is in them.
     let names: Vec<str> = []
+    let told: Vec<bool> = [false, false]
     for n in d.children(at) {
         if !d.is_element(n) || names.len() == MOST_STEPS { continue }
-        let .Some(does) = read_step(d, s, n, u.view, kx, ky) else { continue }
+        let .Some(does) = read_step(d, s, n, u, inner) else { continue }
         let from: Vec<u32> = match does {
-            .Flood(_) | .Noise(_) => []
+            .Flood(_) | .Noise(_) | .Picture { .. } => []
             .Mix(_) | .Sum(_) | .Displace { .. } => [input(d, n, "in", names), input(d, n, "in2", names)]
             .Merge => [input(d, x, "in", names) for x in d.children(n) if d.is_element(x) && d.tag_name(x) == "feMergeNode"]
             _ => [input(d, n, "in", names)]
@@ -98,6 +119,11 @@ priv fn steps_of(d: dom.Dom, s: css.Css, at: dom.NodeId, u: Units) -> Steps {
         let part: Option<Rect> = .None
         for i in from { part = joined(part, if i < 2 { within } else { out.all[i - 2].part }) }
         let part = place_in(d, n, u, inner, if does is .Tile { within } else { part ?? within })
+        if does is .Picture { .. } { does = picture_step(d, s, mut fonts, pictures, n, part, u) }
+        // Nobody may find out about colours by how far they move something.
+        let tells = from.any({ i => told[i] }) || ["flood-color", "lighting-color"].any({ name => (own_value(d, n, name) ?? "").lower().contains("currentcolor") })
+        told.push(tells)
+        if does is .Displace { .. } && told[from[1]] { does = .Pass }
         names.push(d.attr_or_empty(n, "result"))
         out.all.push(Step { does: move does, from: move from, part, linear: is_linear(d, n) })
     }
@@ -158,8 +184,9 @@ priv const MODES: [str; 15] = [
     "saturation", "color", "luminosity",
 ]
 
-/// What an element does. Shares of the box are as long as `kx` and `ky` say.
-priv fn read_step(d: dom.Dom, s: css.Css, n: dom.NodeId, view: Rect, kx: f32, ky: f32) -> Option<Does> {
+/// What an element does. `inner`: its numbers are shares of the box.
+priv fn read_step(d: dom.Dom, s: css.Css, n: dom.NodeId, u: Units, inner: bool) -> Option<Does> {
+    let (kx, ky) = if inner { (u.box.w, u.box.h) } else { (1.0f32, 1.0f32) }
     .Some(match d.tag_name(n) {
         "feFlood" => .Flood(flood_of(s, n))
         "feOffset" => .Offset { x: number_of(d, n, "dx", 0.0) * kx, y: number_of(d, n, "dy", 0.0) * ky }
@@ -199,14 +226,34 @@ priv fn read_step(d: dom.Dom, s: css.Css, n: dom.NodeId, view: Rect, kx: f32, ky
             let waves = std.num.clamp(number_of(d, n, "numOctaves", 1.0).to_i32(), 0, 10).to_u32()
             let smooth = d.attr_or_empty(n, "type") == "fractalNoise"
             let out = new_noise(number_of(d, n, "seed", 0.0), x.max(0.0), y.max(0.0), waves, smooth, d.attr_or_empty(n, "stitchTiles") == "stitch")
-            out.corner = (view.x, view.y)
+            out.corner = (u.view.x, u.view.y)
             .Noise(move out)
         }
         "feDisplacementMap" => .Displace { by: number_of(d, n, "scale", 0.0) * kx, x: channel_of(d, n, "xChannelSelector"), y: channel_of(d, n, "yChannelSelector") }
         "feTile" => .Tile
-        "feConvolveMatrix" | "feDiffuseLighting" | "feSpecularLighting" | "feImage" => .Pass
+        "feDiffuseLighting" | "feSpecularLighting" => .Light(lamp_light(d, s, n, if inner { u.box } else { Rect { w: 1.0, h: 1.0, ..u.view } }))
+        "feConvolveMatrix" => if kernel_of(d, n) is .Some(k) { .Convolve(k) } else { .Flood(0) }
+        // `picture_step` fills it.
+        "feImage" => .Picture { b: new_bitmap(0, 0), to: Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
         _ => return .None
     })
+}
+
+/// What an `<feImage>` shows: a file as large as its place, or an element where that is.
+priv fn picture_step(d: dom.Dom, s: css.Css, mut fonts: font.Fonts, pictures: Map<u32, Bitmap>, n: dom.NodeId, part: Rect, u: Units) -> Does {
+    if pictures.get_view(n.i) is .Some(b) {
+        let m = fit_view(b.area().rect(), part, d.attr_or_empty(n, "preserveAspectRatio"))
+        return .Picture { b: b.to_owned(), to: m.bounds(b.area().rect()) }
+    }
+    let target = linked(d, n)
+    let k = u.scale.max(0.01).min(8.0)
+    let (w, h) = ((part.w * k).ceil(), (part.h * k).ceil())
+    if target.is_none() || !d.is_element(target) || !(w >= 1.0 && h >= 1.0 && w * h < 1.6e7) { return .Flood(0) }
+    let out = Canvas.new(w.to_u32(), h.to_u32())
+    out.transform(Matrix { a: w / part.w, d: h / part.h, ..IDENTITY })
+    out.translate(-part.x, -part.y)
+    draw_alone(mut out, d, s, mut fonts, pictures, target, u.view)
+    .Picture { b: move out.bitmap, to: part }
 }
 
 /// The colour that `flood-color` and `flood-opacity` make.
@@ -373,7 +420,11 @@ fn Steps.apply(f: Steps, move source: Bitmap, m: Matrix, mut kept: Vec<Kept>) ->
             if !(x.does is .Offset { .. } | .Grow { .. } | .Tile | .Pass) && !(x.does is .Displace { .. } && k == 0) { one.turn(x.linear) }
             got.push(move one)
         }
-        let room = if x.does is .Tile { if x.from[0] < 2 { f.within } else { f.all[x.from[0] - 2].part } } else { f.within }
+        let room = match x.does {
+            .Tile => if x.from[0] < 2 { f.within } else { f.all[x.from[0] - 2].part }
+            .Light(_) | .Convolve(_) => x.part
+            _ => f.within
+        }
         let out = x.make(move got, m, w, h, touched(m.bounds(room), all))
         keep_only(mut out.b, touched(m.bounds(x.part), all))
         // A small part of the view doesn't take the place of all of it.
@@ -390,7 +441,7 @@ fn Steps.apply(f: Steps, move source: Bitmap, m: Matrix, mut kept: Vec<Kept>) ->
     out.b
 }
 
-/// Does one step. `room` is what `feTile` repeats.
+/// Does one step. `room` is what `feTile` repeats, and where the edges are for those that look around.
 priv fn Step.make(x: Step, move got: Vec<Made>, m: Matrix, w: u32, h: u32, room: Area) -> Made {
     let second = if x.from.len() == 2 { (got.try_pop() ?? nothing_made()).b } else { new_bitmap(0, 0) }
     let below = got.try_pop() ?? Made { b: new_bitmap(w, h), linear: x.linear }
@@ -451,6 +502,15 @@ priv fn Step.make(x: Step, move got: Vec<Made>, m: Matrix, w: u32, h: u32, room:
         }
         .Displace { by, x: across, y: down } => below.b = displaced(below.b, second, m, by, across, down)
         .Tile => below.b = repeated(below.b, room)
+        .Light(l) => below.b = shone_on(l, below.b, m, room, x.linear)
+        .Convolve(k) => below.b = summed_up(k, below.b, room)
+        .Picture { b, to } => {
+            let c = Canvas.new(w, h)
+            c.transform(m)
+            c.draw_bitmap(b, b.area().rect(), to, 1.0, false)
+            below.b = move c.bitmap
+            below.linear = false
+        }
         .Pass => {}
     }
     below
@@ -506,7 +566,7 @@ priv fn Made.turn(mut x: Made, linear: bool) {
     }
 }
 
-priv fn light_table(linear: bool) -> Vec<u8> {
+fn light_table(linear: bool) -> Vec<u8> {
     [(255.0 * if linear {
         let c = i.to_f32() / 255.0
         if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).pow(2.4) }

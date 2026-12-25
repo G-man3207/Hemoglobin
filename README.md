@@ -97,7 +97,8 @@ A plugin is a folder in `~/.config/hemo/plugins` with a `plugin.json` that says 
 
 ## What it lacks
 
-- WebGL, and extensions of other browsers.
+- Extensions of other browsers.
+- A graphics card: WebGL is drawn by the processor, in the process of the page.
 - Calls (WebRTC), the camera and the microphone, and films with copy protection.
 - SIMD, threads, exceptions and garbage-collected types in WebAssembly.
 - An audit of its TLS by somebody outside the project: version 1.3 is Blood's own package, and 1.2, for servers that have nothing newer, is `net/older.blood`.

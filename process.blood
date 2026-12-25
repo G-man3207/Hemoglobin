@@ -9,7 +9,7 @@ pub struct Process {
     /// What the process wrote to its standard error, for when it crashes.
     priv errors: i32
     priv inbox: std.bytes.Bytes
-    priv outbox: std.bytes.Bytes
+    priv outbox: buf<u8>
     /// How much of `outbox` is already sent.
     priv sent: u64
 }
@@ -36,6 +36,7 @@ fn Process.start(program: str) -> Process
     let code = try {
         let _ = std.sys.ProcSys.pipe2(mut pipe, O_CLOEXEC | O_NONBLOCK)?
         std.sys.close_on_exec(fd)?
+        std.sys.close_on_exec(child_fd)?
         set_nonblocking(fd)?
         let _ = std.sys.ProcSys.actions_init(mut actions)
         // Standard input and output are the socket. Everything else closes when the program starts.
@@ -56,7 +57,7 @@ fn Process.start(program: str) -> Process
         fail std.sys.io_of(code, program)
     }
     Process {
-        pid: pid.value, fd, errors: pipe.read, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), sent: 0,
+        pid: pid.value, fd, errors: pipe.read, inbox: std.bytes.Bytes.new(), outbox: std.buf.new<u8>(), sent: 0,
     }
 }
 
@@ -72,11 +73,16 @@ priv fn set_nonblocking(fd: i32) needs { std.os.Libc } fails { std.os.Errno } {
 
 /// Queues a message. `flush` sends it.
 fn Process.send(mut c: Process, message: page.In) {
-    let body: buf<u8> = std.buf.new<u8>()
-    message.pack(mut body)
-    c.outbox.push_u32_le(body.len().to_u32())
-    c.outbox.push_bytes(body.view_of())
+    // Fonts and pictures are large, so nothing here is copied twice. The length comes last.
+    let start = c.outbox.len()
+    std.buf.push_le(mut c.outbox, 0, 4)
+    message.pack(mut c.outbox)
+    let len = c.outbox.len() - start - 4
+    for i in 0..4u64 { std.buf.set(mut c.outbox, start + i, (len >> (8 * i) & 0xFF).to_u8()) }
 }
+
+/// A buffer that was larger than this once isn't kept.
+const MAX_KEPT: u64 = 1024 * 1024
 
 /// Sends what the process takes right now. Answers whether something is left, so that the caller
 /// waits until there is room again.
@@ -85,7 +91,7 @@ fn Process.flush(mut c: Process) -> bool needs { std.os.Libc } {
         let n = try {
             // `send` and not `write`: a page that is gone must not end us with a signal.
             let end = std.os.from_raw(c.fd)
-            let r = try std.os.send(end, c.outbox.view_range(c.sent, c.outbox.len()))
+            let r = try std.os.send(end, std.buf.slice_u8(c.outbox, c.sent, c.outbox.len()))
             let _ = std.os.into_raw(move end)
             r?
         } catch {
@@ -97,9 +103,17 @@ fn Process.flush(mut c: Process) -> bool needs { std.os.Libc } {
         }
         c.sent += n
     }
-    c.outbox.clear()
+    if c.sent > MAX_KEPT { c.outbox = std.buf.new<u8>() } else { std.buf.clear(mut c.outbox) }
     c.sent = 0
     false
+}
+
+/// Reads what is there into the free room of `into`. Answers how much that was.
+fn read_more(fd: i32, mut into: std.bytes.Bytes) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    let end = std.os.from_raw(fd)
+    let r = try into.read_from_fd(end, 64 * 1024)
+    let _ = std.os.into_raw(move end)
+    r?
 }
 
 /// What came of reading from a page.
@@ -112,10 +126,10 @@ enum Heard {
 
 /// Reads what the page sent so far, or a good part of it.
 fn Process.read(mut c: Process) -> Heard needs { std.os.Libc } {
-    let chunk: Vec<u8> = Vec.zeroed_u8(256 * 1024)
+    if c.inbox.is_empty() && c.inbox.cap() > 8 * MAX_KEPT { c.inbox = std.bytes.Bytes.new() }
     for _ in 0..128 {
         let n = try {
-            std.sys.read_raw(c.fd, mut chunk)?
+            read_more(c.fd, mut c.inbox)?
         } catch {
             std.os.Errno { code } => {
                 if code == std.os.EINTR { continue }
@@ -124,7 +138,6 @@ fn Process.read(mut c: Process) -> Heard needs { std.os.Libc } {
             }
         }
         if n == 0 { return .Ended(c.last_words()) }
-        c.inbox.push_bytes(chunk[..n])
     }
     .Open
 }
@@ -142,8 +155,8 @@ struct Letter {
 }
 
 /// The next complete message, if one is there. Fails when the page breaks the protocol, and then
-/// the caller stops the process.
-fn Process.next(mut c: Process) -> Option<Letter> fails { std.Malformed } {
+/// the caller stops the process. `most`: how many pixels its picture has at the most.
+fn Process.next(mut c: Process, most: u64) -> Option<Letter> fails { std.Malformed } {
     if c.inbox.len() < 4 { return .None }
     let n = std.bytes.load_u32_le(c.inbox.view_of(), 0).to_u64()
     if n > MAX_MESSAGE { fail std.Malformed { at: 0 } }
@@ -157,7 +170,7 @@ fn Process.next(mut c: Process) -> Option<Letter> fails { std.Malformed } {
     if message is .Frame { width, height, .. } {
         // Both are 32 bits, so the product fits.
         let size = width.to_u64() * height.to_u64()
-        if size > MAX_MESSAGE / 4 { fail std.Malformed { at: 0 } }
+        if size > most { fail std.Malformed { at: 0 } }
         if c.inbox.len() < end + size * 4 { return .None }
         pixels.push_bytes(c.inbox.view_range(end, end + size * 4))
         end += size * 4

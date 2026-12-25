@@ -8,16 +8,24 @@ namespace js
 priv fn begin_call(mut p: page.Page, at: u32, count: u32, to: u32, kind: FrameKind) fails { Throw } {
     let f = p.vm.exec.stack[at]
     if f.is_obj() && p.vm.objs[f.index()].kind is .Function(g) {
-        push_frame(mut p, f, g, at, count, UNDEFINED, to, kind)?
+        push_frame(mut p, f, g, at, count, UNDEFINED, to, kind, p.vm.exec.base)?
         return
     }
     begin_other(mut p, at, count, to, kind)?
 }
 
+/// The same for a function of a script, when the interpreter calls. Answers where that starts. To read `base` back
+/// from where it has just been written would take longer than the rest.
+@inline(never)
+priv fn enter(mut p: page.Page, f: Value, g: Func, at: u32, count: u32, to: u32, base: u32) -> u32 fails { Throw } {
+    push_frame(mut p, f, g, at, count, UNDEFINED, to, .Plain, base)?
+    p.vm.exec.pc
+}
+
 /// Makes the frame for a function of a script.
 @inline(always)
 priv fn push_frame(
-    mut p: page.Page, f: Value, g: Func, at: u32, count: u32, new_target: Value, to: u32, kind: FrameKind,
+    mut p: page.Page, f: Value, g: Func, at: u32, count: u32, new_target: Value, to: u32, kind: FrameKind, base: u32,
 ) fails { Throw } {
     let c = p.vm.exec.codes[g.code]
     if c.flags & CODE_CLASS != 0 && new_target.is_undefined() { fail class_call_error(mut p, f) }
@@ -26,13 +34,25 @@ priv fn push_frame(
     // Arguments that are missing, and variables.
     for i in (at + FIRST_PARAMETER + std.num.min(count, c.params))..(at + c.filled) { p.vm.exec.stack[i] = UNDEFINED }
     p.vm.exec.stack[at] = Value.obj(g.scope)
-    p.vm.exec.frames.push(Frame { code: g.code, pc: p.vm.exec.pc, base: p.vm.exec.base, top: p.vm.exec.top, to, kind })
+    let (here, there) = (p.vm.realm, p.vm.objs[f.index()].realm)
+    p.vm.exec.frames.push(Frame { code: g.code, pc: p.vm.exec.pc, base, top: p.vm.exec.top, to, kind, realm: here })
     p.vm.exec.callee = f
     p.vm.exec.new_target = new_target
     p.vm.exec.count = count
     p.vm.exec.pc = c.start
     p.vm.exec.base = at
     p.vm.exec.top = top
+    if there != here { turn(mut p, there) }
+}
+
+/// Runs a builtin in its realm.
+@inline(always)
+priv fn call_there(mut p: page.Page, f: Value, g: NativeFunc, this: Value, a: Args) -> Value fails { Throw } {
+    let (here, there) = (p.vm.realm, p.vm.objs[f.index()].realm)
+    if there != here { turn(mut p, there) }
+    let r = try call_native(mut p, g.call, this, a)
+    if there != here { turn(mut p, here) }
+    r?
 }
 
 /// Starts a call of anything but a script's function.
@@ -46,18 +66,19 @@ priv fn begin_other(mut p: page.Page, first: u32, n: u32, to: u32, kind: FrameKi
         if !f.is_obj() { fail not_a_function(mut p, f, to) }
         match p.vm.objs[f.index()].kind {
             .Function(g) => {
-                push_frame(mut p, f, g, at, count, UNDEFINED, to, kind)?
+                push_frame(mut p, f, g, at, count, UNDEFINED, to, kind, p.vm.exec.base)?
                 return
             }
             .Native(g) => {
-                if g.call is .Run(.Method(.Call)) {
+                let special = p.vm.objs[f.index()].quick == .Special
+                if special && g.call is .Run(.Method(.Call)) {
                     // `f.call(this, x)`: everything is in place already, one further.
                     if count == 0 { p.vm.exec.stack[at + 2] = UNDEFINED } else { count -= 1 }
                     at += 1
                     if !p.vm.is_callable(this) { fail not_a_function(mut p, this, NOWHERE) }
                     continue
                 }
-                if g.call is .Run(.Method(.Apply)) {
+                if special && g.call is .Run(.Method(.Apply)) {
                     if !p.vm.is_callable(this) { fail type_error(mut p, "Function.prototype.apply was called on ${value_text(mut p, this)}, which is ${describe_type(p, this)} and not a function") }
                     let list = if count > 1 { p.vm.exec.stack[at + 3] } else { UNDEFINED }
                     if count == 0 { p.vm.exec.stack[at + 2] = UNDEFINED }
@@ -65,12 +86,12 @@ priv fn begin_other(mut p: page.Page, first: u32, n: u32, to: u32, kind: FrameKi
                     count = spread_arguments(mut p, at, list)?
                     continue
                 }
-                if g.call is .Run(.Resume(how)) {
+                if special && g.call is .Run(.Resume(how)) {
                     let v = if count > 0 { p.vm.exec.stack[at + 2] } else { UNDEFINED }
                     resume_generator(mut p, this, how, v, at, to, kind)?
                     return
                 }
-                if g.call is .Run(.ResumeAsync(how)) {
+                if special && g.call is .Run(.ResumeAsync(how)) {
                     let v = if count > 0 { p.vm.exec.stack[at + 2] } else { UNDEFINED }
                     ask_generator(mut p, this, how, v, to, kind)?
                     return
@@ -79,12 +100,13 @@ priv fn begin_other(mut p: page.Page, first: u32, n: u32, to: u32, kind: FrameKi
                 let top = p.vm.exec.top
                 // Arguments of `apply` lie beyond the caller's registers.
                 p.vm.exec.top = std.num.max(top, at + FIRST_PARAMETER + count)
-                let r = try call_native(mut p, g.call, this, a)
+                let r = try call_there(mut p, f, g, this, a)
                 p.vm.exec.top = top
                 let v = r?
                 if v == EMPTY {
-                    // It leaves the work to the script behind it.
-                    p.vm.exec.stack[at] = g.data
+                    // It leaves the work to the script behind it, or to the one it just named.
+                    let heir = std.mem.replace(mut p.vm.exec.heir, UNDEFINED)
+                    p.vm.exec.stack[at] = if heir.is_undefined() { g.data } else { heir }
                     continue
                 }
                 give(mut p, v, UNDEFINED, to, kind)?
@@ -148,14 +170,14 @@ priv fn begin_new(mut p: page.Page, at: u32, n: u32, to: u32, target: Value) fai
                     p.vm.add_obj(proto, .Plain, EXTENSIBLE).value()
                 }
                 p.vm.exec.stack[at + 1] = this
-                push_frame(mut p, f, g, at, count, new_target, to, .Construct)?
+                push_frame(mut p, f, g, at, count, new_target, to, .Construct, p.vm.exec.base)?
                 return
             }
             .Native(g) => {
                 let a = Args { base: at + FIRST_PARAMETER, len: count, new_target, data: g.data }
                 let top = p.vm.exec.top
                 p.vm.exec.top = std.num.max(top, at + FIRST_PARAMETER + count)
-                let r = try call_native(mut p, g.call, UNDEFINED, a)
+                let r = try call_there(mut p, f, g, UNDEFINED, a)
                 p.vm.exec.top = top
                 give(mut p, r?, UNDEFINED, to, .Construct)?
                 return
@@ -201,18 +223,19 @@ priv fn give(mut p: page.Page, v: Value, this: Value, to: u32, kind: FrameKind) 
 @inline(never)
 priv fn end_call(mut p: page.Page, v: Value) -> bool fails { Throw } {
     let this = p.vm.exec.stack[p.vm.exec.base + THIS_REGISTER]
-    let f = p.vm.pop_frame()
+    let f = pop_frame(mut p)
     give(mut p, v, this, f.to, f.kind)?
 }
 
 /// Goes back to the caller.
-pub fn Vm.pop_frame(mut vm: Vm) -> Frame {
-    let n = vm.exec.frames.len() - 1
-    let f = vm.exec.frames[n]
-    vm.exec.frames.truncate(n)
-    vm.exec.pc = f.pc
-    vm.exec.base = f.base
-    vm.exec.top = f.top
+fn pop_frame(mut p: page.Page) -> Frame {
+    let n = p.vm.exec.frames.len() - 1
+    let f = p.vm.exec.frames[n]
+    p.vm.exec.frames.truncate(n)
+    p.vm.exec.pc = f.pc
+    p.vm.exec.base = f.base
+    p.vm.exec.top = f.top
+    if f.realm != p.vm.realm { turn(mut p, f.realm) }
     f
 }
 
@@ -244,7 +267,7 @@ priv fn unwind(mut p: page.Page, e: Value) -> Unwound {
         if c.flags & (CODE_ASYNC | CODE_GENERATOR) != 0 {
             if fail_suspended(mut p, e) { return if f.to == NOWHERE { .Ended } else { .Caught } }
         }
-        let _ = p.vm.pop_frame()
+        let _ = pop_frame(mut p)
         if f.to == NOWHERE { return .Lost }
     }
     .Lost

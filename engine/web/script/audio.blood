@@ -3,11 +3,12 @@ namespace web
 /// Web Audio: the classes. What they do is in `engine/audio`, and `web/audio.blood` has the helpers: nodes, graphs and clips are objects that those know.
 pub const SOURCE_AUDIO: str = r##"
 const {
-  List, Map, Set, Object, Math, TypeError, RangeError, Float32Array, Float64Array, ArrayBuffer, Infinity, define, described, need, options, word, KEY, illegal, isObject, isDetached, resolved, rejected, then, transfer,
+  List, Map, Set, Object, Math, Symbol, TypeError, RangeError, Uint8Array, Float32Array, Float64Array, ArrayBuffer, Infinity, define, described, need, options, word, iterable, KEY, illegal, isObject, isDetached, resolved, rejected, then, transfer,
 } = $.use('base')
-const { Event, EventTarget, fire, handlers } = $.use('events')
+const { Event, ErrorEvent, MessageEvent, EventTarget, fire, handlers } = $.use('events')
+const { MessageChannel, MessagePort, structuredClone, endOf } = $.use('messages')
 const { fround, min, max } = Math
-const { HTMLMediaElement } = globalThis
+const window = globalThis, { HTMLMediaElement } = window
 
 const fail = (name, why) => $.fail(name, why)
 const double = value => {
@@ -107,7 +108,7 @@ class AudioParam {
 // --- Nodes ---------------------------------------------------------------------------------------
 
 // Places in `audio.Kind`.
-const HEARD = 0, LISTENER = 1, GAIN = 2, CONSTANT = 3, TONE = 4, PLAYER = 5, DELAY = 6, FILTER = 7, RECURSIVE = 8, SHAPER = 9, BALANCE = 10, PLACE = 11, REVERB = 12, PRESS = 13, LOOK = 14, SPLIT = 15, MERGE = 16, SCRIPT = 17, FILM = 18
+const HEARD = 0, LISTENER = 1, GAIN = 2, CONSTANT = 3, TONE = 4, PLAYER = 5, DELAY = 6, FILTER = 7, RECURSIVE = 8, SHAPER = 9, BALANCE = 10, PLACE = 11, REVERB = 12, PRESS = 13, LOOK = 14, SPLIT = 15, MERGE = 16, SCRIPT = 17, FILM = 18, WORKLET = 19
 const MODES = ['max', 'clamped-max', 'explicit'], WAYS = ['discrete', 'speakers']
 
 // `hostOf` is what the machine knows: nodes themselves have to be event targets, and nothing can be both.
@@ -675,6 +676,199 @@ class ScriptProcessorNode extends AudioNode {
 }
 handlers(ScriptProcessorNode, 'audioprocess')
 
+// --- Worklets ------------------------------------------------------------------------------------
+
+// The port for the processor that is being made.
+let ownPort
+class AudioWorkletProcessor {
+  #port = ownPort
+  constructor() {
+    if (!ownPort) throw new TypeError('Failed to construct \'AudioWorkletProcessor\': Illegal invocation of AudioWorkletProcessor constructor.')
+    ownPort = undefined
+  }
+  get port() { return this.#port }
+}
+
+// Scripts of worklets have a global scope of their own, with little more than the language. It is a realm of this page here, for they have to run
+// right when the graph comes to their node.
+const makeScope = context => {
+  const global = $.soundScope(), processors = new Map, asked = new Map
+  class WorkletGlobalScope { constructor() { throw new TypeError('Illegal constructor') } }
+  class AudioWorkletGlobalScope extends WorkletGlobalScope {
+    get currentFrame() { return $.soundFrames(graphOf(context)) }
+    get currentTime() { return context.currentTime }
+    get sampleRate() { return context.sampleRate }
+    registerProcessor(name, processor) {
+      const what = 'execute \'registerProcessor\' on \'AudioWorkletGlobalScope\'', no = why => `Failed to ${what}: ${why}`
+      need(arguments, 2, what)
+      if (typeof processor !== 'function') throw new TypeError(no('parameter 2 is not of type \'Function\'.'))
+      name = `${name}`
+      if (!name) fail('NotSupportedError', no('The processor name cannot be empty.'))
+      if (processors.has(name)) fail('NotSupportedError', no(`An AudioWorkletProcessor with name:"${name}" is already registered.`))
+      if (!$.isConstructor(processor)) throw new TypeError(no(`The provided class definition of "${name}" AudioWorkletProcessor is not a constructor.`))
+      if (!isObject(processor.prototype)) throw new TypeError(no('The provided processor has no prototype object.'))
+      const params = [...processor.parameterDescriptors ?? []].map(one => {
+        const { name, automationRate = 'a-rate', defaultValue = 0, minValue = -MOST, maxValue = MOST } = options(one)
+        if (name === undefined) throw new TypeError(no('required member name is undefined.'))
+        const [usual, least, most] = [defaultValue, minValue, maxValue].map(float)
+        if (!(usual >= least && usual <= most)) fail('InvalidStateError', no(`The default value of parameter "${name}" is out of its range.`))
+        return { name: `${name}`, about: [usual, least, most, word(automationRate, ['a-rate', 'k-rate'], 'AutomationRate') === 'a-rate' ? 1 : 0] }
+      })
+      if (new Set(params.map(x => x.name)).size < params.length) fail('NotSupportedError', no('Two parameters have the same name.'))
+      processors.set(name, { processor, params })
+    }
+  }
+  const { prototype } = AudioWorkletGlobalScope
+  define(prototype, Symbol.toStringTag, { value: 'AudioWorkletGlobalScope', configurable: true })
+  Object.setPrototypeOf(global, prototype)
+  for (const name of ['currentFrame', 'currentTime', 'sampleRate', 'registerProcessor']) define(global, name, { ...described(prototype, name), enumerable: true })
+  const given = { WorkletGlobalScope, AudioWorkletGlobalScope, AudioWorkletProcessor, MessagePort, MessageEvent, Event, EventTarget, console: window.console, WebAssembly: window.WebAssembly }
+  for (const name in given) define(global, name, { value: given[name], writable: true, configurable: true })
+  // Its own classes, before a script may have changed them.
+  return { global, processors, asked, Floats: global.Float32Array }
+}
+
+// The text of a script from anywhere that lets us have it, and where it came from.
+const loadScript = (address, credentials) => {
+  const p = $.promise(), parts = [], no = why => $.reject(p, $.domError('AbortError', `Failed to load worklet module script: ${address}${why}`))
+  let head
+  $.send((what, ...rest) => {
+    if (what === 'head') head = rest
+    else if (what === 'body') parts.push(rest[0])
+    else if (what === 'failed') no('')
+    else if (head[0] < 200 || head[0] > 299) no(` (HTTP status: ${head[0]})`)
+    else {
+      const all = new Uint8Array(parts.reduce((n, x) => n + x.length, 0))
+      let at = 0
+      for (const x of parts) {
+        all.set(x, at)
+        at += x.length
+      }
+      $.resolve(p, [$.textOf(all), head[2] || address])
+    }
+  }, 'GET', address, [], undefined, 'cors', credentials, 'default', 'follow', 'client', '', '', $.blobAt(address), false, 'script')
+  return p
+}
+
+let addModule
+class Worklet {
+  constructor(key) { illegal(key) }
+  addModule(url, given = undefined) {
+    try {
+      need(arguments, 1, 'execute \'addModule\' on \'Worklet\'')
+      const parts = $.resolveUrl(url = `${url}`), { credentials = 'same-origin' } = options(given)
+      if (!parts) fail('SyntaxError', `The module script URL '${url}' is invalid.`)
+      return addModule(this, parts[0], word(credentials, ['omit', 'same-origin', 'include'], 'RequestCredentials'))
+    } catch (e) { return rejected(e) }
+  }
+}
+let scopeOf
+class AudioWorklet extends Worklet {
+  #context
+  #scope
+  constructor(key, context) {
+    super(key)
+    this.#context = context
+  }
+  static {
+    scopeOf = worklet => worklet.#scope
+    addModule = (worklet, address, credentials) => {
+      const scope = worklet.#scope ??= makeScope(worklet.#context)
+      // Each runs only once.
+      if (!scope.asked.has(address)) {
+        scope.asked.set(address, then(loadScript(address, credentials), ([text, from]) => {
+          const f = $.soundScope(scope.global, text, from)
+          try { $.call(f) } catch (e) { $.logError(e) }
+        }))
+      }
+      return then(scope.asked.get(address), () => {})
+    }
+  }
+}
+
+class AudioParamMap {
+  #all
+  constructor(key, all) {
+    illegal(key)
+    this.#all = all
+  }
+  get size() { return this.#all.size }
+  has(name) { return this.#all.has(`${name}`) }
+  get(name) { return this.#all.get(`${name}`) }
+  static { iterable(this, map => [...map.#all].flat()) }
+}
+
+class AudioWorkletNode extends AudioNode {
+  #port
+  #parameters
+  constructor(context, name, given = undefined) {
+    const what = 'construct \'AudioWorkletNode\'', no = why => `Failed to ${what}: ${why}`
+    need(arguments, 2, what)
+    if (!isContext(context)) throw new TypeError(no('parameter 1 is not of type \'BaseAudioContext\'.'))
+    given = options(given)
+    const { parameterData, processorOptions } = given, inputs = (given.numberOfInputs ?? 1) >>> 0, outputs = (given.numberOfOutputs ?? 1) >>> 0
+    if (!inputs && !outputs) fail('NotSupportedError', no('AudioWorkletNode cannot be created: Number of inputs and number of outputs cannot be both zero.'))
+    const counts = given.outputChannelCount === undefined ? undefined : [...given.outputChannelCount].map(n => n >>> 0)
+    if (counts) {
+      for (const n of counts) if (n < 1 || n > 32) fail('NotSupportedError', no(`The channel count provided (${n}) is outside the range [1, 32].`))
+      if (counts.length !== outputs) fail('IndexSizeError', no(`AudioWorkletNode cannot be created: Length of specified 'outputChannelCount' (${counts.length}) does not match the given number of outputs (${outputs}).`))
+    }
+    const scope = scopeOf(context.audioWorklet)
+    if (!scope) fail('InvalidStateError', no('AudioWorkletNode cannot be created: AudioWorklet does not have a valid AudioWorkletGlobalScope. Load a script via audioWorklet.addModule() first.'))
+    const found = scope.processors.get(name = `${name}`)
+    if (!found) fail('InvalidStateError', no(`AudioWorkletNode cannot be created: The node name '${name}' is not defined in AudioWorkletGlobalScope.`))
+    const { processor, params } = found, { Floats } = scope
+    super(KEY, context, { kind: WORKLET, inputs, outputs, setting: outputs, params: params.map(x => x.about) }, given)
+    const all = paramsOf(this)
+    params.forEach((x, i) => { if (parameterData?.[x.name] !== undefined) all[i].value = parameterData[x.name] })
+    this.#parameters = new AudioParamMap(KEY, new Map(params.map((x, i) => [x.name, all[i]])))
+    const { port1, port2 } = new MessageChannel
+    this.#port = port1
+    endOf(port2).home = scope.global
+
+    let worker, goesOn = true
+    const breaks = error => {
+      worker = undefined
+      $.logError(error)
+      const { message, filename, lineno, colno } = $.errorEvent(error)
+      $.later(() => { fire(this, new ErrorEvent('processorerror', { message, filename, lineno, colno })) })
+    }
+    const own = { numberOfInputs: inputs, numberOfOutputs: outputs }
+    if (counts) own.outputChannelCount = counts
+    if (parameterData !== undefined) own.parameterData = { ...parameterData }
+    if (processorOptions !== undefined) own.processorOptions = processorOptions
+    const copy = structuredClone(own)
+    ownPort = port2
+    try { worker = new processor(copy) } catch (e) { breaks(e) } finally { ownPort = undefined }
+
+    const host = hostOf(this), empty = n => {
+      const channels = []
+      for (let c = 0; c < n; c++) channels[c] = new Floats(128)
+      return Object.freeze(channels)
+    }
+    serve(this, () => {
+      const heard = [], made = []
+      let isHeard = false
+      if (worker) for (let i = 0; i < inputs; i++) {
+        const channels = $.soundHear(host, i)
+        if (channels.length) isHeard = true
+        for (let c = 0; c < channels.length; c++) channels[c] = new Floats(channels[c].buffer)
+        heard[i] = Object.freeze(channels)
+      }
+      if (worker && (goesOn || isHeard)) {
+        for (let i = 0; i < outputs; i++) made[i] = empty(counts?.[i] ?? (inputs === 1 && outputs === 1 ? max(1, heard[0].length) : 1))
+        const values = {}
+        params.forEach((x, i) => { values[x.name] = new Floats($.soundFeel(host, i).buffer) })
+        try { goesOn = !!worker.process(Object.freeze(heard), Object.freeze(made), values) } catch (e) { breaks(e) }
+      }
+      $.soundMade(host, made)
+    })
+  }
+  get port() { return this.#port }
+  get parameters() { return this.#parameters }
+}
+handlers(AudioWorkletNode, 'processorerror')
+
 // --- Contexts ------------------------------------------------------------------------------------
 
 let isContext, play, serve, keep, run, move
@@ -684,6 +878,7 @@ class BaseAudioContext extends EventTarget {
   #state = 'suspended'
   #destination
   #listener
+  #worklet
   // Sources that are to be heard, and what nodes with scripts do, by their numbers.
   #playing = new Map
   #scripts = new Map
@@ -700,6 +895,7 @@ class BaseAudioContext extends EventTarget {
   get sampleRate() { return this.#rate }
   get currentTime() { return $.soundFrames(this.#host) / this.#rate }
   get listener() { return this.#listener }
+  get audioWorklet() { return this.#worklet ??= new AudioWorklet(KEY, this) }
   get state() { return this.#state }
   createBuffer(numberOfChannels, length, sampleRate) {
     need(arguments, 3, 'execute \'createBuffer\' on \'BaseAudioContext\'')
@@ -935,6 +1131,6 @@ handlers(OfflineAudioContext, 'complete')
 $.part({
   AudioParam, AudioNode, AudioDestinationNode, AudioListener, GainNode, DelayNode, BiquadFilterNode, IIRFilterNode, WaveShaperNode, StereoPannerNode, PannerNode, ConvolverNode, DynamicsCompressorNode, AnalyserNode,
   ChannelSplitterNode, ChannelMergerNode, AudioScheduledSourceNode, ConstantSourceNode, PeriodicWave, OscillatorNode, AudioBuffer, AudioBufferSourceNode, MediaElementAudioSourceNode, AudioProcessingEvent,
-  ScriptProcessorNode, BaseAudioContext, AudioContext, OfflineAudioContext, OfflineAudioCompletionEvent,
+  ScriptProcessorNode, Worklet, AudioWorklet, AudioParamMap, AudioWorkletNode, BaseAudioContext, AudioContext, OfflineAudioContext, OfflineAudioCompletionEvent,
 })
 "##

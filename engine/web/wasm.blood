@@ -14,6 +14,9 @@ pub struct Machines {
     /// Calls that ran out of fuel, and the function that goes on with the last one.
     unfinished: Vec<Unfinished>
     waiter: js.Value
+    /// The prototype of exceptions, and the tag of what scripts throw, once somebody needs it.
+    exceptions: js.Value
+    page_tag: Option<u32> = .None
 }
 
 /// The ArrayBuffer for a memory, as long as that doesn't grow.
@@ -26,7 +29,7 @@ priv struct Unfinished { func: u32, at: u64, depth: u64 }
 
 @derive(Copy, js.Builtins)
 pub enum WasmHelper {
-    /// `(Module, Instance, Memory, Table, Global, goOn)`: the last one ends calls that take long.
+    /// `(Module, Instance, Memory, Table, Global, Tag, Exception, goOn)`: the last one ends calls that take long.
     WasmClasses
     /// `(again)`: goes on with the last unfinished call for a while. Answers what it gives, or `again`.
     WasmGoOn
@@ -43,13 +46,17 @@ pub enum WasmHelper {
     WasmInstance
     /// `(instance)`: name, kind and number of each export. In place of the number of a function there is the function.
     WasmOffers
-    /// `(initial, maximum)`: a memory. Without a maximum that is -1.
+    /// `(value)`: a number of 64 bits from a script. All sizes and places for what has such addresses are BigInts.
+    WasmWhole
+    /// `(initial, maximum, wide)`: a memory. `maximum` may be `undefined`.
     WasmMemory
+    /// `(memory)`: how many pages it has.
+    WasmPages
     /// `(memory)`: the ArrayBuffer that shows it.
     WasmBytes
     /// `(memory, pages)`: how many it had before, or `undefined` if there is no room.
     WasmGrow
-    /// `(kind, initial, maximum, value)`: a table.
+    /// `(kind, initial, maximum, value, wide)`: a table.
     WasmTable
     /// `(table)`
     WasmLength
@@ -64,9 +71,15 @@ pub enum WasmHelper {
     WasmRead
     /// `(global, value)`: whether it can be changed.
     WasmWrite
+    /// `(kinds)`: a tag, or without any that of what scripts throw.
+    WasmTag
+    /// `(tag, values, prototype)`: an exception.
+    WasmException
+    /// `(exception, index)`: something that it brings. Without an index its tag, or `undefined` for what isn't one.
+    WasmPart
 }
 
-pub fn Machines.new() -> Machines { Machines { store: wasm.Store.new(js.NULL.bits), callables: [], shown: [], unfinished: [], waiter: js.UNDEFINED } }
+pub fn Machines.new() -> Machines { Machines { store: wasm.Store.new(js.NULL.bits), callables: [], shown: [], unfinished: [], waiter: js.UNDEFINED, exceptions: js.UNDEFINED } }
 
 /// Marks all values from scripts that WebAssembly holds. Its places don't say what they are, so what looks like an
 /// object counts as one.
@@ -74,10 +87,12 @@ pub fn trace_wasm(p: page.Page, mut m: js.Marker) {
     let w: view Machines = p.web.api.wasm
     m.values(w.callables)
     m.value(w.waiter)
+    m.value(w.exceptions)
     for x in w.shown { m.object(x.buffer) }
     for i in 0..w.store.funcs.len() { m.maybe(p.vm, w.store.funcs[i].object) }
     for i in 0..w.store.globals.len() { m.maybe(p.vm, w.store.globals[i].value) }
     for i in 0..w.store.tables.len() { for v in w.store.tables[i].items { m.maybe(p.vm, v) } }
+    for i in 0..w.store.instances.len() { w.store.instances[i].trace(p.vm, mut m) }
     for v in w.store.places() { m.maybe(p.vm, v) }
 }
 
@@ -93,29 +108,62 @@ priv fn to_wasm(mut p: page.Page, v: js.Value, kind: wasm.Type) -> u64 fails { j
         }
         .F32 => js.to_number(mut p, v)?.to_f32().to_bits().to_u64()
         .F64 => js.to_number(mut p, v)?.to_bits()
-        .Extern => v.bits
-        .Func => {
-            if v == js.NULL { return 0 }
-            (func_of(p, v) ?? fail js.type_error(mut p, "WebAssembly objects are opaque: a function reference must be null or an exported function")).to_u64() + 1
-        }
+        .V128 => fail js.type_error(mut p, "type incompatibility when transforming from/to JS")
+        .Ref(_) | .Maybe(_) => ref_bits(p, v, kind) ?? fail js.type_error(mut p, "type incompatibility when transforming from/to JS")
     }
+}
+
+/// The same for a reference, if the type allows this one.
+priv fn ref_bits(p: page.Page, v: js.Value, kind: wasm.Type) -> Option<u64> {
+    let s: view wasm.Store = p.web.api.wasm.store
+    if v == js.NULL { return if kind is .Maybe(_) { .Some(s.first_of(kind)) } else { .None } }
+    if s.fits(.Ref(.NoExtern), kind) { return .Some(v.bits) }
+    if s.fits(.Ref(.NoFunc), kind) {
+        let f = func_of(p, v)?
+        return if s.fits(.Ref(.Kind(s.funcs[f].signature)), kind) { .Some(f.to_u64() + 1) } else { .None }
+    }
+    // -0 is 0 there.
+    let bits = if v.is_num() && v.as_num() == 0.0 { 0 } else { v.bits }
+    if s.fits(.Ref(s.kind_of(p.vm, bits)), kind) { .Some(bits) } else { .None }
+}
+
+/// Whether calls between the two worlds can't have this one: scripts have no value for some types.
+priv fn is_unspeakable(p: page.Page, signature: u32) -> bool {
+    let s: view wasm.Store = p.web.api.wasm.store
+    for t in s.signature(signature).params { if t == .V128 || s.fits(t, .Maybe(.Exn)) { return true } }
+    for t in s.signature(signature).results { if t == .V128 || s.fits(t, .Maybe(.Exn)) { return true } }
+    false
 }
 
 /// The same for what goes into a table or global. `undefined` is 0 where that holds numbers, and `null` for a function,
 /// but only when nothing was `given`.
 priv fn first_value(mut p: page.Page, v: js.Value, kind: wasm.Type, given: bool) -> u64 fails { js.Throw } {
-    if v.is_undefined() && kind != .Extern && !(given && kind == .Func) { 0 } else { to_wasm(mut p, v, kind)? }
+    if v.is_undefined() && kind != wasm.EXTERNREF && !(kind is .Ref(_)) && !(given && kind.is_ref()) { p.web.api.wasm.store.first_of(kind) } else { to_wasm(mut p, v, kind)? }
 }
 
-priv fn from_wasm(mut p: page.Page, bits: u64, kind: wasm.Type) -> js.Value {
+priv fn from_wasm(mut p: page.Page, bits: u64, kind: wasm.Type) -> js.Value fails { js.Throw } {
     match kind {
         .I32 => js.Value.num(bits.to_i32().to_f64())
         .I64 => p.vm.new_bigint(std.bigint.BigInt.from_i64(bits.to_i64()))
         .F32 => js.Value.num(std.f32.from_bits(bits.to_u32()).to_f64())
         .F64 => js.Value.num(std.f64.from_bits(bits))
-        .Extern => js.Value { bits }
-        .Func => if bits == 0 { js.NULL } else { function_for(mut p, (bits - 1).to_u32()) }
+        .V128 | .Ref(.Exn) | .Maybe(.Exn) | .Maybe(.NoExn) => fail js.type_error(mut p, "type incompatibility when transforming from/to JS")
+        .Ref(_) | .Maybe(_) => if !p.web.api.wasm.store.fits(kind, wasm.FUNCREF) { js.Value { bits } } else if bits == 0 { js.NULL } else { function_for(mut p, (bits - 1).to_u32()) }
     }
+}
+
+/// A size or a place as scripts see it.
+priv fn count_value(mut p: page.Page, n: u64, wide: bool) -> js.Value { if wide { p.vm.new_bigint(std.bigint.BigInt.from_u64(n)) } else { js.Value.int(n) } }
+
+/// The number that the script checked before.
+priv fn count_arg(mut p: page.Page, a: js.Args, i: u32) -> u64 fails { js.Throw } {
+    let v = p.vm.arg(a, i)
+    if v.is_bigint() { p.vm.bigint(v).to_u64_wrapping() } else { js.to_number(mut p, v)?.to_u64() }
+}
+
+priv fn limits_arg(mut p: page.Page, a: js.Args, i: u32, wide: bool) -> wasm.Limits fails { js.Throw } {
+    let max: Option<u64> = if p.vm.arg(a, i + 1).is_undefined() { .None } else { .Some(count_arg(mut p, a, i + 1)?) }
+    wasm.Limits { min: count_arg(mut p, a, i)?, max, wide }
 }
 
 /// The number of an exported function.
@@ -163,6 +211,7 @@ priv fn return_bytes(mut p: page.Page) {
 /// An exported function was called.
 priv fn wasm_call(mut p: page.Page, a: js.Args) -> js.Value fails { js.Throw } {
     let func = a.data.as_num().to_u32()
+    if is_unspeakable(p, p.web.api.wasm.store.funcs[func].signature) { fail js.type_error(mut p, "type incompatibility when transforming from/to JS") }
     let kinds = p.web.api.wasm.store.signature(p.web.api.wasm.store.funcs[func].signature).params.clone()
     let args: Vec<u64> = []
     for i in 0..kinds.len() {
@@ -171,7 +220,7 @@ priv fn wasm_call(mut p: page.Page, a: js.Args) -> js.Value fails { js.Throw } {
     }
     if p.web.api.wasm.store.funcs[func].kind is .Outside(i) {
         let out = call_outside(mut p, func, i, args)?
-        return results_of(mut p, func, out)
+        return results_of(mut p, func, out)?
     }
     let x = begin_wasm(mut p, func, args)?
     go_on_with(mut p, x, true)? ?? {
@@ -187,12 +236,12 @@ priv fn begin_wasm(mut p: page.Page, func: u32, args: Vec<u64>) -> Unfinished fa
     Unfinished { func, at, depth }
 }
 
-priv fn results_of(mut p: page.Page, func: u32, out: Vec<u64>) -> js.Value {
+priv fn results_of(mut p: page.Page, func: u32, out: Vec<u64>) -> js.Value fails { js.Throw } {
     let results = p.web.api.wasm.store.signature(p.web.api.wasm.store.funcs[func].signature).results.clone()
     if results.is_empty() { return js.UNDEFINED }
-    if results.len() == 1 { return from_wasm(mut p, out[0], results[0]) }
+    if results.len() == 1 { return from_wasm(mut p, out[0], results[0])? }
     let list: Vec<js.Value> = []
-    for i in 0..results.len() { list.push(from_wasm(mut p, out[i], results[i])) }
+    for i in 0..results.len() { list.push(from_wasm(mut p, out[i], results[i])?) }
     p.vm.new_array(move list).value()
 }
 
@@ -202,14 +251,14 @@ priv fn go_on_with(mut p: page.Page, x: Unfinished, may_rest: bool) -> Option<js
     loop {
         lend_bytes(mut p)
         p.web.api.wasm.store.fuel = p.vm.exec.fuel
-        let stop = p.web.api.wasm.store.go_on()
+        let stop = p.web.api.wasm.store.go_on(mut p.vm)
         p.vm.exec.fuel = std.num.max(p.web.api.wasm.store.fuel, 1)
         return_bytes(mut p)
         match stop {
             .Done => {
                 let count = p.web.api.wasm.store.signature(p.web.api.wasm.store.funcs[x.func].signature).results.len()
                 let out = [p.web.api.wasm.store.at(x.at + i) for i in 0..count]
-                return .Some(results_of(mut p, x.func, out))
+                return .Some(results_of(mut p, x.func, out)?)
             }
             .Outside(f, place) => {
                 let .Outside(i) = p.web.api.wasm.store.funcs[f].kind else { continue }
@@ -218,8 +267,11 @@ priv fn go_on_with(mut p: page.Page, x: Unfinished, may_rest: bool) -> Option<js
                 match try call_outside(mut p, f, i, given) {
                     .Ok(got) => for k in 0..got.len() { p.web.api.wasm.store.put(place + k, got[k]) }
                     .Err(e) => {
-                        p.web.api.wasm.store.give_up(x.depth)
-                        fail e
+                        let thrown = as_exception(mut p, e.value)
+                        if !p.web.api.wasm.store.raise(p.vm, thrown) {
+                            p.web.api.wasm.store.give_up(x.depth)
+                            fail e
+                        }
                     }
                 }
             }
@@ -233,16 +285,48 @@ priv fn go_on_with(mut p: page.Page, x: Unfinished, may_rest: bool) -> Option<js
                 p.web.api.wasm.store.give_up(x.depth)
                 fail trap_error(mut p, t)
             }
+            .Thrown(e) => {
+                p.web.api.wasm.store.give_up(x.depth)
+                fail as_throw(mut p, js.Value { bits: e })
+            }
         }
     }
 }
 
+/// The tag of whatever scripts throw.
+priv fn page_tag(mut p: page.Page) -> u32 {
+    if p.web.api.wasm.page_tag is .Some(t) { return t }
+    let signature = p.web.api.wasm.store.number_of([wasm.EXTERNREF], [])
+    let tag = p.web.api.wasm.store.add_tag(signature)
+    p.web.api.wasm.page_tag = .Some(tag)
+    tag
+}
+
+/// What a script threw as an exception for modules.
+priv fn as_exception(mut p: page.Page, v: js.Value) -> u64 {
+    if wasm.tag_of(p.vm, v).is_some() { return v.bits }
+    let tag = page_tag(mut p)
+    p.vm.new_wasm(wasm.EXCEPTION, 2, true, [js.Value.int(tag.to_u64()), v]).bits
+}
+
+/// The other way round.
+priv fn as_throw(mut p: page.Page, e: js.Value) -> js.Throw {
+    let o = e.as_obj()
+    if wasm.tag_of(p.vm, e) == p.web.api.wasm.page_tag { return js.Throw { value: p.vm.objs[o.id].items[1] } }
+    if p.vm.proto_of(o).is_none() {
+        p.vm.replace_proto(o, p.web.api.wasm.exceptions.obj_or_none())
+        p.vm.objs[o.id].flags |= js.EXTENSIBLE
+    }
+    js.Throw { value: e }
+}
+
 priv fn call_outside(mut p: page.Page, func: u32, i: u32, given: Vec<u64>) -> Vec<u64> fails { js.Throw } {
     let kind = p.web.api.wasm.store.funcs[func].signature
+    if is_unspeakable(p, kind) { fail js.type_error(mut p, "type incompatibility when transforming from/to JS") }
     let params = p.web.api.wasm.store.signature(kind).params.clone()
     let results = p.web.api.wasm.store.signature(kind).results.clone()
     let args: Vec<js.Value> = []
-    for k in 0..given.len() { args.push(from_wasm(mut p, given[k], params[k])) }
+    for k in 0..given.len() { args.push(from_wasm(mut p, given[k], params[k])?) }
     let f = p.web.api.wasm.callables[i]
     let v = js.call(mut p, f, js.UNDEFINED, args)?
     if results.is_empty() { return [] }
@@ -261,11 +345,12 @@ priv fn wasm_help(mut p: page.Page, f: WasmHelper, a: js.Args) -> js.Value fails
     match f {
         .WasmClasses => {
             let all = p.vm.args(a)
-            for (i, name) in [(0u64, "Module"), (1, "Instance"), (2, "Memory"), (3, "Table"), (4, "Global")] {
+            for (i, name) in [(0u64, "Module"), (1, "Instance"), (2, "Memory"), (3, "Table"), (4, "Global"), (5, "Tag"), (6, "Exception")] {
                 let k = p.vm.key("WebAssembly.$name")
                 if p.vm.own_slot(all[i].obj_or_none(), js.Name.Prototype.key()) is .Some(x) { finish_class(mut p, all[i].obj_or_none(), x.value.obj_or_none(), k) }
             }
-            p.web.api.wasm.waiter = all[5]
+            if p.vm.own_slot(all[6].obj_or_none(), js.Name.Prototype.key()) is .Some(x) { p.web.api.wasm.exceptions = x.value }
+            p.web.api.wasm.waiter = all[7]
             js.UNDEFINED
         }
         .WasmGoOn => {
@@ -330,14 +415,27 @@ priv fn wasm_help(mut p: page.Page, f: WasmHelper, a: js.Args) -> js.Value fails
                     .Table(n) => js.Value.int(p.web.api.wasm.store.instances[i].tables[n].to_u64())
                     .Memory(n) => js.Value.int(p.web.api.wasm.store.instances[i].memories[n].to_u64())
                     .Global(n) => js.Value.int(p.web.api.wasm.store.instances[i].globals[n].to_u64())
+                    .Tag(n) => js.Value.int(p.web.api.wasm.store.instances[i].tags[n].to_u64())
                 })
             }
             p.vm.new_array(move list).value()
         }
+        .WasmWhole => {
+            let big = js.to_bigint(mut p, x)?
+            if p.vm.bigint(big).is_neg() || p.vm.bigint(big).bit_len() > 64 { fail js.type_error(mut p, "a number of 64 bits is required") }
+            big
+        }
         .WasmMemory => {
-            let (min, most) = (js.to_uint32(mut p, x)?, js.to_number(mut p, p.vm.arg(a, 1))?)
-            let made = p.web.api.wasm.store.add_memory(wasm.Limits { min, max: if most < 0.0 { .None } else { .Some(most.to_u32()) } })
+            let l = limits_arg(mut p, a, 0, p.vm.to_bool(p.vm.arg(a, 2)))?
+            let made = p.web.api.wasm.store.add_memory(l)
             js.Value.int((made ?? fail js.range_error(mut p, "WebAssembly.Memory(): could not allocate memory")).to_u64())
+        }
+        .WasmPages => {
+            let memory = js.to_uint32(mut p, x)?
+            lend_bytes(mut p)
+            let n = p.web.api.wasm.store.memories[memory].bytes.len() / 65536
+            return_bytes(mut p)
+            count_value(mut p, n, p.web.api.wasm.store.memories[memory].limits.wide)
         }
         .WasmBytes => {
             let memory = js.to_uint32(mut p, x)?
@@ -350,38 +448,41 @@ priv fn wasm_help(mut p: page.Page, f: WasmHelper, a: js.Args) -> js.Value fails
             buffer.value()
         }
         .WasmGrow => {
-            let (memory, more) = (js.to_uint32(mut p, x)?, js.to_uint32(mut p, p.vm.arg(a, 1))?)
+            let (memory, more) = (js.to_uint32(mut p, x)?, count_arg(mut p, a, 1)?)
             lend_bytes(mut p)
             let old = p.web.api.wasm.store.grow_memory(memory, more)
             return_bytes(mut p)
-            if old is .Some(n) { js.Value.int(n.to_u64()) } else { js.UNDEFINED }
+            if old is .Some(n) { count_value(mut p, n, p.web.api.wasm.store.memories[memory].limits.wide) } else { js.UNDEFINED }
         }
         .WasmTable => {
-            let kind: wasm.Type = if text_arg(mut p, a, 0)? == "externref" { .Extern } else { .Func }
-            let (min, most) = (js.to_uint32(mut p, p.vm.arg(a, 1))?, js.to_number(mut p, p.vm.arg(a, 2))?)
+            let kind = kind_of_name(text_arg(mut p, a, 0)?) ?? wasm.FUNCREF
+            let limits = limits_arg(mut p, a, 1, p.vm.to_bool(p.vm.arg(a, 4)))?
             let value = first_value(mut p, p.vm.arg(a, 3), kind, false)?
-            let made = p.web.api.wasm.store.add_table(wasm.TableType { kind, limits: wasm.Limits { min, max: if most < 0.0 { .None } else { .Some(most.to_u32()) } } }, value)
+            let made = p.web.api.wasm.store.add_table(wasm.TableType { kind, limits }, value)
             js.Value.int((made ?? fail js.range_error(mut p, "WebAssembly.Table(): could not allocate the table")).to_u64())
         }
-        .WasmLength => js.Value.int(p.web.api.wasm.store.tables[js.to_uint32(mut p, x)?].items.len())
+        .WasmLength => {
+            let t = js.to_uint32(mut p, x)?
+            count_value(mut p, p.web.api.wasm.store.tables[t].items.len(), p.web.api.wasm.store.tables[t].type.limits.wide)
+        }
         .WasmGet => {
-            let (t, i) = (js.to_uint32(mut p, x)?, js.to_uint32(mut p, p.vm.arg(a, 1))?)
-            let bits = p.web.api.wasm.store.tables[t].items.get_cloned(i.to_u64()) ?? return js.UNDEFINED
+            let (t, i) = (js.to_uint32(mut p, x)?, count_arg(mut p, a, 1)?)
+            let bits = p.web.api.wasm.store.tables[t].items.get_cloned(i) ?? return js.UNDEFINED
             let kind = p.web.api.wasm.store.tables[t].type.kind
-            from_wasm(mut p, bits, kind)
+            from_wasm(mut p, bits, kind)?
         }
         .WasmSet => {
-            let (t, i) = (js.to_uint32(mut p, x)?, js.to_uint32(mut p, p.vm.arg(a, 1))?)
+            let (t, i) = (js.to_uint32(mut p, x)?, count_arg(mut p, a, 1)?)
             let kind = p.web.api.wasm.store.tables[t].type.kind
             let bits = first_value(mut p, p.vm.arg(a, 2), kind, p.vm.to_bool(p.vm.arg(a, 3)))?
-            if i.to_u64() < p.web.api.wasm.store.tables[t].items.len() { p.web.api.wasm.store.tables[t].items[i] = bits }
+            if i < p.web.api.wasm.store.tables[t].items.len() { p.web.api.wasm.store.tables[t].items[i] = bits }
             js.UNDEFINED
         }
         .WasmExtend => {
-            let (t, more) = (js.to_uint32(mut p, x)?, js.to_uint32(mut p, p.vm.arg(a, 1))?)
+            let (t, more) = (js.to_uint32(mut p, x)?, count_arg(mut p, a, 1)?)
             let kind = p.web.api.wasm.store.tables[t].type.kind
             let bits = first_value(mut p, p.vm.arg(a, 2), kind, p.vm.to_bool(p.vm.arg(a, 3)))?
-            if p.web.api.wasm.store.grow_table(t, more, bits) is .Some(n) { js.Value.int(n.to_u64()) } else { js.UNDEFINED }
+            if p.web.api.wasm.store.grow_table(t, more, bits) is .Some(n) { count_value(mut p, n, p.web.api.wasm.store.tables[t].type.limits.wide) } else { js.UNDEFINED }
         }
         .WasmGlobal => {
             let kind = kind_of_name(text_arg(mut p, a, 0)?) ?? fail js.type_error(mut p, "WebAssembly.Global(): Descriptor property 'value' must be a WebAssembly type")
@@ -392,7 +493,7 @@ priv fn wasm_help(mut p: page.Page, f: WasmHelper, a: js.Args) -> js.Value fails
         .WasmRead => {
             let i = js.to_uint32(mut p, x)?
             let (bits, kind) = (p.web.api.wasm.store.globals[i].value, p.web.api.wasm.store.globals[i].type.kind)
-            from_wasm(mut p, bits, kind)
+            from_wasm(mut p, bits, kind)?
         }
         .WasmWrite => {
             let i = js.to_uint32(mut p, x)?
@@ -402,12 +503,38 @@ priv fn wasm_help(mut p: page.Page, f: WasmHelper, a: js.Args) -> js.Value fails
             p.web.api.wasm.store.globals[i].value = bits
             js.TRUE
         }
+        .WasmTag => {
+            if x.is_undefined() { return js.Value.int(page_tag(mut p).to_u64()) }
+            let kinds: Vec<wasm.Type> = []
+            for v in js.list_from(mut p, x)? { kinds.push(kind_of_name(js.to_text(mut p, v)?) ?? fail js.type_error(mut p, "WebAssembly.Tag(): Argument 0 parameter type must be a value type")) }
+            let signature = p.web.api.wasm.store.number_of(kinds, [])
+            js.Value.int(p.web.api.wasm.store.add_tag(signature).to_u64())
+        }
+        .WasmException => {
+            let tag = js.to_uint32(mut p, x)?
+            let kinds = p.web.api.wasm.store.signature(p.web.api.wasm.store.tags[tag]).params.clone()
+            let values = js.list_from(mut p, p.vm.arg(a, 1))?
+            if values.len() != kinds.len() { fail js.type_error(mut p, "WebAssembly.Exception(): Number of exception values does not match signature length") }
+            let items: Vec<js.Value> = [js.Value.int(tag.to_u64())]
+            for i in 0..kinds.len() { items.push(js.Value { bits: to_wasm(mut p, values[i], kinds[i])? }) }
+            let e = p.vm.new_wasm(wasm.EXCEPTION, items.len().to_u32(), true, move items)
+            p.vm.replace_proto(e.as_obj(), p.vm.arg(a, 2).obj_or_none())
+            p.vm.objs[e.index()].flags |= js.EXTENSIBLE
+            e
+        }
+        .WasmPart => {
+            let tag = wasm.tag_of(p.vm, x) ?? return js.UNDEFINED
+            if p.vm.arg(a, 1).is_undefined() { return js.Value.int(tag.to_u64()) }
+            let i = js.to_uint32(mut p, p.vm.arg(a, 1))?.to_u64()
+            let kind = p.web.api.wasm.store.signature(p.web.api.wasm.store.tags[tag]).params.get_cloned(i) ?? fail js.range_error(mut p, "WebAssembly.Exception.getArg(): Index must be convertible to a valid number")
+            from_wasm(mut p, p.vm.objs[x.index()].items[i + 1].bits, kind)?
+        }
     }
 }
 
-priv fn kind_name(what: wasm.Item) -> str { match what { .Func(_) => "function", .Table(_) => "table", .Memory(_) => "memory", .Global(_) => "global" } }
+priv fn kind_name(what: wasm.Item) -> str { match what { .Func(_) => "function", .Table(_) => "table", .Memory(_) => "memory", .Global(_) => "global", .Tag(_) => "tag" } }
 
-priv fn kind_of_name(name: str) -> Option<wasm.Type> { match name { "i32" => .Some(.I32), "i64" => .Some(.I64), "f32" => .Some(.F32), "f64" => .Some(.F64), "anyfunc" | "funcref" => .Some(.Func), "externref" => .Some(.Extern), _ => .None } }
+priv fn kind_of_name(name: str) -> Option<wasm.Type> { match name { "i32" => .Some(.I32), "i64" => .Some(.I64), "f32" => .Some(.F32), "f64" => .Some(.F64), "anyfunc" | "funcref" => .Some(wasm.FUNCREF), "externref" => .Some(wasm.EXTERNREF), _ => .None } }
 
 /// How errors call the import at `i` of a module.
 priv fn import_name(p: page.Page, module: u32, i: u64) -> str { if p.web.api.wasm.store.modules[module].imports.get_view(i) is .Some(x) { "Import #$i \"${x.module}\" \"${x.name}\": " } else { "" } }
@@ -428,9 +555,10 @@ priv fn wasm_instance(mut p: page.Page, module: js.Value, items: js.Value) -> js
             }
             .Table(_) => wasm.Item.Table(js.to_uint32(mut p, v)?)
             .Memory(_) => wasm.Item.Memory(js.to_uint32(mut p, v)?)
+            .Tag(_) => wasm.Item.Tag(js.to_uint32(mut p, v)?)
             .Global(k) => if v.is_obj() {
                 let (type, x) = (p.web.api.wasm.store.modules[m].globals[k], p.vm.element(v.as_obj(), 0))
-                let fits = match type.kind { .I64 => x.is_bigint(), .Extern => true, .Func => x == js.NULL || func_of(p, x).is_some(), _ => x.is_num() }
+                let fits = match type.kind { .I64 => x.is_bigint(), .V128 => false, .Ref(_) | .Maybe(_) => ref_bits(p, x, type.kind).is_some(), _ => x.is_num() }
                 if !fits {
                     let place = import_name(p, m, i)
                     fail js.new_error(mut p, .LinkError, "WebAssembly.Instance(): ${place}global import must be a number, valid Wasm reference, or WebAssembly.Global object")
@@ -441,8 +569,8 @@ priv fn wasm_instance(mut p: page.Page, module: js.Value, items: js.Value) -> js
         })
     }
     lend_bytes(mut p)
-    let made = try p.web.api.wasm.store.instantiate(m, all)
-    let started: Result<Option<u32>, wasm.Trap> = match made { .Ok(i) => try p.web.api.wasm.store.fill(i), .Err(_) => .Ok(.None) }
+    let made = try p.web.api.wasm.store.instantiate(mut p.vm, m, all)
+    let started: Result<Option<u32>, wasm.Trap> = match made { .Ok(i) => try p.web.api.wasm.store.fill(mut p.vm, i), .Err(_) => .Ok(.None) }
     return_bytes(mut p)
     let i = match made {
         .Ok(i) => i

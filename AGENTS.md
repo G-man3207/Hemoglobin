@@ -16,6 +16,7 @@ A web browser written from scratch in [Blood](https://blood-lang.org), for Linux
 | Folder | Namespace | What it does |
 |---|---|---|
 | `engine/js/` | `js` | JavaScript: values and heap, parser, interpreter, builtins |
+| `engine/wasm/` | `wasm` | WebAssembly: decoder, checks, interpreter |
 | `engine/dom/` | `dom` | The document tree |
 | `engine/html/` | `html` | Parsing and printing HTML |
 | `engine/css/` | `css` | Stylesheets, selectors, computed styles |

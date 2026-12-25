@@ -6,6 +6,8 @@ namespace hemo
 const MAX_RESTING_IN_TAB: u64 = 3
 const MAX_RESTING: u64 = 6
 const RESTING_TIME: u64 = 600 * SECOND
+/// For those that no cache may keep.
+const SECRET_TIME: u64 = 180 * SECOND
 
 /// What a tab says about its page, while that sleeps.
 struct Rested {
@@ -19,22 +21,25 @@ struct Rested {
     icon_url: str
     status: u16
     safety: Safety
+    /// For a page that no cache may keep (`no-store`), as it may show what only its user should see: the cookies that only
+    /// servers know. When someone signs out, they change, and nobody comes back to it.
+    login: Option<str>
 }
 
-/// Whether the page of a tab may sleep once the next one is there: only if nobody else has anything to do with it, and it
-/// waits for nothing. `how`: what the next one does to the history.
+/// Whether the page of a tab may sleep once the next one is there: only if nobody else has anything to do with it. Its
+/// requests go on meanwhile. `how`: what the next one does to the history.
 fn Browser.may_rest(b: Browser, t: u64, how: Arrival) -> bool {
     let top = b.tabs[t].live
     let i = b.page(top) ?? return false
     let most = if b.options.window { MAX_RESTING_IN_TAB } else { 1u64 }
-    if most == 0 || how is .Replace || !b.pages[i].is_loaded || b.pages[i].is_secret || b.pages[i].process.is_none() || b.tabs[t].dialog.is_some() || b.tabs[t].crashed != "" { return false }
+    if most == 0 || how is .Replace || b.pages[i].reached.is_none() || b.pages[i].process.is_none() || b.tabs[t].dialog.is_some() || b.tabs[t].crashed != "" { return false }
     if b.tabs[t].opener.is_some() || b.speaker.is_heard(top) || scheme_of(b.tabs[t].url) is "about" | "data" { return false }
     let all: Vec<u32> = [top]
     all.append_move(b.children_of(top))
     for n in b.living_in(top) { if !all.contains(n) { return false } }
+    if b.lines.any({ l => all.contains(l.ends[0].page) != all.contains(l.ends[1].page) }) { return false }
     all.all { n =>
-        b.page(n) is .Some(k) && b.pages[k].is_open && !(b.pages[k].kind is .Worker) && b.net.is_calm(n) && !b.locks.any({ l => l.page == n }) && !b.tabs.any({ x => x.opener is .Some((by, _)) && by == n })
-            && !b.lines.any({ l => l.ends[0].page == n || l.ends[1].page == n }) && !b.databases.all.any({ d => d.holder == n || d.line.any({ w => w.0 == n }) })
+        b.page(n) is .Some(k) && b.pages[k].is_open && !b.tabs.any({ x => x.opener is .Some((by, _)) && by == n }) && !b.is_in_line(n) && !b.databases.all.any({ d => d.line.any({ w => w.0 == n }) || d.holder == n && !d.line.is_empty() })
     }
 }
 
@@ -44,6 +49,10 @@ fn Browser.put_to_rest(mut b: Browser, id: u32, number: u32, move rested: Rested
     b.pages[i].role = .Resting(id)
     b.pages[i].rested = .Some(rested)
     b.tell_processes(number, true)
+    // Sockets would go on forever. Once it wakes, it hears that they are closed.
+    let all: Vec<u32> = [number]
+    all.append_move(b.children_of(number))
+    for n in all { for m in b.net.end_lasting(n) { if b.page(n) is .Some(k) { b.pages[k].send(m) } } }
     b.fail_runs(number, "The page went away before it answered.")
     // The one that slept longest goes first.
     let most = if b.options.window { MAX_RESTING_IN_TAB } else { 1u64 }
@@ -60,11 +69,19 @@ priv fn Browser.tell_processes(mut b: Browser, number: u32, sleeps: bool) {
     for n in all { if b.page(n) is .Some(i) && b.pages[i].process.is_some() { b.pages[i].send(.Sleep(sleeps)) } }
 }
 
-/// The page that sleeps for an entry of the history of a tab.
-fn Browser.resting_at(b: Browser, id: u32, at: u64) -> Option<u32> {
+/// The page that sleeps for an entry of the history of a tab, if one may come back to it.
+fn Browser.resting_at(b: Browser, id: u32, at: u64) -> Option<u32> needs { std.sys.Clock } {
     let document = b.tabs[b.tab(id)?].visits.get_cloned(at)?.document
     let i = b.page(document)?
-    if b.pages[i].role == .Resting(id) { .Some(document) } else { .None }
+    if b.pages[i].role != .Resting(id) || b.pages[i].rested is .Some(r) && r.login.is_some() && r.login != b.login_of(b.pages[i].url) { return .None }
+    .Some(document)
+}
+
+/// The cookies of an address that only servers know.
+priv fn Browser.login_of(b: Browser, address: str) -> Option<str> needs { std.sys.Clock } {
+    let u = url.parse(address, .None) ?? return .Some("")
+    let all = ["${c.name}=${c.value}" for c in b.net.cookies_for(u) if c.http_only]
+    .Some(std.text.join(all, "; "))
 }
 
 /// Goes back, or forward, to a page that sleeps.
@@ -96,7 +113,7 @@ fn Browser.swap_pages(mut b: Browser, id: u32, number: u32, at: u64) needs { Mac
     b.tabs[t].safety = r.safety
     b.tabs[t].link = ""
     b.tabs[t].dialog = .None
-    b.tabs[t].loading = false
+    b.tabs[t].loading = !b.pages[i].is_loaded
     b.tabs[t].crashed = ""
     b.tabs[t].told = Set.new()
     b.tell_processes(number, false)
@@ -122,27 +139,34 @@ fn Browser.swap_pages(mut b: Browser, id: u32, number: u32, at: u64) needs { Mac
 /// What a tab says about its page right now.
 fn Browser.rested_now(b: Browser, t: u64) -> Rested needs { std.sys.Clock } {
     let x: view Tab = b.tabs[t]
+    let is_secret = b.page(x.live) is .Some(i) && b.pages[i].is_secret
     Rested {
         visit: if x.visits.get_cloned(x.at) is .Some(v) { v.key } else { 0 }, since: std.sys.Clock.now(), title: x.title.clone(), icon: x.icon.clone(), icon_kind: x.icon_kind.clone(), icon_url: x.icon_url.clone(), status: x.status, safety: x.safety,
+        login: if is_secret { b.login_of(x.url) } else { .None },
     }
 }
 
 /// Drops pages that nobody can go back to any more, or that slept for too long.
 fn Browser.end_rests(mut b: Browser, now: u64) needs { Machine } {
-    let gone = [p.number for p in b.pages if p.role is .Resting(id) && (p.rested is .Some(r) && r.since + RESTING_TIME <= now || !(b.tab(id) is .Some(t) && b.tabs[t].visits.any({ v => v.document == p.number })))]
+    let gone = [p.number for p in b.pages if p.role is .Resting(id) && (p.rested is .Some(r) && r.ends() <= now || !(b.tab(id) is .Some(t) && b.tabs[t].visits.any({ v => v.document == p.number })))]
     for n in gone { b.drop_page(n) }
 }
 
 /// When the next one slept for too long.
 fn Browser.next_waking(b: Browser) -> u64 {
     let due = std.u64.MAX
-    for p in b.pages { if p.rested is .Some(r) { due = std.num.min(due, r.since + RESTING_TIME) } }
+    for p in b.pages { if p.rested is .Some(r) { due = std.num.min(due, r.ends()) } }
     due
 }
 
-/// Whether a page, or the one around it, sleeps.
-fn Browser.is_resting(b: Browser, number: u32) -> bool {
+priv fn Rested.ends(r: Rested) -> u64 { r.since + (if r.login.is_some() { SECRET_TIME } else { RESTING_TIME }) }
+
+/// Somebody needs what page `number` has. If that one sleeps, or the one around it does, it can't let go of it, so it ends.
+/// Answers whether that is so.
+fn Browser.oust(mut b: Browser, number: u32) -> bool needs { Machine } {
     let top = number
     while b.page(top) is .Some(i) && b.pages[i].role is .Child(around) { top = around }
-    b.page(top) is .Some(i) && b.pages[i].role is .Resting(_)
+    let is_resting = b.page(top) is .Some(i) && b.pages[i].role is .Resting(_)
+    if is_resting { b.drop_page(top) }
+    is_resting
 }

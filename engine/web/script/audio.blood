@@ -1,0 +1,922 @@
+namespace web
+
+/// Web Audio: the classes. What they do is in `engine/audio`, and `web/audio.blood` has the helpers: nodes, graphs and clips are objects that those know.
+pub const SOURCE_AUDIO: str = r##"
+const {
+  List, Map, Set, Object, Math, TypeError, RangeError, Float32Array, Float64Array, ArrayBuffer, Infinity, define, need, options, word, KEY, illegal, isObject, isDetached, resolved, rejected, then, transfer,
+} = $.use('base')
+const { Event, EventTarget, fire, handlers } = $.use('events')
+const { fround, min, max } = Math
+const { HTMLMediaElement } = globalThis
+
+const fail = (name, why) => $.fail(name, why)
+const double = value => {
+  const n = +value
+  if (n - n !== 0) throw new TypeError('The provided double value is non-finite.')
+  return n
+}
+const float = value => double(fround(value))
+const from0 = (value, why = 'The value') => {
+  const n = double(value)
+  if (n < 0) throw new RangeError(`${why} (${n}) must be a finite non-negative number.`)
+  return n
+}
+const between = (n, least, most, error, what) => {
+  if (!(n >= least && n <= most)) fail(error, `The ${what} provided (${n}) is outside the range [${least}, ${most}]`)
+  return n
+}
+const floats = value => ArrayBuffer.isView(value) ? value : new Float32Array(value)
+const doubles = list => new Float64Array(list)
+const MOST = 3.4028234663852886e38, DETUNE = 153600
+
+// --- Parameters ----------------------------------------------------------------------------------
+
+// Places in `audio.Change`.
+const SET = 0, LINE = 1, BEND = 2, AIM = 3, LIST = 4
+
+let isParam, ownerOf
+class AudioParam {
+  #node
+  #i
+  #about
+  #context
+  // `node` is what the machine knows. `about`: its value, the least and the most, whether each frame has its own, and whether that can't change.
+  constructor(key, node, i, about, context) {
+    illegal(key)
+    this.#context = context
+    this.#node = node
+    this.#i = i
+    this.#about = about
+  }
+  get value() { return $.soundValue(this.#node, this.#i) }
+  set value(value) { this.#plan('now', 0, float(value)) }
+  get defaultValue() { return fround(this.#about[0]) }
+  get minValue() { return fround(this.#about[1]) }
+  get maxValue() { return fround(this.#about[2]) }
+  get automationRate() { return this.#about[3] ? 'a-rate' : 'k-rate' }
+  set automationRate(rate) {
+    if (rate !== 'a-rate' && rate !== 'k-rate' || rate === this.automationRate) return
+    if (this.#about[4]) fail('InvalidStateError', 'The automation rate of this parameter can\'t change.')
+    this.#about = [...this.#about]
+    this.#about[3] = rate === 'a-rate' ? 1 : 0
+    this.#plan(this.#about[3] ? 'fine' : 'rough', 0, 0)
+  }
+  #plan(how, time, value, pace = 0, list = undefined) {
+    if (!$.soundPlan(this.#node, this.#i, how, time, value, pace, list)) fail('NotSupportedError', 'The time overlaps with setValueCurveAtTime().')
+    return this
+  }
+  setValueAtTime(value, time) {
+    need(arguments, 2, 'execute \'setValueAtTime\' on \'AudioParam\'')
+    return this.#plan(SET, from0(time, 'Time'), float(value))
+  }
+  linearRampToValueAtTime(value, time) {
+    need(arguments, 2, 'execute \'linearRampToValueAtTime\' on \'AudioParam\'')
+    return this.#plan(LINE, from0(time, 'Time'), float(value))
+  }
+  exponentialRampToValueAtTime(value, time) {
+    need(arguments, 2, 'execute \'exponentialRampToValueAtTime\' on \'AudioParam\'')
+    if (!(value = float(value))) throw new RangeError('The float target value provided (0) should not be in the range (-1.40130e-45, 1.40130e-45).')
+    return this.#plan(BEND, from0(time, 'Time'), value)
+  }
+  setTargetAtTime(target, time, pace) {
+    need(arguments, 3, 'execute \'setTargetAtTime\' on \'AudioParam\'')
+    return this.#plan(AIM, from0(time, 'Time'), float(target), from0(float(pace), 'Time constant'))
+  }
+  setValueCurveAtTime(values, time, duration) {
+    need(arguments, 3, 'execute \'setValueCurveAtTime\' on \'AudioParam\'')
+    const list = Float32Array.from(values, float)
+    if (list.length < 2) fail('InvalidStateError', `The curve length provided (${list.length}) is less than the minimum bound (2).`)
+    time = from0(time, 'Time')
+    if (!((duration = double(duration)) > 0)) throw new RangeError(`Duration (${duration}) must be a finite positive number.`)
+    return this.#plan(LIST, time, 0, duration, list)
+  }
+  cancelScheduledValues(time) {
+    need(arguments, 1, 'execute \'cancelScheduledValues\' on \'AudioParam\'')
+    return this.#plan('cancel', from0(time, 'Time'), 0)
+  }
+  cancelAndHoldAtTime(time) {
+    need(arguments, 1, 'execute \'cancelAndHoldAtTime\' on \'AudioParam\'')
+    return this.#plan('cut', from0(time, 'Time'), 0)
+  }
+  static {
+    isParam = value => isObject(value) && #i in value
+    ownerOf = param => [param.#node, param.#i, param.#context]
+  }
+}
+
+// --- Nodes ---------------------------------------------------------------------------------------
+
+// Places in `audio.Kind`.
+const HEARD = 0, LISTENER = 1, GAIN = 2, CONSTANT = 3, TONE = 4, PLAYER = 5, DELAY = 6, FILTER = 7, RECURSIVE = 8, SHAPER = 9, BALANCE = 10, PLACE = 11, REVERB = 12, PRESS = 13, LOOK = 14, SPLIT = 15, MERGE = 16, SCRIPT = 17
+const MODES = ['max', 'clamped-max', 'explicit'], WAYS = ['discrete', 'speakers']
+
+// `hostOf` is what the machine knows: nodes themselves have to be event targets, and nothing can be both.
+let isNode, paramsOf, numberOf, hostOf, graphOf
+class AudioNode extends EventTarget {
+  #context
+  #about
+  #params = []
+  // `about` has the kind, and what isn't as usual: `inputs`, `outputs`, `count`, `mode`, `speakers`, `setting`, `params`, `numbers`, and in `rule` what of that can't change:
+  // `(name, value)` fails if it may not be.
+  constructor(key, context, about, given = undefined) {
+    illegal(key)
+    super()
+    if (!isContext(context)) throw new TypeError('parameter 1 is not of type \'BaseAudioContext\'.')
+    about = this.#about = { inputs: 1, outputs: 1, count: 2, mode: 'max', speakers: 'speakers', setting: 0, params: [], numbers: [], ...about, host: {} }
+    this.#context = context
+    if (about.kind === HEARD) $.soundOwn(about.host, graphOf(context), 0)
+    else about.number = $.soundNode(about.host, graphOf(context), about.kind, about.inputs, about.count, MODES.indexOf(about.mode), WAYS.indexOf(about.speakers), about.setting, doubles(about.params.flatMap(x => x.slice(0, 4))), doubles(about.numbers))
+    about.params.forEach((x, i) => { this.#params[i] = new AudioParam(KEY, about.host, i, x, context) })
+    if (given?.channelCount !== undefined) this.channelCount = given.channelCount
+    if (given?.channelCountMode !== undefined) this.channelCountMode = word(given.channelCountMode, MODES, 'ChannelCountMode')
+    if (given?.channelInterpretation !== undefined) this.channelInterpretation = word(given.channelInterpretation, WAYS, 'ChannelInterpretation')
+  }
+  get context() { return this.#context }
+  get numberOfInputs() { return this.#about.inputs }
+  get numberOfOutputs() { return this.#about.outputs }
+  get channelCount() { return this.#about.count }
+  set channelCount(count) {
+    count = count >>> 0
+    this.#about.rule?.('count', count)
+    this.#about.count = between(count, 1, 32, 'NotSupportedError', 'channel count')
+    $.soundSet(hostOf(this), 'count', count)
+  }
+  get channelCountMode() { return this.#about.mode }
+  set channelCountMode(mode) {
+    if (!MODES.includes(mode = `${mode}`)) return
+    this.#about.rule?.('mode', mode)
+    this.#about.mode = mode
+    $.soundSet(hostOf(this), 'mode', MODES.indexOf(mode))
+  }
+  get channelInterpretation() { return this.#about.speakers }
+  set channelInterpretation(way) {
+    if (!WAYS.includes(way = `${way}`)) return
+    this.#about.rule?.('speakers', way)
+    this.#about.speakers = way
+    $.soundSet(hostOf(this), 'speakers', WAYS.indexOf(way))
+  }
+  #output(i) { return between(i >>> 0, 0, this.#about.outputs - 1, 'IndexSizeError', 'output index') }
+  connect(to, output = 0, input = 0) {
+    need(arguments, 1, 'execute \'connect\' on \'AudioNode\'')
+    if (isParam(to)) {
+      const [node, i, context] = ownerOf(to)
+      if (context !== this.#context) fail('InvalidAccessError', 'cannot connect to an AudioParam belonging to a different audio context.')
+      $.soundJoin(hostOf(this), this.#output(output), node, i, true)
+      return
+    }
+    if (!isNode(to)) throw new TypeError('Failed to execute \'connect\' on \'AudioNode\': Overload resolution failed.')
+    if (to.#context !== this.#context) fail('InvalidAccessError', 'cannot connect to an AudioNode belonging to a different audio context.')
+    $.soundJoin(hostOf(this), this.#output(output), hostOf(to), between(input >>> 0, 0, to.#about.inputs - 1, 'IndexSizeError', 'input index'), false)
+    return to
+  }
+  disconnect(to = undefined, output = undefined, input = undefined) {
+    if (to === undefined) return void $.soundPart(hostOf(this), -1, undefined, -1, false)
+    if (!isObject(to)) return void $.soundPart(hostOf(this), this.#output(to), undefined, -1, false)
+    const o = output === undefined ? -1 : this.#output(output), asParam = isParam(to)
+    if (!asParam && !isNode(to)) throw new TypeError('Failed to execute \'disconnect\' on \'AudioNode\': Overload resolution failed.')
+    const [node, i, context] = asParam ? ownerOf(to) : [hostOf(to), input === undefined ? -1 : between(input >>> 0, 0, to.#about.inputs - 1, 'IndexSizeError', 'input index'), to.#context]
+    if (context !== this.#context || !$.soundPart(hostOf(this), o, node, i, asParam)) fail('InvalidAccessError', 'the given destination is not connected.')
+  }
+  static {
+    isNode = value => isObject(value) && #about in value
+    paramsOf = node => node.#params
+    numberOf = node => node.#about.number
+    hostOf = node => node.#about.host
+  }
+}
+// Lets a class have its parameters under their names.
+const named = (Class, ...names) => names.forEach((name, i) => define(Class.prototype, name, { get() { return paramsOf(this)[i] }, enumerable: true, configurable: true }))
+// The starting values that a script gave.
+const setParams = (node, given, ...names) => names.forEach((name, i) => { if (given[name] !== undefined) paramsOf(node)[i].value = given[name] })
+const half = context => context.sampleRate / 2
+
+// For nodes that work with one or two channels only.
+const pair = (name, value) => {
+  if (name === 'count' && value > 2 || name === 'mode' && value === 'max') fail('NotSupportedError', `This node can't have a channel count of more than two, nor the mode 'max'.`)
+}
+const fixed = (all, error) => (name, value) => { if (name in all && value !== all[name]) fail(error, `This node's channels can't change.`) }
+
+class AudioDestinationNode extends AudioNode {
+  constructor(key, context, channels, isLive) {
+    super(key, context, {
+      kind: HEARD, count: channels, mode: 'explicit',
+      rule(name, value) {
+        if (!isLive && (name === 'count' || name === 'mode')) { if (value !== (name === 'count' ? channels : 'explicit')) fail('InvalidStateError', 'The destination of an OfflineAudioContext can\'t change.') }
+        else if (name === 'count') between(value, 1, channels, 'IndexSizeError', 'channel count')
+      },
+    })
+    define(this, 'maxChannelCount', { get: () => channels, enumerable: true, configurable: true })
+  }
+}
+
+const AT = ['positionX', 'positionY', 'positionZ'], TO = ['forwardX', 'forwardY', 'forwardZ', 'upX', 'upY', 'upZ']
+class AudioListener {
+  #params = []
+  constructor(key, context) {
+    illegal(key)
+    $.soundOwn(this, graphOf(context), 1)
+    ;[...AT, ...TO].forEach((name, i) => { this.#params[i] = new AudioParam(KEY, this, i, [i === 5 ? -1 : i === 7 ? 1 : 0, -MOST, MOST, 1], context) })
+  }
+  static {
+    [...AT, ...TO].forEach((name, i) => define(this.prototype, name, { get() { return this.#params[i] }, enumerable: true, configurable: true }))
+  }
+  setPosition(x, y, z) {
+    need(arguments, 3, 'execute \'setPosition\' on \'AudioListener\'')
+    ;[x, y, z].map(float).forEach((v, i) => { this.#params[i].value = v })
+  }
+  setOrientation(x, y, z, xUp, yUp, zUp) {
+    need(arguments, 6, 'execute \'setOrientation\' on \'AudioListener\'')
+    ;[x, y, z, xUp, yUp, zUp].map(float).forEach((v, i) => { this.#params[3 + i].value = v })
+  }
+}
+
+class GainNode extends AudioNode {
+  constructor(context, given = undefined) {
+    super(KEY, context, { kind: GAIN, params: [[1, -MOST, MOST, 1]] }, given = options(given))
+    setParams(this, given, 'gain')
+  }
+}
+named(GainNode, 'gain')
+
+class DelayNode extends AudioNode {
+  constructor(context, given = undefined) {
+    given = options(given)
+    const most = given.maxDelayTime === undefined ? 1 : double(given.maxDelayTime)
+    if (!(most > 0 && most < 180)) fail('NotSupportedError', `The max delay time provided (${most}) is outside the range (0, 180).`)
+    super(KEY, context, { kind: DELAY, params: [[0, 0, most, 1]], numbers: [most] }, given)
+    setParams(this, given, 'delayTime')
+  }
+}
+named(DelayNode, 'delayTime')
+
+// Loudness and lateness for each of some pitches.
+const answer = (node, pitches, loud, late) => {
+  if (loud.length !== pitches.length || late.length !== pitches.length) fail('InvalidAccessError', 'The arrays must have the same length.')
+  const [a, b] = $.soundAnswer(hostOf(node), pitches)
+  loud.set(new Float32Array(a.buffer))
+  late.set(new Float32Array(b.buffer))
+}
+const FILTERS = ['lowpass', 'highpass', 'bandpass', 'lowshelf', 'highshelf', 'peaking', 'notch', 'allpass']
+class BiquadFilterNode extends AudioNode {
+  #type = 'lowpass'
+  constructor(context, given = undefined) {
+    super(KEY, context, { kind: FILTER, params: [[350, 0, context?.sampleRate / 2, 1], [0, -DETUNE, DETUNE, 1], [1, -MOST, MOST, 1], [0, -MOST, 1541.273681640625, 1]] }, given = options(given))
+    if (given.type !== undefined) this.type = word(given.type, FILTERS, 'BiquadFilterType')
+    setParams(this, given, 'frequency', 'detune', 'Q', 'gain')
+  }
+  get type() { return this.#type }
+  set type(type) {
+    if (!FILTERS.includes(type = `${type}`)) return
+    this.#type = type
+    $.soundSet(hostOf(this), 'setting', FILTERS.indexOf(type))
+  }
+  getFrequencyResponse(pitches, loud, late) {
+    need(arguments, 3, 'execute \'getFrequencyResponse\' on \'BiquadFilterNode\'')
+    answer(this, pitches, loud, late)
+  }
+}
+named(BiquadFilterNode, 'frequency', 'detune', 'Q', 'gain')
+
+class IIRFilterNode extends AudioNode {
+  constructor(context, given) {
+    need(arguments, 2, 'construct \'IIRFilterNode\'')
+    const [forward, back] = ['feedforward', 'feedback'].map(name => {
+      if (given?.[name] === undefined) throw new TypeError(`required member ${name} is undefined.`)
+      const list = [...given[name]].map(double)
+      between(list.length, 1, 20, 'NotSupportedError', `number of ${name} coefficients`)
+      return list
+    })
+    if (forward.every(x => !x)) fail('InvalidStateError', 'At least one feedforward coefficient must be non-zero.')
+    if (!back[0]) fail('InvalidStateError', 'First feedback coefficient cannot be zero.')
+    super(KEY, context, { kind: RECURSIVE, numbers: forward.map(x => x / back[0]) }, given)
+    $.soundSet(hostOf(this), 'more', doubles(back.map(x => x / back[0])))
+  }
+  getFrequencyResponse(pitches, loud, late) {
+    need(arguments, 3, 'execute \'getFrequencyResponse\' on \'IIRFilterNode\'')
+    answer(this, pitches, loud, late)
+  }
+}
+
+const OVERSAMPLE = ['none', '2x', '4x']
+class WaveShaperNode extends AudioNode {
+  #curve = null
+  #oversample = 'none'
+  constructor(context, given = undefined) {
+    super(KEY, context, { kind: SHAPER, setting: 1 }, given = options(given))
+    if (given.curve !== undefined) this.curve = Float32Array.from(given.curve, float)
+    if (given.oversample !== undefined) this.oversample = word(given.oversample, OVERSAMPLE, 'OverSampleType')
+  }
+  get curve() { return this.#curve }
+  set curve(curve) {
+    if (curve !== null && curve !== undefined && !(curve instanceof Float32Array)) throw new TypeError('The provided value is not of type \'Float32Array\'.')
+    if (curve && this.#curve) fail('InvalidStateError', 'The curve can only be set once.')
+    if (curve && curve.length < 2) fail('InvalidStateError', `The curve length provided (${curve.length}) is less than the minimum bound (2).`)
+    this.#curve = curve ? new Float32Array(curve) : null
+    $.soundSet(hostOf(this), 'curve', this.#curve ?? new Float32Array)
+  }
+  get oversample() { return this.#oversample }
+  set oversample(value) {
+    if (!OVERSAMPLE.includes(value = `${value}`)) return
+    this.#oversample = value
+    $.soundSet(hostOf(this), 'setting', 1 << OVERSAMPLE.indexOf(value))
+  }
+}
+
+class StereoPannerNode extends AudioNode {
+  constructor(context, given = undefined) {
+    super(KEY, context, { kind: BALANCE, mode: 'clamped-max', params: [[0, -1, 1, 1]], rule: pair }, given = options(given))
+    setParams(this, given, 'pan')
+  }
+}
+named(StereoPannerNode, 'pan')
+
+const PLACES = [...AT, 'orientationX', 'orientationY', 'orientationZ'], MODELS = ['linear', 'inverse', 'exponential'], PANNING = ['equalpower', 'HRTF']
+const DISTANCES = { refDistance: 1, maxDistance: 10000, rolloffFactor: 1, coneInnerAngle: 360, coneOuterAngle: 360, coneOuterGain: 0 }
+class PannerNode extends AudioNode {
+  #panning = 'equalpower'
+  #model = 'inverse'
+  #numbers = { ...DISTANCES }
+  constructor(context, given = undefined) {
+    super(KEY, context, { kind: PLACE, mode: 'clamped-max', setting: 1, params: PLACES.map((_, i) => [i === 3 ? 1 : 0, -MOST, MOST, 1]), numbers: Object.values(DISTANCES), rule: pair }, given = options(given))
+    if (given.panningModel !== undefined) this.panningModel = word(given.panningModel, PANNING, 'PanningModelType')
+    if (given.distanceModel !== undefined) this.distanceModel = word(given.distanceModel, MODELS, 'DistanceModelType')
+    for (const name in DISTANCES) if (given[name] !== undefined) this[name] = given[name]
+    setParams(this, given, ...PLACES)
+  }
+  get panningModel() { return this.#panning }
+  set panningModel(value) { if (PANNING.includes(value = `${value}`)) this.#panning = value }
+  get distanceModel() { return this.#model }
+  set distanceModel(value) {
+    if (!MODELS.includes(value = `${value}`)) return
+    this.#model = value
+    $.soundSet(hostOf(this), 'setting', MODELS.indexOf(value))
+  }
+  setPosition(x, y, z) {
+    need(arguments, 3, 'execute \'setPosition\' on \'PannerNode\'')
+    ;[x, y, z].map(float).forEach((v, i) => { paramsOf(this)[i].value = v })
+  }
+  setOrientation(x, y, z) {
+    need(arguments, 3, 'execute \'setOrientation\' on \'PannerNode\'')
+    ;[x, y, z].map(float).forEach((v, i) => { paramsOf(this)[3 + i].value = v })
+  }
+  static {
+    for (const name in DISTANCES) define(this.prototype, name, {
+      get() { return this.#numbers[name] },
+      set(value) {
+        value = double(value)
+        if (value < 0 && (name === 'refDistance' || name === 'rolloffFactor') || value <= 0 && name === 'maxDistance') throw new RangeError(`The ${name} provided (${value}) must be ${name === 'maxDistance' ? 'positive' : 'non-negative'}.`)
+        if (name === 'coneOuterGain') between(value, 0, 1, 'InvalidStateError', name)
+        this.#numbers[name] = value
+        $.soundSet(hostOf(this), 'numbers', doubles(Object.values(this.#numbers)))
+      },
+      enumerable: true, configurable: true,
+    })
+  }
+}
+named(PannerNode, ...PLACES)
+
+class ConvolverNode extends AudioNode {
+  #buffer = null
+  #normalize = true
+  constructor(context, given = undefined) {
+    super(KEY, context, { kind: REVERB, mode: 'clamped-max', rule: pair }, given = options(given))
+    this.#normalize = !given.disableNormalization
+    if (given.buffer !== undefined) this.buffer = given.buffer
+  }
+  get buffer() { return this.#buffer }
+  set buffer(buffer) {
+    if (buffer !== null && !isBuffer(buffer)) throw new TypeError('The provided value is not of type \'AudioBuffer\'.')
+    if (buffer) {
+      if (this.#buffer) fail('InvalidStateError', 'Cannot set the buffer of a ConvolverNode more than once.')
+      if (![1, 2, 4].includes(buffer.numberOfChannels)) fail('NotSupportedError', `The buffer must have 1, 2, or 4 channels, not ${buffer.numberOfChannels}`)
+      if (buffer.sampleRate !== this.context.sampleRate) fail('NotSupportedError', `The buffer sample rate of ${buffer.sampleRate} does not match the context rate of ${this.context.sampleRate} Hz.`)
+      flush(buffer)
+    }
+    this.#buffer = buffer
+    $.soundSet(hostOf(this), this.#normalize ? 'echo' : 'bare', buffer)
+  }
+  get normalize() { return this.#normalize }
+  set normalize(value) { this.#normalize = !!value }
+}
+
+class DynamicsCompressorNode extends AudioNode {
+  constructor(context, given = undefined) {
+    super(KEY, context, { kind: PRESS, mode: 'clamped-max', rule: pair, params: [[-24, -100, 0, 0, 1], [30, 0, 40, 0, 1], [12, 1, 20, 0, 1], [fround(0.003), 0, 1, 0, 1], [0.25, 0, 1, 0, 1]] }, given = options(given))
+    setParams(this, given, 'threshold', 'knee', 'ratio', 'attack', 'release')
+  }
+  get reduction() { return fround($.soundPress(hostOf(this))) }
+}
+named(DynamicsCompressorNode, 'threshold', 'knee', 'ratio', 'attack', 'release')
+
+class AnalyserNode extends AudioNode {
+  #size = 2048
+  #least = -100
+  #most = -30
+  #keeps = 0.8
+  constructor(context, given = undefined) {
+    super(KEY, context, { kind: LOOK }, given = options(given))
+    if (given.fftSize !== undefined) this.fftSize = given.fftSize
+    // Both at once: one alone might not fit the other one's usual value.
+    const [least, most] = [given.minDecibels ?? -100, given.maxDecibels ?? -30].map(double)
+    if (least >= most) fail('IndexSizeError', `The minDecibels provided (${least}) must be less than maxDecibels (${most}).`)
+    this.#least = least
+    this.#most = most
+    if (given.smoothingTimeConstant !== undefined) this.smoothingTimeConstant = given.smoothingTimeConstant
+  }
+  get fftSize() { return this.#size }
+  set fftSize(size) {
+    size = size >>> 0
+    if (size < 32 || size > 32768 || size & size - 1) fail('IndexSizeError', `The value provided (${size}) is not a power of two between 32 and 32768.`)
+    this.#size = size
+  }
+  get frequencyBinCount() { return this.#size / 2 }
+  get minDecibels() { return this.#least }
+  set minDecibels(value) {
+    if ((value = double(value)) >= this.#most) fail('IndexSizeError', `The minDecibels provided (${value}) must be less than maxDecibels (${this.#most}).`)
+    this.#least = value
+  }
+  get maxDecibels() { return this.#most }
+  set maxDecibels(value) {
+    if ((value = double(value)) <= this.#least) fail('IndexSizeError', `The maxDecibels provided (${value}) must be more than minDecibels (${this.#least}).`)
+    this.#most = value
+  }
+  get smoothingTimeConstant() { return this.#keeps }
+  set smoothingTimeConstant(value) { this.#keeps = between(double(value), 0, 1, 'IndexSizeError', 'smoothing value') }
+  #fill(array, what, f) {
+    const all = new Float32Array($.soundLook(hostOf(this), what, this.#size, this.#keeps).buffer)
+    for (let i = 0, n = min(all.length, array.length); i < n; i++) array[i] = f(all[i])
+  }
+  getFloatTimeDomainData(array) { this.#fill(array, 'wave', x => x) }
+  getByteTimeDomainData(array) { this.#fill(array, 'wave', x => max(0, min(255, 128 * (1 + x)))) }
+  getFloatFrequencyData(array) { this.#fill(array, 'levels', x => 20 * Math.log10(x)) }
+  getByteFrequencyData(array) {
+    const scale = 255 / (this.#most - this.#least)
+    this.#fill(array, 'levels', x => max(0, min(255, scale * (20 * Math.log10(x) - this.#least))))
+  }
+}
+
+class ChannelSplitterNode extends AudioNode {
+  constructor(context, given = undefined) {
+    given = options(given)
+    const outputs = between(given.numberOfOutputs === undefined ? 6 : given.numberOfOutputs >>> 0, 1, 32, 'IndexSizeError', 'number of outputs')
+    super(KEY, context, { kind: SPLIT, outputs, setting: outputs, count: outputs, mode: 'explicit', speakers: 'discrete', rule: fixed({ count: outputs, mode: 'explicit', speakers: 'discrete' }, 'InvalidStateError') }, given)
+  }
+}
+class ChannelMergerNode extends AudioNode {
+  constructor(context, given = undefined) {
+    given = options(given)
+    const inputs = between(given.numberOfInputs === undefined ? 6 : given.numberOfInputs >>> 0, 1, 32, 'IndexSizeError', 'number of inputs')
+    super(KEY, context, { kind: MERGE, inputs, count: 1, mode: 'explicit', rule: fixed({ count: 1, mode: 'explicit' }, 'InvalidStateError') }, given)
+  }
+}
+
+// --- Sources -------------------------------------------------------------------------------------
+
+let begin
+class AudioScheduledSourceNode extends AudioNode {
+  #began = false
+  constructor(key, context, about, given = undefined) { super(key, context, { inputs: 0, ...about }, given) }
+  start(when = 0) { begin(this, from0(when, 'The start time'), 0, Infinity) }
+  stop(when = 0) {
+    when = from0(when, 'The stop time')
+    if (!this.#began) fail('InvalidStateError', 'cannot call stop without calling start first.')
+    $.soundStop(hostOf(this), when)
+  }
+  static {
+    begin = (node, when, offset, lasts) => {
+      if (node.#began) fail('InvalidStateError', 'cannot call start more than once.')
+      node.#began = true
+      play(node)
+      $.soundStart(hostOf(node), when, offset, lasts)
+    }
+  }
+}
+handlers(AudioScheduledSourceNode, 'ended')
+
+class ConstantSourceNode extends AudioScheduledSourceNode {
+  constructor(context, given = undefined) {
+    super(KEY, context, { kind: CONSTANT, params: [[1, -MOST, MOST, 1]] }, given = options(given))
+    setParams(this, given, 'offset')
+  }
+}
+named(ConstantSourceNode, 'offset')
+
+let waveOf
+class PeriodicWave {
+  #parts
+  constructor(context, given = undefined) {
+    if (!isContext(context)) throw new TypeError('parameter 1 is not of type \'BaseAudioContext\'.')
+    let { real, imag, disableNormalization } = options(given)
+    real = real && Float32Array.from(real, float)
+    imag = imag && Float32Array.from(imag, float)
+    if (!real && !imag) imag = new Float32Array([0, 1])
+    real ??= new Float32Array(imag.length)
+    imag ??= new Float32Array(real.length)
+    if (real.length !== imag.length || real.length < 2) fail('IndexSizeError', `The lengths of real (${real.length}) and imag (${imag.length}) must be the same, and at least 2.`)
+    this.#parts = [context, real, imag, !!disableNormalization]
+  }
+  static { waveOf = value => isObject(value) && #parts in value ? value.#parts : undefined }
+}
+const SHAPES = ['sine', 'square', 'sawtooth', 'triangle']
+class OscillatorNode extends AudioScheduledSourceNode {
+  #type = 'sine'
+  constructor(context, given = undefined) {
+    given = options(given)
+    const high = context?.sampleRate / 2
+    super(KEY, context, { kind: TONE, params: [[440, -high, high, 1], [0, -DETUNE, DETUNE, 1]] }, given)
+    if (given.type !== undefined && word(given.type, [...SHAPES, 'custom'], 'OscillatorType') === 'custom' && !given.periodicWave) fail('InvalidStateError', 'A PeriodicWave must be specified if the type is set to "custom"')
+    if (given.periodicWave) this.setPeriodicWave(given.periodicWave)
+    else if (given.type !== undefined) this.type = given.type
+    setParams(this, given, 'frequency', 'detune')
+  }
+  get type() { return this.#type }
+  set type(type) {
+    if ((type = `${type}`) === 'custom') fail('InvalidStateError', '\'type\' cannot be set directly to \'custom\'.  Use setPeriodicWave() to create a custom Oscillator type.')
+    if (!SHAPES.includes(type)) return
+    this.#type = type
+    $.soundSet(hostOf(this), 'shape', SHAPES.indexOf(type))
+  }
+  setPeriodicWave(wave) {
+    const [context, real, imag, isRaw] = waveOf(wave) ?? illegal()
+    if (context !== this.context) fail('InvalidAccessError', 'The PeriodicWave belongs to another audio context.')
+    this.#type = 'custom'
+    $.soundWave(hostOf(this), real, imag, isRaw)
+  }
+}
+named(OscillatorNode, 'frequency', 'detune')
+
+let isBuffer, flush
+class AudioBuffer {
+  #size
+  #views = []
+  constructor(given) {
+    if (given === KEY) return
+    const { numberOfChannels = 1, length, sampleRate } = options(given)
+    if (length === undefined || sampleRate === undefined) throw new TypeError('Failed to construct \'AudioBuffer\': required members length and sampleRate')
+    const rate = float(sampleRate), frames = length >>> 0, channels = numberOfChannels >>> 0
+    between(channels, 1, 32, 'NotSupportedError', 'number of channels')
+    if (!frames) fail('NotSupportedError', `The number of frames provided (${frames}) is less than or equal to the minimum bound (0).`)
+    between(rate, 3000, 768000, 'NotSupportedError', 'sample rate')
+    $.clipNew(this, rate, channels, frames)
+  }
+  #about() { return this.#size ??= $.clipSize(this) }
+  get sampleRate() { return this.#about()[0] }
+  get numberOfChannels() { return this.#about()[1] }
+  get length() { return this.#about()[2] }
+  get duration() { return this.length / this.sampleRate }
+  getChannelData(channel) {
+    need(arguments, 1, 'execute \'getChannelData\' on \'AudioBuffer\'')
+    const c = between(channel >>> 0, 0, this.numberOfChannels - 1, 'IndexSizeError', 'channel index')
+    return this.#views[c] ??= new Float32Array($.clipRead(this, c).buffer)
+  }
+  copyFromChannel(to, channel, start = 0) {
+    need(arguments, 2, 'execute \'copyFromChannel\' on \'AudioBuffer\'')
+    const from = this.getChannelData(channel)
+    start = start >>> 0
+    if (start < from.length) to.set(from.subarray(start, min(from.length, start + to.length)))
+  }
+  copyToChannel(from, channel, start = 0) {
+    need(arguments, 2, 'execute \'copyToChannel\' on \'AudioBuffer\'')
+    const to = this.getChannelData(channel)
+    start = start >>> 0
+    if (start < to.length) to.set(from.subarray(0, min(from.length, to.length - start)), start)
+  }
+  static {
+    isBuffer = value => isObject(value) && #views in value
+    // Scripts may have written into it: the machine has a copy.
+    flush = buffer => buffer.#views.forEach((view, c) => { $.clipWrite(buffer, c, view) })
+  }
+}
+
+class AudioBufferSourceNode extends AudioScheduledSourceNode {
+  #buffer = null
+  #loop = false
+  #from = 0
+  #to = 0
+  constructor(context, given = undefined) {
+    super(KEY, context, { kind: PLAYER, params: [[1, -MOST, MOST, 0, 1], [0, -DETUNE, DETUNE, 0, 1]] }, given = options(given))
+    if (given.buffer !== undefined) this.buffer = given.buffer
+    if (given.loop !== undefined) this.loop = given.loop
+    if (given.loopStart !== undefined) this.loopStart = given.loopStart
+    if (given.loopEnd !== undefined) this.loopEnd = given.loopEnd
+    setParams(this, given, 'playbackRate', 'detune')
+  }
+  get buffer() { return this.#buffer }
+  set buffer(buffer) {
+    if (buffer !== null && !isBuffer(buffer)) throw new TypeError('Failed to set the \'buffer\' property on \'AudioBufferSourceNode\': Failed to convert value to \'AudioBuffer\'.')
+    if (buffer && this.#buffer) fail('InvalidStateError', 'Cannot set buffer to non-null after it has been already been set to a non-null buffer')
+    if (buffer) flush(buffer)
+    this.#buffer = buffer
+    $.soundSet(hostOf(this), 'clip', buffer)
+  }
+  get loop() { return this.#loop }
+  set loop(value) { $.soundSet(hostOf(this), 'loops', (this.#loop = !!value) ? 1 : 0) }
+  get loopStart() { return this.#from }
+  set loopStart(value) { $.soundSet(hostOf(this), 'loopStart', this.#from = double(value)) }
+  get loopEnd() { return this.#to }
+  set loopEnd(value) { $.soundSet(hostOf(this), 'loopEnd', this.#to = double(value)) }
+  start(when = 0, offset = 0, duration = undefined) {
+    when = from0(when, 'The start time')
+    offset = from0(offset, 'The offset')
+    const lasts = duration === undefined ? Infinity : from0(duration, 'The duration')
+    if (this.#buffer) flush(this.#buffer)
+    // Without an offset a loop that begins later still begins at 0.
+    begin(this, when, offset, lasts)
+  }
+}
+named(AudioBufferSourceNode, 'playbackRate', 'detune')
+
+// shortcut: the element is heard as always, and not through the node. The film player would have to give its sound to the graph
+class MediaElementAudioSourceNode extends AudioNode {
+  #element
+  constructor(context, given) {
+    need(arguments, 2, 'construct \'MediaElementAudioSourceNode\'')
+    const element = given?.mediaElement
+    if (!(element instanceof HTMLMediaElement)) throw new TypeError('Failed to construct \'MediaElementAudioSourceNode\': required member mediaElement is not of type \'HTMLMediaElement\'.')
+    if (heard.has(element)) fail('InvalidStateError', 'HTMLMediaElement already connected previously to a different MediaElementSourceNode.')
+    super(KEY, context, { kind: GAIN, inputs: 0, params: [[1, -MOST, MOST, 1]] })
+    heard.add(element)
+    this.#element = element
+  }
+  get mediaElement() { return this.#element }
+}
+const heard = new Set
+
+class AudioProcessingEvent extends Event {
+  #parts
+  constructor(type, init) {
+    super(type, init)
+    this.#parts = options(init)
+  }
+  get playbackTime() { return this.#parts.playbackTime }
+  get inputBuffer() { return this.#parts.inputBuffer }
+  get outputBuffer() { return this.#parts.outputBuffer }
+}
+class ScriptProcessorNode extends AudioNode {
+  constructor(key, context, size, ins, outs) {
+    super(key, context, { kind: SCRIPT, setting: size, count: ins || 1, mode: 'explicit', numbers: [outs], rule: fixed({ count: ins || 1, mode: 'explicit' }, 'NotSupportedError') })
+    define(this, 'bufferSize', { get: () => size, enumerable: true, configurable: true })
+    serve(this, () => {
+      const { sampleRate } = context
+      const [inputBuffer, outputBuffer] = [ins, outs].map(n => n ? new AudioBuffer({ numberOfChannels: n, length: size, sampleRate }) : null)
+      for (let c = 0; c < ins; c++) inputBuffer.getChannelData(c).set(new Float32Array($.soundTake(hostOf(this), c).buffer))
+      fire(this, new AudioProcessingEvent('audioprocess', { playbackTime: context.currentTime + size / sampleRate, inputBuffer, outputBuffer }))
+      const made = []
+      for (let c = 0; c < outs; c++) made[c] = outputBuffer.getChannelData(c)
+      $.soundGive(hostOf(this), made)
+    })
+  }
+}
+handlers(ScriptProcessorNode, 'audioprocess')
+
+// --- Contexts ------------------------------------------------------------------------------------
+
+let isContext, play, serve, run, move
+class BaseAudioContext extends EventTarget {
+  #rate
+  #host = {}
+  #state = 'suspended'
+  #destination
+  #listener
+  // Sources that are to be heard, and what nodes with scripts do, by their numbers.
+  #playing = new Map
+  #scripts = new Map
+  constructor(key, rate, channels, isLive, ahead) {
+    illegal(key)
+    super()
+    this.#rate = rate
+    $.soundGraph(this.#host, rate, channels, true, ahead)
+    this.#destination = new AudioDestinationNode(KEY, this, channels, isLive)
+    this.#listener = new AudioListener(KEY, this)
+  }
+  get destination() { return this.#destination }
+  get sampleRate() { return this.#rate }
+  get currentTime() { return $.soundFrames(this.#host) / this.#rate }
+  get listener() { return this.#listener }
+  get state() { return this.#state }
+  createBuffer(numberOfChannels, length, sampleRate) {
+    need(arguments, 3, 'execute \'createBuffer\' on \'BaseAudioContext\'')
+    return new AudioBuffer({ numberOfChannels, length, sampleRate })
+  }
+  createPeriodicWave(real, imag, given = undefined) {
+    need(arguments, 2, 'execute \'createPeriodicWave\' on \'BaseAudioContext\'')
+    return new PeriodicWave(this, { real, imag, ...options(given) })
+  }
+  createIIRFilter(feedforward, feedback) {
+    need(arguments, 2, 'execute \'createIIRFilter\' on \'BaseAudioContext\'')
+    return new IIRFilterNode(this, { feedforward, feedback })
+  }
+  createDelay(maxDelayTime = 1) { return new DelayNode(this, { maxDelayTime }) }
+  createChannelSplitter(numberOfOutputs = 6) { return new ChannelSplitterNode(this, { numberOfOutputs }) }
+  createChannelMerger(numberOfInputs = 6) { return new ChannelMergerNode(this, { numberOfInputs }) }
+  createScriptProcessor(size = 0, ins = 2, outs = 2) {
+    size = size >>> 0 || 2048
+    if (size < 256 || size > 16384 || size & size - 1) fail('IndexSizeError', `buffer size (${size}) must be 0 or a power of two between 256 and 16384.`)
+    ins = between(ins >>> 0, 0, 32, 'IndexSizeError', 'number of input channels')
+    outs = between(outs >>> 0, 0, 32, 'IndexSizeError', 'number of output channels')
+    if (!ins && !outs) fail('IndexSizeError', 'number of input channels and output channels cannot both be zero.')
+    return new ScriptProcessorNode(KEY, this, size, ins, outs)
+  }
+  decodeAudioData(data, ok = undefined, no = undefined) {
+    let answer
+    try {
+      need(arguments, 1, 'execute \'decodeAudioData\' on \'BaseAudioContext\'')
+      if (!$.isBytes(data) || ArrayBuffer.isView(data)) throw new TypeError('parameter 1 is not of type \'ArrayBuffer\'.')
+      if (isDetached(data)) fail('DataCloneError', 'Cannot decode detached ArrayBuffer')
+      const buffer = new AudioBuffer(KEY)
+      if (!$.clipOpen(buffer, transfer(data), this.#rate)) fail('EncodingError', 'Unable to decode audio data')
+      answer = resolved(buffer)
+      if (typeof ok === 'function') $.later(ok, buffer)
+    } catch (e) {
+      answer = rejected(e)
+      if (typeof no === 'function' && !(e instanceof TypeError)) $.later(no, e)
+    }
+    return answer
+  }
+  static {
+    isContext = value => isObject(value) && #rate in value
+    graphOf = context => context.#host
+    play = node => { node.context.#playing.set(numberOf(node), node) }
+    serve = (node, f) => { node.context.#scripts.set(numberOf(node), f) }
+    // Makes frames, and lets scripts run where they have to.
+    run = (context, until) => {
+      for (;;) {
+        const who = $.soundRun(context.#host, until)
+        if (who === undefined) break
+        context.#scripts.get(who)()
+      }
+      for (const i of $.soundNews(context.#host)) {
+        const node = context.#playing.get(i)
+        context.#playing.delete(i)
+        if (node) $.later(() => { fire(node, 'ended') })
+      }
+    }
+    move = (context, state) => {
+      if (context.#state === state) return
+      context.#state = state
+      $.later(() => { fire(context, 'statechange') })
+    }
+  }
+}
+handlers(BaseAudioContext, 'statechange')
+for (const [name, Class] of Object.entries({
+  createGain: GainNode, createOscillator: OscillatorNode, createBufferSource: AudioBufferSourceNode, createConstantSource: ConstantSourceNode, createBiquadFilter: BiquadFilterNode, createWaveShaper: WaveShaperNode,
+  createStereoPanner: StereoPannerNode, createPanner: PannerNode, createConvolver: ConvolverNode, createDynamicsCompressor: DynamicsCompressorNode, createAnalyser: AnalyserNode,
+})) {
+  const { [name]: method } = { [name]() { return new Class(this) } }
+  define(BaseAudioContext.prototype, name, { value: method, writable: true, enumerable: true, configurable: true })
+}
+
+// Those that are heard, and those that would be if the user had done something.
+const live = new Set, waiting = new Set
+const go = context => {
+  waiting.delete(context)
+  if (context.state === 'running') return
+  live.add(context)
+  $.soundGo(graphOf(context), true)
+  move(context, 'running')
+}
+const rest = (context, state) => {
+  waiting.delete(context)
+  live.delete(context)
+  $.soundGo(graphOf(context), false)
+  move(context, state)
+}
+$.setHook($.hook('sounds'), () => {
+  if ($.soundMay(waiting.size > 0)) for (const context of [...waiting]) context.resume()
+  for (const context of [...live]) {
+    run(context, $.soundDue(graphOf(context)))
+    $.soundSay(graphOf(context))
+  }
+})
+
+const AHEAD = { interactive: 50, balanced: 100, playback: 300 }
+class AudioContext extends BaseAudioContext {
+  #ahead
+  #resumes = []
+  constructor(given = undefined) {
+    const { latencyHint = 'interactive', sampleRate } = options(given)
+    const ahead = typeof latencyHint === 'number' ? max(30, min(1000, double(latencyHint) * 1000)) : AHEAD[word(latencyHint, ['interactive', 'balanced', 'playback'], 'AudioContextLatencyCategory')]
+    const rate = sampleRate === undefined ? 48000 : between(float(sampleRate), 3000, 768000, 'NotSupportedError', 'sample rate')
+    super(KEY, rate, 2, true, ahead)
+    this.#ahead = ahead
+    if ($.soundMay(true)) go(this)
+    else waiting.add(this)
+  }
+  get baseLatency() { return this.#ahead / 1000 }
+  get outputLatency() { return this.state === 'running' ? this.#ahead / 1000 : 0 }
+  getOutputTimestamp() { return { contextTime: max(0, this.currentTime - this.#ahead / 1000), performanceTime: $.now() } }
+  resume() {
+    if (this.state === 'closed') return rejected(attempt(() => fail('InvalidStateError', 'Cannot resume a closed AudioContext.')))
+    if (!$.soundMay(true)) {
+      waiting.add(this)
+      const p = $.promise()
+      this.#resumes.push(p)
+      return p
+    }
+    go(this)
+    for (const p of this.#resumes) $.resolve(p)
+    this.#resumes = []
+    return resolved()
+  }
+  suspend() {
+    if (this.state === 'closed') return rejected(attempt(() => fail('InvalidStateError', 'Cannot suspend a closed AudioContext.')))
+    rest(this, 'suspended')
+    return resolved()
+  }
+  close() {
+    if (this.state === 'closed') return rejected(attempt(() => fail('InvalidStateError', 'Cannot close a closed AudioContext.')))
+    rest(this, 'closed')
+    return resolved()
+  }
+  createMediaElementSource(mediaElement) {
+    need(arguments, 1, 'execute \'createMediaElementSource\' on \'AudioContext\'')
+    return new MediaElementAudioSourceNode(this, { mediaElement })
+  }
+}
+const attempt = f => { try { f() } catch (e) { return e } }
+
+class OfflineAudioCompletionEvent extends Event {
+  #buffer
+  constructor(type, init) {
+    need(arguments, 2, 'construct \'OfflineAudioCompletionEvent\'')
+    super(type, init)
+    this.#buffer = init.renderedBuffer
+  }
+  get renderedBuffer() { return this.#buffer }
+}
+class OfflineAudioContext extends BaseAudioContext {
+  #length
+  #channels
+  #result
+  // Where it has to stop: a promise by the frame.
+  #stops = new Map
+  constructor(channels, length = undefined, rate = undefined) {
+    if (arguments.length === 1) ({ numberOfChannels: channels = 1, length, sampleRate: rate } = options(channels))
+    else need(arguments, 3, 'construct \'OfflineAudioContext\'')
+    if (length === undefined || rate === undefined) throw new TypeError('Failed to construct \'OfflineAudioContext\': required members length and sampleRate')
+    channels = between(channels >>> 0, 1, 32, 'NotSupportedError', 'number of channels')
+    if (!(length = length >>> 0)) fail('NotSupportedError', 'The number of frames provided (0) is less than or equal to the minimum bound (0).')
+    super(KEY, between(float(rate), 3000, 768000, 'NotSupportedError', 'sample rate'), channels, false, 0)
+    this.#length = length
+    this.#channels = channels
+  }
+  get length() { return this.#length }
+  startRendering() {
+    if (this.#result) return rejected(attempt(() => fail('InvalidStateError', 'cannot call startRendering more than once')))
+    this.#result = $.promise()
+    move(this, 'running')
+    $.later(() => { this.#go() })
+    return this.#result
+  }
+  #go() {
+    const here = $.soundFrames(graphOf(this))
+    const stop = this.#stops.get(here)
+    if (stop) {
+      this.#stops.delete(here)
+      move(this, 'suspended')
+      $.resolve(stop)
+      return
+    }
+    if (here >= this.#length) return this.#end()
+    // The page looks around now and then.
+    let until = min(this.#length, here + 16384)
+    for (const frame of this.#stops.keys()) if (frame > here) until = min(until, frame)
+    run(this, until)
+    $.later(() => { this.#go() })
+  }
+  #end() {
+    const renderedBuffer = new AudioBuffer({ numberOfChannels: this.#channels, length: this.#length, sampleRate: this.sampleRate })
+    for (let c = 0; c < this.#channels; c++) renderedBuffer.getChannelData(c).set(new Float32Array($.soundRecord(graphOf(this), c).buffer, 0, this.#length))
+    move(this, 'closed')
+    $.resolve(this.#result, renderedBuffer)
+    $.later(() => { fire(this, new OfflineAudioCompletionEvent('complete', { renderedBuffer })) })
+  }
+  suspend(time) {
+    try {
+      need(arguments, 1, 'execute \'suspend\' on \'OfflineAudioContext\'')
+      const frame = Math.ceil(double(time) * this.sampleRate / 128 - 1e-9) * 128
+      if (time < 0 || frame < $.soundFrames(graphOf(this)) || frame >= this.#length || this.state === 'closed') fail('InvalidStateError', `cannot schedule a suspend at ${time} seconds.`)
+      if (this.#stops.has(frame)) fail('InvalidStateError', `cannot schedule more than one suspend at frame ${frame} (${time} seconds)`)
+      const p = $.promise()
+      this.#stops.set(frame, p)
+      return p
+    } catch (e) { return rejected(e) }
+  }
+  resume() {
+    if (!this.#result || this.state === 'closed') return rejected(attempt(() => fail('InvalidStateError', this.#result ? 'cannot resume a closed offline context' : 'cannot resume an offline context that has not started')))
+    if (this.state === 'suspended') {
+      move(this, 'running')
+      $.later(() => { this.#go() })
+    }
+    return resolved()
+  }
+}
+handlers(OfflineAudioContext, 'complete')
+
+$.part({
+  AudioParam, AudioNode, AudioDestinationNode, AudioListener, GainNode, DelayNode, BiquadFilterNode, IIRFilterNode, WaveShaperNode, StereoPannerNode, PannerNode, ConvolverNode, DynamicsCompressorNode, AnalyserNode,
+  ChannelSplitterNode, ChannelMergerNode, AudioScheduledSourceNode, ConstantSourceNode, PeriodicWave, OscillatorNode, AudioBuffer, AudioBufferSourceNode, MediaElementAudioSourceNode, AudioProcessingEvent,
+  ScriptProcessorNode, BaseAudioContext, AudioContext, OfflineAudioContext, OfflineAudioCompletionEvent,
+})
+"##

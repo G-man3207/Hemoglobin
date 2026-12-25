@@ -1,0 +1,508 @@
+/// The words of a shader, in GLSL ES 1.00 or 3.00, and what the lines that start with `#` do with them.
+namespace gl
+
+/// What is wrong with a shader, for its info log.
+pub struct Wrong { pub line: u32, pub text: str }
+
+@derive(Copy, Eq)
+enum Kind { Name, Number, Mark, End }
+
+struct Token {
+    kind: Kind
+    text: str
+    line: u32
+    /// It is the first of its line.
+    starts: bool
+    /// Nothing is between it and the one before.
+    is_glued: bool
+    /// The macros it came out of, which don't replace it again: a place in `Preparer.hidden`.
+    from: u32
+}
+
+struct Macro {
+    /// The names between its brackets, if it has any.
+    params: Option<Vec<str>>
+    body: Vec<Token>
+    /// Shaders can't change it.
+    is_known: bool
+}
+
+/// A part between `#if` and `#endif`.
+@derive(Copy)
+priv struct Branch {
+    counts: bool
+    /// Another part counted already, or nothing around it does.
+    is_done: bool
+    has_else: bool
+}
+
+/// A shader without its `#` lines.
+struct Prepared {
+    tokens: Vec<Token>
+    version: u32
+    /// The extensions that it turned on.
+    wants: Vec<str>
+    /// `#pragma STDGL invariant(all)`
+    is_invariant: bool
+}
+
+priv struct Preparer {
+    is_fragment: bool
+    macros: std.Map<str, Macro>
+    /// Lists of macros: one, and the place of the rest.
+    hidden: Vec<(str, u32)>
+    out: Prepared
+    /// Extensions that a shader may turn on.
+    offers: Vec<str>
+    branches: Vec<Branch>
+    /// What may still be read, so that macros in macros come to an end.
+    fuel: u64
+}
+
+const MAX_WORDS: u64 = 1 << 21
+const LONG_MARKS: [str; 21] = ["<<=", ">>=", "++", "--", "<=", ">=", "==", "!=", "&&", "||", "^^", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<", ">>"]
+
+fn wrong(line: u32, text: str) -> Wrong { Wrong { line, text: text.clone() } }
+
+priv fn is_name_start(c: u8) -> bool { std.text.is_ascii_alpha(c) || c == '_' }
+
+priv fn is_name_byte(c: u8) -> bool { is_name_start(c) || std.text.is_ascii_digit(c) }
+
+/// The words of a text, without comments. A `\` at the end of a line joins it with the next.
+priv fn scan(source: str, longest: u64) -> Vec<Token> fails { Wrong } {
+    let all: [u8] = source
+    let b: Vec<u8> = Vec.with_capacity(all.len)
+    let joins: Vec<u64> = []
+    let i: u64 = 0
+    while i < all.len {
+        let after = if i + 1 < all.len { all[i + 1] } else { 0 }
+        if all[i] == '\\' && (after == 10 || after == 13) {
+            joins.push(b.len())
+            i += if after == 13 && i + 2 < all.len && all[i + 2] == 10 { 3 } else { 2 }
+        } else {
+            b.push(all[i])
+            i += 1
+        }
+    }
+    let out: Vec<Token> = []
+    let (line, joined): (u32, u64) = (1, 0)
+    let (starts, is_glued) = (true, false)
+    i = 0
+    while i < b.len() {
+        while joined < joins.len() && joins[joined] <= i {
+            line += 1
+            joined += 1
+        }
+        let c = b[i]
+        let after = if i + 1 < b.len() { b[i + 1] } else { 0 }
+        if c == 10 || c == 13 {
+            i += if c == 13 && after == 10 { 2 } else { 1 }
+            line += 1
+            starts = true
+            is_glued = false
+        } else if c == 32 || c == 9 || c == 11 || c == 12 {
+            i += 1
+            is_glued = false
+        } else if c == '/' && after == '/' {
+            while i < b.len() && b[i] != 10 && b[i] != 13 { i += 1 }
+        } else if c == '/' && after == '*' {
+            let from = line
+            i += 2
+            while i + 1 < b.len() && !(b[i] == '*' && b[i + 1] == '/') {
+                if b[i] == 10 || b[i] == 13 && b[i + 1] != 10 { line += 1 }
+                i += 1
+            }
+            if i + 1 >= b.len() { fail wrong(from, "a comment without an end") }
+            i += 2
+            is_glued = false
+        } else {
+            let from = i
+            let kind: Kind = .Mark
+            if is_name_start(c) {
+                kind = .Name
+                while i < b.len() && is_name_byte(b[i]) { i += 1 }
+            } else if std.text.is_ascii_digit(c) || c == '.' && std.text.is_ascii_digit(after) {
+                kind = .Number
+                let is_hex = c == '0' && (after | 32) == 'x'
+                while i < b.len() && (is_name_byte(b[i]) || b[i] == '.' || !is_hex && (b[i] == '+' || b[i] == '-') && (b[i - 1] | 32) == 'e') { i += 1 }
+            } else {
+                i += 1
+                while i < b.len() && b[i] & 0xC0 == 0x80 { i += 1 }
+                for m in LONG_MARKS { if b.view_of()[from..].starts_with(m) && from + m.len() > i { i = from + m.len() } }
+            }
+            let text = std.text.from_utf8_lossy(b.view_of()[from..i])
+            if i - from > longest { fail wrong(line, "a word of more than $longest characters") }
+            out.push(Token { kind, text, line, starts, is_glued, from: 0 })
+            if out.len() > MAX_WORDS { fail wrong(line, "too many words") }
+            starts = false
+            is_glued = true
+        }
+    }
+    move out
+}
+
+/// How tightly an operator with two sides binds, or 0 if it is none.
+fn rank(mark: str) -> u32 {
+    match mark {
+        "||" => 1
+        "^^" => 2
+        "&&" => 3
+        "|" => 4
+        "^" => 5
+        "&" => 6
+        "==" | "!=" => 7
+        "<" | ">" | "<=" | ">=" => 8
+        "<<" | ">>" => 9
+        "+" | "-" => 10
+        "*" | "/" | "%" => 11
+        _ => 0
+    }
+}
+
+/// A whole number as shaders write it, without its `u`.
+fn read_whole(text: str) -> Option<u32> {
+    let t = text.ascii_lower_str()
+    let (from, base): (u64, u8) = if t.starts_with("0x") { (2, 16) } else if t.starts_with("0") && t.len() > 1 { (1, 8) } else { (0, 10) }
+    let v = std.num.parse_u64_radix(t[from..], base) ?? return .None
+    if v > 0xFFFFFFFF { .None } else { .Some(v.to_u32()) }
+}
+
+/// Goes through the `#` lines of a shader and replaces macros. `limit` is the newest version that is allowed.
+fn prepare(source: str, is_fragment: bool, limit: u32, offers: [str]) -> Prepared fails { Wrong } {
+    let words = scan(source, if limit >= 300 { 1024 } else { 256 })?
+    let p = Preparer { is_fragment, macros: std.Map.new(), hidden: [("", 0)], out: Prepared { tokens: [], version: 100, wants: [], is_invariant: false }, offers: offers.to_vec(), branches: [], fuel: MAX_WORDS }
+    let i: u64 = 0
+    let is_version = words.len() > 1 && words[0].text == "#" && words[1].text == "version"
+    if is_version {
+        i = 2
+        while i < words.len() && !words[i].starts { i += 1 }
+        let rest = std.text.join([words[k].text.clone() for k in 2..i], " ")
+        if rest == "300 es" && limit >= 300 {
+            let start: [u8] = source
+            let first: u64 = 0
+            while start[first] is ' ' | '\t' { first += 1 }
+            if start[first] != '#' { fail wrong(words[0].line, "#version 300 es must be the first thing in a shader") }
+            p.out.version = 300
+        } else if rest != "100" { fail wrong(words[0].line, "'$rest' : version number not supported") }
+    }
+    for name in ["__LINE__", "__FILE__"] { p.know(name, "0") }
+    p.know("__VERSION__", "${p.out.version}")
+    p.know("GL_ES", "1")
+    p.know("GL_FRAGMENT_PRECISION_HIGH", "1")
+    for name in offers { p.know(name, "1") }
+    let waits: Vec<Token> = []
+    // What is added to a line of the text for the number that messages have.
+    let moved: i64 = 0
+    while i < words.len() {
+        let from = i
+        i += 1
+        while i < words.len() && !words[i].starts { i += 1 }
+        let line: Vec<Token> = []
+        for k in from..i {
+            let t = words[k].clone()
+            t.line = std.num.max(t.line.to_i64() + moved, 0).to_u32()
+            line.push(t)
+        }
+        if words[from].text != "#" {
+            if p.counts() { std.Vec.append_move(mut waits, move line) }
+            continue
+        }
+        p.flush(mut waits)?
+        if line.len() > 1 && line[1].text == "line" && p.counts() {
+            let n = p.expand(line.slice(2, line.len()), 0)?
+            let at: u64 = 0
+            let to = p.sum(n, mut at, 1, true)?
+            if at < n.len() { p.know("__FILE__", "${p.sum(n, mut at, 1, true)?}") }
+            if n.is_empty() || at < n.len() { fail wrong(line[0].line, "invalid #line") }
+            moved = to - words[from].line.to_i64() - 1
+            continue
+        }
+        p.obey(line)?
+    }
+    p.flush(mut waits)?
+    let last = if words.is_empty() { 1u32 } else { words[words.len() - 1].line }
+    if !p.branches.is_empty() { fail wrong(last, "#if without #endif") }
+    p.out.tokens.push(Token { kind: .End, text: "", line: last, starts: true, is_glued: false, from: 0 })
+    let out = p.out
+    move out
+}
+
+fn Preparer.know(mut p: Preparer, name: str, value: str) {
+    p.macros.insert(name.clone(), Macro { params: .None, body: [Token { kind: .Number, text: value.clone(), line: 0, starts: false, is_glued: false, from: 0 }], is_known: true })
+}
+
+/// Whether the lines here count.
+fn Preparer.counts(p: Preparer) -> bool { p.branches.is_empty() || p.branches[p.branches.len() - 1].counts }
+
+/// Words that only had to wait for the next `#`: what a macro takes can go over lines.
+fn Preparer.flush(mut p: Preparer, mut waits: Vec<Token>) fails { Wrong } {
+    let some = std.mem.take(mut waits)
+    if some.is_empty() { return }
+    let done = p.expand(some, 0)?
+    std.Vec.append_move(mut p.out.tokens, move done)
+    if p.out.tokens.len() > MAX_WORDS { fail wrong(0, "too many words") }
+}
+
+fn Preparer.obey(mut p: Preparer, line: Vec<Token>) fails { Wrong } {
+    if line.len() == 1 { return }
+    let at = line[0].line
+    let what = line[1].text.clone()
+    let rest: Vec<Token> = line.slice(2, line.len())
+    match what {
+        "if" | "ifdef" | "ifndef" => {
+            let is_on = p.counts() && p.judge(what, rest, at)?
+            p.branches.push(Branch { counts: is_on, is_done: is_on || !p.counts(), has_else: false })
+            if p.branches.len() > 1000 { fail wrong(at, "too many #if in each other") }
+        }
+        "elif" | "else" => {
+            let b = p.branches.try_pop() ?? fail wrong(at, "#$what without #if")
+            if b.has_else { fail wrong(at, "#$what after #else") }
+            if what == "else" && !rest.is_empty() && p.counts() { fail wrong(at, "'${rest[0].text}' : unexpected word after #else") }
+            let is_on = !b.is_done && (what == "else" || p.judge("if", rest, at)?)
+            p.branches.push(Branch { counts: is_on, is_done: b.is_done || is_on, has_else: what == "else" })
+        }
+        "endif" => {
+            let _ = p.branches.try_pop() ?? fail wrong(at, "#endif without #if")
+            if !rest.is_empty() && p.counts() { fail wrong(at, "'${rest[0].text}' : unexpected word after #endif") }
+        }
+        _ => if p.counts() {
+            match what {
+                "define" => p.define(rest, at)?
+                "undef" => {
+                    if rest.len() != 1 || rest[0].kind != .Name { fail wrong(at, "#undef needs one name") }
+                    if p.macros.get_view(rest[0].text) is .Some(m) { if m.is_known { fail wrong(at, "'${rest[0].text}' : cannot undefine a predefined macro") } }
+                    let _ = p.macros.remove(rest[0].text)
+                }
+                "error" => fail wrong(at, "#error ".concat(std.text.join([t.text.clone() for t in rest], " ")))
+                "extension" => p.extend(rest, at)?
+                "pragma" => {
+                    let said = std.text.join([t.text.clone() for t in rest], "")
+                    if said == "STDGLinvariant(all)" {
+                        if p.is_fragment && p.out.version >= 300 { fail wrong(at, "'invariant' : #pragma STDGL invariant(all) is only for vertex shaders") }
+                        p.out.is_invariant = true
+                    }
+                }
+                "version" => fail wrong(at, "#version must be the first thing in a shader")
+                _ => fail wrong(at, "'$what' : invalid directive name")
+            }
+        }
+    }
+}
+
+fn Preparer.define(mut p: Preparer, rest: Vec<Token>, at: u32) fails { Wrong } {
+    if rest.is_empty() || rest[0].kind != .Name { fail wrong(at, "#define needs a name") }
+    let name = rest[0].text.clone()
+    if name.starts_with("GL_") || name == "defined" { fail wrong(at, "'$name' : macro name is reserved") }
+    let from: u64 = 1
+    let params: Option<Vec<str>> = .None
+    if rest.len() > 1 && rest[1].text == "(" && rest[1].is_glued {
+        let names: Vec<str> = []
+        from = 2
+        while from < rest.len() && rest[from].text != ")" {
+            if !names.is_empty() {
+                if rest[from].text != "," { fail wrong(at, "'$name' : invalid parameters") }
+                from += 1
+            }
+            if from >= rest.len() || rest[from].kind != .Name || names.contains(rest[from].text) { fail wrong(at, "'$name' : invalid parameters") }
+            names.push(rest[from].text.clone())
+            from += 1
+        }
+        if from >= rest.len() { fail wrong(at, "'$name' : its parameters have no end") }
+        from += 1
+        params = .Some(move names)
+    }
+    let made = Macro { params: move params, body: rest.slice(from, rest.len()), is_known: false }
+    if p.macros.get_view(name) is .Some(old) {
+        if old.is_known { fail wrong(at, "'$name' : cannot redefine a predefined macro") }
+        if !same_macro(old, made) { fail wrong(at, "'$name' : macro redefined") }
+    }
+    p.macros.insert(name, move made)
+}
+
+priv fn same_macro(a: Macro, b: Macro) -> bool {
+    if a.params != b.params || a.body.len() != b.body.len() { return false }
+    for i in 0..a.body.len() { if a.body[i].text != b.body[i].text || i > 0 && a.body[i].is_glued != b.body[i].is_glued { return false } }
+    true
+}
+
+fn Preparer.extend(mut p: Preparer, rest: Vec<Token>, at: u32) fails { Wrong } {
+    if rest.len() != 3 || rest[1].text != ":" { fail wrong(at, "invalid #extension") }
+    let (name, how) = (rest[0].text.clone(), rest[2].text.clone())
+    if !(how is "require" | "enable" | "warn" | "disable") { fail wrong(at, "'$how' : invalid behavior of an extension") }
+    if p.out.version >= 300 && !p.out.tokens.is_empty() { fail wrong(at, "#extension must come before anything else") }
+    if name == "all" {
+        if how is "require" | "enable" { fail wrong(at, "'all' : extensions can't all be turned on") }
+        if how == "disable" { p.out.wants.clear() }
+        return
+    }
+    if !p.offers.contains(name) {
+        if how == "require" { fail wrong(at, "'$name' : extension is not supported") }
+        return
+    }
+    p.out.wants.retain({ x => x != name })
+    if how != "disable" { p.out.wants.push(name) }
+}
+
+/// Whether what stands after `#if`, `#ifdef` or `#ifndef` is so.
+fn Preparer.judge(mut p: Preparer, what: str, rest: Vec<Token>, at: u32) -> bool fails { Wrong } {
+    if what != "if" {
+        if rest.len() != 1 || rest[0].kind != .Name { fail wrong(at, "#$what needs one name") }
+        return p.macros.contains(rest[0].text) == (what == "ifdef")
+    }
+    // `defined` comes before macros are replaced.
+    let some: Vec<Token> = []
+    let i: u64 = 0
+    while i < rest.len() {
+        let t = rest[i].clone()
+        i += 1
+        if t.text == "defined" {
+            let in_brackets = i < rest.len() && rest[i].text == "("
+            if in_brackets { i += 1 }
+            if i >= rest.len() || rest[i].kind != .Name { fail wrong(at, "defined needs a name") }
+            t.kind = .Number
+            t.text = if p.macros.contains(rest[i].text) { "1" } else { "0" }
+            i += 1
+            if in_brackets {
+                if i >= rest.len() || rest[i].text != ")" { fail wrong(at, "defined without a closing bracket") }
+                i += 1
+            }
+        }
+        some.push(t)
+    }
+    let words = p.expand(some, 0)?
+    let k: u64 = 0
+    if words.is_empty() { fail wrong(at, "#if without a condition") }
+    let n = p.sum(words, mut k, 1, true)?
+    if k < words.len() { fail wrong(at, "'${words[k].text}' : unexpected word after a condition") }
+    n != 0
+}
+
+/// Works out what binds as tightly as `least` or more. Where the value doesn't count, a name that means nothing is
+/// no mistake.
+@overflow(wrap)
+fn Preparer.sum(mut p: Preparer, w: [Token], mut at: u64, least: u32, counts: bool) -> i64 fails { Wrong } {
+    if at >= w.len { fail wrong(if w.len > 0 { w[0].line } else { 0 }, "a condition ends too early") }
+    if p.fuel == 0 { fail wrong(w[at].line, "too much to work out") }
+    p.fuel -= 1
+    let t = w[at].clone()
+    at += 1
+    let left: i64 = 0
+    if t.kind == .Number {
+        left = (read_whole(t.text) ?? fail wrong(t.line, "'${t.text}' : invalid number")).to_i64()
+    } else if t.text is "-" | "+" | "!" | "~" {
+        let v = p.sum(w, mut at, 12, counts)?
+        left = match t.text { "-" => -v, "!" => if v == 0 { 1 } else { 0 }, "~" => ~v, _ => v }
+    } else if t.text == "(" {
+        left = p.sum(w, mut at, 1, counts)?
+        if at >= w.len || w[at].text != ")" { fail wrong(t.line, "'(' : no closing bracket") }
+        at += 1
+    } else if t.kind == .Name && !counts { left = 0 } else { fail wrong(t.line, "'${t.text}' : unexpected word in a condition") }
+    while at < w.len {
+        let op = w[at].text.clone()
+        let tight = rank(op)
+        if tight == 0 || tight < least || op == "^^" { break }
+        at += 1
+        let right = p.sum(w, mut at, tight + 1, counts && !(op == "&&" && left == 0 || op == "||" && left != 0))?
+        if op is "/" | "%" && right == 0 {
+            if counts { fail wrong(t.line, "division by zero") }
+            left = 0
+            continue
+        }
+        left = match op {
+            "||" => bit(left != 0 || right != 0)
+            "&&" => bit(left != 0 && right != 0)
+            "|" => left | right
+            "^" => left ^ right
+            "&" => left & right
+            "==" => bit(left == right)
+            "!=" => bit(left != right)
+            "<" => bit(left < right)
+            ">" => bit(left > right)
+            "<=" => bit(left <= right)
+            ">=" => bit(left >= right)
+            "<<" => if right < 0 || right > 31 { 0 } else { left << right }
+            ">>" => if right < 0 || right > 31 { 0 } else { left >> right }
+            "+" => left + right
+            "-" => left - right
+            "*" => left * right
+            "/" => if right == -1 { -left } else { left / right }
+            _ => if right == -1 { 0 } else { left % right }
+        }
+    }
+    left
+}
+
+priv fn bit(x: bool) -> i64 { if x { 1 } else { 0 } }
+
+fn Preparer.is_hidden(p: Preparer, t: Token) -> bool {
+    let k = t.from
+    while k != 0 {
+        if p.hidden[k].0 == t.text { return true }
+        k = p.hidden[k].1
+    }
+    false
+}
+
+/// Replaces macros, also in what comes out of them.
+fn Preparer.expand(mut p: Preparer, words: Vec<Token>, depth: u32) -> Vec<Token> fails { Wrong } {
+    // What comes next is at the end.
+    let stack = words.clone()
+    stack.reverse()
+    let out: Vec<Token> = []
+    while stack.try_pop() is .Some(t) {
+        if p.fuel == 0 || depth > 100 { fail wrong(t.line, "macros make too much out of it") }
+        p.fuel -= 1
+        if t.kind != .Name || !p.macros.contains(t.text) || p.is_hidden(t) {
+            out.push(t)
+            continue
+        }
+        if t.text == "__LINE__" {
+            t.kind = .Number
+            t.text = "${t.line}"
+            out.push(t)
+            continue
+        }
+        let m = p.macros.get(t.text) ?? continue
+        let given: Vec<Vec<Token>> = []
+        let names: Vec<str> = []
+        // What comes out stands where the macro ends.
+        let line = t.line
+        if m.params is .Some(some) {
+            if stack.is_empty() || stack[stack.len() - 1].text != "(" {
+                out.push(t)
+                continue
+            }
+            names = some.clone()
+            let _ = stack.try_pop()
+            let open: u32 = 0
+            given.push([])
+            loop {
+                let x = stack.try_pop() ?? fail wrong(t.line, "'${t.text}' : macro call without an end")
+                if x.text == ")" && open == 0 {
+                    line = x.line
+                    break
+                }
+                if x.text == "(" { open += 1 }
+                if x.text == ")" { open -= 1 }
+                if x.text == "," && open == 0 { given.push([]) } else { given[given.len() - 1].push(x) }
+            }
+            if names.is_empty() && given.len() == 1 && given[0].is_empty() { given.clear() }
+            if given.len() != names.len() { fail wrong(t.line, "'${t.text}' : macro with ${names.len()} parameters gets ${given.len()}") }
+        }
+        let ready: Vec<Vec<Token>> = []
+        for g in given { ready.push(p.expand(g.clone(), depth + 1)?) }
+        p.hidden.push((t.text.clone(), t.from))
+        let from = (p.hidden.len() - 1).to_u32()
+        let made: Vec<Token> = []
+        for w in m.body {
+            let k = names.index_of(w.text) ?? names.len()
+            if k < names.len() && w.kind == .Name {
+                for x in ready[k] { made.push(Token { line, ..x.clone() }) }
+            } else { made.push(Token { line, from, ..w.clone() }) }
+            if made.len() > MAX_WORDS { fail wrong(t.line, "macros make too much out of it") }
+        }
+        while made.try_pop() is .Some(x) { stack.push(x) }
+        if stack.len() > MAX_WORDS { fail wrong(t.line, "macros make too much out of it") }
+    }
+    move out
+}

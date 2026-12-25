@@ -1,0 +1,409 @@
+namespace media
+
+// MP3: layer III of MPEG-1 and MPEG-2 (ISO/IEC 11172-3 and 13818-3), and of the even lower rates that others added.
+
+/// Unpacks MP3.
+pub struct Mp3 {
+    /// Of what comes out, as the last frame says.
+    pub rate: u32
+    pub channels: u32
+    /// The bytes that later frames may still go back to.
+    priv held: Vec<u8>
+    /// What the granule before left, by channel, and what went through the filter that puts the bands together.
+    priv rest: [Vec<f32>; 2]
+    priv past: [Vec<f32>; 2]
+    /// Where the codes of all books start.
+    priv starts: Vec<u32>
+    /// What the lines of each kind of block become: 36 rows of 18 numbers, or 12 of 6 for short ones.
+    priv turns: [Vec<f32>; 4]
+    /// What the 32 bands become: 64 rows of 32 numbers. And the window that goes over that.
+    priv bands: Vec<f32>
+    priv window: Vec<f32>
+}
+
+/// What the first four bytes of a frame say.
+@derive(Copy)
+priv struct Head {
+    /// In `RATES3`.
+    table: u64
+    /// MPEG-1 has two granules in a frame, the others one.
+    is_first: bool
+    /// All of the frame, in bytes.
+    size: u64
+    bits: u32
+    channels: u64
+    /// The second channel is stored as the difference to the first, or only as a direction.
+    is_middle: bool
+    has_places: bool
+    has_check: bool
+}
+
+/// How a granule of a channel is stored.
+@derive(Copy)
+priv struct Granule {
+    /// In bits, with the factors.
+    size: u64
+    pairs: u64
+    gain: i32
+    compress: u32
+    /// 0 for long blocks, 2 for short ones, and 1 and 3 for those between them.
+    kind: u64
+    /// The lowest two bands have long blocks all the same.
+    is_mixed: bool
+    /// Which books the pairs take, and where the second and the third one start.
+    books: [u64; 3]
+    ends: [u64; 2]
+    quieter: [i32; 3]
+    lifts: bool
+    coarse: bool
+    ones: u64
+    /// How much quieter bands are, or for the second channel where they come from: 22 long ones, or three for each
+    /// short one.
+    factors: [u8; 39]
+}
+
+priv const RATES3: [u32; 9] = [44100, 48000, 32000, 22050, 24000, 16000, 11025, 12000, 8000]
+/// Kilobits per second: of MPEG-1, and of the others.
+priv const SPEEDS: [u32; 28] = [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160]
+/// How many bits the factors of the lower and of the upper bands have.
+priv const LOWER_BITS: [u8; 16] = [0, 0, 0, 0, 3, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4]
+priv const UPPER_BITS: [u8; 16] = [0, 1, 2, 3, 0, 1, 2, 3, 1, 2, 3, 1, 2, 3, 2, 3]
+/// How many factors have the same size at the lower rates: four numbers each for long, short and mixed blocks.
+priv const SHARES: [u8; 72] = [
+    6, 5, 5, 5, 9, 9, 9, 9, 6, 9, 9, 9, 6, 5, 7, 3, 9, 9, 12, 6, 6, 9, 12, 6, 11, 10, 0, 0, 18, 18, 0, 0, 15, 18, 0, 0,
+    7, 7, 7, 0, 12, 12, 12, 0, 6, 15, 12, 0, 6, 6, 6, 3, 12, 9, 9, 6, 6, 12, 9, 6, 8, 8, 5, 0, 15, 12, 9, 0, 6, 18, 9, 0,
+]
+/// What `lifts` adds to the factors of the upper bands.
+priv const LIFTS: [u8; 22] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 3, 2, 0]
+/// How many bits come after a 15, for the books from 16 on.
+priv const MORE_BITS: [u8; 16] = [1, 2, 3, 4, 6, 8, 10, 13, 4, 5, 6, 7, 8, 9, 11, 13]
+/// How lines next to the edge of a band leak into the other one.
+priv const LEAKS: [f32; 8] = [-0.6, -0.535, -0.33, -0.185, -0.095, -0.041, -0.0142, -0.0037]
+
+pub fn Mp3.new() -> Mp3 {
+    Mp3 {
+        rate: 0, channels: 0, held: [], rest: [Vec.filled(576, 0.0), Vec.filled(576, 0.0)], past: [Vec.filled(1024, 0.0), Vec.filled(1024, 0.0)],
+        starts: code_starts(LAYER3_CODES[..], LAYER3_BOOKS[..], 8), turns: [turn(0), turn(1), turn(2), turn(3)],
+        bands: [(((16 + i / 32) * (i % 32 * 2 + 1)).to_f64() * std.f64.PI / 64.0).cos().to_f32() for i in 0..2048], window: [x.to_f32() / 65536.0 for x in WINDOW],
+    }
+}
+
+/// Forgets what came before.
+pub fn Mp3.reset(mut m: Mp3) {
+    m.held = []
+    for c in 0..2 {
+        m.rest[c] = Vec.filled(576, 0.0)
+        m.past[c] = Vec.filled(1024, 0.0)
+    }
+}
+
+/// Reads the start of a frame, or `None` where there is none.
+priv fn read_head(b: [u8]) -> Option<Head> {
+    if b.len < 4 || b[0] != 255 || b[1] & 0xE6 != 0xE2 { return .None }
+    let version = b[1] >> 3 & 3
+    let (speed, rate) = ((b[2] >> 4).to_u64(), (b[2] >> 2 & 3).to_u64())
+    if version == 1 || speed == 0 || speed == 15 || rate == 3 { return .None }
+    let is_first = version == 3
+    let table = rate + if is_first { 0 } else if version == 2 { 3 } else { 6 }
+    let bits = SPEEDS[speed - 1 + if is_first { 0 } else { 14 }] * 1000
+    let mode = b[3] >> 6
+    .Some(Head {
+        table, is_first, size: ((if is_first { 144u32 } else { 72 }) * bits / RATES3[table]).to_u64() + (b[2] >> 1 & 1).to_u64(), bits,
+        channels: if mode == 3 { 1 } else { 2 }, is_middle: mode == 1 && b[3] & 32 != 0, has_places: mode == 1 && b[3] & 16 != 0, has_check: b[1] & 1 == 0,
+    })
+}
+
+/// Unpacks a frame: samples from -1 to 1, 1152 for each channel or 576 at the lower rates, in turns.
+pub fn Mp3.push(mut m: Mp3, frame: [u8]) -> Vec<f32> fails { Broken } {
+    let .Some(h) = read_head(frame) else { fail Broken { why: "a frame without a start" } }
+    let count = h.channels
+    m.rate = RATES3[h.table]
+    m.channels = count.to_u32()
+    let granules: u64 = if h.is_first { 2 } else { 1 }
+    let side: u64 = if h.is_first { if count == 1 { 17 } else { 32 } } else if count == 1 { 9 } else { 17 }
+    let from: u64 = if h.has_check { 6 } else { 4 }
+    let end = std.num.min(h.size, frame.len)
+    if end < from + side { fail Broken { why: "a frame that ends too early" } }
+    let b = Bits.new(frame[from..from + side].to_vec())
+    let back = b.take(if h.is_first { 9 } else { 8 }).to_u64()
+    let _ = b.take(if !h.is_first { count } else if count == 1 { 5 } else { 3 })
+    // Which factors the second granule takes from the first.
+    let same = [0u32; 2]
+    if h.is_first { for c in 0..count { same[c] = b.take(4) } }
+    let all: Vec<Granule> = []
+    for _ in 0..granules * count { all.push(read_granule(mut b, h)?) }
+
+    // The numbers start in what frames before had to spare. After a jump that isn't there.
+    let out = Vec.filled<f32>(576 * granules * count, 0.0)
+    let had = m.held.len()
+    let main = m.held.slice(had.saturating_sub(back), had)
+    main.push_bytes(frame[from + side..end])
+    m.held = main.slice(main.len().saturating_sub(511), main.len())
+    if back > had { return out }
+    b = Bits.new(move main)
+    for g in 0..granules {
+        let lines = [Vec.filled<f32>(576, 0.0), Vec.filled<f32>(576, 0.0)]
+        for c in 0..count {
+            let i = g * count + c
+            let until = b.at + all[i].size
+            if until > b.end { fail Broken { why: "a frame that ends too early" } }
+            if h.is_first {
+                if g == 1 { all[i].factors = all[c].factors }
+                read_factors(mut b, mut all[i], if g == 1 { same[c] } else { 0 })
+            } else { read_low_factors(mut b, mut all[i], c == 1 && h.has_places) }
+            m.read_lines(mut b, all[i], h, until, mut lines[c])
+            b.at = until
+        }
+        if h.is_middle || h.has_places {
+            let (x, y) = (std.mem.take(mut lines[0]), std.mem.take(mut lines[1]))
+            mix_channels(mut x, mut y, all[g * count + 1], h)
+            lines = [move x, move y]
+        }
+        for c in 0..count { m.sound(mut lines[c], all[g * count + c], c, mut out, g * 576 * count + c, count) }
+    }
+    out
+}
+
+priv fn read_granule(mut b: Bits, h: Head) -> Granule fails { Broken } {
+    let g = Granule {
+        size: b.take(12).to_u64(), pairs: b.take(9).to_u64(), gain: b.take(8).to_i32() - 210, compress: b.take(if h.is_first { 4 } else { 9 }), kind: 0,
+        is_mixed: false, books: [0; 3], ends: [576; 2], quieter: [0; 3], lifts: false, coarse: false, ones: 0, factors: [0; 39],
+    }
+    if g.pairs > 288 { fail Broken { why: "a frame with too many numbers" } }
+    if b.flag() {
+        g.kind = b.take(2).to_u64()
+        if g.kind == 0 { fail Broken { why: "a frame without a kind" } }
+        g.is_mixed = b.flag()
+        for i in 0..2 { g.books[i] = b.take(5).to_u64() }
+        for i in 0..3 { g.quieter[i] = b.take(3).to_i32() }
+        g.ends[0] = if g.kind == 2 { if h.table == 8 { 72 } else { 36 } } else { LONG_BANDS[h.table * 23 + 8].to_u64() }
+    } else {
+        for i in 0..3 { g.books[i] = b.take(5).to_u64() }
+        let first = b.take(4).to_u64() + 1
+        let second = std.num.min(first + b.take(3).to_u64() + 1, 22)
+        g.ends = [LONG_BANDS[h.table * 23 + first].to_u64(), LONG_BANDS[h.table * 23 + second].to_u64()]
+    }
+    if h.is_first { g.lifts = b.flag() }
+    g.coarse = b.flag()
+    g.ones = b.take(1).to_u64()
+    g
+}
+
+/// Reads the factors of MPEG-1. `same` says which groups stay as they are in the granule before.
+priv fn read_factors(mut b: Bits, mut g: Granule, same: u32) {
+    let (low, high) = (LOWER_BITS[g.compress].to_u64(), UPPER_BITS[g.compress].to_u64())
+    if g.kind == 2 {
+        let first: u64 = if g.is_mixed { 9 } else { 0 }
+        if g.is_mixed { for i in 0..8 { g.factors[i] = b.take(low).to_u8() } }
+        for i in first..36 { g.factors[i] = b.take(if i < 18 { low } else { high }).to_u8() }
+        for i in 36..39 { g.factors[i] = 0 }
+        return
+    }
+    for i in 0..21 {
+        let group: u32 = if i < 6 { 3 } else if i < 11 { 2 } else if i < 16 { 1 } else { 0 }
+        if same >> group & 1 == 0 { g.factors[i] = b.take(if i < 11 { low } else { high }).to_u8() }
+    }
+    g.factors[21] = 0
+}
+
+/// Reads the factors of the lower rates. `is_place` is for the second channel when it only has a direction.
+priv fn read_low_factors(mut b: Bits, mut g: Granule, is_place: bool) {
+    let c = if is_place { g.compress >> 1 } else { g.compress }
+    g.lifts = c >= 500
+    let (sizes, way): ([u32; 4], u64) = if is_place {
+        if c < 180 { ([c / 36, c % 36 / 6, c % 6, 0], 3) } else if c < 244 { ([(c - 180) >> 4, (c - 180) % 16 >> 2, c % 4, 0], 4) } else { ([(c - 244) / 3, (c - 244) % 3, 0, 0], 5) }
+    } else if c < 400 { ([(c >> 4) / 5, (c >> 4) % 5, c % 16 >> 2, c % 4], 0) } else if c < 500 { ([(c - 400 >> 2) / 5, (c - 400 >> 2) % 5, c % 4, 0], 1) } else { ([(c - 500) / 3, (c - 500) % 3, 0, 0], 2) }
+    let blocks: u64 = if g.kind != 2 { 0 } else if g.is_mixed { 2 } else { 1 }
+    let i: u64 = 0
+    for part in 0..4 {
+        for _ in 0..SHARES[way * 12 + blocks * 4 + part] {
+            // The first six of mixed blocks are long, and then come short ones from the fourth on.
+            g.factors[if blocks == 2 && i >= 6 { i + 3 } else { i }] = b.take(sizes[part].to_u64()).to_u8()
+            i += 1
+        }
+    }
+}
+
+/// Reads the lines, at their real size. Those of short blocks come out by band, line and window.
+priv fn Mp3.read_lines(m: Mp3, mut b: Bits, g: Granule, h: Head, end: u64, mut out: Vec<f32>) {
+    let q = [0i32; 576]
+    let pairs = g.pairs * 2
+    let i: u64 = 0
+    while i < pairs && b.at < end {
+        let book = g.books[if i < g.ends[0] { 0 } else if i < g.ends[1] { 1 } else { 2 }]
+        if book is 0 | 4 | 14 {
+            i += 2
+            continue
+        }
+        // The later ones have the same codes, and differ in how many bits come after them.
+        let own: u64 = if book < 16 { book } else if book < 24 { 16 } else { 24 }
+        let code = LAYER3_CODES[code_at(m.starts, LAYER3_BOOKS[own].to_u64(), LAYER3_BOOKS[own + 1].to_u64(), b.peek(19))]
+        b.at += (code >> 8).to_u64()
+        for k in 0..2 {
+            let x = (if k == 0 { code >> 4 & 15 } else { code & 15 }).to_i32()
+            if x == 15 && book >= 16 { x += b.take(MORE_BITS[book - 16].to_u64()).to_i32() }
+            q[i + k] = if x != 0 && b.flag() { -x } else { x }
+        }
+        i += 2
+    }
+    i = pairs
+    while i + 4 <= 576 && b.at < end {
+        let code = LAYER3_CODES[code_at(m.starts, LAYER3_BOOKS[32 + g.ones].to_u64(), LAYER3_BOOKS[33 + g.ones].to_u64(), b.peek(19))]
+        b.at += (code >> 8).to_u64()
+        for k in 0..4 { if code >> (3 - k).to_u16() & 1 != 0 { q[i + k] = if b.flag() { -1 } else { 1 } } }
+        if b.at > end { for k in 0..4 { q[i + k] = 0 } }
+        i += 4
+    }
+
+    let step: f32 = if g.coarse { -1.0 } else { -0.5 }
+    let long = long_count(g, h)
+    for band in 0..long {
+        let by = (g.gain.to_f32() * 0.25 + step * (g.factors[band].to_i32() + if g.lifts { LIFTS[band].to_i32() } else { 0 }).to_f32()).exp2()
+        for k in LONG_BANDS[h.table * 23 + band].to_u64()..LONG_BANDS[h.table * 23 + band + 1].to_u64() { out[k] = real(q[k], by) }
+    }
+    if g.kind != 2 { return }
+    for band in (if g.is_mixed { 3u64 } else { 0 })..13 {
+        let from = SHORT_BANDS[h.table * 14 + band].to_u64()
+        let wide = SHORT_BANDS[h.table * 14 + band + 1].to_u64() - from
+        for w in 0..3 {
+            let by = (g.gain.to_f32() * 0.25 - 2.0 * g.quieter[w].to_f32() + step * g.factors[band * 3 + w].to_f32()).exp2()
+            for k in 0..wide { out[(from + k) * 3 + w] = real(q[from * 3 + w * wide + k], by) }
+        }
+    }
+}
+
+/// How many bands have long blocks.
+priv fn long_count(g: Granule, h: Head) -> u64 { if g.kind != 2 { 22 } else if !g.is_mixed { 0 } else if h.is_first { 8 } else { 6 } }
+
+@inline
+priv fn real(q: i32, by: f32) -> f32 {
+    if q == 0 { return 0.0 }
+    let x = q.to_f32()
+    x * x.abs().cbrt() * by
+}
+
+/// Makes left and right of what a pair of channels has. `g` is how the second one is stored.
+priv fn mix_channels(mut a: Vec<f32>, mut b: Vec<f32>, g: Granule, h: Head) {
+    // From here down in each window there are numbers, and above there may be only directions.
+    let quiet = [h.has_places; 3]
+    if g.kind == 2 {
+        let first: u64 = if g.is_mixed { 3 } else { 0 }
+        let band: u64 = 13
+        while band > first {
+            band -= 1
+            let (from, to) = (SHORT_BANDS[h.table * 14 + band].to_u64(), SHORT_BANDS[h.table * 14 + band + 1].to_u64())
+            for w in 0..3 {
+                for k in from..to { if b[k * 3 + w] != 0.0 { quiet[w] = false } }
+                // The last band has no place of its own.
+                mix_band(mut a, mut b, from * 3 + w, to * 3, 3, if quiet[w] { .Some(g.factors[std.num.min(band, 11) * 3 + w]) } else { .None }, g.compress, h)
+            }
+        }
+    }
+    let is_quiet = quiet[0] && quiet[1] && quiet[2]
+    let band = long_count(g, h)
+    while band > 0 {
+        band -= 1
+        let (from, to) = (LONG_BANDS[h.table * 23 + band].to_u64(), LONG_BANDS[h.table * 23 + band + 1].to_u64())
+        for k in from..to { if b[k] != 0.0 { is_quiet = false } }
+        mix_band(mut a, mut b, from, to, 1, if is_quiet { .Some(g.factors[std.num.min(band, 20)]) } else { .None }, g.compress, h)
+    }
+}
+
+/// Makes left and right of every `step`th line of a band: from a direction, or as sum and difference.
+priv fn mix_band(mut a: Vec<f32>, mut b: Vec<f32>, from: u64, to: u64, step: u64, place: Option<u8>, compress: u32, h: Head) {
+    let k = from
+    // The largest numbers say that there is none.
+    if place is .Some(p) && p < (if h.is_first { 7 } else { 16 }) {
+        let (left, right): (f32, f32) = if h.is_first {
+            let angle = p.to_f32() * std.f32.PI / 12.0
+            (angle.sin() / (angle.sin() + angle.cos()), angle.cos() / (angle.sin() + angle.cos()))
+        } else {
+            let by = (-0.25 * ((compress & 1) + 1).to_f32() * ((p + 1) / 2).to_f32()).exp2()
+            if p & 1 != 0 { (by, 1.0) } else { (1.0, by) }
+        }
+        while k < to {
+            b[k] = a[k] * right
+            a[k] *= left
+            k += step
+        }
+        return
+    }
+    if !h.is_middle { return }
+    while k < to {
+        let (x, y) = (a[k], b[k])
+        a[k] = (x + y) * 0.70710678
+        b[k] = (x - y) * 0.70710678
+        k += step
+    }
+}
+
+/// Turns the lines of a granule into samples, which go to every `count`th place of `out` from `at` on.
+priv fn Mp3.sound(mut m: Mp3, mut x: Vec<f32>, g: Granule, c: u64, mut out: Vec<f32>, at: u64, count: u64) {
+    // Lines next to the edge between two bands were split between both.
+    let bands: u64 = if g.kind != 2 { 32 } else if g.is_mixed { 2 } else { 1 }
+    for band in 1..bands {
+        for i in 0..8 {
+            let whole = (1.0 + LEAKS[i] * LEAKS[i]).sqrt()
+            let (low, high) = (x[band * 18 - 1 - i], x[band * 18 + i])
+            x[band * 18 - 1 - i] = (low - high * LEAKS[i]) / whole
+            x[band * 18 + i] = (high + low * LEAKS[i]) / whole
+        }
+    }
+    // By time, and then by band.
+    let y = [0.0f32; 576]
+    for band in 0..32 {
+        let kind = if g.is_mixed && band < 2 { 0 } else { g.kind }
+        let t = [0.0f32; 36]
+        if kind == 2 {
+            for w in 0..3 {
+                for i in 0..12 {
+                    let sum = 0.0f32
+                    for k in 0..6 { sum += x[band * 18 + k * 3 + w] * m.turns[2][i * 6 + k] }
+                    t[6 + w * 6 + i] += sum
+                }
+            }
+        } else {
+            for i in 0..36 {
+                let sum = 0.0f32
+                for k in 0..18 { sum += x[band * 18 + k] * m.turns[kind][i * 18 + k] }
+                t[i] = sum
+            }
+        }
+        for i in 0..18 {
+            let v = t[i] + m.rest[c][band * 18 + i]
+            // Every second band is upside down.
+            y[i * 32 + band] = if band & i & 1 != 0 { -v } else { v }
+            m.rest[c][band * 18 + i] = t[18 + i]
+        }
+    }
+    let past = std.mem.take(mut m.past[c])
+    for i in 0..18 {
+        past.copy_within(64, 0, 960)
+        for j in 0..64 {
+            let sum = 0.0f32
+            for k in 0..32 { sum += m.bands[j * 32 + k] * y[i * 32 + k] }
+            past[j] = sum
+        }
+        for j in 0..32 {
+            let sum = 0.0f32
+            for k in 0..8 { sum += past[k * 128 + j] * m.window[k * 64 + j] + past[k * 128 + 96 + j] * m.window[k * 64 + 32 + j] }
+            out[at + (i * 32 + j) * count] = sum
+        }
+    }
+    m.past[c] = move past
+}
+
+/// What lines become in a kind of block, with its window.
+priv fn turn(kind: u64) -> Vec<f32> {
+    let n: u64 = if kind == 2 { 12 } else { 36 }
+    let out: Vec<f32> = []
+    for i in 0..n {
+        let x = i.to_f64() + 0.5
+        let window = if kind == 2 { slope(x, 12.0) } else if kind == 1 && i >= 18 { if i < 24 { 1.0 } else if i < 30 { slope(x - 18.0, 12.0) } else { 0.0 } }
+            else if kind == 3 && i < 18 { if i < 6 { 0.0 } else if i < 12 { slope(x - 6.0, 12.0) } else { 1.0 } } else { slope(x, 36.0) }
+        for k in 0..n / 2 { out.push((window * (std.f64.PI / (2 * n).to_f64() * ((2 * i + 1 + n / 2) * (2 * k + 1)).to_f64()).cos()).to_f32()) }
+    }
+    out
+}
+
+priv fn slope(x: f64, n: f64) -> f64 { (x * std.f64.PI / n).sin() }

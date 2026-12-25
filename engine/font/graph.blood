@@ -1,0 +1,287 @@
+/// Glyphs whose colours are a graph of shapes, gradients and ways to mix them: `COLR` of version 1, from "COLR — Color
+/// Table" in the OpenType specification. The graph becomes a list of steps for the canvas.
+namespace font
+
+/// A step in drawing such a glyph. Distances are in font units, with y up.
+pub enum Dab {
+    /// Fills an outline with a brush. Each has a transform of its own.
+    Fill { glyph: u32, place: paint.Matrix, brush: paint.Brush, own: paint.Matrix }
+    /// Fills everything that shows.
+    Flood { brush: paint.Brush, own: paint.Matrix }
+    /// Until `Unclip`, only what is inside an outline shows, or inside a box.
+    Clip { glyph: u32, place: paint.Matrix }
+    ClipBox { r: paint.Rect, place: paint.Matrix }
+    Unclip
+    /// Until `Mix`, what follows is drawn aside. It goes on what is below in the way that has this number in `mix_pixel`.
+    Aside
+    Mix(u64)
+}
+
+/// The steps of a glyph, and the box that it stays in if the font says so.
+pub struct Dabs {
+    pub list: Vec<Dab>
+    pub bounds: Option<paint.Rect>
+}
+
+/// Graphs may lead back to themselves, or have a part many times.
+priv const MAX_NESTED: u32 = 32
+priv const MAX_NODES: u32 = 4000
+priv const MAX_STOPS: u64 = 256
+/// Says that a number is the same in every variation.
+priv const STAYS: u64 = 0xFFFF_FFFF
+
+/// The numbers in `mix_pixel` of the ways that `COLR` has: 9 is the upper one alone, 26 neither, and 27 here the lower one.
+priv const MIXES: [u64; 28] = [26, 9, 27, 0, 4, 1, 5, 2, 6, 3, 7, 10, 8, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 11, 22, 23, 24, 25]
+
+/// What a walk through the graph needs, and what it has made.
+priv struct Painter {
+    /// Where changes for variations are, and how much each counts.
+    priv store: u64
+    priv map: u64
+    priv weights: Vec<f32>
+    /// Where the first palette starts, and the colour of the text.
+    priv palette: u64
+    priv ink: css.Color
+    priv dabs: Vec<Dab>
+    priv left: u32
+}
+
+/// Where the graph of a glyph starts, or 0.
+priv fn graph_at(d: [u8], glyph: u64) -> u64 {
+    let list = if u16_at(d, 0) == 0 { 0 } else { u32_at(d, 14) }
+    if list == 0 { return 0 }
+    let count = u32_at(d, list)
+    let i = first_where(count, { i => u16_at(d, list + 4 + 6 * i) >= glyph })
+    if i < count && u16_at(d, list + 4 + 6 * i) == glyph { list + u32_at(d, list + 6 + 6 * i) } else { 0 }
+}
+
+/// Whether a glyph is a graph.
+pub fn Fonts.has_graph(f: Fonts, face: u32, glyph: u32) -> bool {
+    face < f.faces.len() && f.fonts[f.faces[face].look.font].colors == .Layers && graph_at(f.fonts[f.faces[face].look.font].table(COLR), glyph.to_u64()) != 0
+}
+
+/// The steps that draw a glyph which is a graph, in text of the colour `ink`.
+pub fn Fonts.dabs(f: Fonts, face: u32, glyph: u32, ink: css.Color) -> Dabs {
+    let font = f.fonts[f.faces[face].look.font]
+    let (d, colors) = (font.table(COLR), font.table(CPAL))
+    let store = u32_at(d, 30)
+    let p = Painter {
+        store, map: u32_at(d, 26), weights: weigh_regions(d, store, f.faces[face].coords), palette: u32_at(colors, 8) + 4 * u16_at(colors, 12), ink,
+        dabs: [], left: MAX_NODES,
+    }
+    let at = graph_at(d, glyph.to_u64())
+    if at != 0 { p.walk(d, colors, at, paint.IDENTITY, 0) }
+    Dabs { bounds: p.box_of(d, glyph.to_u64()), list: move p.dabs }
+}
+
+/// How many units an em has in the font of a face.
+pub fn Fonts.units(f: Fonts, face: u32) -> f32 { f.fonts[f.faces[face].look.font].units }
+
+/// The box around a glyph, from the list of them.
+priv fn Painter.box_of(p: Painter, d: [u8], glyph: u64) -> Option<paint.Rect> {
+    let list = u32_at(d, 22)
+    let count = if list == 0 { 0 } else { u32_at(d, list + 1) }
+    let i = first_where(count, { i => u16_at(d, list + 7 + 7 * i) >= glyph })
+    if i == count || u16_at(d, list + 5 + 7 * i) > glyph { return .None }
+    let at = list + u24_at(d, list + 9 + 7 * i)
+    let base = if u8_at(d, at) == 2 { u32_at(d, at + 9) } else { STAYS }
+    let e = [0.0f32; 4]
+    for k in 0..4u64 { e[k] = i16_at(d, at + 1 + 2 * k).to_f32() + p.change(d, base, k) }
+    .Some(paint.Rect { x: e[0].floor(), y: e[1].floor(), w: e[2].ceil() - e[0].floor(), h: e[3].ceil() - e[1].floor() })
+}
+
+/// How much the number `k` of a record changes in this variation.
+priv fn Painter.change(p: Painter, d: [u8], base: u64, k: u64) -> f32 {
+    if base == STAYS || p.weights.is_empty() { return 0.0 }
+    let (outer, inner) = if p.map == 0 { ((base + k) >> 16, (base + k) & 0xFFFF) } else { mapped(d, p.map, base + k) }
+    change(d, p.store, outer, inner, p.weights)
+}
+
+/// Goes through the part of the graph at `at`, under the transform `m`.
+priv fn Painter.walk(mut p: Painter, d: [u8], colors: [u8], at: u64, m: paint.Matrix, depth: u32) {
+    if depth > MAX_NESTED || p.left == 0 { return }
+    p.left -= 1
+    let kind = u8_at(d, at)
+    let child = at + u24_at(d, at + 1)
+    match kind {
+        1 => {
+            let (list, first) = (u32_at(d, 18), u32_at(d, at + 2))
+            for i in first..first + u8_at(d, at + 1) {
+                if list != 0 && i < u32_at(d, list) { p.walk(d, colors, list + u32_at(d, list + 4 + 4 * i), m, depth + 1) }
+            }
+        }
+        10 => {
+            let glyph = u16_at(d, at + 4).to_u32()
+            // Most outlines have a plain brush, perhaps turned.
+            let (leaf, own, turns) = (child, m, 0u32)
+            while turns < MAX_NESTED && is_turn(u8_at(d, leaf)) {
+                own = own.after(p.matrix(d, leaf))
+                leaf += u24_at(d, leaf + 1)
+                turns += 1
+            }
+            if u8_at(d, leaf) >= 2 && u8_at(d, leaf) <= 9 {
+                if p.brush(d, colors, leaf) is .Some(brush) { p.dabs.push(.Fill { glyph, place: m, brush: move brush, own }) }
+                return
+            }
+            p.dabs.push(.Clip { glyph, place: m })
+            p.walk(d, colors, child, m, depth + 1)
+            p.dabs.push(.Unclip)
+        }
+        11 => {
+            let glyph = u16_at(d, at + 1)
+            let (other, box) = (graph_at(d, glyph), p.box_of(d, glyph))
+            if other == 0 { return }
+            if box is .Some(r) { p.dabs.push(.ClipBox { r, place: m }) }
+            p.walk(d, colors, other, m, depth + 1)
+            if box is .Some(_) { p.dabs.push(.Unclip) }
+        }
+        32 => {
+            let (above, below) = (child, at + u24_at(d, at + 5))
+            let how = MIXES[std.num.min(u8_at(d, at + 4), 28) % 28]
+            if how == 26 { return }
+            // The result is one thing for what is below it, unless it's only laid on.
+            if how != 0 && how != 9 && how != 27 { p.dabs.push(.Aside) }
+            if how != 9 { p.walk(d, colors, below, m, depth + 1) }
+            if how == 0 || how == 9 { return p.walk(d, colors, above, m, depth + 1) }
+            if how == 27 { return }
+            p.dabs.push(.Aside)
+            p.walk(d, colors, above, m, depth + 1)
+            p.dabs.push(.Mix(how))
+            p.dabs.push(.Mix(0))
+        }
+        k if is_turn(k) => p.walk(d, colors, child, m.after(p.matrix(d, at)), depth + 1)
+        _ => if p.brush(d, colors, at) is .Some(brush) { p.dabs.push(.Flood { brush: move brush, own: m }) }
+    }
+}
+
+/// Transforms of all kinds.
+priv fn is_turn(kind: u64) -> bool { kind >= 12 && kind <= 31 }
+
+priv fn Painter.matrix(p: Painter, d: [u8], at: u64) -> paint.Matrix {
+    let kind = u8_at(d, at)
+    // The odd ones vary.
+    let varies = kind % 2 == 1
+    if kind < 14 {
+        let t = at + u24_at(d, at + 4)
+        let base = if varies { u32_at(d, t + 24) } else { STAYS }
+        let x = [0.0f32; 6]
+        for i in 0..6u64 { x[i] = (u32_at(d, t + 4 * i).to_u32().to_i32().to_f32() + p.change(d, base, i)) / 65536.0 }
+        return paint.Matrix { a: x[0], b: x[1], c: x[2], d: x[3], e: x[4], f: x[5] }
+    }
+    let count: u64 = match kind / 2 { 7 | 8 | 14 => 2, 9 | 15 => 4, 10 | 12 => 1, _ => 3 }
+    let base = if varies { u32_at(d, at + 4 + 2 * count) } else { STAYS }
+    let x = [0.0f32; 4]
+    for i in 0..count { x[i] = i16_at(d, at + 4 + 2 * i).to_f32() + p.change(d, base, i) }
+    if kind < 16 { return paint.Matrix { e: x[0], f: x[1], ..paint.IDENTITY } }
+    // Shares, or angles in half turns, and then the point that stays where it is.
+    let (u, v) = (x[0] / 16384.0, x[1] / 16384.0)
+    let half = std.f32.PI
+    let m: paint.Matrix = match kind / 2 {
+        8 | 9 => paint.Matrix { a: u, d: v, ..paint.IDENTITY }
+        10 | 11 => paint.Matrix { a: u, d: u, ..paint.IDENTITY }
+        12 | 13 => paint.Matrix { a: (u * half).cos(), b: (u * half).sin(), c: -(u * half).sin(), d: (u * half).cos(), ..paint.IDENTITY }
+        _ => paint.Matrix { b: (v * half).tan(), c: -(u * half).tan(), ..paint.IDENTITY }
+    }
+    let (cx, cy) = match kind / 2 { 9 | 15 => (x[2], x[3]), 11 | 13 => (x[1], x[2]), _ => (0.0f32, 0.0f32) }
+    paint.Matrix { e: cx - m.a * cx - m.c * cy, f: cy - m.b * cx - m.d * cy, ..m }
+}
+
+/// A colour of the palette, or that of the text.
+priv fn Painter.color(p: Painter, colors: [u8], entry: u64, alpha: f32) -> css.Color {
+    let c = palette_color(colors, p.palette, entry) ?? p.ink
+    css.Color { rgba: c.rgba & 0xFFFF_FF00 | ((c.rgba & 255).to_f32() * alpha.clamp(0.0, 1.0)).round().to_u32() }
+}
+
+/// What a leaf of the graph fills with. Nothing if that makes no sense.
+priv fn Painter.brush(p: Painter, d: [u8], colors: [u8], at: u64) -> Option<paint.Brush> {
+    let kind = u8_at(d, at)
+    let varies = kind % 2 == 1
+    if kind == 2 || kind == 3 {
+        let alpha = i16_at(d, at + 3).to_f32() + p.change(d, if varies { u32_at(d, at + 5) } else { STAYS }, 0)
+        return .Some(.Color(p.color(colors, u16_at(d, at + 1), alpha / 16384.0)))
+    }
+    if kind < 4 || kind > 9 { return .None }
+    let line = at + u24_at(d, at + 1)
+    let stops: Vec<(f32, css.Color)> = []
+    for i in 0..std.num.min(u16_at(d, line + 1), MAX_STOPS) {
+        let s = line + 3 + (if varies { 10u64 } else { 6 }) * i
+        let base = if varies { u32_at(d, s + 6) } else { STAYS }
+        let alpha = (i16_at(d, s + 4).to_f32() + p.change(d, base, 1)) / 16384.0
+        stops.push(((i16_at(d, s).to_f32() + p.change(d, base, 0)) / 16384.0, p.color(colors, u16_at(d, s + 2), alpha)))
+    }
+    if stops.is_empty() { return .None }
+    stops.sort_by_key { x => x.0 }
+    let spread: paint.Spread = match u8_at(d, line) { 1 => .Repeat, 2 => .Reflect, _ => .Pad }
+    // A ramp goes from 0 to 1, so the ends move to where the first and the last colour are.
+    let (low, high) = (stops[0].0, stops[stops.len() - 1].0)
+    if high == low && spread != .Pad { return .None }
+    let count: u64 = if kind < 8 { 6 } else { 4 }
+    let base = if varies { u32_at(d, at + 4 + 2 * count) } else { STAYS }
+    let x = [0.0f32; 6]
+    for i in 0..count {
+        let from = at + 4 + 2 * i
+        x[i] = (if kind / 2 == 3 && i % 3 == 2 { u16_at(d, from).to_f32() } else { i16_at(d, from).to_f32() }) + p.change(d, base, i)
+    }
+    if kind >= 8 { return sweep(x, stops, spread) }
+    let ramp = paint.Ramp { stops: [], spread }
+    for s in stops { ramp.add_stop(if high > low { (s.0 - low) / (high - low) } else { 0.0 }, s.1) }
+    let end = if high > low { high } else { low + 1.0 }
+    if kind >= 6 {
+        let (dx, dy, dr) = (x[3] - x[0], x[4] - x[1], x[5] - x[2])
+        if dx == 0.0 && dy == 0.0 && dr == 0.0 { return .None }
+        return .Some(.Radial {
+            x0: x[0] + dx * low, y0: x[1] + dy * low, r0: x[2] + dr * low, x1: x[0] + dx * end, y1: x[1] + dy * end, r1: x[2] + dr * end, squash: 1.0,
+            ramp: move ramp,
+        })
+    }
+    // Colours run along lines with the direction from the first point to the third, so only the way across these counts.
+    let (nx, ny) = (x[5] - x[1], x[0] - x[4])
+    let along = ((x[2] - x[0]) * nx + (x[3] - x[1]) * ny) / (nx * nx + ny * ny)
+    if !(along.abs() > 1.0e-6) { return .None }
+    let (wx, wy) = (nx * along, ny * along)
+    .Some(.Linear { x0: x[0] + wx * low, y0: x[1] + wy * low, x1: x[0] + wx * end, y1: x[1] + wy * end, ramp: move ramp })
+}
+
+/// A gradient around a point, from one angle to another. Only one turn shows, which starts on the right.
+priv fn sweep(x: [f32; 6], stops: Vec<(f32, css.Color)>, spread: paint.Spread) -> Option<paint.Brush> {
+    // Places on that turn, from 0 to 1.
+    let (from, to) = ((x[2] / 16384.0 + 1.0) / 2.0, (x[3] / 16384.0 + 1.0) / 2.0)
+    let line = [(from + s.0 * (to - from), s.1) for s in stops]
+    if to < from { line.reverse() }
+    let (a, b) = (line[0].0, line[line.len() - 1].0)
+    let all: Vec<(f32, css.Color)> = []
+    if spread == .Pad { all = move line } else {
+        let size = b - a
+        // A pattern this fine is only noise.
+        if !(size > 0.01) { return .None }
+        for k in (-a / size).floor().to_i32()..((1.0 - a) / size).floor().to_i32() + 1 {
+            let turned = spread == .Reflect && k % 2 != 0
+            for i in 0..line.len() {
+                let (at, color) = line[if turned { line.len() - 1 - i } else { i }]
+                all.push(((if turned { a + b - at } else { at }) + k.to_f32() * size, color))
+            }
+        }
+    }
+    let ramp = paint.Ramp { stops: [], spread: .Pad }
+    ramp.add_stop(0.0, color_on(all, 0.0))
+    for s in all { if s.0 > 0.0 && s.0 < 1.0 { ramp.add_stop(s.0, s.1) } }
+    ramp.add_stop(1.0, color_on(all, 1.0))
+    // Counted from the top, clockwise if y goes down.
+    .Some(.Conic { x: x[0], y: x[1], angle: std.f32.PI / 2.0, ramp: move ramp })
+}
+
+/// The colour at a place on a line of colours.
+priv fn color_on(line: Vec<(f32, css.Color)>, at: f32) -> css.Color {
+    let i: u64 = 0
+    while i < line.len() && line[i].0 <= at { i += 1 }
+    if i == 0 { return line[0].1 }
+    if i == line.len() { return line[i - 1].1 }
+    let (a, b) = (line[i - 1], line[i])
+    let t = (at - a.0) / (b.0 - a.0)
+    let out: u32 = 0
+    for k in 0..4u32 {
+        let (u, v) = ((a.1.rgba >> (8 * k) & 255).to_f32(), (b.1.rgba >> (8 * k) & 255).to_f32())
+        out |= (u + (v - u) * t).round().to_u32() << (8 * k)
+    }
+    css.Color { rgba: out }
+}

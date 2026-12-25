@@ -1,0 +1,400 @@
+/// `network` of WebDriver BiDi: what suites see of requests, and what they do to them. The threads of requests wait in
+/// `net/watch.blood`.
+namespace hemo.driver
+
+/// Requests that wait for the suite, in some of their phases and at some addresses.
+struct Intercept { id: str, phases: u32, tabs: Vec<u32>, patterns: Vec<Pattern> }
+
+/// An address, as far as it matters.
+@derive(Eq, Show)
+struct Pattern { scheme: Option<str>, host: Option<str>, port: Option<str>, path: Option<str>, search: Option<str> }
+
+/// Keeps what requests and answers have in them.
+struct Collector { id: str, of_requests: bool, of_answers: bool, most: u64, tabs: Vec<u32>, users: Vec<u32> }
+
+/// Whose body is kept, and for whom.
+struct Collected { request: u64, of_request: bool, is_over: bool, collectors: Vec<str> }
+
+const PHASES: [(str, u32); 3] = [("beforeRequestSent", hemo.net.HOLD_SENT), ("responseStarted", hemo.net.HOLD_ANSWERED), ("authRequired", hemo.net.HOLD_LOGIN)]
+
+/// How many bodies are remembered.
+const MOST_COLLECTED: u64 = 10_000
+
+priv fn request_name(id: u64) -> str { "q$id" }
+
+// --- Commands -----------------------------------------------------------------------------------
+
+fn Driver.network_command(mut d: Driver, mut b: hemo.Browser, mut t: Task) -> Step needs { hemo.Machine } fails { Failure } {
+    match t.name {
+        "network.addIntercept" => {
+            let phases: u32 = 0
+            for name in texts(t.params, "phases") { for p in PHASES { if p.0 == name { phases |= p.1 } } }
+            let (tabs, _) = d.scope_of(b, t.params)?
+            let patterns: Vec<Pattern> = []
+            if member(t.params, "urlPatterns") is .Some(all) { for i in 0..all.len() { patterns.push(read_pattern(all.at_view(i) ?? std.json.Value.Null)?) } }
+            let id = new_id()
+            d.talk.intercepts.push(Intercept { id: id.clone(), phases, tabs, patterns })
+            d.watch_net(b)
+            .Done("{\"intercept\":\"$id\"}")
+        }
+        "network.removeIntercept" => {
+            let id = text_at(t.params, "intercept")
+            let i = d.talk.intercepts.find_index({ x => x.id == id }) ?? fail Failure { code: "no such intercept", message: "There is no intercept $id" }
+            let _ = d.talk.intercepts.try_remove(i)
+            d.watch_net(b)
+            .Done("{}")
+        }
+        "network.addDataCollector" => {
+            let kinds = texts(t.params, "dataTypes")
+            let most = number_in(t.params, "maxEncodedDataSize", 0.0).to_u64()
+            if most == 0 { fail bad("\"maxEncodedDataSize\" is more than 0") }
+            let (tabs, users) = d.scope_of(b, t.params)?
+            let id = new_id()
+            d.talk.collectors.push(Collector { id: id.clone(), of_requests: kinds.contains("request"), of_answers: kinds.contains("response"), most, tabs, users })
+            d.watch_net(b)
+            .Done("{\"collector\":\"$id\"}")
+        }
+        "network.removeDataCollector" => {
+            let id = d.need_collector(t.params)?
+            d.talk.collectors.retain({ c => c.id != id })
+            for i in 0..d.talk.collected.len() { d.talk.collected[i].collectors.retain({ c => c != id }) }
+            d.forget_bodies(b)
+            d.watch_net(b)
+            .Done("{}")
+        }
+        "network.getData" => d.get_data(b, t)?
+        "network.disownData" => {
+            let id = d.need_collector(t.params)?
+            let i = d.collected_at(t.params) ?? fail no_data(t.params)
+            if !d.talk.collected[i].collectors.contains(id) { fail no_data(t.params) }
+            d.talk.collected[i].collectors.retain({ c => c != id })
+            d.forget_bodies(b)
+            .Done("{}")
+        }
+        "network.setExtraHeaders" => {
+            let headers = headers_in(t.params, "headers")? ?? []
+            d.dress(mut b, t.params, { mut g => g.extras = .Some(headers.clone()) })?
+            .Done("{}")
+        }
+        "network.setCacheBehavior" => {
+            let is_fresh = text_at(t.params, "cacheBehavior") == "bypass"
+            d.dress(mut b, t.params, { mut g => g.fresh = .Some(is_fresh) })?
+            .Done("{}")
+        }
+        _ => {
+            let (id, phase) = d.need_blocked(t.params)?
+            let word = word_of(t, phase)?
+            d.talk.blocked.retain({ x => x.0 != id })
+            let _ = b.net.give_word(id, move word)
+            .Done("{}")
+        }
+    }
+}
+
+/// What a command means for a request that waits in `phase`.
+priv fn word_of(t: Task, phase: u32) -> hemo.net.Word fails { Failure } {
+    let wrong = bad("${t.name} doesn't fit where this request waits")
+    match t.name {
+        "network.continueRequest" => {
+            if phase != hemo.net.HOLD_SENT { fail wrong }
+            let address = member(t.params, "url")
+            if address is .Some(v) && (try url.parse(v.as_str() ?? "", .None)).is_err() { fail bad("${v.encode()} is not an address") }
+            let method = member(t.params, "method")
+            if method is .Some(v) && !url.is_token(v.as_str() ?? "") { fail bad("${v.encode()} is no method") }
+            let headers = headers_in(t.params, "headers")?
+            if headers_in(t.params, "cookies")? is .Some(all) {
+                let line = std.text.join([("${x.0}=${x.1}") for x in all], "; ")
+                headers = .Some([("Cookie", line)])
+                // shortcut: other headers than cookies are lost when only those change, hand them back once a suite minds
+            }
+            .Change { url: if address is .Some(v) { v.as_str() } else { .None }, method: if method is .Some(v) { v.as_str() } else { .None }, headers, body: bytes_in(t.params, "body")? }
+        }
+        "network.failRequest" => if phase == hemo.net.HOLD_LOGIN { fail wrong } else { .Fail }
+        "network.continueWithAuth" => {
+            if phase != hemo.net.HOLD_LOGIN { fail wrong }
+            match text_at(t.params, "action") {
+                "provideCredentials" => login_of(member(t.params, "credentials") ?? std.json.Value.Null)
+                "cancel" => .Refuse
+                _ => .Go
+            }
+        }
+        "network.continueResponse" | "network.provideResponse" => {
+            let provides = t.name == "network.provideResponse"
+            if !provides && phase == hemo.net.HOLD_SENT { fail wrong }
+            if member(t.params, "credentials") is .Some(v) && phase == hemo.net.HOLD_LOGIN { return login_of(v) }
+            let headers = headers_in(t.params, "headers")?
+            if member(t.params, "cookies") is .Some(all) {
+                let out = headers ?? []
+                for i in 0..all.len() { out.push(("set-cookie", cookie_line(all.at_view(i) ?? std.json.Value.Null)?)) }
+                headers = .Some(out)
+            }
+            let status = member(t.params, "statusCode")
+            let reason = member(t.params, "reasonPhrase")
+            let body = bytes_in(t.params, "body")?
+            if status is .None && reason is .None && headers is .None && body is .None && !provides { return if phase == hemo.net.HOLD_LOGIN { .Refuse } else { .Go } }
+            .Answer {
+                status: if status is .Some(v) { .Some((v.as_f64() ?? 200.0).to_u16()) } else { .None }, reason: if reason is .Some(v) { v.as_str() } else { .None }, headers,
+                body: if body.is_none() && phase == hemo.net.HOLD_SENT { .Some([]) } else { body },
+            }
+        }
+        _ => fail Failure { code: "unsupported operation", message: "This browser can't do ${t.name} yet" }
+    }
+}
+
+priv fn login_of(v: std.json.Value) -> hemo.net.Word { .Login { name: text_at(v, "username"), password: text_at(v, "password") } }
+
+/// `{ type, value }`: the bytes.
+fn bytes_of(v: std.json.Value) -> Vec<u8> fails { Failure } {
+    if text_at(v, "type") != "base64" { return std.bytes.of_str(text_at(v, "value")) }
+    std.enc.base64_decode_vec(text_at(v, "value"), .Standard) ?? fail bad("This is no base64: ${v.encode()}")
+}
+
+priv fn bytes_in(params: std.json.Value, name: str) -> Option<Vec<u8>> fails { Failure } { if member(params, name) is .Some(v) { .Some(bytes_of(v)?) } else { .None } }
+
+/// A list of headers or cookies among the parameters.
+priv fn headers_in(params: std.json.Value, name: str) -> Option<Vec<(str, str)>> fails { Failure } {
+    let all = member(params, name) ?? return .None
+    let out: Vec<(str, str)> = []
+    for i in 0..all.len() {
+        let x = all.at_view(i) ?? continue
+        let (key, value) = (text_at(x, "name"), std.text.from_utf8_lossy(bytes_of(member(x, "value") ?? std.json.Value.Null)?))
+        if name != "cookies" && !url.is_token(key) { fail bad("${hemo.quoted(key)} is no name of a header") }
+        let bytes: [u8] = value
+        if bytes.any({ c => c == 0 || c == '\n' || c == '\r' }) || value.trim() != value { fail bad("${hemo.quoted(value)} is no value of a header") }
+        out.push((key, value))
+    }
+    .Some(out)
+}
+
+/// `network.SetCookieHeader` as the line of a header.
+priv fn cookie_line(v: std.json.Value) -> str fails { Failure } {
+    let out = "${text_at(v, "name")}=${std.text.from_utf8_lossy(bytes_of(member(v, "value") ?? std.json.Value.Null)?)}"
+    for (name, key) in [("domain", "Domain"), ("expiry", "Expires"), ("path", "Path"), ("sameSite", "SameSite")] {
+        let text = text_at(v, name)
+        if text != "" && text != "default" { out.push("; $key=$text") }
+    }
+    if member(v, "maxAge") is .Some(n) { out.push("; Max-Age=${n.encode()}") }
+    if is_on(v, "secure") { out.push("; Secure") }
+    if is_on(v, "httpOnly") { out.push("; HttpOnly") }
+    out
+}
+
+/// Tells the network what matters now.
+fn Driver.watch_net(d: Driver, b: hemo.Browser) {
+    let (holds, sent, answers) = (0u32, 0u64, 0u64)
+    for x in d.talk.intercepts { holds |= x.phases }
+    for c in d.talk.collectors {
+        if c.of_requests { sent = std.num.max(sent, c.most) }
+        if c.of_answers { answers = std.num.max(answers, c.most) }
+    }
+    b.net.watch(holds, sent, answers)
+}
+
+priv fn Driver.need_blocked(d: Driver, params: std.json.Value) -> (u64, u32) fails { Failure } {
+    let name = text_at(params, "request")
+    let i = d.talk.blocked.find_index({ x => request_name(x.0) == name }) ?? fail Failure { code: "no such request", message: "No request $name waits" }
+    d.talk.blocked[i]
+}
+
+// --- Bodies -------------------------------------------------------------------------------------
+
+priv fn no_data(params: std.json.Value) -> Failure { Failure { code: "no such network data", message: "Nothing was kept of ${text_at(params, "request")}" } }
+
+priv fn Driver.need_collector(d: Driver, params: std.json.Value) -> str fails { Failure } {
+    let id = text_at(params, "collector")
+    if d.talk.collectors.any({ c => c.id == id }) { id } else { fail Failure { code: "no such network collector", message: "There is no collector $id" } }
+}
+
+priv fn Driver.collected_at(d: Driver, params: std.json.Value) -> Option<u64> {
+    let (name, of_request) = (text_at(params, "request"), text_at(params, "dataType") == "request")
+    d.talk.collected.find_index({ x => request_name(x.request) == name && x.of_request == of_request })
+}
+
+priv fn Driver.get_data(mut d: Driver, b: hemo.Browser, t: Task) -> Step fails { Failure } {
+    let collector = if member(t.params, "collector").is_some() { d.need_collector(t.params)? } else { "" }
+    let disowns = is_on(t.params, "disown")
+    if disowns && collector == "" { fail bad("\"disown\" needs a \"collector\"") }
+    let i = d.collected_at(t.params) ?? fail no_data(t.params)
+    if collector != "" && !d.talk.collected[i].collectors.contains(collector) { fail no_data(t.params) }
+    if !d.talk.collected[i].is_over { return .Wait }
+    let bytes = b.net.body_of(d.talk.collected[i].request, d.talk.collected[i].of_request) ?? fail Failure { code: "unavailable network data", message: "The body was too long to keep, or there was none" }
+    if disowns {
+        d.talk.collected[i].collectors.retain({ c => c != collector })
+        d.forget_bodies(b)
+    }
+    .Done("{\"bytes\":${bytes_text(bytes)}}")
+}
+
+/// Drops the bodies that nobody has a claim to any more.
+priv fn Driver.forget_bodies(mut d: Driver, b: hemo.Browser) {
+    for x in d.talk.collected { if x.collectors.is_empty() { b.net.drop_body(x.request, x.of_request) } }
+    d.talk.collected.retain({ x => !x.collectors.is_empty() })
+}
+
+/// Remembers who wants the body of a request, or of its answer.
+priv fn Driver.collect(mut d: Driver, b: hemo.Browser, s: hemo.net.Sighting, place: Place, user: u32, of_request: bool) {
+    let all = [c.id.clone() for c in d.talk.collectors if (if of_request { c.of_requests && s.wish.size.is_some() } else { c.of_answers })
+        && (c.tabs.is_empty() && c.users.is_empty() || c.tabs.contains(place.tab) || c.users.contains(user))]
+    if all.is_empty() { return }
+    // An answer that led elsewhere has the same number as the next one.
+    d.talk.collected.retain({ x => x.request != s.id || x.of_request != of_request })
+    if d.talk.collected.len() >= MOST_COLLECTED { if d.talk.collected.try_remove(0) is .Some(x) { b.net.drop_body(x.request, x.of_request) } }
+    d.talk.collected.push(Collected { request: s.id, of_request, is_over: of_request, collectors: all })
+}
+
+// --- Events -------------------------------------------------------------------------------------
+
+/// Tells what became of a request, and lets it go on unless the suite holds it back.
+fn Driver.tell_request(mut d: Driver, b: hemo.Browser, e: Event, s: hemo.net.Sighting) needs { std.os.Libc } {
+    let (name, phase) = match s.what {
+        .Sent => ("network.beforeRequestSent", hemo.net.HOLD_SENT)
+        .Answered(_) => ("network.responseStarted", hemo.net.HOLD_ANSWERED)
+        .Login(_) => ("network.authRequired", hemo.net.HOLD_LOGIN)
+        .Ended(_) => ("network.responseCompleted", 0u32)
+        .Failed(_) => ("network.fetchError", 0u32)
+    }
+    if s.what is .Sent { d.collect(b, s, e.place, e.user, true) }
+    if s.what is .Answered(_) { d.collect(b, s, e.place, e.user, false) }
+    if s.what is .Ended(_) | .Failed(_) { for x in mut d.talk.collected { if x.request == s.id { x.is_over = true } } }
+    let holds: Vec<str> = []
+    if phase != 0 && !s.wish.is_preflight {
+        let to = try url.parse(s.wish.url, .None)
+        if to is .Ok(u) {
+            holds = [x.id.clone() for x in d.talk.intercepts if x.phases & phase != 0 && (x.tabs.is_empty() || x.tabs.contains(e.place.tab)) && (x.patterns.is_empty() || x.patterns.any({ y => y.fits(u) }))]
+        }
+        if holds.is_empty() { let _ = b.net.give_word(s.id, .Go) } else { d.talk.blocked.push((s.id, phase)) }
+    } else if phase == 0 { d.talk.blocked.retain({ x => x.0 != s.id }) }
+    if !d.is_heard(name, e.place, e.user) { return }
+    let more = match s.what {
+        .Sent => ",\"initiator\":{\"type\":\"${if s.wish.is_preflight { "preflight" } else { "other" }}\"}"
+        .Answered(x) | .Login(x) => ",\"response\":${told_text(x, false)}"
+        .Ended(x) => ",\"response\":${told_text(x, true)}"
+        .Failed(why) => ",\"errorText\":${hemo.quoted(why)}"
+    }
+    let blocked = if holds.is_empty() { "" } else { ",\"intercepts\":[${std.text.join([("\"$x\"") for x in holds], ",")}]" }
+    let navigation = if s.wish.is_document { "\"n${s.page}\"" } else { "null" }
+    d.tell(b, name, e.place, e.user, "{\"context\":\"${e.place.name()}\",\"isBlocked\":${!holds.is_empty()}$blocked,\"navigation\":$navigation,\"redirectCount\":${s.wish.hop},\"request\":${wish_text(s)},\"timestamp\":${s.time.to_u64()},\"userContext\":\"${user_name(e.user)}\"$more}")
+}
+
+/// `network.RequestData`
+priv fn wish_text(s: hemo.net.Sighting) -> str {
+    let w: view hemo.net.Wish = s.wish
+    let (kind, by) = match w.purpose {
+        .Document => if w.is_frame { ("iframe", "\"iframe\"") } else { ("document", "null") }
+        .Script => ("script", "\"script\"")
+        .Style => ("style", "\"link\"")
+        .Image => ("image", "\"img\"")
+        .Font => ("font", "\"css\"")
+        .Media => ("video", "\"video\"")
+        .Track => ("track", "\"track\"")
+        .Fetch => ("", "\"fetch\"")
+        .Other => ("", "\"other\"")
+    }
+    let gone = (s.time - s.begun).max(0.0)
+    let answered = if s.what is .Sent { 0.0f64 } else { gone }
+    let ended = if s.what is .Ended(_) { gone } else { 0.0f64 }
+    "{\"request\":\"${request_name(s.id)}\",\"url\":${hemo.quoted(w.url)},\"method\":${hemo.quoted(w.method)},\"headers\":${headers_text(w.headers)},\"cookies\":[${std.text.join([bidi_cookie(c) for c in w.cookies], ",")}],\"headersSize\":${size_of(w.headers)},\"bodySize\":${if w.size is .Some(n) { n } else { 0 }},\"destination\":\"$kind\",\"initiatorType\":$by,\"timings\":{\"timeOrigin\":${s.begun},\"requestTime\":0,\"redirectStart\":0,\"redirectEnd\":0,\"fetchStart\":0,\"dnsStart\":0,\"dnsEnd\":0,\"connectStart\":0,\"connectEnd\":0,\"tlsStart\":0,\"requestStart\":0,\"responseStart\":$answered,\"responseEnd\":$ended}}"
+}
+
+/// `network.ResponseData`
+priv fn told_text(x: hemo.net.Told, is_over: bool) -> str {
+    let head = size_of(x.headers)
+    let asks: Vec<str> = []
+    if x.status is 401 | 407 { for (name, value) in x.headers { if name is "www-authenticate" | "proxy-authenticate" { for (scheme, realm) in hemo.net.challenges(value) { asks.push("{\"scheme\":${hemo.quoted(scheme)},\"realm\":${hemo.quoted(realm)}}") } } } }
+    let challenges = if x.status is 401 | 407 { ",\"authChallenges\":[${std.text.join(asks, ",")}]" } else { "" }
+    "{\"url\":${hemo.quoted(x.url)},\"protocol\":${hemo.quoted(x.protocol)},\"status\":${x.status},\"statusText\":${hemo.quoted(x.reason)},\"fromCache\":${x.from_cache},\"headers\":${headers_text(x.headers)},\"mimeType\":${hemo.quoted(x.kind)},\"bytesReceived\":${head + x.size},\"headersSize\":$head,\"bodySize\":${if is_over { "${x.size}" } else { "null" }},\"content\":{\"size\":${x.decoded}}$challenges}"
+}
+
+priv fn headers_text(all: Vec<(str, str)>) -> str { "[${std.text.join([("{\"name\":${hemo.quoted(x.0)},\"value\":${bytes_text(std.bytes.of_str(x.1))}}") for x in all], ",")}]" }
+
+/// `name: value`, and the end of the line.
+priv fn size_of(all: Vec<(str, str)>) -> u64 {
+    let sum: u64 = 0
+    for x in all { sum += x.0.len() + x.1.len() + 4 }
+    sum
+}
+
+/// `network.BytesValue`
+fn bytes_text(bytes: Vec<u8>) -> str {
+    if (try std.bytes.to_str(bytes)) is .Ok(text) { "{\"type\":\"string\",\"value\":${hemo.quoted(text)}}" } else { "{\"type\":\"base64\",\"value\":\"${std.enc.base64_str(bytes, .Standard)}\"}" }
+}
+
+// --- Patterns -----------------------------------------------------------------------------------
+
+/// Takes the `\` away that lets characters stand for themselves.
+priv fn unescaped(text: str) -> str fails { Failure } {
+    let (out, is_escaped) = ("", false)
+    for c in text.chars() {
+        if !is_escaped {
+            if c == '(' || c == ')' || c == '*' || c == '{' || c == '}' { fail bad("Patterns with ( ) * { or } mean nothing yet: $text") }
+            if c == '\\' { is_escaped = true; continue }
+        }
+        out.push_char(c)
+        is_escaped = false
+    }
+    out
+}
+
+priv fn has_any(text: str, some: str) -> bool {
+    for c in some.chars() { for x in text.chars() { if x == c { return true } } }
+    false
+}
+
+priv fn part_named(v: std.json.Value, name: str) -> Option<str> { if member(v, name) is .Some(x) { x.as_str() } else { .None } }
+
+/// `network.UrlPattern`: https://w3c.github.io/webdriver-bidi/#parse-url-pattern
+priv fn read_pattern(v: std.json.Value) -> Pattern fails { Failure } {
+    let wrong = bad("This is no pattern of an address: ${v.encode()}")
+    let is_text = text_at(v, "type") == "string"
+    let (scheme, host, port, path, search) = (part_named(v, "protocol"), part_named(v, "hostname"), part_named(v, "port"), part_named(v, "pathname"), part_named(v, "search"))
+    let address = if is_text { unescaped(text_at(v, "pattern"))? } else {
+        let kind = unescaped(scheme ?? "http")?
+        if kind == "" || !kind.is_ascii() || !std.bytes.of_str(kind).all({ x => std.text.is_ascii_alnum(x) || x == '+' || x == '-' || x == '.' }) { fail wrong }
+        let is_special = std.text.lower(kind) is "http" | "https" | "ws" | "wss" | "ftp" | "file"
+        let is_file = std.text.lower(kind) == "file"
+        let name = unescaped(host ?? if is_file { "" } else { "placeholder" })?
+        if host.is_some() && (name == "" || is_file) || has_any(name, "/?#") || name.contains(":") && !name.starts_with("[") { fail wrong }
+        let number = unescaped(port ?? "")?
+        if port.is_some() && (number == "" || !std.bytes.of_str(number).all({ x => std.text.is_ascii_digit(x) })) { fail wrong }
+        let (at, query) = (unescaped(path ?? "")?, unescaped(search ?? "")?)
+        if has_any(at, "?#") || query.contains("#") { fail wrong }
+        "$kind:${if is_special { "//" } else { "" }}$name${if number == "" { "" } else { ":$number" }}${if path.is_none() || at.starts_with("/") { "" } else { "/" }}$at${if search.is_none() || query.starts_with("?") { "" } else { "?" }}$query"
+    }
+    let u = url.parse(address, .None) catch { url.BadUrl { .. } => fail wrong }
+    let whole = Pattern.of(u)
+    if is_text { return whole }
+    Pattern {
+        scheme: if scheme.is_some() { whole.scheme } else { .None }, host: if host.is_some() { whole.host } else { .None }, port: if port.is_some() { whole.port } else { .None },
+        path: if path.is_some() { whole.path } else { .None }, search: if search.is_some() { whole.search } else { .None },
+    }
+}
+
+priv fn Pattern.of(u: url.Url) -> Pattern {
+    Pattern {
+        scheme: .Some(u.scheme.clone()), host: u.host.clone(), port: .Some(if u.port is .Some(n) { "$n" } else { "" }), path: .Some(u.path.clone()), search: .Some(if u.query is .Some(q) { q.clone() } else { "" }),
+    }
+}
+
+priv fn Pattern.fits(p: Pattern, u: url.Url) -> bool {
+    let x = Pattern.of(u)
+    (p.scheme.is_none() || p.scheme == x.scheme) && (p.host.is_none() || p.host == x.host) && (p.port.is_none() || p.port == x.port)
+        && (p.path.is_none() || p.path == x.path) && (p.search.is_none() || p.search == x.search)
+}
+
+test "patterns of addresses" {
+    for (pattern, address, want) in [
+        ("{\"type\":\"string\",\"pattern\":\"https://a.example/x\"}", "https://a.example:443/x", true), ("{\"type\":\"string\",\"pattern\":\"https://a.example/x\"}", "https://a.example/x?y", false),
+        ("{\"type\":\"pattern\"}", "http://b.example:81/?q", true), ("{\"type\":\"pattern\",\"hostname\":\"a.example\"}", "https://a.example/any?q=1", true),
+        ("{\"type\":\"pattern\",\"pathname\":\"x\",\"search\":\"\"}", "https://a.example/x", true), ("{\"type\":\"pattern\",\"pathname\":\"/x\"}", "https://a.example/x/y", false),
+        ("{\"type\":\"pattern\",\"port\":\"80\"}", "http://a.example/", true), ("{\"type\":\"pattern\",\"port\":\"81\"}", "http://a.example/", false),
+        ("{\"type\":\"pattern\",\"pathname\":\"/\\\\*\"}", "http://a.example/*", true),
+    ] {
+        let p = read_pattern(std.json.Value.parse(pattern) ?? std.json.Value.Null)?
+        let u = url.parse(address, .None)?
+        assert p.fits(u) == want
+    }
+    for wrong in [
+        "{\"type\":\"string\",\"pattern\":\"no address\"}", "{\"type\":\"string\",\"pattern\":\"https://a.example/*\"}", "{\"type\":\"pattern\",\"protocol\":\"\"}", "{\"type\":\"pattern\",\"hostname\":\"a/b\"}",
+        "{\"type\":\"pattern\",\"port\":\"x\"}", "{\"type\":\"pattern\",\"pathname\":\"a?b\"}", "{\"type\":\"pattern\",\"search\":\"a#b\"}",
+    ] { assert (try read_pattern(std.json.Value.parse(wrong) ?? std.json.Value.Null)).is_err() }
+}

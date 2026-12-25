@@ -1,0 +1,461 @@
+/// What stays from one layout to the next. A change to a page touches a few elements, and every other block can
+/// keep the boxes that are in it. While boxes are made, `adopt` leaves room for them, so that all have the
+/// numbers they would get anyway, and `finish` brings them over with `take_over`. In between only the outside of
+/// such a block is known: its size in the rooms it was placed in, its widths, its baselines. When it gets
+/// another room, or somebody asks for more, `open_up` makes what is in it after all, in the room that was left.
+///
+/// What comes out is what `layout` makes from scratch, but for rounding.
+namespace layout
+
+/// What a layout leaves for the next one, next to its `Tree`.
+pub struct Memory {
+    /// More about each box.
+    priv info: Vec<Info>
+    /// The absolutely positioned boxes, in order.
+    priv out: Vec<BoxId>
+    /// Pictures that styles put into the text and that weren't there: for whom, and which of `css.Css.strings`.
+    priv missing: Vec<(dom.NodeId, u32)>
+    /// How many glyphs there were the last time that every one was in use.
+    priv glyphs: u64
+
+    // What it was made from.
+    priv of_node: Vec<u32>
+    priv of_pseudo: Map<(u32, u32), u32>
+    priv restarts: u32
+    priv fonts: u64
+    priv width: f32
+    priv height: f32
+    priv scale: f32
+    priv quirks: bool
+    priv top: Vec<dom.NodeId>
+}
+
+/// What `finish` made for a box and what is in it: further pieces of inline elements, lines and runs.
+@derive(Copy)
+priv struct Made {
+    priv pieces: Range
+    priv lines: Range
+    priv runs: Range
+}
+
+/// How many sizes a box keeps from earlier layouts.
+const MOST_KNOWN: u64 = 8
+
+pub fn Memory.new() -> Memory {
+    Memory {
+        info: [], out: [], missing: [], glyphs: 0, of_node: [], of_pseudo: Map.new(), restarts: 0, fonts: 0, width: 0.0, height: 0.0, scale: 0.0,
+        quirks: false, top: [],
+    }
+}
+
+/// Brings a `Tree` and its `Memory` up to date with the document. `css.Css.update` must have run.
+pub fn Tree.update(mut t: Tree, mut m: Memory, mut d: dom.Dom, c: css.Css, mut fonts: font.Fonts, images: Images, view: css.Viewport) {
+    let touched = std.mem.take(mut d.touched)
+    let stale = m.stale(t, d, c, fonts.version, images, view, touched)
+    let w = Work.new(d, c, images, std.mem.replace(mut fonts, font.Fonts.new()), view)
+    if stale is .Some(nodes) {
+        for x in m.missing { if !nodes[x.0.i] { w.missing.push(x) } }
+        w.stale = nodes
+        w.old = std.mem.replace(mut t, Tree.new())
+        w.old_info = std.mem.take(mut m.info)
+        w.old_out = std.mem.take(mut m.out)
+        // Glyphs stay where they are. Those that nobody shows any more go when there are too many.
+        w.t.glyphs = std.mem.take(mut w.old.glyphs)
+    } else { m.glyphs = 0 }
+    w.lay_out()
+    let _ = std.mem.replace(mut fonts, std.mem.replace(mut w.fonts, font.Fonts.new()))
+    m.info = std.mem.take(mut w.info)
+    m.out = std.mem.take(mut w.out)
+    m.missing = std.mem.take(mut w.missing)
+    t = std.mem.replace(mut w.t, Tree.new())
+    if m.glyphs > 0 && t.glyphs.len() > m.glyphs * 2 + 10_000 {
+        t.pack_glyphs()
+        m.glyphs = 0
+    }
+    if m.glyphs == 0 { m.glyphs = t.glyphs.len() }
+    m.note_styles(c)
+    m.fonts = fonts.version
+    m.width = view.width
+    m.height = view.height
+    m.scale = view.scale
+    m.quirks = d.quirks
+    m.top = [x.node for x in d.top]
+}
+
+/// Notes that the boxes have the styles of `c`.
+fn Memory.note_styles(mut m: Memory, c: css.Css) {
+    m.of_node = c.of_node.clone()
+    if m.of_pseudo.keys_view() != c.of_pseudo.keys_view() || m.of_pseudo.values_view() != c.of_pseudo.values_view() { m.of_pseudo = c.of_pseudo.clone() }
+    m.restarts = c.restarts
+}
+
+priv fn Tree.pack_glyphs(mut t: Tree) {
+    let glyphs: Vec<font.Glyph> = []
+    for r in mut t.runs {
+        let from = glyphs.len().to_u32()
+        for g in r.glyphs.from..r.glyphs.from + r.glyphs.len { glyphs.push(t.glyphs[g]) }
+        r.glyphs.from = from
+    }
+    t.glyphs = move glyphs
+}
+
+// --- What changed -------------------------------------------------------------------------------
+
+/// By node, whether its boxes have to be made again: because something about it changed, or in it. `None` when all
+/// have to.
+priv fn Memory.stale(
+    m: Memory, t: Tree, d: dom.Dom, c: css.Css, fonts: u64, images: Images, view: css.Viewport, touched: Vec<dom.NodeId>,
+) -> Option<Vec<bool>> {
+    if m.info.is_empty() || m.restarts != c.restarts || m.fonts != fonts || m.quirks != d.quirks || m.width != view.width || m.height != view.height
+        || m.scale != view.scale || touched.contains(dom.DOCUMENT) { return .None }
+    let out = Vec.filled<bool>(t.of_node.len(), false)
+    for n in touched { mark(mut out, d, n) }
+    for i in 0..std.num.min(m.of_node.len(), c.of_node.len()) { if m.of_node[i] != c.of_node[i] { mark(mut out, d, dom.NodeId { i: i.to_u32() }) } }
+    let (keys, styles) = (c.of_pseudo.keys_view(), c.of_pseudo.values_view())
+    if keys != m.of_pseudo.keys_view() || styles != m.of_pseudo.values_view() {
+        for i in 0..keys.len() { if m.of_pseudo.get_cloned(keys[i]) != .Some(styles[i]) { mark(mut out, d, dom.NodeId { i: keys[i].0 }) } }
+        for k in m.of_pseudo.keys_view() { if !c.of_pseudo.contains(k) { mark(mut out, d, dom.NodeId { i: k.0 }) } }
+    }
+    // What came on top of everything else, or went back to its place.
+    for x in d.top { if !m.top.contains(x.node) { mark(mut out, d, x.node) } }
+    for n in m.top { if !d.top.any({ x => x.node == n }) { mark(mut out, d, n) } }
+    for x in m.missing { if !images.at(c.strings[x.1]).is_missing() { mark(mut out, d, x.0) } }
+    .Some(out)
+}
+
+/// Marks `n` and everything around it.
+priv fn mark(mut out: Vec<bool>, d: dom.Dom, n: dom.NodeId) {
+    let at = n
+    while at.is_some() {
+        if at.i < out.len() {
+            if out[at.i] { return }
+            out[at.i] = true
+        }
+        at = if d.nodes[at.i].parent.is_none() { d.nodes[at.i].host } else { css.flat_parent(d, at) }
+    }
+}
+
+// --- While boxes are made -----------------------------------------------------------------------
+
+/// The number that the next box gets.
+priv fn Work.next_number(w: Work) -> u32 { if w.opened.is_some() { w.next_box } else { w.t.boxes.len().to_u32() } }
+
+/// Notes about the new box `b`, which has its content, what the next layout needs to keep that.
+fn Work.note_size(mut w: Work, b: BoxId, a: Around, before: Watch) {
+    w.info[b.i].size = w.next_number() - b.i
+    w.info[b.i].depth = a.depth
+    w.info[b.i].absolute_in = a.absolute
+    w.info[b.i].fixed_in = a.fixed
+    w.info[b.i].counted = w.counts.end_watch(before)
+}
+
+/// Puts a box in a place that was left for it.
+fn Work.set_box(mut w: Work, b: BoxId, parent: BoxId, move x: Box, move i: Info) {
+    // An absolutely positioned one has been in its containing block all the time, if that is outside of what is
+    // being opened up.
+    let there = parent.is_some() && parent.i < w.opened.i
+    if there {
+        x.parent = parent
+        x.next = w.t.boxes[b.i].next
+    }
+    w.t.boxes[b.i] = move x
+    w.info[b.i] = move i
+    if parent.is_some() && !there { w.link(parent, b) }
+}
+
+/// Lets the new box `b` of element `n` keep what the last layout had in it, if nothing in there changed.
+fn Work.adopt(mut w: Work, b: BoxId, n: dom.NodeId, a: Around) -> bool {
+    // What the page scrolls by is up to these two together.
+    if n.i >= w.stale.len() || w.stale[n.i] || w.d.nodes[n.i].tag is .Html | .Body { return false }
+    // The table around them looks into these.
+    let role = w.info[b.i].role
+    if is_part_of_table(role) && !(role is .TableCell | .TableCaption) { return false }
+    let was = w.old.of_node[n.i]
+    if was.is_none() || w.old.boxes[was.i].kind != .Block || w.t.boxes[b.i].kind != .Block || w.old.boxes[was.i].style != w.t.boxes[b.i].style { return false }
+    let (size, counted, asked) = (w.old_info[was.i].size, w.old_info[was.i].counted, w.old_info[was.i].asked)
+    if size == 0 || w.old_info[was.i].depth != a.depth || w.old_info[was.i].role != role { return false }
+    if !w.counts.fit(counted) || asked != .No && (asked == .Item) != w.is_in_item(b) { return false }
+    let from = w.first_out(was.i + 1)
+    let to = from
+    while to < w.old_out.len() && w.old_out[to].i < was.i + size {
+        // Those can be opened up alone, and then nobody knows the counters around them.
+        if w.old_info[w.old_out[to].i].counted != .No { return false }
+        to += 1
+    }
+
+    if asked != .No { let _ = w.ask_around(b) }
+    if counted != .No {
+        w.counts_at.insert(b.i, w.counts.clone())
+        w.counts.shown = -1
+    }
+    w.adopt_box(b, was, a.absolute, a.fixed)
+    let fresh = w.opened.is_none()
+    if fresh { for _ in 1..size {
+        w.t.boxes.push(Box.blank())
+        w.info.push(Info.blank())
+    } } else { w.next_box += size - 1 }
+    let m = Moved { was: was.i, now: b.i, size, old: NOT_MADE, new: NOT_MADE }
+    for i in from..to {
+        let o = w.old_out[i]
+        let y = m.box(o)
+        let x = w.old.boxes[o.i]
+        let (kind, node, pseudo, style, up) = (x.kind, x.node, x.pseudo, x.style, m.box(x.parent))
+        let made = Box { kind, node, pseudo, style, parent: up, ..Box.blank() }
+        let more = Info {
+            role: w.old_info[o.i].role, text_style: w.old_info[o.i].text_style, origin: m.box(w.old_info[o.i].origin), static_x: w.old_info[o.i].static_x,
+            static_y: w.old_info[o.i].static_y, natural: w.old_info[o.i].natural, ..Info.blank()
+        }
+        // One that hangs on a box in here comes back as a child of it together with that.
+        if up.is_some() {
+            w.t.boxes[y.i] = move made
+            w.info[y.i] = move more
+        } else { w.set_box(y, if w.c.styles[style].position == .Fixed { a.fixed } else { a.absolute }, move made, move more) }
+        w.adopt_box(y, o, m.within(w.old_info[o.i].absolute_in, a.absolute), m.within(w.old_info[o.i].fixed_in, a.fixed))
+        w.info[y.i].asked = w.old_info[o.i].asked
+        if pseudo == .None && node.is_some() { w.t.of_node[node.i] = y }
+        if fresh { w.out.push(y) }
+    }
+    true
+}
+
+/// The place in `old_out` of the first box that isn't before number `n`.
+priv fn Work.first_out(w: Work, n: u32) -> u64 {
+    let (lo, hi) = (0u64, w.old_out.len())
+    while lo < hi {
+        let middle = (lo + hi) / 2
+        if w.old_out[middle].i < n { lo = middle + 1 } else { hi = middle }
+    }
+    lo
+}
+
+/// Tells box `b` what is known from the outside of the box `was` of the last layout.
+priv fn Work.adopt_box(mut w: Work, b: BoxId, was: BoxId, absolute: BoxId, fixed: BoxId) {
+    let x = w.old.boxes[was.i].clone()
+    w.t.boxes[b.i].width = x.width
+    w.t.boxes[b.i].height = x.height
+    w.t.boxes[b.i].margin = x.margin
+    w.t.boxes[b.i].border = x.border
+    w.t.boxes[b.i].padding = x.padding
+    w.t.boxes[b.i].scroll_width = x.scroll_width
+    w.t.boxes[b.i].scroll_height = x.scroll_height
+    w.info[b.i].was = was
+    w.info[b.i].absolute_in = absolute
+    w.info[b.i].fixed_in = fixed
+    let i = std.mem.replace(mut w.old_info[was.i], Info.blank())
+    let many = i.known.len()
+    w.info[b.i].known = i.known.slice(if many > MOST_KNOWN { many - MOST_KNOWN } else { 0 }, many)
+    w.info[b.i].old_known = w.info[b.i].known.len().to_u32()
+    w.info[b.i].size = i.size
+    w.info[b.i].depth = i.depth
+    w.info[b.i].counted = i.counted
+    w.info[b.i].last = i.last
+    w.info[b.i].widths = i.widths
+    w.info[b.i].inside = i.inside
+    w.info[b.i].baselines = i.baselines
+    w.info[b.i].content = i.content
+    w.info[b.i].above = i.above
+    w.info[b.i].below = i.below
+    w.info[b.i].shifted = i.shifted
+    w.info[b.i].legend_top = i.legend_top
+    w.info[b.i].in_percent = i.in_percent
+    w.info[b.i].wide = i.wide
+    w.info[b.i].reach = i.reach
+    w.info[b.i].flowed = i.flowed
+    // The borders of a cell are up to the table around it, which isn't done yet.
+    if is_table(w.info[b.i].role) { w.info[b.i].borders = i.borders } else { w.info[b.i].old_borders = i.borders }
+    // Boxes in it may want it again once it is opened up.
+    w.old_info[was.i] = move i
+}
+
+/// A cell whose collapsed borders aren't what they were can't keep what is in it.
+fn Work.check_borders(mut w: Work, b: BoxId) {
+    if w.info[b.i].was.is_none() || w.info[b.i].borders == w.info[b.i].old_borders { return }
+    w.open_up(b)
+    w.info[b.i].known = []
+    w.info[b.i].old_known = 0
+    w.info[b.i].widths = .None
+    w.info[b.i].inside = .None
+}
+
+// --- While sizes are worked out -----------------------------------------------------------------
+
+/// Makes what is in `b`, if it only kept that from the last layout.
+fn Work.open_up(mut w: Work, b: BoxId) {
+    if w.info[b.i].was.is_none() { return }
+    w.info[b.i].was = NO_BOX
+    w.info[b.i].last = .None
+    w.info[b.i].flowed = .None
+    w.info[b.i].baselines = NOT_ASKED
+    w.info[b.i].in_percent = .None
+    w.info[b.i].shifted = 0.0
+    let x = w.t.boxes[b.i]
+    let (kind, node, pseudo) = (x.kind, x.node, x.pseudo)
+    let a = Around { style: x.style, absolute: w.info[b.i].absolute_in, fixed: w.info[b.i].fixed_in, depth: w.info[b.i].depth }
+    let counts = std.mem.replace(mut w.counts, w.counts_at.remove(b.i) ?? Counts.new())
+    let (opened, next_box, end_box) = (w.opened, w.next_box, w.end_box)
+    w.opened = b
+    w.next_box = b.i + 1
+    w.end_box = b.i + w.info[b.i].size
+    if kind == .Replaced { w.fill_control(b, node) } else { w.fill(b, node, pseudo, w.info[b.i].role, a) }
+    w.opened = opened
+    w.next_box = next_box
+    w.end_box = end_box
+    w.counts = move counts
+}
+
+/// The same, and gives everything in there its place, as it was.
+fn Work.redo(mut w: Work, b: BoxId) {
+    if w.info[b.i].was.is_none() { return }
+    let (space, flowed) = (w.info[b.i].last, w.info[b.i].flowed)
+    w.open_up(b)
+    let .Some(room) = space else { return }
+    let .Some(x) = flowed else { return w.place(b, room) }
+    // It is part of the flow around it, where nothing from outside reaches into it.
+    let f = Flow.new()
+    let (left, top) = w.corner(b)
+    if top == 0.0 { f.floor = .Some(0.0) }
+    w.flow_content(b, mut f, 0.0, x.room)
+    w.relate(b, -left, -top)
+    w.info[b.i].last = space
+    w.info[b.i].flowed = flowed
+}
+
+/// Notes that the frame of `b` was worked out for another width, or that something in it moved, so that it has to be
+/// placed anew.
+fn Work.unsettle(mut w: Work, b: BoxId) {
+    // Nothing moved in a box that kept its inside, and its frame may be the same for any width.
+    if w.info[b.i].was.is_some() && !w.is_relative(b) { return }
+    w.info[b.i].last = .None
+    w.info[b.i].baselines = NOT_ASKED
+}
+
+/// Whether the margins and the padding of a box depend on the width around it.
+fn Work.is_relative(w: Work, b: BoxId) -> bool {
+    let s: view css.Style = w.c.styles[w.t.boxes[b.i].style]
+    let (m, p) = (s.margin, s.padding)
+    has_percent(m.top) || has_percent(m.right) || has_percent(m.bottom) || has_percent(m.left) || has_percent(.Length(p.top)) || has_percent(.Length(p.right))
+        || has_percent(.Length(p.bottom)) || has_percent(.Length(p.left))
+}
+
+/// Whether there are absolutely positioned boxes in what `b` kept.
+fn Work.holds_absolute(w: Work, b: BoxId) -> bool {
+    let was = w.info[b.i].was
+    if was.is_none() { return false }
+    let i = w.first_out(was.i + 1)
+    i < w.old_out.len() && w.old_out[i].i < was.i + w.info[b.i].size
+}
+
+// --- In the end ---------------------------------------------------------------------------------
+
+const NOT_MADE: Made = Made { pieces: NOTHING, lines: NOTHING, runs: NOTHING }
+
+/// Where the things in a box have gone: box `was` is `now`, and so on for `size` boxes, and the first things in
+/// `old` are the first ones in `new`.
+@derive(Copy)
+priv struct Moved {
+    priv was: u32
+    priv now: u32
+    priv size: u32
+    priv old: Made
+    priv new: Made
+}
+
+/// The new number of a box. `NO_BOX` for one that isn't in there.
+priv fn Moved.box(m: Moved, b: BoxId) -> BoxId {
+    if b.i >= m.was && b.i < m.was + m.size { return BoxId { i: b.i - m.was + m.now } }
+    let p = m.old.pieces
+    if b.i >= p.from && b.i < p.from + p.len { BoxId { i: b.i - p.from + m.new.pieces.from } } else { NO_BOX }
+}
+
+/// The same for a containing block, which may be the one outside of it all.
+priv fn Moved.within(m: Moved, b: BoxId, outside: BoxId) -> BoxId {
+    let inside = m.box(b)
+    if inside.is_some() { inside } else { outside }
+}
+
+priv fn moved(r: Range, old: Range, new: Range) -> Range {
+    if r.len == 0 || r.from < old.from { NOTHING } else { Range { from: r.from - old.from + new.from, len: r.len } }
+}
+
+/// Finishes a box that kept what is in it: brings that from the last layout.
+fn Work.take_over(mut w: Work, b: BoxId) {
+    let was = w.info[b.i].was
+    let old = w.old_info[was.i].made
+    let new = Made {
+        pieces: Range { from: w.t.boxes.len().to_u32(), len: old.pieces.len }, lines: Range { from: w.finished.len().to_u32(), len: old.lines.len },
+        runs: Range { from: w.t.runs.len().to_u32(), len: old.runs.len },
+    }
+    let m = Moved { was: was.i, now: b.i, size: w.info[b.i].size, old, new }
+    w.info[b.i].made = new
+    let x = w.old.boxes[was.i]
+    let (first, last, lines) = (m.box(x.first), m.box(x.last), moved(x.lines, old.lines, new.lines))
+    w.t.boxes[b.i].first = first
+    w.t.boxes[b.i].last = last
+    w.t.boxes[b.i].lines = lines
+
+    let from = w.first_out(was.i + 1)
+    let (i, k, end) = (was.i + 1, from, was.i + m.size)
+    while i < end {
+        if k < w.old_out.len() && w.old_out[k].i == i {
+            // These are finished on their own, with everything in them.
+            i += std.num.max(w.old_info[i].size, 1)
+            while k < w.old_out.len() && w.old_out[k].i < i { k += 1 }
+            continue
+        }
+        w.move_box(b, m, BoxId { i })
+        i += 1
+    }
+    for p in old.pieces.from..old.pieces.from + old.pieces.len {
+        w.t.boxes.push(Box.blank())
+        w.info.push(Info.blank())
+        w.move_box(b, m, BoxId { i: p })
+    }
+    // But they stand among the children of boxes in here.
+    k = from
+    while k < w.old_out.len() && w.old_out[k].i < end {
+        let o = w.old_out[k]
+        k += 1
+        let up = w.old.boxes[o.i].parent
+        while up.i > was.i && !(w.c.styles[w.old.boxes[up.i].style].position is .Absolute | .Fixed) { up = w.old.boxes[up.i].parent }
+        if up == was { w.t.boxes[m.box(o).i].next = m.box(w.old.boxes[o.i].next) }
+    }
+    for i in old.lines.from..old.lines.from + old.lines.len {
+        let line = w.old.lines[i]
+        w.finished.push(Line { runs: moved(line.runs, old.runs, new.runs), ..line })
+    }
+    for i in old.runs.from..old.runs.from + old.runs.len {
+        let text = std.mem.take(mut w.old.runs[i].text)
+        let r: view Run = w.old.runs[i]
+        let run = Run {
+            node: r.node, parent: m.box(r.parent), style: r.style, text: move text, from: r.from, to: r.to, x: r.x, y: r.y, width: r.width,
+            ascent: r.ascent, descent: r.descent, glyphs: r.glyphs, back: r.back,
+        }
+        w.t.runs.push(move run)
+    }
+}
+
+/// Brings one of the boxes in `b`.
+priv fn Work.move_box(mut w: Work, b: BoxId, m: Moved, o: BoxId) {
+    let n = m.box(o)
+    let x = w.old.boxes[o.i].clone()
+    if x.node.is_some() && x.pseudo == .None && w.old.of_node[x.node.i] == o { w.t.of_node[x.node.i] = n }
+    x.parent = m.box(x.parent)
+    x.first = m.box(x.first)
+    x.last = m.box(x.last)
+    x.next = m.box(x.next)
+    x.more = m.box(x.more)
+    x.lines = moved(x.lines, m.old.lines, m.new.lines)
+    x.runs = moved(x.runs, m.old.runs, m.new.runs)
+    w.t.boxes[n.i] = move x
+    let i = std.mem.replace(mut w.old_info[o.i], Info.blank())
+    i.absolute = []
+    i.origin = m.box(i.origin)
+    i.absolute_in = m.within(i.absolute_in, w.info[b.i].absolute_in)
+    i.fixed_in = m.within(i.fixed_in, w.info[b.i].fixed_in)
+    i.made = Made {
+        pieces: moved(i.made.pieces, m.old.pieces, m.new.pieces), lines: moved(i.made.lines, m.old.lines, m.new.lines), runs: moved(i.made.runs, m.old.runs, m.new.runs),
+    }
+    i.passage = .None
+    i.table = .None
+    w.info[n.i] = move i
+}

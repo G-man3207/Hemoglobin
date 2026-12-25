@@ -126,6 +126,7 @@ One to use and to learn from is `plugin/examples/blocker`: copied there, it keep
 - Calls (WebRTC), the camera and the microphone, and films with copy protection.
 - SIMD, threads, exceptions and garbage-collected types in WebAssembly.
 - In PDF files: filling in forms.
+- Dictionaries: `hyphens: auto` divides no words, and lines in Thai, Lao, Khmer and Burmese end between syllables, not always between words.
 - An audit of its TLS by somebody outside the project: version 1.3 is Blood's own package, and 1.2, for servers that have nothing newer, is `net/older.blood`.
 - HTTP/3; requests go over HTTP/2 and HTTP/1.1.
 

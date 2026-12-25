@@ -36,7 +36,7 @@ GNOME knows an app and its icon only by a desktop file. With `hemo` in the `PATH
 
 An empty tab lists where you often go, and after a start it can bring back the tabs of the last time. It is drawn by the window, so no website can open or read it. PDF files open like pages. The button at the front of the address says what a site keeps on your computer, and deletes it. Files from a file manager can be dropped on pages, and the middle button pastes what was selected last. Input methods for Chinese, Japanese and Korean work through IBus or Fcitx.
 
-`Ctrl+L` address, `Ctrl+T` new tab, `Ctrl+W` close, `Ctrl+Shift+T` open it again, `Ctrl+F` find, `Ctrl+D` bookmark, `Ctrl` with `+` and `-` zoom, `Alt+Left` back, `F5` reload, `F11` full screen, `Ctrl+J` downloads, `Ctrl+Shift+Delete` clear history and data.
+`Ctrl+L` address, `Ctrl+T` new tab, `Ctrl+W` close, `Ctrl+Shift+T` open it again, `Ctrl+F` find, `Ctrl+D` bookmark, `Ctrl` with `+` and `-` zoom, `Alt+Left` back, `F5` reload, `F11` full screen, `Ctrl+H` history, `Ctrl+J` downloads, `Ctrl+Shift+Delete` clear history and data.
 
 ## Test with it
 

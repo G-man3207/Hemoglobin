@@ -3,18 +3,25 @@ namespace wasm
 
 /// Everything WebAssembly has on a page.
 pub struct Store {
-    /// All signatures, by number. Equal ones share it, so that comparing numbers is enough.
-    signatures: Vec<Signature>
-    numbers: Map<Signature, u32>
+    /// All types that modules define, by number. Equal ones share it, so that comparing numbers is enough.
+    kinds: Vec<Kind>
+    /// The first number of each group of types that came together, with `Near` for what they say of each other, and
+    /// all of those numbers.
+    numbers: Map<Vec<Kind>, u32>
+    groups: Vec<u32>
     /// The code of all bodies in one row, and where each is.
     code: Vec<u64>
     bodies: Vec<Body>
+    /// Who catches exceptions, body after body, and in each the inner ones first.
+    handlers: Vec<Handler>
     pub modules: Vec<Module>
     pub instances: Vec<Instance>
     pub funcs: Vec<Func>
     pub tables: Vec<Table>
     pub memories: Vec<Memory>
     pub globals: Vec<Global>
+    /// The signature of each exception.
+    pub tags: Vec<u32>
     /// What tables and memories take, in bytes.
     used: u64 = 0
     /// The places of all calls at work, and who called whom.
@@ -39,10 +46,14 @@ pub struct Instance {
     pub tables: Vec<u32>
     pub memories: Vec<u32>
     pub globals: Vec<u32>
+    pub tags: Vec<u32>
     /// What its segments hold. Dropped ones are empty.
     elements: Vec<Vec<u64>>
-    data: Vec<Vec<u8>>
+    data: Vec<Part>
 }
+
+/// Marks what its segments may hold for scripts.
+pub fn Instance.trace(x: Instance, vm: js.Vm, mut m: js.Marker) { for i in 0..x.elements.len() { for v in x.elements[i] { m.maybe(vm, v) } } }
 
 pub struct Func {
     pub signature: u32
@@ -57,6 +68,7 @@ pub enum FuncKind {
     Own(u32, u32)
     /// Its caller finds it by this number.
     Outside(u32)
+    Text(TextDo)
 }
 
 pub struct Table { pub type: TableType, pub items: Vec<u64> }
@@ -64,12 +76,13 @@ pub struct Table { pub type: TableType, pub items: Vec<u64> }
 pub struct Memory {
     pub bytes: Vec<u8>
     /// In pages.
-    pub max: Option<u32>
+    pub limits: Limits
     /// How often it got new bytes. Whoever looks at them has to look again.
     pub grown: u32 = 0
 }
 
-pub struct Global { pub type: GlobalType, pub value: u64 }
+/// `high`: the upper half of a value of 128 bits.
+pub struct Global { pub type: GlobalType, pub value: u64, high: u64 = 0 }
 
 /// Why something stopped, in the words of other browsers.
 @derive(Copy, Eq)
@@ -85,6 +98,12 @@ pub enum Trap {
     WrongFunction
     Data
     Elements
+    Null
+    Array
+    TooLarge
+    Cast
+    Text
+    CodePoint
     /// Too many calls inside each other.
     TooDeep
 }
@@ -101,6 +120,12 @@ pub fn Trap.message(t: Trap) -> str {
         .NoFunction | .WrongFunction => "function signature mismatch"
         .Data => "data segment out of bounds"
         .Elements => "element segment out of bounds"
+        .Null => "dereferencing a null pointer"
+        .Array => "array element access out of bounds"
+        .TooLarge => "requested new array is too large"
+        .Cast => "illegal cast"
+        .Text => "string offset out of bounds"
+        .CodePoint => "Invalid code point"
         .TooDeep => "Maximum call stack size exceeded"
     }
 }
@@ -116,29 +141,104 @@ const MOST_BYTES: u64 = 0x1_0000_0000
 
 /// `null`: what stands for it outside.
 pub fn Store.new(null: u64) -> Store {
-    Store { signatures: [], numbers: Map.new(), code: [0], bodies: [], modules: [], instances: [], funcs: [], tables: [], memories: [], globals: [], stack: [], frames: [], pc: 0, base: 0, instance: 0, top: 0, null }
+    Store { kinds: [], numbers: Map.new(), groups: [], code: [0], bodies: [], handlers: [], modules: [], instances: [], funcs: [], tables: [], memories: [], globals: [], tags: [], stack: [], frames: [], pc: 0, base: 0, instance: 0, top: 0, null }
 }
 
-pub fn Store.signature(s: Store, i: u32) -> view Signature from { s } { s.signatures[i] }
+/// A type of functions.
+pub fn Store.signature(s: Store, i: u32) -> view Kind from { s } { s.kinds[i] }
 
 /// The number of a signature.
 pub fn Store.number_of(mut s: Store, params: Vec<Type>, results: Vec<Type>) -> u32 {
-    let x = Signature { params: params.clone(), results: results.clone() }
-    if s.numbers.get_cloned(x) is .Some(i) { return i }
-    s.signatures.push(x.clone())
-    s.numbers.insert(move x, (s.signatures.len() - 1).to_u32())
-    (s.signatures.len() - 1).to_u32()
+    s.number_of_group([Kind { what: .Func, params: params.clone(), results: results.clone() }])
 }
 
-/// How much code and how many signatures there are.
-fn Store.marks(s: Store) -> (u64, u64, u64) { (s.code.len(), s.bodies.len(), s.signatures.len()) }
+/// The number of the first type of a group.
+fn Store.number_of_group(mut s: Store, g: Vec<Kind>) -> u32 {
+    if s.numbers.get_cloned(g) is .Some(i) { return i }
+    let first = s.kinds.len().to_u32()
+    for k in g { s.kinds.push(k.mapped({ h => if h is .Near(i) { Heap.Kind(first + i) } else { h } })) }
+    s.groups.push(first)
+    s.numbers.insert(g.clone(), first)
+    first
+}
+
+/// The same type with other references.
+priv fn Kind.mapped(k: Kind, f: Heap -> Heap) -> Kind {
+    Kind {
+        what: k.what, params: [t.mapped(f) for t in k.params], results: [t.mapped(f) for t in k.results],
+        fields: [Field { kind: x.kind.mapped(f), ..x } for x in k.fields], above: f(k.above), open: k.open,
+    }
+}
+
+priv fn Type.mapped(t: Type, f: Heap -> Heap) -> Type { match t { .Ref(h) => .Ref(f(h)), .Maybe(h) => .Maybe(f(h)), _ => t } }
+
+/// How much code, how many bodies and how many types there are.
+fn Store.marks(s: Store) -> (u64, u64, u64) { (s.code.len(), s.bodies.len(), s.kinds.len()) }
 
 /// Forgets what came after that.
 fn Store.go_back(mut s: Store, marks: (u64, u64, u64)) {
     s.code.truncate(marks.0)
     s.bodies.truncate(marks.1)
-    while s.signatures.len() > marks.2 { if s.signatures.try_pop() is .Some(x) { let _ = s.numbers.remove(x) } }
+    s.handlers.truncate(if marks.1 == 0 { 0 } else { s.bodies[marks.1 - 1].handlers.to_u64() })
+    while s.kinds.len() > marks.2 {
+        let first = s.groups.try_pop() ?? return
+        let g = [k.mapped({ h => if h is .Kind(i) && i >= first { Heap.Near(i - first) } else { h } }) for k in s.kinds[first..]]
+        let _ = s.numbers.remove(g)
+        s.kinds.truncate(first.to_u64())
+    }
 }
+
+/// Whether whatever `have` leads to is something that `want` leads to.
+fn Store.is_below(s: Store, have: Heap, want: Heap) -> bool {
+    if have == want || have == .Nobody { return true }
+    match want {
+        .Any => have == .Eq || s.is_below(have, .Eq)
+        .Eq => have is .I31 | .Struct | .Array | .None || have is .Kind(i) && s.kinds[i].what != .Func
+        .I31 => have == .None
+        .Struct => have == .None || have is .Kind(i) && s.kinds[i].what == .Struct
+        .Array => have == .None || have is .Kind(i) && s.kinds[i].what == .Array
+        .Func => have == .NoFunc || have is .Kind(i) && s.kinds[i].what == .Func
+        .Extern => have == .NoExtern
+        .Exn => have == .NoExn
+        .Kind(up) => match have {
+            .Kind(i) => {
+                let at = have
+                while at is .Kind(k) && k != up { at = s.kinds[k].above }
+                at == want
+            }
+            .None => s.kinds[up].what != .Func
+            .NoFunc => s.kinds[up].what == .Func
+            _ => false
+        }
+        _ => false
+    }
+}
+
+/// Whether a value of the type `have` is one of the type `want`.
+fn Store.fits(s: Store, have: Type, want: Type) -> bool {
+    match want {
+        .Ref(w) => have is .Ref(h) && s.is_below(h, w)
+        .Maybe(w) => match have { .Ref(h) | .Maybe(h) => s.is_below(h, w), _ => false }
+        _ => have == want
+    }
+}
+
+fn Store.all_fit(s: Store, have: Vec<Type>, want: Vec<Type>) -> bool {
+    if have.len() != want.len() { return false }
+    for i in 0..have.len() { if !s.fits(have[i], want[i]) { return false } }
+    true
+}
+
+/// The largest type of the world that this one is in.
+fn Store.top_of(s: Store, h: Heap) -> Heap {
+    if s.is_below(h, .Func) { .Func } else if h is .Extern | .NoExtern { .Extern } else if h is .Exn | .NoExn { .Exn } else { .Any }
+}
+
+/// The 64 bits of a null: for functions they are 0, and for all else what stands for it outside.
+fn Store.null_of(s: Store, h: Heap) -> u64 { if s.is_below(h, .Func) { 0 } else { s.null } }
+
+/// What a value of this type is at first.
+pub fn Store.first_of(s: Store, t: Type) -> u64 { if t is .Maybe(h) { s.null_of(h) } else { 0 } }
 
 /// Takes back the last module that `compile` made.
 pub fn Store.forget_module(mut s: Store) { if s.modules.try_pop() is .Some(m) { s.go_back(m.marks) } }
@@ -160,6 +260,13 @@ pub fn Store.add_outside(mut s: Store, signature: u32, number: u32) -> u32 {
     (s.funcs.len() - 1).to_u32()
 }
 
+/// One of the functions for strings.
+pub fn Store.add_text(mut s: Store, f: TextDo) -> u32 {
+    let signature = s.type_of_text(f)
+    s.funcs.push(Func { signature, kind: .Text(f) })
+    (s.funcs.len() - 1).to_u32()
+}
+
 /// Whether there is room for so many bytes more. Then they are taken.
 priv fn Store.take(mut s: Store, bytes: u64) -> bool {
     if s.used + bytes > MOST_BYTES { return false }
@@ -169,14 +276,14 @@ priv fn Store.take(mut s: Store, bytes: u64) -> bool {
 
 /// Nothing when there is no room for it.
 pub fn Store.add_memory(mut s: Store, l: Limits) -> Option<u32> {
-    if l.min.to_u64() > MOST_PAGES || !s.take(l.min.to_u64() * PAGE) { return .None }
-    s.memories.push(Memory { bytes: Vec.zeroed_u8(l.min.to_u64() * PAGE), max: l.max })
+    if l.min > MOST_PAGES || !s.take(l.min * PAGE) { return .None }
+    s.memories.push(Memory { bytes: Vec.zeroed_u8(l.min * PAGE), limits: l })
     .Some((s.memories.len() - 1).to_u32())
 }
 
 pub fn Store.add_table(mut s: Store, type: TableType, value: u64) -> Option<u32> {
-    if type.limits.min > MAX_TABLE || !s.take(type.limits.min.to_u64() * 8) { return .None }
-    s.tables.push(Table { type, items: Vec.filled(type.limits.min.to_u64(), value) })
+    if type.limits.min > MAX_TABLE || !s.take(type.limits.min * 8) { return .None }
+    s.tables.push(Table { type, items: Vec.filled(type.limits.min, value) })
     .Some((s.tables.len() - 1).to_u32())
 }
 
@@ -185,50 +292,58 @@ pub fn Store.add_global(mut s: Store, type: GlobalType, value: u64) -> u32 {
     (s.globals.len() - 1).to_u32()
 }
 
-/// Makes a memory larger by so many pages, and answers how many it had. Nothing when that is too much.
-pub fn Store.grow_memory(mut s: Store, m: u32, more: u32) -> Option<u32> {
-    let old = s.memories[m].bytes.len() / PAGE
-    let new = old + more.to_u64()
-    if new > std.num.min(if s.memories[m].max is .Some(x) { x.to_u64() } else { MAX_PAGES.to_u64() }, MOST_PAGES) || !s.take(more.to_u64() * PAGE) { return .None }
-    s.memories[m].bytes.append_move(Vec.zeroed_u8(more.to_u64() * PAGE))
-    s.memories[m].grown += 1
-    .Some(old.to_u32())
+pub fn Store.add_tag(mut s: Store, signature: u32) -> u32 {
+    s.tags.push(signature)
+    (s.tags.len() - 1).to_u32()
 }
 
-pub fn Store.grow_table(mut s: Store, t: u32, more: u32, value: u64) -> Option<u32> {
+/// Makes a memory larger by so many pages, and answers how many it had. Nothing when that is too much.
+pub fn Store.grow_memory(mut s: Store, m: u32, more: u64) -> Option<u64> {
+    let old = s.memories[m].bytes.len() / PAGE
+    if more > MOST_PAGES || old + more > std.num.min(s.memories[m].limits.max ?? MAX_PAGES, MOST_PAGES) || !s.take(more * PAGE) { return .None }
+    s.memories[m].bytes.append_move(Vec.zeroed_u8(more * PAGE))
+    s.memories[m].grown += 1
+    .Some(old)
+}
+
+pub fn Store.grow_table(mut s: Store, t: u32, more: u64, value: u64) -> Option<u64> {
     let old = s.tables[t].items.len()
-    let new = old + more.to_u64()
-    if new > std.num.min(if s.tables[t].type.limits.max is .Some(x) { x.to_u64() } else { std.u32.MAX.to_u64() }, MAX_TABLE.to_u64()) || !s.take(more.to_u64() * 8) { return .None }
+    if more > MAX_TABLE || old + more > std.num.min(s.tables[t].type.limits.max ?? MAX_TABLE, MAX_TABLE) || !s.take(more * 8) { return .None }
     for _ in 0..more { s.tables[t].items.push(value) }
-    .Some(old.to_u32())
+    .Some(old)
 }
 
 // --- Instances ----------------------------------------------------------------------------------
 
-/// Whether something with these limits can stand for what a module wants.
-priv fn fits(have: u64, max: Option<u32>, want: Limits) -> bool {
-    if have < want.min.to_u64() { return false }
+/// Whether something that is this large now, and has these limits, can stand for what a module wants.
+priv fn fits_in(size: u64, have: Limits, want: Limits) -> bool {
+    if size < want.min || have.wide != want.wide { return false }
     let .Some(most) = want.max else { return true }
-    max is .Some(m) && m <= most
+    have.max is .Some(m) && m <= most
 }
 
 fn Store.check_import(s: Store, m: Module, what: Item, given: Item) -> Option<str> {
     match (what, given) {
-        (.Func(i), .Func(k)) => if s.funcs[k].signature != m.funcs[i] { .Some("imported function does not match the expected type") } else { .None }
-        (.Table(i), .Table(k)) => if s.tables[k].type.kind != m.tables[i].kind || !fits(s.tables[k].items.len(), s.tables[k].type.limits.max, m.tables[i].limits) { .Some("table import has another type or size") } else { .None }
-        (.Memory(i), .Memory(k)) => if !fits(s.memories[k].bytes.len() / PAGE, s.memories[k].max, m.memories[i]) { .Some("memory import has another size") } else { .None }
-        (.Global(i), .Global(k)) => if s.globals[k].type != m.globals[i] { .Some("imported global does not match the expected type") } else { .None }
+        (.Func(i), .Func(k)) => if !s.is_below(.Kind(s.funcs[k].signature), .Kind(m.funcs[i])) { .Some("imported function does not match the expected type") } else { .None }
+        (.Table(i), .Table(k)) => if s.tables[k].type.kind != m.tables[i].kind || !fits_in(s.tables[k].items.len(), s.tables[k].type.limits, m.tables[i].limits) { .Some("table import has another type or size") } else { .None }
+        (.Memory(i), .Memory(k)) => if !fits_in(s.memories[k].bytes.len() / PAGE, s.memories[k].limits, m.memories[i]) { .Some("memory import has another size") } else { .None }
+        (.Global(i), .Global(k)) => {
+            let (have, want) = (s.globals[k].type, m.globals[i])
+            if have == want || !have.changes && !want.changes && s.fits(have.kind, want.kind) { .None } else { .Some("imported global does not match the expected type") }
+        }
+        (.Tag(i), .Tag(k)) => if s.tags[k] != m.tags[i] { .Some("imported tag does not match the expected type") } else { .None }
         (.Func(_), _) => .Some("function import requires a callable")
         (.Table(_), _) => .Some("table import requires a WebAssembly.Table")
         (.Memory(_), _) => .Some("memory import must be a WebAssembly.Memory object")
         (.Global(_), _) => .Some("global import must be a number, valid Wasm reference, or WebAssembly.Global object")
+        (.Tag(_), _) => .Some("tag import requires a WebAssembly.Tag")
     }
 }
 
 /// Makes an instance of a module with these things for its imports, in their order. `start` has to be called
 /// after that.
-pub fn Store.instantiate(mut s: Store, module: u32, given: Vec<Item>) -> u32 fails { Unfit } {
-    let x = Instance { module, funcs: [], tables: [], memories: [], globals: [], elements: [], data: [] }
+pub fn Store.instantiate(mut s: Store, mut vm: js.Vm, module: u32, given: Vec<Item>) -> u32 fails { Unfit } {
+    let x = Instance { module, funcs: [], tables: [], memories: [], globals: [], tags: [], elements: [], data: [] }
     for i in 0..given.len() {
         if s.check_import(s.modules[module], s.modules[module].imports[i].what, given[i]) is .Some(why) { fail Unfit { import: i, why } }
         match given[i] {
@@ -236,6 +351,7 @@ pub fn Store.instantiate(mut s: Store, module: u32, given: Vec<Item>) -> u32 fai
             .Table(k) => x.tables.push(k)
             .Memory(k) => x.memories.push(k)
             .Global(k) => x.globals.push(k)
+            .Tag(k) => x.tags.push(k)
         }
     }
     let number = s.instances.len().to_u32()
@@ -244,18 +360,24 @@ pub fn Store.instantiate(mut s: Store, module: u32, given: Vec<Item>) -> u32 fai
         s.funcs.push(Func { signature: s.modules[module].funcs[i], kind: .Own((s.modules[module].first_body + i - outer).to_u32(), number) })
         x.funcs.push((s.funcs.len() - 1).to_u32())
     }
-    for i in x.tables.len()..s.modules[module].tables.len() {
-        let type = s.modules[module].tables[i]
-        x.tables.push(s.add_table(type, if type.kind == .Func { 0 } else { s.null }) ?? fail Unfit { import: given.len(), why: "there is no room for the table" })
-    }
     for i in x.memories.len()..s.modules[module].memories.len() {
         x.memories.push(s.add_memory(s.modules[module].memories[i]) ?? fail Unfit { import: given.len(), why: "Out of memory: Cannot allocate Wasm memory for new instance" })
     }
+    for i in x.tags.len()..s.modules[module].tags.len() { x.tags.push(s.add_tag(s.modules[module].tags[i])) }
+    let tables = x.tables.len()
     s.instances.push(x)
     // Start values may name the functions, and the globals before them.
+    for i in tables..s.modules[module].tables.len() {
+        let type = s.modules[module].tables[i]
+        let value = s.first_of(type.kind)
+        if s.modules[module].fillers[i] is .Some(body) { value = s.value_of(mut vm, number, body) catch { t => fail Unfit { import: given.len(), why: t.message() } } }
+        let t = s.add_table(type, value) ?? fail Unfit { import: given.len(), why: "there is no room for the table" }
+        s.instances[number].tables.push(t)
+    }
     for i in 0..s.modules[module].values.len() {
-        let value = s.value_of(number, s.modules[module].values[i]) catch { t => fail Unfit { import: given.len(), why: t.message() } }
+        let value = s.value_of(mut vm, number, s.modules[module].values[i]) catch { t => fail Unfit { import: given.len(), why: t.message() } }
         let g = s.add_global(s.modules[module].globals[s.modules[module].outer_globals + i], value)
+        s.globals[g].high = s.at(s.top.to_u64() + 1)
         s.instances[number].globals.push(g)
     }
     for i in 0..s.modules[module].elements.len() {
@@ -264,44 +386,59 @@ pub fn Store.instantiate(mut s: Store, module: u32, given: Vec<Item>) -> u32 fai
             all.push(match s.modules[module].elements[i].items[k] {
                 .Null => 0
                 .Func(f) => s.instances[number].funcs[f].to_u64() + 1
-                .Value(body) => s.value_of(number, body) catch { t => fail Unfit { import: given.len(), why: t.message() } }
+                .Value(body) => s.value_of(mut vm, number, body) catch { t => fail Unfit { import: given.len(), why: t.message() } }
             })
         }
         s.instances[number].elements.push(all)
     }
-    for i in 0..s.modules[module].data.len() { s.instances[number].data.push(s.modules[module].data[i].bytes.clone()) }
+    for i in 0..s.modules[module].data.len() { s.instances[number].data.push(s.modules[module].data[i].bytes) }
     number
 }
 
-/// What the expression for a start value gives.
-fn Store.value_of(mut s: Store, instance: u32, body: u32) -> u64 fails { Trap } {
+/// What a segment of the running instance still holds.
+fn Store.segment(s: Store, i: u64) -> [u8] from { s } {
+    let x: view Instance = s.instances[s.instance]
+    s.modules[x.module].source[x.data[i].from..x.data[i].to]
+}
+
+/// Whether `n` places from `at` on are all among the first `size`.
+@inline(always)
+fn has_room(size: u64, at: u64, n: u64) -> bool { n <= size && at <= size - n }
+
+/// What the expression for a start value gives. The second half of a long one is in the next place then.
+fn Store.value_of(mut s: Store, mut vm: js.Vm, instance: u32, body: u32) -> u64 fails { Trap } {
     let base = s.enter(instance, body, [])?
-    // Such code can't trap, and has nobody to call.
-    if s.go_on() != .Done { return 0 }
+    let depth = s.depth() - 2
+    // Such code has nobody to call, but may want too large an array.
+    if s.go_on(mut vm) is .Trapped(t) {
+        s.give_up(depth)
+        fail t
+    }
     s.at(base)
 }
 
 /// Fills the tables and memories of a new instance. Answers the function that has to be called then, if there is one.
-pub fn Store.fill(mut s: Store, instance: u32) -> Option<u32> fails { Trap } {
+pub fn Store.fill(mut s: Store, mut vm: js.Vm, instance: u32) -> Option<u32> fails { Trap } {
     let module = s.instances[instance].module
     for i in 0..s.modules[module].elements.len() {
         let place = s.modules[module].elements[i].place
         if place is .At(table, body) {
-            let at = s.value_of(instance, body)? & 0xFFFF_FFFF
+            let at = s.value_of(mut vm, instance, body)?
             let t = s.instances[instance].tables[table]
             let all = std.mem.take(mut s.instances[instance].elements[i])
-            if at + all.len() > s.tables[t].items.len() { fail Trap.Table }
+            if !has_room(s.tables[t].items.len(), at, all.len()) { fail Trap.Table }
             for k in 0..all.len() { s.tables[t].items[at + k] = all[k] }
         }
         if place is .Declared { s.instances[instance].elements[i] = [] }
     }
     for i in 0..s.modules[module].data.len() {
         let .At(memory, body) = s.modules[module].data[i].place else { continue }
-        let at = s.value_of(instance, body)? & 0xFFFF_FFFF
+        let at = s.value_of(mut vm, instance, body)?
         let m = s.instances[instance].memories[memory]
-        let all = std.mem.take(mut s.instances[instance].data[i])
-        if at + all.len() > s.memories[m].bytes.len() { fail Trap.Data }
-        let _ = std.slice.copy_bytes(mut s.memories[m].bytes.slice_mut(at, at + all.len()), all)
+        let all = std.mem.replace(mut s.instances[instance].data[i], Part {})
+        let n = all.to - all.from
+        if !has_room(s.memories[m].bytes.len(), at, n) { fail Trap.Data }
+        let _ = std.slice.copy_bytes(mut s.memories[m].bytes.slice_mut(at, at + n), s.modules[module].source[all.from..all.to])
     }
     let start = s.modules[module].start ?? return .None
     .Some(s.instances[instance].funcs[start])

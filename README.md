@@ -68,7 +68,7 @@ Every command prints what an agent, or a person at a terminal, wants to know nex
 - What looks like the row of a table is told as one, whatever it is made of: `row: Tea | 2 € | button "Pay" e7`.
 - Actions go the way of a real mouse and keyboard. What a person couldn't click, because it is hidden, disabled or covered, is refused with the reason.
 - `--size 390x844@3 --touch` makes it a phone: pages are as wide as their `<meta name=viewport>` asks for, clicks are taps, and `drag` swipes. `resize` changes that later.
-- Lines with `!` say what went wrong meanwhile: errors in the console, failed requests with what the server said, a lost focus, a page that scrolls sideways, dialogs, crashes. The exit status is 1 when a step failed.
+- Lines with `!` say what went wrong meanwhile: errors in the console, failed requests with what the server said, those that got no answer yet, a lost focus, a page that scrolls sideways, dialogs, crashes. The exit status is 1 when a step failed.
 - `hemo audit` finds what the text can't show: things that are covered, cut off, hard to read, too small, broken or without a name. `hemo resize 390 844 then audit` does it for a phone.
 - `hemo network /api` shows what was sent there and what came back, and the messages of a WebSocket. `hemo location America/New_York then reload` shows the page as people there see it.
 - The first command starts a browser in the background, and the next ones use it. `--once` leaves nothing running, for scripts and CI. `--session NAME` keeps several apart.
@@ -124,8 +124,9 @@ One to use and to learn from is `plugin/examples/blocker`: copied there, it keep
 - Extensions of other browsers.
 - A graphics card: WebGL is drawn by the processor, in the process of the page.
 - Calls (WebRTC), the camera and the microphone, and films with copy protection.
-- SIMD, threads, exceptions and garbage-collected types in WebAssembly.
+- Threads in WebAssembly, and memory that workers share.
 - In PDF files: filling in forms.
+- Dictionaries: `hyphens: auto` divides no words, and lines in Thai, Lao, Khmer and Burmese end between syllables, not always between words.
 - An audit of its TLS by somebody outside the project: version 1.3 is Blood's own package, and 1.2, for servers that have nothing newer, is `net/older.blood`.
 - HTTP/3; requests go over HTTP/2 and HTTP/1.1.
 

@@ -63,9 +63,11 @@ Every command prints what an agent, or a person at a terminal, wants to know nex
     + 3 left
     sent: POST /api/todos 201
 
-- Answers tell what is new since the last one: `+` came, `-` went, and `~` is different now. Where the focus went is told when it isn't where the command was.
-- `e1` is a reference. It never means another thing later, and stays when the page makes the same thing anew. Commands also take a CSS selector, `"text=Add"`, or a point of a screenshot such as `120,300`.
+- Answers tell what is new since the last one: `+` came, `-` went, and `~` is different now, also in frames and in the page around a frame. Where the focus went is told when it isn't where the command was.
+- `e1` is a reference. It never means another thing later, and stays when the page makes the same thing anew. Commands also take a CSS selector or `"text=Add"`, which they look for in frames, too, if the page doesn't have it, or a point of a screenshot such as `120,300`.
+- What looks like the row of a table is told as one, whatever it is made of: `row: Tea | 2 € | button "Pay" e7`.
 - Actions go the way of a real mouse and keyboard. What a person couldn't click, because it is hidden, disabled or covered, is refused with the reason.
+- `--size 390x844@3 --touch` makes it a phone: pages are as wide as their `<meta name=viewport>` asks for, clicks are taps, and `drag` swipes. `resize` changes that later.
 - Lines with `!` say what went wrong meanwhile: errors in the console, failed requests with what the server said, a lost focus, a page that scrolls sideways, dialogs, crashes. The exit status is 1 when a step failed.
 - `hemo audit` finds what the text can't show: things that are covered, cut off, hard to read, too small, broken or without a name. `hemo resize 390 844 then audit` does it for a phone.
 - `hemo network /api` shows what was sent there and what came back, and the messages of a WebSocket. `hemo location America/New_York then reload` shows the page as people there see it.
@@ -96,6 +98,7 @@ The driver takes BiDi, too, at `ws://127.0.0.1:4444/session`.
 - Pages with bad certificates never open, so a session that wants `acceptInsecureCerts` is refused.
 - Only programs on this computer can connect, and no website can.
 - Of BiDi, screencasts and extensions are missing, and a new window is a new tab.
+- Playwright and Puppeteer can't do everything over BiDi yet, whatever the browser. In Playwright touch, `postData()` of requests, `emulateMedia` for more than the colour scheme and transparent screenshots are missing, in Puppeteer `resourceType()`, `emulateMediaFeatures()`, `metrics()` and `accessibility`.
 
 ## Plugins
 

@@ -1,0 +1,364 @@
+/// PDF files. The page is a document of our own with a part for each sheet: a picture of it, which is only there while the sheet is
+/// near the view, and on top the text and the links that the file has there. Nobody sees that text, but it is what people select,
+/// search and copy, and what agents read.
+namespace page
+
+pub struct Sheets {
+    doc: pdf.Document
+    all: Vec<Sheet>
+    /// CSS pixels to a point.
+    scale: f32
+    /// How wide the window was for that, in pixels of its own, how many of those a CSS pixel had, and how far it was zoomed since
+    /// the file is open.
+    room: f32
+    density: f32
+    zoom: f32
+    /// The sheet that is being drawn, or only read.
+    work: Option<(u64, pdf.Drawing)>
+}
+
+struct Sheet {
+    part: dom.NodeId
+    picture: dom.NodeId
+    /// Where it is on the page, in CSS pixels.
+    top: f32
+    height: f32
+    is_read: bool
+    /// How many pixels to a point its picture has, the version of the fonts that it is for, and how many pixels in all.
+    drawn: Option<(f32, u64, u64)>
+}
+
+/// Above, between and below the sheets, in CSS pixels.
+const SHEET_GAP: f32 = 12.0
+/// How much of a sheet is done at once: a few milliseconds.
+const SHEET_WORK: i64 = 3000
+/// How far from the view sheets already get their pictures, in CSS pixels.
+const SHEET_AHEAD: f32 = 1250.0
+/// So many pixels may all pictures of sheets have together. Only what is in view goes beyond that.
+const MAX_SHEET_PIXELS: u64 = 40_000_000
+
+const SHEET_STYLE: str = """
+    :root { color-scheme: light dark; background: light-dark(#e4e4e4, #1b1b1b) }
+    body { margin: 0; padding: 12px 0 }
+    section { position: relative; margin: 0 auto 12px; background: #fff; box-shadow: 0 1px 4px #0004; overflow: hidden }
+    canvas, div { position: absolute; left: 0; top: 0; width: 100%; height: 100% }
+    div { color: transparent; font-family: sans-serif }
+    p, a, i { position: absolute; margin: 0; white-space: pre; transform-origin: 0 0 }
+    .s { font-family: serif } .m { font-family: monospace } .b { font-weight: 700 } .i { font-style: italic }
+    ::selection { background: #1a73e855; color: transparent }
+    """
+
+/// The whole file is there. Puts the document together that shows it.
+fn Page.open_sheets(mut p: Page) {
+    let parts = p.opening.url.split("?")[0].split("#")[0].split("/")
+    let name = parts.try_pop() ?? ""
+    let opened = try pdf.Document.open(std.mem.take(mut p.loader.whole))
+    if opened is .Err(e) {
+        let why = if e.locked { "This PDF is locked with a password, and Hemoglobin can't ask for one yet." } else { "This PDF is broken, so there is nothing to show." }
+        p.loader.parser.feed("<!doctype html><meta name=\"color-scheme\" content=\"light dark\"><title>${escaped(name)}</title><p>$why")
+    }
+    let .Ok(doc) = opened else { return }
+    let title = doc.file.title()
+    // The address can name a place that only the file knows.
+    let fragment = if (try url.parse(p.opening.url, .None)) is .Ok(u) { u.fragment ?? "" } else { "" }
+    let goal = if fragment == "" || fragment.starts_with("page=") { Option<pdf.Goal>.None } else { doc.named_goal(std.text.from_utf8_lossy(url.percent_decode(fragment))) }
+    let s = Sheets { doc: move doc, all: [], scale: 0.0, room: 0.0, density: p.view.scale, zoom: 1.0, work: .None }
+    s.measure(p.view)
+    let out = "<!doctype html><title>${escaped(if title == "" { name } else { title })}</title><style>$SHEET_STYLE</style>"
+    for i in 0..s.all.len() {
+        out.push("<section id=\"page=${i + 1}\" role=\"article\" aria-label=\"Page ${i + 1}\" style=\"${s.style_of(i, p.view)}\"><canvas aria-hidden=\"true\"></canvas><div></div>")
+        if goal is .Some(.Sheet { number, down }) && number == i { out.push("<i id=\"${escaped(fragment)}\" style=\"top:${short(down)}em\"></i>") }
+        out.push("</section>")
+    }
+    p.loader.parser.feed(out)
+    p.sheets = .Some(s)
+}
+
+/// Works out how large the sheets are and where: as large as on paper, or as wide as the window. They are below each other.
+priv fn Sheets.measure(mut s: Sheets, view: View) {
+    let widest = 1.0f32
+    for x in s.doc.file.sheets { widest = widest.max(x.size().0.to_f32()) }
+    let room = (view.width * view.scale).round()
+    // Zooming only changes how many of them a CSS pixel has. Then the sheets don't go by the window.
+    if room == s.room { s.zoom *= view.scale / s.density }
+    s.room = room
+    s.density = view.scale
+    s.scale = (4.0f32 / 3.0).min((view.width * s.zoom - 2.0 * SHEET_GAP).max(100.0) / widest)
+    if s.all.is_empty() { s.all = [Sheet { part: dom.NONE, picture: dom.NONE, top: 0.0, height: 0.0, is_read: false, drawn: .None } for _ in s.doc.file.sheets] }
+    let top = SHEET_GAP
+    for i in 0..s.all.len() {
+        s.all[i].top = top
+        s.all[i].height = s.size_of(i, view).1
+        top += s.all[i].height + SHEET_GAP
+    }
+}
+
+/// The size of a sheet in CSS pixels, but whole ones of the window, so that nothing has to be stretched.
+priv fn Sheets.size_of(s: Sheets, i: u64, view: View) -> (f32, f32) {
+    let (w, h) = s.doc.file.sheets[i].size()
+    let k = s.scale * view.scale
+    ((w.to_f32() * k).round() / view.scale, (h.to_f32() * k).round() / view.scale)
+}
+
+priv fn Sheets.style_of(s: Sheets, i: u64, view: View) -> str {
+    let (w, h) = s.size_of(i, view)
+    "width:${short(w)}px;height:${short(h)}px;font-size:${short(s.scale)}px"
+}
+
+/// The view is another one.
+fn Page.fit_sheets(mut p: Page) {
+    let .Some(s) = std.mem.replace(mut p.sheets, .None) else { return }
+    if s.all[0].part.is_some() { p.fit(mut s) }
+    p.sheets = .Some(move s)
+}
+
+/// Gives the sheets the size that they have in this view. What was at its top stays there.
+priv fn Page.fit(mut p: Page, mut s: Sheets) {
+    let (scale, density) = (s.scale, s.density)
+    let (left, top) = web.page_scroll(p)
+    let first = last_above(s, top.to_f32())
+    let (down, height) = (top.to_f32() - s.all[first].top, s.all[first].height)
+    s.measure(p.view)
+    if (s.scale, s.density) == (scale, density) { return }
+    for i in 0..s.all.len() { p.dom.set_attr(s.all[i].part, "style", s.style_of(i, p.view)) }
+    if s.scale == scale { return }
+    if down > 0.0 { down *= s.all[first].height / height }
+    web.scroll_to(mut p, web.page_scroller(p.dom), left.to_f32(), s.all[first].top + down)
+}
+
+/// The last sheet that begins above a place, or the first one.
+priv fn last_above(s: Sheets, y: f32) -> u64 {
+    let i = s.all.len() - 1
+    while i > 0 && s.all[i].top > y { i -= 1 }
+    i
+}
+
+/// Does the next thing for the sheets. `false` when there is nothing.
+fn Page.sheet_step(mut p: Page) -> bool { p.work_on(SHEET_AHEAD) }
+
+/// Draws the sheets in view now, because somebody takes a picture.
+fn Page.show_sheets(mut p: Page) { while p.work_on(0.0) {} }
+
+/// Whether the text of all sheets is there, and the pictures of those in view.
+fn Page.sheets_rest(p: Page) -> bool { if p.sheets is .Some(s) { s.work.is_none() && s.all.all({ x => x.is_read }) } else { true } }
+
+/// The file itself, for paper and for keeping.
+fn Page.sheets_file(p: Page) -> Option<Vec<u8>> { if p.sheets is .Some(s) { .Some(s.doc.file.bytes()) } else { .None } }
+
+/// Does something for sheets up to so far from the view, and for those without text if that is more than 0.
+priv fn Page.work_on(mut p: Page, ahead: f32) -> bool {
+    if p.sheets.is_none() || p.loader.parsing != .Over { return false }
+    let .Some(s) = std.mem.replace(mut p.sheets, .None) else { return false }
+    let is_busy = p.work_with(mut s, ahead)
+    p.sheets = .Some(move s)
+    is_busy
+}
+
+priv fn Page.work_with(mut p: Page, mut s: Sheets, ahead: f32) -> bool {
+    if s.all[0].part.is_none() {
+        let parts = [n for n in p.dom.children(p.dom.body()) if p.dom.is_tag(n, .Section)]
+        for i in 0..std.num.min(parts.len(), s.all.len()) {
+            s.all[i].part = parts[i]
+            s.all[i].picture = p.dom.nodes[parts[i].i].first
+        }
+        p.fit(mut s)
+    }
+    if s.work is .Some(_) {
+        let .Some((i, d)) = std.mem.replace(mut s.work, .None) else { return false }
+        if d.work(mut s.doc, mut p.fonts, SHEET_WORK) {
+            s.work = .Some((i, move d))
+            return true
+        }
+        p.sheet_drawn(mut s, i, move d)
+        return true
+    }
+    let k = s.scale * p.view.scale
+    let next = p.next_sheet(mut s, k, ahead)
+    if next is .Some(i) {
+        let (w, h) = s.doc.file.sheets[i].size()
+        s.work = .Some((i, s.doc.draw(i, paint.Canvas.new((w.to_f32() * k).round().max(1.0).to_u32(), (h.to_f32() * k).round().max(1.0).to_u32()), k)))
+        return true
+    }
+    if ahead == 0.0 || !p.loader.fonts.is_empty() { return false }
+    let unread = s.all.find_index({ x => !x.is_read }) ?? return false
+    s.work = .Some((unread, s.doc.draw(unread, paint.Canvas.new(0, 0), 1.0)))
+    true
+}
+
+/// The sheet up to so far from the view whose picture is wanted most, if one is. Those that are far away lose theirs.
+priv fn Page.next_sheet(mut p: Page, mut s: Sheets, k: f32, ahead: f32) -> Option<u64> {
+    let top = web.page_scroll(p).1.to_f32()
+    let (high, held) = (p.view.height, 0u64)
+    let best: Option<(f32, u64)> = .None
+    for i in 0..s.all.len() {
+        let (from, to) = (s.all[i].top - top, s.all[i].top + s.all[i].height - top)
+        let far = if to < 0.0 { -to } else { (from - high).max(0.0) }
+        if s.all[i].drawn is .Some((_, _, size)) {
+            if far > 3.0 * high + 2500.0 && !p.loader.shows_all {
+                let _ = p.images.nodes.remove(s.all[i].picture.i)
+                s.all[i].drawn = .None
+                continue
+            }
+            held += size
+        }
+        let is_right = s.all[i].drawn is .Some((scale, version, _)) && scale == k && (version == p.fonts.version || !s.doc.lacks_fonts)
+        if is_right || p.hidden || far > ahead && !p.loader.shows_all { continue }
+        if best is .None || best is .Some((least, _)) && far < least { best = .Some((far, i)) }
+    }
+    let (far, i) = best?
+    let (w, h) = s.doc.file.sheets[i].size()
+    let size = (w * h).max(0.0) * (k * k).to_f64()
+    if far > 0.0 && held.to_f64() + size > MAX_SHEET_PIXELS.to_f64() || size > MAX_PIXELS.to_f64() { .None } else { .Some(i) }
+}
+
+/// A sheet was gone through.
+priv fn Page.sheet_drawn(mut p: Page, mut s: Sheets, i: u64, move d: pdf.Drawing) {
+    let b = std.mem.replace(mut d.canvas, paint.Canvas.new(0, 0)).bitmap
+    if b.width > 0 {
+        let size = b.pixels.len()
+        p.images.nodes.insert(s.all[i].picture.i, move b)
+        s.all[i].drawn = .Some((s.scale * p.view.scale, p.fonts.version, size))
+        p.note_node(s.all[i].picture)
+    }
+    if s.all[i].is_read { return }
+    let layer = p.dom.nodes[s.all[i].picture.i].next
+    let lines = pdf.lines_of(d.runs)
+    s.all[i].is_read = p.write_text(layer, lines)
+    if s.all[i].is_read { p.write_links(mut s, i, layer, d.runs) }
+}
+
+/// A number for a style.
+priv fn short(x: f32) -> f64 { (x.to_f64() * 10000.0).round() / 10000.0 }
+
+/// The font of the page for some text of a sheet.
+priv fn Page.font_like(mut p: Page, x: pdf.Run) -> font.Query {
+    let family = if x.look & 2 != 0 { "monospace" } else if x.look & 1 != 0 { "serif" } else { "sans-serif" }
+    font.Query { families: p.fonts.family_list([family]), weight: if x.look & 4 != 0 { 700 } else { 400 }, italic: x.look & 8 != 0 }
+}
+
+/// Writes the text of a sheet where the picture shows it. An em of the sheet is a point. `false` if fonts are missing: how wide
+/// they are says how far apart letters have to be, so the sheet has to be read again once they are there.
+priv fn Page.write_text(mut p: Page, layer: dom.NodeId, lines: Vec<pdf.Run>) -> bool {
+    let all = pdf.paragraphs(lines)
+    let widths: Vec<f32> = []
+    for x in all {
+        let q = p.font_like(x.lines[0])
+        for line in x.lines {
+            for part in parts_of(line) {
+                let glyphs: Vec<font.Glyph> = []
+                p.fonts.shape_line(q, 1.0, part.text, false, mut glyphs)
+                let sum = 0.0f32
+                for g in glyphs { sum += g.advance }
+                widths.push(sum)
+            }
+        }
+    }
+    p.ask_fonts()
+    if !p.loader.fonts.is_empty() { return false }
+    let k: u64 = 0
+    for x in all {
+        let first = x.lines[0].clone()
+        let q = p.font_like(first)
+        // Where the line is in its box goes by the font that shows it.
+        let m = p.fonts.metrics(q, 100.0)
+        let (up, down) = (m.ascent / 100.0 * first.size, m.descent / 100.0 * first.size)
+        let above = (x.step - up - down) * 0.5 + up
+        // Down is to the right of the way that the text goes.
+        let (left, top) = (first.x + first.way.1 * above, first.y - first.way.0 * above)
+        let style = "left:${short(left / first.size)}em;top:${short(top / first.size)}em;font-size:${short(first.size)}em;line-height:${short(x.step / first.size)}"
+        if first.way != (1.0, 0.0) { style.push(";transform:rotate(${short(first.way.1.atan2(first.way.0))}rad)") }
+        let n = p.dom.new_element("p")
+        p.dom.set_attr(n, "style", style)
+        let look = "${if first.look & 2 != 0 { "m " } else if first.look & 1 != 0 { "s " } else { "" }}${if first.look & 4 != 0 { "b " } else { "" }}${if first.look & 8 != 0 { "i" } else { "" }}"
+        if look != "" { p.dom.set_attr(n, "class", look.trim()) }
+        for i in 0..x.lines.len() {
+            if i > 0 {
+                let end = p.dom.new_element("br")
+                p.dom.append(n, end)
+            }
+            let far = (x.lines[i].x - first.x) * first.way.0 + (x.lines[i].y - first.y) * first.way.1
+            for part in parts_of(x.lines[i]) {
+                let one = p.dom.new_element("span")
+                let place = "letter-spacing:${short((part.width / first.size - widths[k]) / part.text.char_count().to_f32().max(1.0))}em"
+                k += 1
+                if i > 0 && far.abs() > 0.01 * first.size { place.push(";margin-left:${short(far / first.size)}em") }
+                far = 0.0
+                p.dom.set_attr(one, "style", place)
+                let text = p.dom.new_text(part.text.clone())
+                p.dom.append(one, text)
+                p.dom.append(n, one)
+            }
+        }
+        p.dom.append(layer, n)
+    }
+    true
+}
+
+/// The parts of a line between its wide gaps, each as wide as it is to the next one.
+priv fn parts_of(x: pdf.Run) -> Vec<pdf.Run> {
+    let out: Vec<pdf.Run> = []
+    let (from, start) = (0u64, 0.0f32)
+    for i in 0..x.stops.len() + 1 {
+        let (to, end) = if i < x.stops.len() { x.stops[i] } else { (x.text.len(), x.width) }
+        out.push(pdf.Run { text: x.text[from..to].clone(), width: end - start, stops: [], ..x.clone() })
+        from = to
+        start = end
+    }
+    out
+}
+
+/// Puts the links of a sheet over its text. `runs` say what they are called.
+priv fn Page.write_links(mut p: Page, mut s: Sheets, i: u64, layer: dom.NodeId, runs: Vec<pdf.Run>) {
+    for x in s.doc.leads(i) {
+        let to = match x.to {
+            .Address(address) => {
+                // Only those that open something. A file must not run scripts here.
+                let scheme = std.text.lower(address.split(":")[0])
+                if !(scheme is "http" | "https" | "mailto" | "tel") { continue }
+                address.clone()
+            }
+            .Sheet { number, down } => "#${p.goal_in(s, number, down)}"
+        }
+        let n = p.dom.new_element("a")
+        p.dom.set_attr(n, "href", to)
+        p.dom.set_attr(n, "style", "left:${short(x.area.x)}em;top:${short(x.area.y)}em;width:${short(x.area.w)}em;height:${short(x.area.h)}em")
+        let name = words_in(runs, x.area)
+        if name != "" { p.dom.set_attr(n, "aria-label", name) }
+        p.dom.append(layer, n)
+    }
+}
+
+/// The name of a place on a sheet, for addresses.
+priv fn Page.goal_in(mut p: Page, s: Sheets, number: u64, down: f32) -> str {
+    let page = "page=${number + 1}"
+    if down < 1.0 || number >= s.all.len() { return page }
+    let name = "$page&down=${down.round().to_u64()}"
+    p.name_place(s.all[number].part, name, down)
+    name
+}
+
+priv fn Page.name_place(mut p: Page, part: dom.NodeId, name: str, down: f32) {
+    if p.dom.by_id(name, dom.DOCUMENT).is_some() { return }
+    let n = p.dom.new_element("i")
+    p.dom.set_attr(n, "id", name.clone())
+    p.dom.set_attr(n, "style", "top:${short(down)}em")
+    p.dom.append(part, n)
+}
+
+/// The text that lies in an area. Of a piece that is only partly in it, as many letters as that is of its width.
+priv fn words_in(runs: Vec<pdf.Run>, area: paint.Rect) -> str {
+    let parts: Vec<pdf.Run> = []
+    for x in runs {
+        let middle = x.y - x.size * 0.3
+        if x.way != (1.0, 0.0) || middle < area.y || middle > area.y + area.h || x.x + x.width <= area.x || x.x >= area.x + area.w || !(x.width > 0.0) { continue }
+        let one = x.width / std.num.max(x.text.char_count(), 1).to_f32()
+        let (from, to) = (((area.x - x.x) / one).round().max(0.0), ((area.x + area.w - x.x) / one).round().max(0.0))
+        let (text, at) = ("", 0.0f32)
+        for c in x.text.chars() {
+            if at >= from && at < to { text.push_scalar(c) }
+            at += 1.0
+        }
+        parts.push(pdf.Run { text, x: x.x + from * one, width: x.width.min((to - from) * one), ..x.clone() })
+    }
+    one_line(std.text.join([x.text.clone() for x in pdf.lines_of(parts)], " "))
+}

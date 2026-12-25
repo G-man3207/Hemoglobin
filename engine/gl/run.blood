@@ -1,0 +1,559 @@
+/// The machine that runs shaders, for 64 vertices or fragments at once.
+///
+/// It has registers with a number for each of the 64, and vector instructions: each works on up to four registers
+/// after the ones it names, in any order. Where the 64 don't go the same way, all of them go every way, and a
+/// register with a mask says whose results count.
+///
+/// Fragments stand in the registers as 4 strips of 8 by 2 pixels, one row after the other, so that neighbours are
+/// at hand for slopes.
+namespace gl
+
+const LANES: u64 = 64
+
+@derive(Copy)
+@align(32)
+struct Reg { b: [u8; 256] }
+
+const EMPTY: Reg = Reg { b: [0; 256] }
+
+/// The numbers of a vector in their own order.
+const PLAIN_ORDER: u8 = 0xE4
+
+/// What an instruction does. `d`, `a`, `b` and `c` are registers. A yes is all bits, a no none.
+@derive(Copy, Eq)
+@repr(u8)
+enum Op {
+    Move
+    /// d = a where c
+    MoveIf
+    /// d = c ? a : b
+    Select
+
+    // --- Floats
+    Add, Sub, Mul, Div, Min, Max, Mod, Step, Pow, Atan2,
+    Less, LessEqual, Same, Differs,
+    /// d = a * b + c
+    Mad
+    /// d = a * (1 - c) + b * c
+    Mix
+    /// How far c is on the smooth way from a to b
+    Smooth
+    Neg, Abs, Sign, Floor, Ceil, Trunc, Round, Fract, Sqrt, InvSqrt, Exp2, Log2, Exp, Log, Sin, Cos, Tan, Asin, Acos, Atan,
+    IsNan, IsInf,
+    /// Those that are rare: one number at a time
+    Sinh, Cosh, Tanh, Asinh, Acosh, Atanh,
+    /// d = the sum of all a * b
+    Dot
+    /// Slopes to the right and up
+    SlopeX, SlopeY,
+
+    // --- Whole numbers and bits
+    IntAdd, IntSub, IntMul, IntDiv, UintDiv, IntMod, UintMod, IntMin, IntMax, UintMin, UintMax, IntAbs, IntSign,
+    IntLess, IntLessEqual, UintLess, UintLessEqual, IntSame, IntDiffers,
+    And, Or, Xor, AndNot, ShiftLeft, ShiftRight, ShiftRightSigned,
+    ToInt, ToUint, FromInt, FromUint,
+    PackSnorm, UnpackSnorm, PackUnorm, UnpackUnorm, PackHalf, UnpackHalf,
+
+    // --- Places that are only known now
+    /// d = a, at most `b - 1`, times c. Here b and c are numbers
+    Reach
+    /// d = the registers as many after a as b says
+    Take
+    /// The registers as many after d as b says = a, where c
+    Give
+    /// d = words of the uniforms, as many after `a` as b says, each `cw` after the last
+    Word
+
+    /// Reads a texture as the list `lookups` says at place a
+    Texture
+
+    // --- The way through the code: to `a`
+    Jump
+    /// If c is no in the first
+    JumpIfNot
+    /// If c is no in all
+    JumpIfNone
+    /// Back, if c is yes in any
+    Again
+    /// Those where c are lost. If all are, the shader ends
+    Kill
+    End
+}
+
+@derive(Copy)
+struct Ins {
+    op: Op
+    /// How many numbers each register name stands for.
+    n: u8
+    /// Which register after the named one each of them is, two bits for each.
+    dw: u8
+    aw: u8
+    bw: u8
+    cw: u8
+    d: u32
+    a: u32
+    b: u32
+    c: u32
+}
+
+/// What a shader can see besides its registers.
+struct World {
+    /// Uniforms, and the contents of uniform blocks.
+    words: Vec<u32>
+    lookups: Vec<Lookup>
+    /// Which of `views` a word that is a sampler means.
+    slots: Vec<u16>
+    views: Vec<View>
+    textures: Vec<Texture>
+}
+
+struct Machine {
+    maker: Maker
+    regs: Vec<Reg>
+}
+
+/// Who is lost, and how much a shader may still do.
+struct Course {
+    killed: Reg
+    /// Those that count. The others are only there for the slopes.
+    covered: Reg
+    fuel: u64
+}
+
+@inline(always)
+priv fn place(base: u32, w: u8, i: u64) -> u64 { base.to_u64() + (w.to_u64() >> (i * 2) & 3) }
+
+@inline(always)
+priv fn float_at(r: [Reg], i: u64, g: u64) -> simd<f32, 8> { std.simd.f32x8.load(r[i].b, g * 32) }
+
+@inline(always)
+priv fn whole_at(r: [Reg], i: u64, g: u64) -> simd<u32, 8> { std.simd.u32x8.load(r[i].b, g * 32) }
+
+/// An operation on one float each.
+@inline(always)
+@overflow(wrap)
+priv fn one(mut r: [Reg], x: Ins, op: Op) {
+    let ones = all(1.0)
+    for i in 0..x.n.to_u64() {
+        let (d, a) = (place(x.d, x.dw, i), place(x.a, x.aw, i))
+        for g in 0..8u64 {
+            let v = float_at(r, a, g)
+            let out = match op {
+                .Neg => as_float(as_whole(v) ^ whole(0x80000000))
+                .Abs => std.simd.f32x8.abs(v)
+                .Sign => pick(v > all(0.0), ones, pick(v < all(0.0), all(-1.0), all(0.0)))
+                .Floor => floor(v)
+                .Ceil => as_float(as_whole(floor(as_float(as_whole(v) ^ whole(0x80000000)))) ^ whole(0x80000000))
+                .Trunc => trunc(v)
+                .Round => nearest(v)
+                .Fract => v - floor(v)
+                .Sqrt => std.simd.f32x8.sqrt(v)
+                .InvSqrt => ones / std.simd.f32x8.sqrt(v)
+                .Exp2 => exp2(v)
+                .Log2 => log2(v)
+                .Exp => exp2(v * all(1.442695041))
+                .Log => log2(v) * all(0.6931471806)
+                .Sin => sine(v)
+                .Cos => cosine(v)
+                .Tan => sine(v) / cosine(v)
+                .Asin => asin(v)
+                .Acos => acos(v)
+                .Atan => atan(v)
+                .IsNan => as_float(mask_of(v != v))
+                .IsInf => as_float(mask_of(std.simd.f32x8.abs(v) == all(std.f32.INFINITY)))
+                _ => v
+            }
+            std.simd.f32x8.store(out, mut r[d].b, g * 32)
+        }
+    }
+}
+
+/// An operation on two floats each.
+@inline(always)
+priv fn two(mut r: [Reg], x: Ins, op: Op) {
+    for i in 0..x.n.to_u64() {
+        let (d, a, b) = (place(x.d, x.dw, i), place(x.a, x.aw, i), place(x.b, x.bw, i))
+        for g in 0..8u64 {
+            let (v, w) = (float_at(r, a, g), float_at(r, b, g))
+            let out = match op {
+                .Add => v + w
+                .Sub => v - w
+                .Mul => v * w
+                .Div => v / w
+                .Min => std.simd.f32x8.min(v, w)
+                .Max => std.simd.f32x8.max(v, w)
+                .Mod => v - w * floor(v / w)
+                .Step => pick(w < v, all(0.0), all(1.0))
+                .Pow => power(v, w)
+                .Atan2 => atan2(v, w)
+                .Less => as_float(mask_of(v < w))
+                .LessEqual => as_float(mask_of(v <= w))
+                .Same => as_float(mask_of(v == w))
+                .Differs => as_float(mask_of(v != w))
+                _ => v
+            }
+            std.simd.f32x8.store(out, mut r[d].b, g * 32)
+        }
+    }
+}
+
+@inline(always)
+priv fn three(mut r: [Reg], x: Ins, op: Op) {
+    for i in 0..x.n.to_u64() {
+        let (d, a, b, c) = (place(x.d, x.dw, i), place(x.a, x.aw, i), place(x.b, x.bw, i), place(x.c, x.cw, i))
+        for g in 0..8u64 {
+            let (v, w, t) = (float_at(r, a, g), float_at(r, b, g), float_at(r, c, g))
+            let out = match op {
+                .Mad => mad(v, w, t)
+                .Mix => mad(w, t, v * (all(1.0) - t))
+                .Smooth => {
+                    let s = std.simd.f32x8.min(std.simd.f32x8.max((t - v) / (w - v), all(0.0)), all(1.0))
+                    s * s * (all(3.0) - (s + s))
+                }
+                _ => v
+            }
+            std.simd.f32x8.store(out, mut r[d].b, g * 32)
+        }
+    }
+}
+
+/// An operation on two whole numbers each.
+@inline(always)
+@overflow(wrap)
+priv fn bits(mut r: [Reg], x: Ins, op: Op) {
+    for i in 0..x.n.to_u64() {
+        let (d, a, b) = (place(x.d, x.dw, i), place(x.a, x.aw, i), place(x.b, x.bw, i))
+        for g in 0..8u64 {
+            let (v, w) = (whole_at(r, a, g), whole_at(r, b, g))
+            let out = match op {
+                .Move => v
+                .IntAdd => v + w
+                .IntSub => v - w
+                .IntMul => v * w
+                .IntMin => as_unsigned(std.simd.i32x8.min(as_signed(v), as_signed(w)))
+                .IntMax => as_unsigned(std.simd.i32x8.max(as_signed(v), as_signed(w)))
+                .UintMin => std.simd.u32x8.min(v, w)
+                .UintMax => std.simd.u32x8.max(v, w)
+                .IntAbs => as_unsigned(std.simd.i32x8.max(as_signed(v), as_signed(whole(0) - v)))
+                .IntSign => as_unsigned(std.simd.i32x8.min(std.simd.i32x8.max(as_signed(v), std.simd.i32x8.splat(-1)), std.simd.i32x8.splat(1)))
+                .IntLess => mask_of(as_signed(v) < as_signed(w))
+                .IntLessEqual => mask_of(as_signed(v) <= as_signed(w))
+                .UintLess => mask_of(v < w)
+                .UintLessEqual => mask_of(v <= w)
+                .IntSame => mask_of(v == w)
+                .IntDiffers => mask_of(v != w)
+                .And => v & w
+                .Or => v | w
+                .Xor => v ^ w
+                .AndNot => v & (w ^ whole(0xFFFFFFFF))
+                .ShiftLeft => v << (w & whole(31))
+                .ShiftRight => v >> (w & whole(31))
+                .ShiftRightSigned => as_unsigned(as_signed(v) >> as_signed(w & whole(31)))
+                .FromInt => as_whole(std.simd.i32x8.to_f32(as_signed(v)))
+                .FromUint => as_whole(std.simd.u32x8.to_f32(v))
+                _ => v
+            }
+            std.simd.u32x8.store(out, mut r[d].b, g * 32)
+        }
+    }
+}
+
+@inline(always)
+priv fn choose(mut r: [Reg], x: Ins, op: Op) {
+    for i in 0..x.n.to_u64() {
+        let (d, a, b, c) = (place(x.d, x.dw, i), place(x.a, x.aw, i), place(x.b, x.bw, i), place(x.c, x.cw, i))
+        for g in 0..8u64 {
+            let other = if op == .MoveIf { whole_at(r, d, g) } else { whole_at(r, b, g) }
+            std.simd.u32x8.store(std.simd.u32x8.select(whole_at(r, c, g) != whole(0), whole_at(r, a, g), other), mut r[d].b, g * 32)
+        }
+    }
+}
+
+@inline(always)
+fn Reg.at(r: Reg, lane: u64) -> u32 { std.bytes.load_u32_le(r.b, lane * 4) }
+
+@inline(always)
+fn Reg.set(mut r: Reg, lane: u64, v: u32) { std.bytes.store_u32_le_slice(mut r.b, lane * 4, v) }
+
+@inline(always)
+fn Reg.float(r: Reg, lane: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(r.b, lane * 4)) }
+
+fn filled(v: u32) -> Reg {
+    let r = EMPTY
+    for g in 0..8u64 { std.simd.u32x8.store(whole(v), mut r.b, g * 32) }
+    r
+}
+
+/// What comes one at a time.
+@inline(never)
+priv fn slowly(mut r: [Reg], x: Ins) {
+    for i in 0..x.n.to_u64() {
+        let d = place(x.d, x.dw, i)
+        let (a, b) = (r[place(x.a, x.aw, i)], r[place(x.b, x.bw, i)])
+        let out = EMPTY
+        for l in 0..LANES { out.set(l, one_slowly(x.op, a.at(l), b.at(l))) }
+        r[d] = out
+    }
+}
+
+@overflow(wrap)
+priv fn one_slowly(op: Op, a: u32, b: u32) -> u32 {
+    let (f, m, n) = (std.f32.from_bits(a), a.to_i32(), b.to_i32())
+    match op {
+        .Sinh => f.sinh().to_bits()
+        .Cosh => f.cosh().to_bits()
+        .Tanh => f.tanh().to_bits()
+        .Asinh => (f.abs() + (f * f + 1.0).sqrt()).ln().copysign(f).to_bits()
+        .Acosh => (f + (f * f - 1.0).sqrt()).ln().to_bits()
+        .Atanh => (((1.0 + f) / (1.0 - f)).ln() * 0.5).to_bits()
+        // Nothing good comes out of a division by 0, but it isn't the end either.
+        .IntDiv => if n == 0 { 0xFFFFFFFF } else if n == -1 { (0 - m).to_u32() } else { (m / n).to_u32() }
+        .IntMod => if n == 0 || n == -1 { 0 } else { (m % n).to_u32() }
+        .UintDiv => if b == 0 { 0xFFFFFFFF } else { a / b }
+        .UintMod => if b == 0 { 0 } else { a % b }
+        .ToInt => f.to_i32().to_u32()
+        .ToUint => if f < 0.0 { f.to_i32().to_u32() } else { f.to_u32() }
+        _ => 0
+    }
+}
+
+/// Floats to whole numbers. Those that aren't large go at once.
+priv fn to_whole(mut r: [Reg], x: Ins) {
+    for i in 0..x.n.to_u64() {
+        let (d, a) = (place(x.d, x.dw, i), place(x.a, x.aw, i))
+        let is_small = true
+        for g in 0..8u64 { is_small = is_small && std.simd.boolx8.bitmask(std.simd.f32x8.abs(float_at(r, a, g)) < all(4194304.0)) == 0xFF }
+        if is_small { for g in 0..8u64 { std.simd.u32x8.store(small_whole(trunc(float_at(r, a, g))), mut r[d].b, g * 32) } } else {
+            slowly(mut r, Ins { n: 1, dw: 0, aw: 0, d: d.to_u32(), a: a.to_u32(), ..x })
+        }
+    }
+}
+
+@inline(always)
+priv fn dot(mut r: [Reg], x: Ins) {
+    let d = place(x.d, x.dw, 0)
+    for g in 0..8u64 {
+        let sum = float_at(r, place(x.a, x.aw, 0), g) * float_at(r, place(x.b, x.bw, 0), g)
+        for i in 1..x.n.to_u64() { sum = mad(float_at(r, place(x.a, x.aw, i), g), float_at(r, place(x.b, x.bw, i), g), sum) }
+        std.simd.f32x8.store(sum, mut r[d].b, g * 32)
+    }
+}
+
+priv fn slopes(mut r: [Reg], x: Ins) {
+    for i in 0..x.n.to_u64() {
+        let (d, a) = (place(x.d, x.dw, i), place(x.a, x.aw, i))
+        if x.op == .SlopeX {
+            for g in 0..8u64 {
+                let v = std.simd.f32x8.to_array(float_at(r, a, g))
+                let left = std.simd.f32x8.from_array([v[0], v[0], v[2], v[2], v[4], v[4], v[6], v[6]])
+                let right = std.simd.f32x8.from_array([v[1], v[1], v[3], v[3], v[5], v[5], v[7], v[7]])
+                std.simd.f32x8.store(right - left, mut r[d].b, g * 32)
+            }
+        } else {
+            for s in 0..4u64 {
+                let v = float_at(r, a, s * 2 + 1) - float_at(r, a, s * 2)
+                std.simd.f32x8.store(v, mut r[d].b, s * 64)
+                std.simd.f32x8.store(v, mut r[d].b, s * 64 + 32)
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn reach(mut r: [Reg], x: Ins) {
+    let (d, a) = (place(x.d, x.dw, 0), place(x.a, x.aw, 0))
+    for g in 0..8u64 {
+        // Numbers below 0 are large ones here.
+        std.simd.u32x8.store(std.simd.u32x8.min(whole_at(r, a, g), whole(x.b - 1)) * whole(x.c), mut r[d].b, g * 32)
+    }
+}
+
+/// Whether all have the same number, which is then as good as known.
+priv fn is_even(x: Reg) -> bool {
+    let first = whole(x.at(0))
+    let differ = whole(0)
+    for g in 0..8u64 { differ = differ | (std.simd.u32x8.load(x.b, g * 32) ^ first) }
+    std.simd.boolx8.bitmask(differ != whole(0)) == 0
+}
+
+priv fn take(mut r: [Reg], x: Ins) {
+    let by = r[x.b]
+    let even = is_even(by)
+    for i in 0..x.n.to_u64() {
+        let (d, a) = (place(x.d, x.dw, i), place(x.a, x.aw, i))
+        if even { r[d] = r[a + by.at(0).to_u64()] } else {
+            let out = EMPTY
+            for l in 0..LANES { out.set(l, r[a + by.at(l).to_u64()].at(l)) }
+            r[d] = out
+        }
+    }
+}
+
+priv fn give(mut r: [Reg], x: Ins, mask: Reg) {
+    let by = r[x.b]
+    for i in 0..x.n.to_u64() {
+        let d = place(x.d, x.dw, i)
+        let v = r[place(x.a, x.aw, i)]
+        for l in 0..LANES { if mask.at(l) != 0 { r[d + by.at(l).to_u64()].set(l, v.at(l)) } }
+    }
+}
+
+priv fn word(mut r: [Reg], x: Ins, words: [u32]) {
+    let by = r[x.b]
+    let base = x.a.to_u64()
+    let even = is_even(by)
+    for i in 0..x.n.to_u64() {
+        let d = place(x.d, x.dw, i)
+        let from = base + i * x.cw.to_u64()
+        if even { r[d] = filled(words[from + by.at(0).to_u64()]) } else { for l in 0..LANES { r[d].set(l, words[from + by.at(l).to_u64()]) } }
+    }
+}
+
+/// A number from `low` to 1 in 16 bits.
+fn part_of(v: f32, low: f32, most: f32) -> u32 { (std.num.min(std.num.max(v, low), 1.0) * most).round_ties_even().to_i32().to_u32() & 0xFFFF }
+
+/// Several numbers in one, and back.
+priv fn pack(mut r: [Reg], x: Ins) {
+    let goes_back = x.op is .UnpackSnorm | .UnpackUnorm | .UnpackHalf
+    let (a, b) = (r[place(x.a, x.aw, 0)], r[place(x.a, x.aw, if goes_back { 0 } else { 1 })])
+    let (p, q) = (EMPTY, EMPTY)
+    for l in 0..LANES {
+        let (v, w, all) = (a.float(l), b.float(l), a.at(l))
+        let (low, high) = (all & 0xFFFF, all >> 16)
+        let (one, two): (u32, u32) = match x.op {
+            .PackSnorm => (part_of(v, -1.0, 32767.0) | part_of(w, -1.0, 32767.0) << 16, 0)
+            .PackUnorm => (part_of(v, 0.0, 65535.0) | part_of(w, 0.0, 65535.0) << 16, 0)
+            .PackHalf => (v.to_f16().to_bits().to_u32() | w.to_f16().to_bits().to_u32() << 16, 0)
+            .UnpackSnorm => (std.num.max(low.to_u16().to_i16().to_f32() / 32767.0, -1.0).to_bits(), std.num.max(high.to_u16().to_i16().to_f32() / 32767.0, -1.0).to_bits())
+            .UnpackUnorm => ((low.to_f32() / 65535.0).to_bits(), (high.to_f32() / 65535.0).to_bits())
+            _ => (std.f16.from_bits(low.to_u16()).to_f32().to_bits(), std.f16.from_bits(high.to_u16()).to_f32().to_bits())
+        }
+        p.set(l, one)
+        q.set(l, two)
+    }
+    r[place(x.d, x.dw, 0)] = p
+    if goes_back { r[place(x.d, x.dw, 1)] = q }
+}
+
+priv fn has_any(m: Reg) -> bool {
+    let some = whole(0)
+    for g in 0..8u64 { some = some | std.simd.u32x8.load(m.b, g * 32) }
+    std.simd.boolx8.bitmask(some != whole(0)) != 0
+}
+
+/// Runs code to its end. Answers `false` when it took too long.
+@inline(never)
+fn run(code: [Ins], mut r: [Reg], w: World, mut course: Course) -> bool {
+    // What is around the code takes about as long as these few.
+    let whole_way = code.len + 40
+    if course.fuel < whole_way { return false }
+    course.fuel -= whole_way
+    let pc: u64 = 0
+    loop {
+        let x = code[pc]
+        pc += 1
+        match x.op {
+            .Move => bits(mut r, x, .Move)
+            .MoveIf => choose(mut r, x, .MoveIf)
+            .Select => choose(mut r, x, .Select)
+            .Add => two(mut r, x, .Add)
+            .Sub => two(mut r, x, .Sub)
+            .Mul => two(mut r, x, .Mul)
+            .Div => two(mut r, x, .Div)
+            .Min => two(mut r, x, .Min)
+            .Max => two(mut r, x, .Max)
+            .Mod => two(mut r, x, .Mod)
+            .Step => two(mut r, x, .Step)
+            .Pow => two(mut r, x, .Pow)
+            .Atan2 => two(mut r, x, .Atan2)
+            .Less => two(mut r, x, .Less)
+            .LessEqual => two(mut r, x, .LessEqual)
+            .Same => two(mut r, x, .Same)
+            .Differs => two(mut r, x, .Differs)
+            .Mad => three(mut r, x, .Mad)
+            .Mix => three(mut r, x, .Mix)
+            .Smooth => three(mut r, x, .Smooth)
+            .Neg => one(mut r, x, .Neg)
+            .Abs => one(mut r, x, .Abs)
+            .Sign => one(mut r, x, .Sign)
+            .Floor => one(mut r, x, .Floor)
+            .Ceil => one(mut r, x, .Ceil)
+            .Trunc => one(mut r, x, .Trunc)
+            .Round => one(mut r, x, .Round)
+            .Fract => one(mut r, x, .Fract)
+            .Sqrt => one(mut r, x, .Sqrt)
+            .InvSqrt => one(mut r, x, .InvSqrt)
+            .Exp2 => one(mut r, x, .Exp2)
+            .Log2 => one(mut r, x, .Log2)
+            .Exp => one(mut r, x, .Exp)
+            .Log => one(mut r, x, .Log)
+            .Sin => one(mut r, x, .Sin)
+            .Cos => one(mut r, x, .Cos)
+            .Tan => one(mut r, x, .Tan)
+            .Asin => one(mut r, x, .Asin)
+            .Acos => one(mut r, x, .Acos)
+            .Atan => one(mut r, x, .Atan)
+            .IsNan => one(mut r, x, .IsNan)
+            .IsInf => one(mut r, x, .IsInf)
+            .Sinh | .Cosh | .Tanh | .Asinh | .Acosh | .Atanh | .IntDiv | .UintDiv | .IntMod | .UintMod => slowly(mut r, x)
+            .Dot => dot(mut r, x)
+            .SlopeX | .SlopeY => slopes(mut r, x)
+            .IntAdd => bits(mut r, x, .IntAdd)
+            .IntSub => bits(mut r, x, .IntSub)
+            .IntMul => bits(mut r, x, .IntMul)
+            .IntMin => bits(mut r, x, .IntMin)
+            .IntMax => bits(mut r, x, .IntMax)
+            .UintMin => bits(mut r, x, .UintMin)
+            .UintMax => bits(mut r, x, .UintMax)
+            .IntAbs => bits(mut r, x, .IntAbs)
+            .IntSign => bits(mut r, x, .IntSign)
+            .IntLess => bits(mut r, x, .IntLess)
+            .IntLessEqual => bits(mut r, x, .IntLessEqual)
+            .UintLess => bits(mut r, x, .UintLess)
+            .UintLessEqual => bits(mut r, x, .UintLessEqual)
+            .IntSame => bits(mut r, x, .IntSame)
+            .IntDiffers => bits(mut r, x, .IntDiffers)
+            .And => bits(mut r, x, .And)
+            .Or => bits(mut r, x, .Or)
+            .Xor => bits(mut r, x, .Xor)
+            .AndNot => bits(mut r, x, .AndNot)
+            .ShiftLeft => bits(mut r, x, .ShiftLeft)
+            .ShiftRight => bits(mut r, x, .ShiftRight)
+            .ShiftRightSigned => bits(mut r, x, .ShiftRightSigned)
+            .FromInt => bits(mut r, x, .FromInt)
+            .FromUint => bits(mut r, x, .FromUint)
+            .ToInt | .ToUint => to_whole(mut r, x)
+            .PackSnorm | .UnpackSnorm | .PackUnorm | .UnpackUnorm | .PackHalf | .UnpackHalf => pack(mut r, x)
+            .Reach => reach(mut r, x)
+            .Take => take(mut r, x)
+            .Give => {
+                let mask = r[place(x.c, x.cw, 0)]
+                give(mut r, x, mask)
+            }
+            .Word => word(mut r, x, w.words)
+            .Texture => look_up(mut r, x, w)
+            .Jump => { pc = x.a.to_u64() }
+            .JumpIfNot => if r[x.c].at(0) == 0 { pc = x.a.to_u64() }
+            .JumpIfNone => if !has_any(r[x.c]) { pc = x.a.to_u64() }
+            .Again => {
+                let to = x.a.to_u64()
+                if has_any(r[x.c]) {
+                    let cost = pc - to
+                    if course.fuel < cost { return false }
+                    course.fuel -= cost
+                    pc = to
+                }
+            }
+            .Kill => {
+                let left = whole(0)
+                for g in 0..8u64 {
+                    let gone = std.simd.u32x8.load(course.killed.b, g * 32) | whole_at(r, place(x.c, x.cw, 0), g)
+                    std.simd.u32x8.store(gone, mut course.killed.b, g * 32)
+                    left = left | (std.simd.u32x8.load(course.covered.b, g * 32) & (gone ^ whole(0xFFFFFFFF)))
+                }
+                if std.simd.boolx8.bitmask(left != whole(0)) == 0 { return true }
+            }
+            .End => return true
+        }
+    }
+}

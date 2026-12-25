@@ -13,6 +13,10 @@ pub struct Sheets {
     priv last: u32
     /// The nodes whose sheets are from other websites that didn't agree, and the numbers of those. Scripts can't look into them.
     priv foreign: Set<u32>
+    /// What `<style>` elements hold that the policies of the page don't allow.
+    priv refused: Map<u32, str>
+    /// The same as `of_node` in documents that nobody sees, each with the text that it was made of: `loose_sheet`.
+    priv loose: Map<u32, (u32, str)>
     priv secret: Set<u32>
 }
 
@@ -68,7 +72,7 @@ pub enum SheetHelper {
 @derive(Copy, js.Builtins)
 pub enum SheetsProp { StyleSheets, @js.Builtins(length: 1) AdoptedStyleSheets }
 
-pub fn Sheets.new() -> Sheets { Sheets { known: Map.new(), of_node: Map.new(), last: 0, foreign: Set.new(), secret: Set.new() } }
+pub fn Sheets.new() -> Sheets { Sheets { known: Map.new(), of_node: Map.new(), last: 0, foreign: Set.new(), refused: Map.new(), loose: Map.new(), secret: Set.new() } }
 
 // --- The sheets of the page ---------------------------------------------------------------------
 
@@ -97,8 +101,14 @@ priv fn forget_sheet(mut p: page.Page, n: dom.NodeId) {
 /// Reads the `<style>` elements that came, went or changed. Answers which have a new sheet.
 priv fn read_styles(mut p: page.Page) -> Vec<dom.NodeId> {
     let out: Vec<dom.NodeId> = []
+    let limits_attributes = p.policies.any({ x => x.has_say("style-src-attr") })
     for i in 0..p.dom.news.len() {
         let n = p.dom.news[i]
+        // A `style` attribute that no script wrote through `element.style`.
+        if limits_attributes && p.dom.is_element(n) && p.dom.nodes[n.i].flags & (dom.STYLE_FINE | dom.STYLE_OFF) == 0 && p.dom.has_attr(n, "style") {
+            let is_let = p.allows(page.PolicyAsk { directive: "style-src-attr", text: p.dom.attr_or_empty(n, "style"), node: n })
+            p.dom.nodes[n.i].flags |= if is_let { dom.STYLE_FINE } else { dom.STYLE_OFF }
+        }
         if p.dom.tag_name(n) != "style" || p.loader.parser.fills(n) { continue }
         let known = p.css.cascade.owned.find_index { o => o.node == n }
         let type = p.dom.attr_or_empty(n, "type").trim()
@@ -107,6 +117,16 @@ priv fn read_styles(mut p: page.Page) -> Vec<dom.NodeId> {
             continue
         }
         let text = own_text(p.dom, n)
+        if text != "" && !p.policies.is_empty() {
+            if p.web.sheets.refused.get_cloned(n.i) == .Some(text.clone()) { continue }
+            if !p.allows(page.PolicyAsk { directive: "style-src-elem", text: text.clone(), nonce: p.nonce_of(n), node: n }) {
+                p.web.sheets.refused.insert(n.i, text.clone())
+                if known.is_some() { drop_sheet(mut p, n) }
+                let el = wrap(mut p, n)
+                fire_later(mut p, el, "error", js.UNDEFINED)
+                continue
+            }
+        }
         // A change to an attribute doesn't undo what scripts did to the rules.
         if known is .Some(k) && p.css.cascade.sheets[p.css.cascade.owned[k].sheet].texts[0] == text { continue }
         set_sheet(mut p, n, text, base_address(p))
@@ -157,12 +177,43 @@ priv fn number_sheet(mut p: page.Page, i: u32) -> u32 {
 }
 
 priv fn sheet_of(mut p: page.Page, n: dom.NodeId) -> u32 {
+    if is_unseen(p.dom, p.dom.root(n)) { return loose_sheet(mut p, n) }
     if p.web.sheets.of_node.get_cloned(n.i) is .Some(number) { return number }
     let i = own_sheet(mut p, n) ?? return 0
     let number = number_sheet(mut p, i)
     p.web.sheets.of_node.insert(n.i, number)
     if p.web.sheets.foreign.contains(n.i) { p.web.sheets.secret.insert(number) }
     number
+}
+
+/// Whether a node is a document other than the page's own.
+priv fn is_unseen(d: dom.Dom, root: dom.NodeId) -> bool { root != dom.DOCUMENT && d.kind(root) == .Document }
+
+/// The sheet of a `<style>` in such a document. Libraries let one check the styles that they write.
+priv fn loose_sheet(mut p: page.Page, n: dom.NodeId) -> u32 {
+    if p.dom.tag_name(n) != "style" { return 0 }
+    let text = own_text(p.dom, n)
+    if p.web.sheets.loose.get_cloned(n.i) is .Some((number, known)) && known == text { return number }
+    // The first sheets are the browser's own.
+    if p.css.cascade.sheets.is_empty() { p.update_styles() }
+    let changed = p.css.cascade.changed
+    let i = p.css.cascade.put_sheet(css.Sheet.new(base_address(p)))
+    fill_sheet(mut p, i, text)
+    p.css.cascade.sheets[i].users = 1
+    p.css.cascade.changed = changed
+    let number = number_sheet(mut p, i)
+    p.web.sheets.loose.insert(n.i, (number, text))
+    number
+}
+
+/// Lets go of the sheets of those that are gone.
+fn Sheets.forget(mut s: Sheets, d: dom.Dom, mut c: css.Cascade) {
+    let gone: Vec<(u32, u32)> = []
+    s.loose.for_each { k, x => if is_gone(d, dom.NodeId { i: k }) { gone.push((k, x.0)) } }
+    for (node, number) in gone {
+        let _ = s.loose.remove(node)
+        if s.known.remove(number) is .Some(i) { c.drop_sheet(i) }
+    }
 }
 
 // --- Helpers ------------------------------------------------------------------------------------
@@ -175,6 +226,13 @@ priv fn sheet_help(mut p: page.Page, f: SheetHelper, a: js.Args) -> js.Value fai
             let root = node_of(p, x)
             let nodes: Vec<dom.NodeId> = []
             for o in p.css.cascade.owned { if o.node != root && p.dom.root(o.node) == root { nodes.push(o.node) } }
+            if is_unseen(p.dom, root) {
+                let n = p.dom.following(root, root)
+                while n.is_some() {
+                    if p.dom.tag_name(n) == "style" { nodes.push(n) }
+                    n = p.dom.following(n, root)
+                }
+            }
             nodes.sort_by { a, b => if a == b { .Equal } else if p.dom.is_before(a, b) { .Less } else { .Greater } }
             let all: Vec<js.Value> = []
             for n in nodes { all.push(wrap(mut p, n)) }

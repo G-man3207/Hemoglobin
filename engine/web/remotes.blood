@@ -66,12 +66,20 @@ pub enum RemoteHelper {
     /// `(iframe)`: the window and the document of the page in it, if that is one of the same origin. Otherwise `undefined`.
     NearWindow
     NearDocument
-    /// `(id)`: the window of a child of the same origin, or for 0 the one around this page.
+    /// `(id)`: the window of that page if it lives here.
     WindowNear
+    /// `(id)`: the number of the page around that one.
+    WindowAround
+    /// `(id, key)`: the number of a frame in that page, by its place or its name. Without a key it answers how many there are.
+    FrameIn
     /// `(id)`: the same for a tab that this page opened, or the one that opened this.
     TabNear
     /// `(id)`: an empty object for a proxy that stands for such a tab. Methods of its window know the proxy by it.
     TabObject
+    /// `(id)`: the object that stands for a window which isn't here, if there is one already.
+    KnownWindow
+    /// `(id, proxy)`: that is this one from now on. Answers what scripts know then: `Api.windows_known`.
+    StandFor
     /// The window and the origin of the script that called the function which runs now.
     Caller
     /// `(value)`: the window of the node, if that belongs to another page of this process.
@@ -115,6 +123,9 @@ priv fn remote_help(mut p: page.Page, f: RemoteHelper, a: js.Args) -> js.Value f
         .AskService => {
             let id: u32 = if p.vm.to_bool(x) { p.take_id() } else { 0 }
             let ask = service_ask(mut p, js.Args { base: a.base + 1, len: a.len.saturating_sub(1), ..a })?
+            if ask is .Register { url: address, .. } && !p.allows(page.PolicyAsk { directive: "worker-src", address: address.clone(), by_script: true }) {
+                fail dom_error(mut p, "SecurityError", "Failed to register a ServiceWorker: The Content-Security-Policy of the page doesn't allow the script '$address'")
+            }
             p.out.push(.Service { id, ask: move ask })
             return js.Value.int(id.to_u64())
         }
@@ -148,7 +159,7 @@ priv fn remote_help(mut p: page.Page, f: RemoteHelper, a: js.Args) -> js.Value f
         .HasWindow => {
             let id = js.to_uint32(mut p, x)?
             // Only the browser knows about others: the pages around this one, and whoever wrote to it.
-            return js.Value.bool(id == 0 || id == page.TOP || id >= 0xC000_0000 && id != page.OPENER || p.has_child(id) || has_window(p, id))
+            return js.Value.bool(id == 0 || id >= page.FAR && id != page.OPENER && !p.web.api.gone_frames.contains(id) || p.has_child(id) || p.web.api.windows.any({ w => w.id == id && !w.closing }))
         }
         .ChildOf => { return js.Value.int((p.frame_in(node_of(p, x)) ?? 0).to_u64()) }
         .SteerWindow => {
@@ -162,7 +173,11 @@ priv fn remote_help(mut p: page.Page, f: RemoteHelper, a: js.Args) -> js.Value f
                 window: if id == 0 || id == page.TOP { 0 } else { id },
             })
         }
-        .TendWindow => p.out.push(.Window { id: js.to_uint32(mut p, x)?, close: p.vm.to_bool(p.vm.arg(a, 1)) })
+        .TendWindow => {
+            let (id, close) = (js.to_uint32(mut p, x)?, p.vm.to_bool(p.vm.arg(a, 1)))
+            for w in mut p.web.api.windows { if w.id == id && id != page.OPENER { w.closing = w.closing || close } }
+            p.out.push(.Window { id, close })
+        }
         .WindowAddress => {
             let id = js.to_uint32(mut p, x)?
             let at = p.web.api.windows.find_index({ w => w.id == id }) ?? return text_value(mut p, "")
@@ -172,6 +187,7 @@ priv fn remote_help(mut p: page.Page, f: RemoteHelper, a: js.Args) -> js.Value f
             let address = text_arg(mut p, a, 0)?
             let u = resolve(p, address) ?? fail dom_error(mut p, "SyntaxError", "Failed to construct 'Worker': '$address' is not a valid URL.")
             let source: Option<str> = .None
+            if !p.allows(page.PolicyAsk { directive: "worker-src", address: u.text(), by_script: true }) { return js.ZERO }
             if u.scheme == "blob" || u.scheme == "data" {
                 let (_, text) = p.own_text(u) ?? ("", "")
                 source = .Some(move text)
@@ -219,8 +235,16 @@ priv fn remote_help(mut p: page.Page, f: RemoteHelper, a: js.Args) -> js.Value f
         }
         .WindowNear => {
             let id = js.to_uint32(mut p, x)?
-            let realm: Option<u8> = if id != 0 { p.near_child(id) } else if p.around is .Some((r, _)) { .Some(r) } else { .None }
+            if id == page.TOP { return top_window(mut p) }
+            let realm: Option<u8> = if id == page.SELF { .Some(p.realm) } else if id >= page.FAR { p.near_window(id) } else if id != 0 { p.near_child(id) } else if p.around is .Some((r, _)) { .Some(r) } else { .None }
             return if realm is .Some(r) { p.vm.global_of(r).value() } else { js.UNDEFINED }
+        }
+        .WindowAround => { return js.Value.int(window_around(p, js.to_uint32(mut p, x)?).to_u64()) }
+        .FrameIn => {
+            let id = js.to_uint32(mut p, x)?
+            if a.len < 2 { return js.Value.int(if p.web.api.far_frames.find_index({ f => f.0 == id }) is .Some(i) { p.web.api.far_frames[i].1.len() } else { 0 }) }
+            let key = text_arg(mut p, a, 1)?
+            return if frame_in(p, id, key) is .Some(found) { js.Value.int(found.to_u64()) } else { js.UNDEFINED }
         }
         .TabNear => {
             let realm = p.near_tab(p.realm, js.to_uint32(mut p, x)?) ?? return js.UNDEFINED
@@ -229,6 +253,14 @@ priv fn remote_help(mut p: page.Page, f: RemoteHelper, a: js.Args) -> js.Value f
         .TabObject => {
             let id = js.to_uint32(mut p, x)?
             return p.vm.add_obj(js.NO_OBJECT, .Host { class: TAB, id }, js.EXTENSIBLE).value()
+        }
+        .KnownWindow => { return if p.web.api.windows_known.get_cloned(js.to_uint32(mut p, x)?) is .Some((o, false)) { o.value() } else { js.UNDEFINED } }
+        .StandFor => {
+            let (id, proxy) = (js.to_uint32(mut p, x)?, p.vm.arg(a, 1).obj_or_none())
+            let o = if p.web.api.windows_known.get_cloned(id) is .Some((old, _)) { old } else { proxy }
+            if o != proxy { p.vm.trade(o, proxy) }
+            p.web.api.windows_known.insert(id, (o, false))
+            return o.value()
         }
         .Caller => {
             let realm = p.vm.caller_realm()
@@ -331,7 +363,7 @@ priv fn window_in(mut p: page.Page, n: dom.NodeId) -> js.Value {
     (try js.call(mut p, f, js.UNDEFINED, [el])).ok() ?? js.NULL
 }
 
-priv fn frames_of(d: dom.Dom) -> Vec<dom.NodeId> {
+pub fn frames_of(d: dom.Dom) -> Vec<dom.NodeId> {
     let out: Vec<dom.NodeId> = []
     let n = d.html()
     while n.is_some() {

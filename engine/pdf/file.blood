@@ -1,0 +1,421 @@
+/// A file as a whole: where its objects are, what is in its streams, and its sheets.
+namespace pdf
+
+pub struct File {
+    data: Vec<u8>
+    /// Where each object is, by its number.
+    places: Map<u32, Place>
+    /// What the end of the file says of it all.
+    about: Object
+    /// Every object that somebody looked at.
+    objects: Map<u32, Object>
+    /// Those that are being read. One that needs itself for that is `Null`.
+    open: Vec<u32>
+    /// The streams that hold other objects: their bytes, and where each object starts in them, with its number.
+    packs: Map<u32, (Vec<u8>, Vec<(u32, u64)>)>
+    streams: Vec<Extent>
+    /// How many bytes came out of streams since somebody asked last.
+    unpacked: u64
+    lock: Option<Lock>
+    /// The places didn't fit, so all objects were looked for.
+    searched: bool
+    pub sheets: Vec<Sheet>
+}
+
+@derive(Copy)
+enum Place {
+    /// So many bytes from the start.
+    At(u64)
+    /// In a stream, as object number `index` in there.
+    In { stream: u32, index: u32 }
+}
+
+/// Where the bytes of a stream are, and the number of its object, which is part of what it is locked with.
+@derive(Copy)
+struct Extent {
+    from: u64
+    to: u64
+    id: u32
+    turn: u32
+}
+
+/// One page of the document.
+pub struct Sheet {
+    object: Object
+    resources: Object
+    /// The part that shows: left, bottom, right and top, in units of `unit` points.
+    view: [f64; 4]
+    unit: f64
+    /// How many quarters of a turn it is to be turned clockwise.
+    turns: u32
+}
+
+pub struct BadFile {
+    /// It takes a password.
+    pub locked: bool
+}
+
+/// Unpacked, no stream may be larger. Nor may there be more objects or sheets than anybody has written.
+priv const MAX_BYTES: u64 = 1 << 28
+priv const MAX_OBJECTS: f64 = 9_000_000.0
+priv const MAX_SHEETS: u64 = 100_000
+
+pub fn File.open(move data: Vec<u8>) -> File fails { BadFile } {
+    // Places count from where the file says that it is one, whatever came before.
+    data.drop_front(find(data.view_of()[..std.num.min(data.len(), 1024)], b"%PDF-", 0) ?? 0)
+    let f = blank(move data)
+    f.read_places()
+    f.unlock()?
+    f.find_sheets()
+    if f.sheets.is_empty() {
+        f.search()
+        f.unlock()?
+        f.find_sheets()
+    }
+    if f.sheets.is_empty() { fail BadFile { locked: false } }
+    f
+}
+
+priv fn blank(move data: Vec<u8>) -> File {
+    File { data, places: Map.new(), about: .Null, objects: Map.new(), open: [], packs: Map.new(), streams: [], unpacked: 0, lock: .None, searched: false, sheets: [] }
+}
+
+priv fn find(d: [u8], what: [u8], from: u64) -> Option<u64> {
+    if from >= d.len() { return .None }
+    let at = std.bytes.find(d, from, d.len(), what)
+    if at < d.len() { .Some(at) } else { .None }
+}
+
+// --- Where things are ---------------------------------------------------------------------------
+
+/// Reads the tables of places, the newest first: the end of the file leads to it, and each to the one before it.
+priv fn File.read_places(mut f: File) {
+    let start = f.data.view_of().rfind(b"startxref") ?? return
+    start += 9
+    let next: Vec<u64> = []
+    if read_object(f.data, mut start, 0) is .Some(.Number(at)) { next.push(at.to_u64()) }
+    let seen: Vec<u64> = []
+    let about: Vec<(str, Object)> = []
+    while next.try_pop() is .Some(at) {
+        if seen.contains(at) || seen.len() == 1000 || at >= f.data.len() { continue }
+        seen.push(at)
+        let i = at
+        let end = if read_object(f.data, mut i, 0) is .Some(.Word("xref")) { f.read_table(i) } else { f.read_packed_table(at) }
+        // Files that were changed have some of their old places in a stream as well, and those go first.
+        if end.raw("Prev").number() is .Some(x) { next.push(x.to_u64()) }
+        if end.raw("XRefStm").number() is .Some(x) { next.push(x.to_u64()) }
+        add_entries(mut about, end)
+    }
+    f.about = .Dict(about)
+}
+
+priv fn add_entries(mut to: Vec<(str, Object)>, from: Object) {
+    for key in ["Root", "Info", "Encrypt", "ID"] {
+        let x = from.raw(key)
+        if !x.is_null() && !to.any({ e => e.0 == key }) { to.push((key.clone(), x)) }
+    }
+}
+
+/// A table in plain text. Answers the dictionary after it.
+priv fn File.read_table(mut f: File, move at: u64) -> Object {
+    loop {
+        let first: f64 = match read_object(f.data, mut at, 0) {
+            .Some(.Number(x)) => x
+            .Some(.Word("trailer")) => { return read_object(f.data, mut at, 0) ?? .Null }
+            _ => { return .Null }
+        }
+        let .Some(.Number(count)) = read_object(f.data, mut at, 0) else { return .Null }
+        for i in 0..count.min(MAX_OBJECTS).to_u64() {
+            let (.Some(.Number(from)), .Some(.Number(_)), .Some(.Word(kind))) = (read_object(f.data, mut at, 0), read_object(f.data, mut at, 0), read_object(f.data, mut at, 0)) else { return .Null }
+            if kind == "n" { f.note(first + i.to_f64(), .At(from.to_u64())) }
+        }
+    }
+}
+
+/// The first place that is known of an object counts, since the newest come first.
+priv fn File.note(mut f: File, id: f64, place: Place) {
+    if id >= 0.0 && id < MAX_OBJECTS && !f.places.contains(id.to_u32()) { f.places.insert(id.to_u32(), place) }
+}
+
+/// A table in a stream. Answers its dictionary.
+priv fn File.read_packed_table(mut f: File, at: u64) -> Object {
+    let o = f.read_at(at, 0)
+    if !(o is .Stream(_, _)) { return .Null }
+    let d = f.content(o).data
+    let sizes = [std.num.min(x.to_u64(), 8) for x in f.numbers(o.raw("W"))]
+    if sizes.len() < 3 { return .Null }
+    let parts = f.numbers(o.raw("Index"))
+    if parts.is_empty() { parts = [0.0, MAX_OBJECTS] }
+    let (k, row) = (0u64, sizes[0] + sizes[1] + sizes[2])
+    for p in 0..parts.len() / 2 {
+        for i in 0..parts[2 * p + 1].min(MAX_OBJECTS).to_u64() {
+            if row == 0 || k + row > d.len() { break }
+            let kind = if sizes[0] == 0 { 1 } else { big_number(d, k, sizes[0]) }
+            let (a, b) = (big_number(d, k + sizes[0], sizes[1]), big_number(d, k + sizes[0] + sizes[1], sizes[2]))
+            k += row
+            if kind == 1 { f.note(parts[2 * p] + i.to_f64(), .At(a)) }
+            if kind == 2 { f.note(parts[2 * p] + i.to_f64(), .In { stream: a.to_u32(), index: b.to_u32() }) }
+        }
+    }
+    o
+}
+
+/// `size` bytes from `at` on as one number.
+priv fn big_number(d: [u8], at: u64, size: u64) -> u64 {
+    let x: u64 = 0
+    for i in 0..size { x = x << 8 | (if at + i < d.len() { d[at + i].to_u64() } else { 0 }) }
+    x
+}
+
+/// Finds all objects without any table: those of a file that lost its end, or whose places are wrong.
+priv fn File.search(mut f: File) {
+    f.searched = true
+    f.places.clear()
+    f.objects.clear()
+    f.packs.clear()
+    f.lock = .None
+    let about: Vec<(str, Object)> = []
+    let holders: Vec<u32> = []
+    let root: Option<u32> = .None
+    let at: u64 = 0
+    while find(f.data, b"obj", at) is .Some(i) {
+        at = i + 3
+        let .Some((id, from)) = object_before(f.data, i) else { continue }
+        f.places.insert(id, .At(from))
+        let next = at
+        let x = read_object(f.data, mut next, 0) ?? .Null
+        if !(x is .Dict(_)) { continue }
+        at = std.num.max(at, next)
+        match x.raw("Type").name() {
+            "ObjStm" => holders.push(id)
+            "Catalog" => { root = .Some(id) }
+            "XRef" => {
+                let newer: Vec<(str, Object)> = []
+                add_entries(mut newer, x)
+                add_entries(mut newer, .Dict(about.clone()))
+                about = move newer
+            }
+            _ => {}
+        }
+    }
+    at = 0
+    while find(f.data, b"trailer", at) is .Some(i) {
+        at = i + 7
+        let newer: Vec<(str, Object)> = []
+        add_entries(mut newer, read_object(f.data, mut at, 0) ?? .Null)
+        add_entries(mut newer, .Dict(about.clone()))
+        about = move newer
+    }
+    f.about = .Dict(about.clone())
+    // What is in there can only be read once the lock is open.
+    if (try f.unlock()) is .Err(_) { return }
+    for stream in holders {
+        f.open_pack(stream)
+        let ids = if f.packs.get_view(stream) is .Some(p) { [x.0 for x in p.1] } else { [] }
+        for i in 0..ids.len() {
+            f.note(ids[i].to_f64(), .In { stream, index: i.to_u32() })
+            if root.is_none() && f.load(ids[i]).raw("Type").name() == "Catalog" { root = .Some(ids[i]) }
+        }
+    }
+    if root is .Some(id) && f.told("Root").raw("Pages").is_null() {
+        about.retain { e => e.0 != "Root" }
+        about.push(("Root", .Ref(id)))
+        f.about = .Dict(about)
+    }
+}
+
+/// The number of an object whose `obj` is at `at`, and where that starts: `12 0 obj`.
+priv fn object_before(d: [u8], at: u64) -> Option<(u32, u64)> {
+    let i = at
+    let id: Option<f64> = .None
+    for _ in 0..2u32 {
+        while i > 0 && is_blank(d[i - 1]) { i -= 1 }
+        let end = i
+        while i > 0 && is_digit(d[i - 1]) && end - i < 9 { i -= 1 }
+        if i == end { return .None }
+        let from = i
+        id = if read_object(d[..end], mut from, 0) is .Some(.Number(x)) { .Some(x) } else { .None }
+    }
+    if id is .Some(x) && x < MAX_OBJECTS { .Some((x.to_u32(), i)) } else { .None }
+}
+
+// --- Objects ------------------------------------------------------------------------------------
+
+/// Reads the object at a place, or nothing if it is another one than number `id`. 0 takes any.
+priv fn File.read_at(mut f: File, move at: u64, id: u32) -> Object {
+    let (.Some(.Number(n)), .Some(.Number(turn)), .Some(.Word("obj"))) = (read_object(f.data, mut at, 0), read_object(f.data, mut at, 0), read_object(f.data, mut at, 0)) else { return .Null }
+    if id != 0 && n != id.to_f64() { return .Null }
+    let o = read_object(f.data, mut at, 0) ?? .Null
+    let who = Extent { from: 0, to: 0, id: n.to_u32(), turn: turn.to_u32() }
+    if f.lock is .Some(k) { k.open_texts(mut o, who) }
+    let .Dict(entries) = o else { return if o is .Word(_) { .Null } else { o } }
+    skip_blanks(f.data, mut at)
+    if !f.data.view_of()[at..].starts_with(b"stream") { return .Dict(entries.clone()) }
+    at += 6
+    if at < f.data.len() && f.data[at] == '\r' { at += 1 }
+    if at < f.data.len() && f.data[at] == '\n' { at += 1 }
+    // Many are longer or shorter than they say.
+    let length = f.real(o.raw("Length")).number() ?? -1.0
+    let to = at + length.max(0.0).min(f.data.len().to_f64()).to_u64()
+    let next = to
+    if to <= f.data.len() { skip_blanks(f.data, mut next) }
+    if length < 0.0 || to > f.data.len() || !f.data.view_of()[std.num.min(next, f.data.len())..].starts_with(b"endstream") {
+        to = find(f.data, b"endstream", at) ?? find(f.data, b"endobj", at) ?? f.data.len()
+        if to > at && f.data[to - 1] == '\n' { to -= 1 }
+        if to > at && f.data[to - 1] == '\r' { to -= 1 }
+    }
+    f.streams.push(Extent { from: at, to, ..who })
+    .Stream(entries.clone(), (f.streams.len() - 1).to_u32())
+}
+
+/// Sees to it that object `id` is in `objects`, if there is one.
+priv fn File.ensure(mut f: File, id: u32) {
+    if f.objects.contains(id) || f.open.contains(id) || f.open.len() > 50 { return }
+    f.open.push(id)
+    let x = f.read_place(id)
+    if x.is_null() && !f.searched && f.places.get_cloned(id) is .Some(.At(_)) {
+        // Something else is there, or nothing. Then no other place can be trusted either.
+        let open = f.open.clone()
+        f.search()
+        f.open = move open
+        x = f.read_place(id)
+    }
+    let _ = f.open.try_pop()
+    f.objects.insert(id, x)
+}
+
+priv fn File.read_place(mut f: File, id: u32) -> Object {
+    match f.places.get_cloned(id) {
+        .Some(.At(from)) => f.read_at(from, id)
+        .Some(.In { stream, index }) => {
+            f.open_pack(stream)
+            let .Some(p) = f.packs.get_view(stream) else { return .Null }
+            // The number counts more than the place in the list.
+            let i = if index.to_u64() < p.1.len() && p.1[index].0 == id { index.to_u64() } else { p.1.find_index({ x => x.0 == id }) ?? return .Null }
+            let at = p.1[i].1
+            read_object(p.0, mut at, 0) ?? .Null
+        }
+        .None => .Null
+    }
+}
+
+/// Reads a stream that holds objects.
+priv fn File.open_pack(mut f: File, id: u32) {
+    if f.packs.contains(id) { return }
+    let o = f.load(id)
+    let (d, count, first) = (f.content(o).data, f.number(o, "N", 0.0), f.number(o, "First", 0.0).to_u64())
+    let starts: Vec<(u32, u64)> = []
+    let at: u64 = 0
+    for _ in 0..count.max(0.0).min(MAX_OBJECTS).to_u64() {
+        let (.Some(.Number(n)), .Some(.Number(from))) = (read_object(d, mut at, 0), read_object(d, mut at, 0)) else { break }
+        starts.push((n.to_u32(), first.saturating_add(from.to_u64())))
+    }
+    f.packs.insert(id, (d, starts))
+}
+
+/// The object with this number.
+fn File.load(mut f: File, id: u32) -> Object {
+    f.ensure(id)
+    f.objects.get_cloned(id) ?? .Null
+}
+
+/// The object itself, wherever it is.
+fn File.real(mut f: File, o: Object) -> Object {
+    let .Ref(id) = o else { return o.clone() }
+    let x = f.load(id)
+    // One that leads to another is allowed, though nobody does it.
+    if x is .Ref(next) { f.load(next) } else { x }
+}
+
+/// What a dictionary, a stream or a reference to one has under this name.
+fn File.get(mut f: File, o: Object, key: str) -> Object {
+    let x = f.find(o, key)
+    f.real(x)
+}
+
+/// The same as it is there, so that a reference stays one.
+fn File.find(mut f: File, o: Object, key: str) -> Object {
+    let .Ref(id) = o else { return o.raw(key) }
+    f.ensure(id)
+    if f.objects.get_view(id) is .Some(x) { x.raw(key) } else { .Null }
+}
+
+fn File.number(mut f: File, o: Object, key: str, usual: f64) -> f64 { f.get(o, key).number() ?? usual }
+
+/// The numbers in a list.
+fn File.numbers(mut f: File, o: Object) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for x in f.real(o).list() { if f.real(x) is .Number(n) { out.push(n) } }
+    out
+}
+
+// --- Sheets -------------------------------------------------------------------------------------
+
+/// What the sheets below a node take from it unless they say it themselves.
+priv struct Shared {
+    resources: Object
+    media: Vec<f64>
+    crop: Vec<f64>
+    turn: f64
+}
+
+priv fn File.find_sheets(mut f: File) {
+    f.sheets = []
+    let root = f.told("Root")
+    let work: Vec<(Object, Shared)> = [(root.raw("Pages"), Shared { resources: .Null, media: [], crop: [], turn: 0.0 })]
+    let seen: Set<u32> = Set.new()
+    while work.try_pop() is .Some((node, around)) {
+        if node is .Ref(id) && !seen.insert(id) || f.sheets.len() >= MAX_SHEETS { continue }
+        let o = f.real(node)
+        if !(o is .Dict(_)) { continue }
+        let own = Shared {
+            resources: if o.raw("Resources").is_null() { around.resources.clone() } else { o.raw("Resources") },
+            media: four(f.numbers(o.raw("MediaBox"))) ?? around.media.clone(), crop: four(f.numbers(o.raw("CropBox"))) ?? around.crop.clone(),
+            turn: f.number(o, "Rotate", around.turn),
+        }
+        let below = f.get(o, "Kids").list()
+        if !below.is_empty() && f.get(o, "Type").name() != "Page" {
+            below.reverse()
+            for x in below { work.push((x.clone(), Shared { resources: own.resources.clone(), media: own.media.clone(), crop: own.crop.clone(), turn: own.turn })) }
+            continue
+        }
+        f.sheets.push(Sheet {
+            object: node.clone(), view: view_of(own.media, own.crop), unit: f.number(o, "UserUnit", 1.0).max(0.1).min(1000.0),
+            turns: ((own.turn / 90.0).round().to_i64() % 4 + 4).to_u32() % 4, resources: own.resources.clone(),
+        })
+    }
+}
+
+/// Two corners as left, bottom, right and top.
+priv fn four(v: Vec<f64>) -> Option<Vec<f64>> {
+    if v.len() < 4 { return .None }
+    .Some([v[0].min(v[2]), v[1].min(v[3]), v[0].max(v[2]), v[1].max(v[3])])
+}
+
+/// The part of a sheet that shows: a Letter one if nothing is left of it.
+priv fn view_of(media: Vec<f64>, crop: Vec<f64>) -> [f64; 4] {
+    let m: [f64; 4] = if media.len() == 4 { [media[0], media[1], media[2], media[3]] } else { [0.0, 0.0, 612.0, 792.0] }
+    if crop.len() == 4 {
+        let c = [m[0].max(crop[0]), m[1].max(crop[1]), m[2].min(crop[2]), m[3].min(crop[3])]
+        if c[2] - c[0] >= 1.0 && c[3] - c[1] >= 1.0 { return c }
+    }
+    if m[2] - m[0] >= 1.0 && m[3] - m[1] >= 1.0 && m[2] - m[0] <= 1.0e6 && m[3] - m[1] <= 1.0e6 { m } else { [0.0, 0.0, 612.0, 792.0] }
+}
+
+/// How large a sheet is, in points, once it is turned.
+pub fn Sheet.size(s: Sheet) -> (f64, f64) {
+    let (w, h) = ((s.view[2] - s.view[0]) * s.unit, (s.view[3] - s.view[1]) * s.unit)
+    if s.turns % 2 == 1 { (h, w) } else { (w, h) }
+}
+
+/// All of it, as it came.
+pub fn File.bytes(f: File) -> Vec<u8> { f.data.clone() }
+
+/// What the end of the file has under this name.
+fn File.told(mut f: File, key: str) -> Object {
+    let x = f.about.raw(key)
+    f.real(x)
+}
+
+/// What the file calls itself.
+pub fn File.title(mut f: File) -> str { words_of(f.told("Info").raw("Title").bytes()).trim() }

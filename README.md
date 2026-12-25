@@ -22,6 +22,8 @@ Needs [Blood](https://blood-lang.org) 0.0.22; `workspace.blood` picks the versio
     ./hemo                          # opens a window
     ./hemo news.ycombinator.com
 
+PDF files open like pages.
+
 `Ctrl+L` address, `Ctrl+T` new tab, `Ctrl+W` close, `Ctrl+Shift+T` open it again, `Ctrl+F` find, `Ctrl` with `+` and `-` zoom, `Alt+Left` back, `F5` reload, `F11` full screen.
 
 ## Test with it
@@ -53,11 +55,17 @@ Every command prints what an agent, or a person at a terminal, wants to know nex
 - Answers end with what went wrong meanwhile: errors in the console, failed requests, dialogs, crashes. The exit status is 1 when a step failed.
 - The first command starts a browser in the background, and the next ones use it. `--once` leaves nothing running, for scripts and CI. `--session NAME` keeps several apart.
 - `hemo open URL then pdf page.pdf` prints, with what `@media print` and `@page` say.
+- A PDF file is a page, too: `snapshot` gives its text and links, page by page, and `pdf` saves the file itself.
 - `hemo mcp` offers the same over MCP. `hemo help` lists all commands.
 
-### With Selenium, WebdriverIO or Puppeteer
+### With Playwright, Puppeteer, Selenium or WebdriverIO
 
-Test suites that speak [WebDriver](https://w3c.github.io/webdriver/) run as they are, once `browserName` is `hemo`:
+Existing test suites run as they are. Playwright and Puppeteer start `hemo` themselves, the way they start browsers that speak [WebDriver BiDi](https://w3c.github.io/webdriver-bidi/):
+
+    use: { browserName: 'firefox', channel: 'moz-firefox', launchOptions: { executablePath: './hemo' } }    // playwright.config.js
+    puppeteer.launch({ browser: 'firefox', executablePath: './hemo' })
+
+Suites for [WebDriver](https://w3c.github.io/webdriver/) need a driver, and `hemo` as their `browserName`:
 
     ./hemo driver                   # http://127.0.0.1:4444
 
@@ -65,9 +73,7 @@ Test suites that speak [WebDriver](https://w3c.github.io/webdriver/) run as they
     options.set_capability("browserName", "hemo")
     driver = webdriver.Remote("http://127.0.0.1:4444", options=options)
 
-Puppeteer, and whatever else speaks [WebDriver BiDi](https://w3c.github.io/webdriver-bidi/), connects to the same driver:
-
-    const browser = await puppeteer.connect({ browserWSEndpoint: 'ws://127.0.0.1:4444/session', protocol: 'webDriverBiDi' })
+The driver takes BiDi, too, at `ws://127.0.0.1:4444/session`.
 
 - Every session is a browser of its own, with its own cookies, so suites can run side by side.
 - `hemo:options` can have `window` (true shows one), `width`, `height`, `scale`, `dark` and `touch`.
@@ -94,8 +100,10 @@ A plugin is a folder in `~/.config/hemo/plugins` with a `plugin.json` that says 
 
 ## What it lacks
 
-- WebGL, and extensions of other browsers.
+- Extensions of other browsers.
+- A graphics card: WebGL is drawn by the processor, in the process of the page.
 - Calls (WebRTC), the camera and the microphone, and films with copy protection.
 - SIMD, threads, exceptions and garbage-collected types in WebAssembly.
+- In PDF files: pictures in JPEG 2000 and JBIG2, filling in forms, and asking for a password.
 - An audit of its TLS by somebody outside the project: version 1.3 is Blood's own package, and 1.2, for servers that have nothing newer, is `net/older.blood`.
 - HTTP/3; requests go over HTTP/2 and HTTP/1.1.

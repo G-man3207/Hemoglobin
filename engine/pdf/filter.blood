@@ -1,0 +1,216 @@
+/// What is in streams: they are packed in one way or in several after each other.
+namespace pdf
+
+/// The bytes of a stream. The one filter that makes a picture is left to whoever wants that.
+struct Content {
+    data: Vec<u8>
+    /// Its name, if there is one, and what it has to know.
+    rest: str = ""
+    how: Object = .Null
+}
+
+/// The unpacked bytes of a stream object.
+fn File.content(mut f: File, o: Object) -> Content {
+    let .Stream(_, n) = o else { return Content { data: [] } }
+    let x = f.streams[n]
+    let data = f.data.view_of()[x.from..x.to].to_vec()
+    let names = f.names_of(f.get(o, "Filter"))
+    // Whoever locks a stream in a way of its own says so here, and the only one of those that is in use is none at all.
+    if f.lock is .Some(k) && !names.contains("Crypt") && o.raw("Type").name() != "XRef" { data = k.open(data, x) }
+    f.unfilter(move data, names, f.get(o, "DecodeParms"))
+}
+
+priv fn File.names_of(mut f: File, o: Object) -> Vec<str> {
+    match o { .Name(x) => [x.clone()], .List(all) => [f.real(x).name() for x in all], _ => [] }
+}
+
+/// Undoes some filters, one after the other. Each has what it needs to know at the same place of `hows`.
+fn File.unfilter(mut f: File, move data: Vec<u8>, names: Vec<str>, hows: Object) -> Content {
+    let c = Content { data }
+    // Three are more than anybody uses, and each can make much out of little.
+    for i in 0..std.num.min(names.len(), 6) {
+        let how: Object = if hows is .List(all) && i < all.len() { f.real(all[i]) } else if hows is .Dict(_) && i == 0 { hows.clone() } else { .Null }
+        match names[i] {
+            "FlateDecode" | "Fl" => { c.data = f.unpredict(inflated(c.data), how) }
+            "LZWDecode" | "LZW" => { c.data = f.unpredict(unpack_lzw(c.data, f.number(how, "EarlyChange", 1.0) != 0.0), how) }
+            "ASCII85Decode" | "A85" => { c.data = unpack_85(c.data) }
+            "ASCIIHexDecode" | "AHx" => {
+                let at: u64 = 0
+                // As a string in a file, but nothing opens it.
+                let all = std.bytes.of_str("<")
+                all.push_bytes(c.data)
+                c.data = read_hex(all, mut at)
+            }
+            "RunLengthDecode" | "RL" => { c.data = unpack_runs(c.data) }
+            "Crypt" => {}
+            name => {
+                c.rest = name.clone()
+                c.how = how
+                break
+            }
+        }
+        f.unpacked += c.data.len()
+    }
+    c
+}
+
+/// Unpacks as much as there is. The two bytes in front and the sum at the end say nothing that would help.
+priv fn inflated(d: [u8]) -> Vec<u8> {
+    if d.len() < 3 { return [] }
+    if inflate_some(d, MAX_BYTES) is .Some(all) { return all }
+    // Something in there is broken: this finds how much comes before it.
+    let (good, bad) = (0u64, d.len() * 1032 + 1024)
+    let out: Vec<u8> = []
+    while bad - good > 1 {
+        let size = if good == 0 && bad > 1 << 16 { std.num.min(bad / 32, 1 << 20) } else { (good + bad) / 2 }
+        if inflate_some(d, size) is .Some(part) {
+            out = part
+            good = size
+            if out.len() < size { break }
+        } else { bad = size }
+    }
+    out
+}
+
+priv fn inflate_some(d: [u8], most: u64) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let how = std.compress.deflate.Options { max_out: most, max_blocks: std.u64.MAX }
+    let r = try std.compress.deflate.inflate_prefix_into(d[2..], how, std.compress.deflate.WINDOW, mut out)
+    if r is .Ok(_) { .Some(out) } else { .None }
+}
+
+priv fn unpack_lzw(d: [u8], early: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    // Where in `out` the text of each code is, and how long.
+    let table: Vec<(u64, u64)> = []
+    let (bits, have, size, last): (u32, u32, u32, Option<(u64, u64)>) = (0, 0, 9, .None)
+    for c in d {
+        bits = bits << 8 | c.to_u32()
+        have += 8
+        if have < size { continue }
+        have -= size
+        let code = bits >> have & ((1 << size) - 1)
+        bits &= (1 << have) - 1
+        if code == 257 || out.len() > MAX_BYTES { break }
+        if code == 256 {
+            table.clear()
+            size = 9
+            last = .None
+            continue
+        }
+        let from = out.len()
+        if code < 256 { out.push(code.to_u8()) }
+        else if (code - 258).to_u64() < table.len() {
+            let (at, long) = table[code - 258]
+            for i in 0..long { out.push(out[at + i]) }
+        } else if last is .Some((at, long)) {
+            // It is the one that is about to be made.
+            for i in 0..long { out.push(out[at + i]) }
+            out.push(out[at])
+        } else { break }
+        if last is .Some((at, long)) && table.len() < 4096 - 258 { table.push((at, long + 1)) }
+        last = .Some((from, out.len() - from))
+        let next = table.len() + 258 + (if early { 1 } else { 0 })
+        size = if next >= 2048 { 12 } else if next >= 1024 { 11 } else if next >= 512 { 10 } else { 9 }
+    }
+    out
+}
+
+priv fn unpack_85(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let (word, n) = (0u64, 0u64)
+    let from: u64 = if d.starts_with(b"<~") { 2 } else { 0 }
+    for c in d[from..] {
+        if c == '~' { break }
+        if c == 'z' && n == 0 { out.push_bytes([0, 0, 0, 0]) }
+        if c < '!' || c > 'u' { continue }
+        word = word * 85 + (c - '!').to_u64()
+        n += 1
+        if n == 5 {
+            out.push_u32_be((word & 0xFFFF_FFFF).to_u32())
+            word = 0
+            n = 0
+        }
+    }
+    if n > 1 {
+        for _ in n..5 { word = word * 85 + 84 }
+        for i in 0..n - 1 { out.push((word >> (24 - 8 * i) & 255).to_u8()) }
+    }
+    out
+}
+
+priv fn unpack_runs(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < d.len() && d[at] != 128 && out.len() < MAX_BYTES {
+        let n = d[at].to_u64()
+        at += 1
+        if n < 128 {
+            out.push_bytes(d[std.num.min(at, d.len())..std.num.min(at + n + 1, d.len())])
+            at += n + 1
+        } else if at < d.len() {
+            out.resize_u8(out.len() + 257 - n, d[at])
+            at += 1
+        }
+    }
+    out
+}
+
+/// Before they were packed, rows may have been changed into how they differ from what is around them.
+priv fn File.unpredict(mut f: File, move d: Vec<u8>, how: Object) -> Vec<u8> {
+    let kind = f.number(how, "Predictor", 1.0)
+    if kind < 2.0 { return d }
+    let (colors, depth) = (f.number(how, "Colors", 1.0).clamp(1.0, 64.0).to_u64(), f.number(how, "BitsPerComponent", 8.0).clamp(1.0, 16.0).to_u64())
+    let row = (colors * depth * f.number(how, "Columns", 1.0).clamp(1.0, 1.0e7).to_u64() + 7) / 8
+    let pixel = (colors * depth + 7) / 8
+    if kind == 2.0 {
+        // shortcut: only for whole bytes, until somebody has TIFF rows with less
+        if depth == 8 { for i in 0..d.len() { if i % row >= pixel { d[i] = d[i].wrapping_add(d[i - pixel]) } } }
+        return d
+    }
+    let out: Vec<u8> = Vec.with_capacity(d.len())
+    let before = Vec.filled<u8>(row, 0)
+    let at: u64 = 0
+    while at < d.len() {
+        let way = d[at]
+        let line = d.view_of()[at + 1..std.num.min(at + 1 + row, d.len())].to_vec()
+        line.resize_u8(row, 0)
+        for i in 0..row {
+            let left = if i >= pixel { line[i - pixel] } else { 0 }
+            let (up, corner) = (before[i], if i >= pixel { before[i - pixel] } else { 0 })
+            line[i] = line[i].wrapping_add(match way {
+                1 => left
+                2 => up
+                3 => ((left.to_u32() + up.to_u32()) / 2).to_u8()
+                4 => nearest_of(left, up, corner)
+                _ => 0
+            })
+        }
+        out.push_bytes(line)
+        before = line
+        at += row + 1
+    }
+    out
+}
+
+/// The one of three neighbours that comes closest to `left + up - corner`, as in PNG.
+priv fn nearest_of(left: u8, up: u8, corner: u8) -> u8 {
+    let (a, b, c) = (left.to_i32(), up.to_i32(), corner.to_i32())
+    let (pa, pb, pc) = ((b - c).abs(), (a - c).abs(), (a + b - 2 * c).abs())
+    if pa <= pb && pa <= pc { left } else if pb <= pc { up } else { corner }
+}
+
+test "what is packed comes out as it went in, or as much of it as is left" {
+    assert std.text.from_utf8_lossy(unpack_85("87cURD]i,\"Ebo80~>")) == "Hello World!" && unpack_85("z!!~>") == [0, 0, 0, 0, 0]
+    assert unpack_runs(b"\x02abc\xFEx\x80zz") == std.bytes.of_str("abcxxx") && unpack_runs(b"\x05ab").len() == 2
+    // The example in the standard.
+    assert unpack_lzw(b"\x80\x0B\x60\x50\x22\x0C\x0C\x85\x01", true) == [45, 45, 45, 45, 45, 65, 45, 45, 45, 66]
+    let long = std.bytes.of_str("abcabcabd ".repeat(3000))
+    let small = std.compress.deflate.deflate_zlib(long)
+    assert inflated(small) == long
+    let half = inflated(small.view_of()[..small.len() / 2])
+    assert half.len() > 100 && long.view_of().starts_with(half)
+    small[small.len() / 2] = small[small.len() / 2] ^ 0xFF
+    assert inflated(small).len() > 100
+    assert nearest_of(10, 20, 10) == 20 && nearest_of(10, 20, 20) == 10
+}

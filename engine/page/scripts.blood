@@ -65,23 +65,25 @@ priv fn is_javascript(type: str) -> bool {
     }
 }
 
-/// The attribute with the address of a script. An element of another language is none.
-priv fn source_name(d: dom.Dom, n: dom.NodeId) -> str {
-    match d.nodes[n.i].space { .Html => "src", .Svg => if d.has_attr(n, "href") { "href" } else { "xlink:href" }, _ => "" }
-}
+/// The address of a script, if it has one.
+priv fn source_of(d: dom.Dom, n: dom.NodeId) -> Option<view str> from { d } { if d.nodes[n.i].space == .Svg { d.href(n) } else { d.attr(n, "src") } }
 
 /// Finds out what a script element wants, and runs it now or lets it wait for its turn.
 fn Page.prepare(mut p: Page, n: dom.NodeId, by_parser: bool) {
     let flags = p.dom.nodes[n.i].flags
     if flags & dom.STARTED != 0 || !p.dom.is_connected(n) || web.is_forbidden(p, "allow-scripts") { return }
-    let source_name = source_name(p.dom, n)
-    if source_name == "" { return }
-    let has_source = p.dom.has_attr(n, source_name)
+    // An element of another language is none.
+    let space = p.dom.nodes[n.i].space
+    if !(space is .Html | .Svg) { return }
+    let has_source = source_of(p.dom, n).is_some()
     let text = p.dom.text_content(n)
     if !has_source && text.is_empty() { return }
     p.dom.nodes[n.i].flags |= dom.STARTED
-    let kind = script_kind(attr_of(p.dom, n, "type"), if source_name == "src" { attr_of(p.dom, n, "language") } else { .None })
+    let nonce = p.nonce_of(n)
+    let ask = PolicyAsk { directive: "script-src-elem", text: text.clone(), nonce: nonce.clone(), integrity: p.dom.attr_or_empty(n, "integrity"), by_script: !by_parser, node: n }
+    let kind = script_kind(attr_of(p.dom, n, "type"), if space == .Html { attr_of(p.dom, n, "language") } else { .None })
     if kind == .Data || kind == .Classic && p.dom.has_attr(n, "nomodule") { return }
+    if !has_source && !p.allows(ask) { return }
     if kind == .ImportMap {
         p.add_import_map(text)
         return
@@ -89,12 +91,18 @@ fn Page.prepare(mut p: Page, n: dom.NodeId, by_parser: bool) {
     let is_async = p.dom.has_attr(n, "async") || !by_parser && flags & dom.FORCE_ASYNC != 0
     let base = web.base_address(p)
     if has_source {
-        let address = p.dom.attr_or_empty(n, source_name).trim()
+        let address = if source_of(p.dom, n) is .Some(x) { x.trim() } else { "" }
         let found: Option<url.Url> = if address == "" { .None } else { web.resolve(p, address) }
         let .Some(u) = found else {
             p.tell(n, "error")
             return
         }
+        if !p.allows(PolicyAsk { address: u.text(), text: "", ..ask }) {
+            p.tell(n, "error")
+            return
+        }
+        // What a module imports goes by its nonce.
+        if kind == .Module && nonce != "" { p.loader.nonce = nonce }
         if kind == .Module {
             let key = p.want_module(u.text(), "", .Some(n))
             p.loader.roots.push(Root { who: .Script(n), key, module: 0 })
@@ -158,6 +166,16 @@ fn Page.script_came(mut p: Page, n: dom.NodeId, l: Load) {
 
 /// Runs a script whose turn it is, if there is one.
 fn Page.run_next_script(mut p: Page) -> bool {
+    // First the one that holds up the document, if no stylesheet before it is missing: others can take long.
+    let is_styled = p.loader.blocking.is_empty()
+    let held = p.loader.waiting
+    if is_styled && p.loader.parsing == .Blocked && held.is_some() && p.loader.sources.contains(held.i) {
+        p.loader.parser.resume()
+        p.loader.waiting = dom.NONE
+        p.loader.parsing = .Ready
+        p.run_script(held)
+        return true
+    }
     let i = p.loader.any_order.find_index { n => p.loader.sources.contains(n.i) }
     if i is .Some(at) {
         let n = p.loader.any_order.try_remove(at) ?? dom.NONE
@@ -169,17 +187,7 @@ fn Page.run_next_script(mut p: Page) -> bool {
         p.run_script(n)
         return true
     }
-    // The rest also waits for the stylesheets before it.
-    if !p.loader.blocking.is_empty() { return false }
-    let n = p.loader.waiting
-    if p.loader.parsing == .Blocked && n.is_some() && p.loader.sources.contains(n.i) {
-        p.loader.parser.resume()
-        p.loader.waiting = dom.NONE
-        p.loader.parsing = .Ready
-        p.run_script(n)
-        return true
-    }
-    if p.loader.stage == .Late && !p.loader.late.is_empty() && p.loader.sources.contains(p.loader.late[0].i) {
+    if is_styled && p.loader.stage == .Late && !p.loader.late.is_empty() && p.loader.sources.contains(p.loader.late[0].i) {
         let n = p.loader.late.try_remove(0) ?? dom.NONE
         p.run_script(n)
         return true
@@ -213,7 +221,7 @@ priv fn Page.run_script(mut p: Page, n: dom.NodeId) {
 
 fn Page.script_ran(mut p: Page, n: dom.NodeId) {
     p.script = dom.NONE
-    if p.dom.has_attr(n, source_name(p.dom, n)) { p.tell_first(n, "load") }
+    if source_of(p.dom, n).is_some() { p.tell_first(n, "load") }
 }
 
 /// Fires a plain event at a script before another one runs. Loaders of modules tell by it which script said what.
@@ -240,6 +248,12 @@ priv fn Page.run_nested(mut p: Page, n: dom.NodeId) {
 fn Page.want_module(mut p: Page, address: str, kind: str, by: Option<dom.NodeId>) -> str {
     let key = "$kind $address"
     if p.loader.modules.contains(key) { return key }
+    let directive = match kind { "" => "script-src-elem", "css" => "style-src-elem", _ => "connect-src" }
+    if by.is_none() && !p.allows(PolicyAsk { directive, address: address.clone(), nonce: p.loader.nonce.clone(), by_script: true }) {
+        let e = js.type_error(mut p, "Failed to fetch dynamically imported module: ${shortest(address)}")
+        p.loader.modules.insert(key.clone(), .Failed(e.value))
+        return key
+    }
     p.loader.modules.insert(key.clone(), .Loading)
     let how = Manner { mode: .Cors, credentials: .SameOrigin, holds: false }
     let integrity = ""

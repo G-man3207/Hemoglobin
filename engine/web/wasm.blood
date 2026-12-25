@@ -11,16 +11,25 @@ pub struct Machines {
     callables: Vec<js.Value>
     /// Memories that scripts look at.
     shown: Vec<Shown>
+    /// Calls that ran out of fuel, and the function that goes on with the last one.
+    unfinished: Vec<Unfinished>
+    waiter: js.Value
 }
 
 /// The ArrayBuffer for a memory, as long as that doesn't grow.
 @derive(Copy)
 priv struct Shown { memory: u32, buffer: js.Object, cell: u32, grown: u32 }
 
+/// A call of a function, where its results will be, and how many calls there were before it.
+@derive(Copy)
+priv struct Unfinished { func: u32, at: u64, depth: u64 }
+
 @derive(Copy, js.Builtins)
 pub enum WasmHelper {
-    /// `(Module, Instance, Memory, Table, Global)`
+    /// `(Module, Instance, Memory, Table, Global, goOn)`: the last one ends calls that take long.
     WasmClasses
+    /// `(again)`: goes on with the last unfinished call for a while. Answers what it gives, or `again`.
+    WasmGoOn
     /// `(bytes, checks)`: the number of the module. With `checks` it only answers whether it is one.
     WasmCompile
     /// `(module)`: module, name and kind of each import, all in one list.
@@ -57,13 +66,14 @@ pub enum WasmHelper {
     WasmWrite
 }
 
-pub fn Machines.new() -> Machines { Machines { store: wasm.Store.new(js.NULL.bits), callables: [], shown: [] } }
+pub fn Machines.new() -> Machines { Machines { store: wasm.Store.new(js.NULL.bits), callables: [], shown: [], unfinished: [], waiter: js.UNDEFINED } }
 
 /// Marks all values from scripts that WebAssembly holds. Its places don't say what they are, so what looks like an
 /// object counts as one.
 pub fn trace_wasm(p: page.Page, mut m: js.Marker) {
     let w: view Machines = p.web.api.wasm
     m.values(w.callables)
+    m.value(w.waiter)
     for x in w.shown { m.object(x.buffer) }
     for i in 0..w.store.funcs.len() { m.maybe(p.vm, w.store.funcs[i].object) }
     for i in 0..w.store.globals.len() { m.maybe(p.vm, w.store.globals[i].value) }
@@ -159,7 +169,25 @@ priv fn wasm_call(mut p: page.Page, a: js.Args) -> js.Value fails { js.Throw } {
         let v = p.vm.arg(a, i.to_u32())
         args.push(to_wasm(mut p, v, kinds[i])?)
     }
-    let out = run_wasm(mut p, func, args)?
+    if p.web.api.wasm.store.funcs[func].kind is .Outside(i) {
+        let out = call_outside(mut p, func, i, args)?
+        return results_of(mut p, func, out)
+    }
+    let x = begin_wasm(mut p, func, args)?
+    go_on_with(mut p, x, true)? ?? {
+        p.web.api.wasm.unfinished.push(x)
+        p.vm.exec.heir = p.web.api.wasm.waiter
+        js.EMPTY
+    }
+}
+
+priv fn begin_wasm(mut p: page.Page, func: u32, args: Vec<u64>) -> Unfinished fails { js.Throw } {
+    let depth = p.web.api.wasm.store.depth()
+    let at = p.web.api.wasm.store.begin(func, args) catch { t => fail trap_error(mut p, t) }
+    Unfinished { func, at, depth }
+}
+
+priv fn results_of(mut p: page.Page, func: u32, out: Vec<u64>) -> js.Value {
     let results = p.web.api.wasm.store.signature(p.web.api.wasm.store.funcs[func].signature).results.clone()
     if results.is_empty() { return js.UNDEFINED }
     if results.len() == 1 { return from_wasm(mut p, out[0], results[0]) }
@@ -168,19 +196,21 @@ priv fn wasm_call(mut p: page.Page, a: js.Args) -> js.Value fails { js.Throw } {
     p.vm.new_array(move list).value()
 }
 
-/// Runs a function, and whatever it calls outside. Answers its results.
-// shortcut: the page stands still until it is done, when somebody has to look at a page that computes for long
-priv fn run_wasm(mut p: page.Page, func: u32, args: Vec<u64>) -> Vec<u64> fails { js.Throw } {
-    let count = p.web.api.wasm.store.signature(p.web.api.wasm.store.funcs[func].signature).results.len()
-    if p.web.api.wasm.store.funcs[func].kind is .Outside(i) { return call_outside(mut p, func, i, args)? }
-    let depth = p.web.api.wasm.store.depth()
-    let at = p.web.api.wasm.store.begin(func, args) catch { t => fail trap_error(mut p, t) }
+/// Runs a call and whatever it calls outside, and answers its results. It shares its fuel with the scripts. When
+/// that is gone and nobody in Blood waits for the call, it answers nothing: the page has to look around first.
+priv fn go_on_with(mut p: page.Page, x: Unfinished, may_rest: bool) -> Option<js.Value> fails { js.Throw } {
     loop {
         lend_bytes(mut p)
+        p.web.api.wasm.store.fuel = p.vm.exec.fuel
         let stop = p.web.api.wasm.store.go_on()
+        p.vm.exec.fuel = std.num.max(p.web.api.wasm.store.fuel, 1)
         return_bytes(mut p)
         match stop {
-            .Done => return [p.web.api.wasm.store.at(at + i) for i in 0..count]
+            .Done => {
+                let count = p.web.api.wasm.store.signature(p.web.api.wasm.store.funcs[x.func].signature).results.len()
+                let out = [p.web.api.wasm.store.at(x.at + i) for i in 0..count]
+                return .Some(results_of(mut p, x.func, out))
+            }
             .Outside(f, place) => {
                 let .Outside(i) = p.web.api.wasm.store.funcs[f].kind else { continue }
                 let n = p.web.api.wasm.store.signature(p.web.api.wasm.store.funcs[f].signature).params.len()
@@ -188,13 +218,19 @@ priv fn run_wasm(mut p: page.Page, func: u32, args: Vec<u64>) -> Vec<u64> fails 
                 match try call_outside(mut p, f, i, given) {
                     .Ok(got) => for k in 0..got.len() { p.web.api.wasm.store.put(place + k, got[k]) }
                     .Err(e) => {
-                        p.web.api.wasm.store.give_up(depth)
+                        p.web.api.wasm.store.give_up(x.depth)
                         fail e
                     }
                 }
             }
+            .Tired => {
+                if may_rest && p.vm.exec.nesting == 0 { return .None }
+                // As in `js.rest`: a script that waits for the clock has to end.
+                p.vm.now += 10.0
+                p.vm.exec.fuel = 1_000_000
+            }
             .Trapped(t) => {
-                p.web.api.wasm.store.give_up(depth)
+                p.web.api.wasm.store.give_up(x.depth)
                 fail trap_error(mut p, t)
             }
         }
@@ -229,7 +265,15 @@ priv fn wasm_help(mut p: page.Page, f: WasmHelper, a: js.Args) -> js.Value fails
                 let k = p.vm.key("WebAssembly.$name")
                 if p.vm.own_slot(all[i].obj_or_none(), js.Name.Prototype.key()) is .Some(x) { finish_class(mut p, x.value.obj_or_none(), k) }
             }
+            p.web.api.wasm.waiter = all[5]
             js.UNDEFINED
+        }
+        .WasmGoOn => {
+            let last = p.web.api.wasm.unfinished.try_pop() ?? return js.UNDEFINED
+            go_on_with(mut p, last, true)? ?? {
+                p.web.api.wasm.unfinished.push(last)
+                x
+            }
         }
         .WasmCompile => {
             let bytes = need_bytes(mut p, x)?
@@ -407,7 +451,10 @@ priv fn wasm_instance(mut p: page.Page, module: js.Value, items: js.Value) -> js
         }
     }
     match started {
-        .Ok(.Some(f)) => { let _ = run_wasm(mut p, f, [])? }
+        .Ok(.Some(f)) => if p.web.api.wasm.store.funcs[f].kind is .Outside(k) { let _ = call_outside(mut p, f, k, [])? } else {
+            let x = begin_wasm(mut p, f, [])?
+            let _ = go_on_with(mut p, x, false)?
+        }
         .Ok(.None) => {}
         .Err(t) => fail js.new_error(mut p, .RuntimeError, "WebAssembly.Instance(): ${t.message()}")
     }

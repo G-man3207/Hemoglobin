@@ -1,0 +1,637 @@
+/// TLS 1.2 for servers that know nothing newer, and of it only what still counts as safe: a fresh key for
+/// each connection (ECDHE), signed by the server, and ciphers that notice changes (RFC 5246, 5288, 7627,
+/// 7905, 8422). Certificates, signatures and the ciphers themselves are those of the package `tls`.
+///
+/// Whoever sits in between can make the first try with TLS 1.3 fail. So this one says that it is a second
+/// try, and ends when the server turns out to know better (RFC 7507, RFC 8446 §4.1.3).
+namespace hemo.net
+
+/// A connection that is open.
+struct Older {
+    wire: tls.io.Wire
+    keys: Keys
+    /// What arrived and isn't a whole record yet.
+    rx: std.bytes.Bytes
+    over: bool = false
+}
+
+struct Keys { read: Half, write: Half }
+
+/// One direction.
+struct Half {
+    key: tls.AeadKey
+    /// GCM: the first four bytes of every nonce. ChaCha20: what the number of the record is mixed with.
+    iv: [u8; 12]
+    seq: u64 = 0
+}
+
+/// The kinds of records, and of messages in a handshake.
+priv const CHANGE: u8 = 20
+priv const ALERT: u8 = 21
+priv const HANDSHAKE: u8 = 22
+const DATA: u8 = 23
+priv const SERVER_HELLO: u8 = 2
+priv const CERTIFICATE: u8 = 11
+priv const KEY_EXCHANGE: u8 = 12
+priv const CERTIFICATE_REQUEST: u8 = 13
+priv const HELLO_DONE: u8 = 14
+priv const FINISHED: u8 = 20
+
+/// How much text a record holds, and how much a cipher adds to it at the most.
+const MAX_TEXT: u64 = 16384
+priv const MAX_EXTRA: u64 = 2048
+/// No server says more before it is ready.
+priv const MAX_HANDSHAKE: u64 = 256 * 1024
+
+@derive(Copy)
+struct Suite {
+    code: u16
+    /// Whether the server signs with a key on a curve, and not with one of RSA.
+    curve: bool
+    hash: tls.HashAlg
+    aead: tls.AeadAlg
+}
+
+const SUITES: [Suite; 6] = [
+    Suite { code: 0xC02B, curve: true, hash: .Sha256, aead: .Aes128Gcm },
+    Suite { code: 0xC02F, curve: false, hash: .Sha256, aead: .Aes128Gcm },
+    Suite { code: 0xCCA9, curve: true, hash: .Sha256, aead: .ChaCha20Poly1305 },
+    Suite { code: 0xCCA8, curve: false, hash: .Sha256, aead: .ChaCha20Poly1305 },
+    Suite { code: 0xC02C, curve: true, hash: .Sha384, aead: .Aes256Gcm },
+    Suite { code: 0xC030, curve: false, hash: .Sha384, aead: .Aes256Gcm },
+]
+
+/// "This is a second try with an older version."
+priv const FALLBACK: u16 = 0x5600
+
+/// `signature_algorithms`: ECDSA, RSA-PSS and the older RSA, with SHA-256, 384 and 512.
+priv const SIGNATURES: [u16; 9] = [0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0603, 0x0806, 0x0601]
+priv const X25519: u16 = 29
+priv const P256: u16 = 23
+priv const P384: u16 = 24
+
+// --- The handshake ------------------------------------------------------------------------------
+
+/// What there is before the keys. It only gets and gives bytes, so that tests can replay a server.
+struct Shake {
+    host: tls.ServerName
+    /// Random bytes: 32 for the server, 48 for our half of the key.
+    random: Vec<u8>
+    now: std.time.Timestamp
+    /// All messages so far, as both sides see them.
+    said: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Records that aren't complete, and messages that aren't.
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    inbox: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The message that has to come next.
+    next: u8 = SERVER_HELLO
+    suite: Suite
+    server_random: Vec<u8> = []
+    /// RFC 7627: the secret depends on the whole handshake.
+    extended: bool = false
+    certificates: Vec<u8> = []
+    key: Option<tls.PublicKey> = .None
+    asked: bool = false
+    /// The curve the server chose, and its half of the key.
+    group: u16 = 0
+    share: Vec<u8> = []
+    secret: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The server's records are encrypted from now on.
+    changed: bool = false
+}
+
+priv fn wrong(what: str) -> Error { .Failed("it breaks the rules of TLS 1.2 ($what)") }
+
+/// Reads numbers and byte strings out of a message.
+priv struct Cut { bytes: Vec<u8>, at: u64 = 0 }
+
+priv fn Cut.take(mut c: Cut, n: u64) -> Vec<u8> fails { Error } {
+    if n > c.bytes.len() - c.at { fail wrong("a message is too short") }
+    c.at += n
+    c.bytes[c.at - n..c.at].to_vec()
+}
+
+priv fn Cut.number(mut c: Cut, size: u64) -> u64 fails { Error } {
+    let out: u64 = 0
+    for b in c.take(size)? { out = out << 8 | b.to_u64() }
+    out
+}
+
+/// Bytes with their length in front, which itself takes `size` bytes.
+priv fn Cut.block(mut c: Cut, size: u64) -> Vec<u8> fails { Error } {
+    let n = c.number(size)?
+    c.take(n)?
+}
+
+priv fn Cut.end(c: Cut) fails { Error } { if c.at != c.bytes.len() { fail wrong("a message is too long") } }
+
+priv fn put_block(mut out: std.bytes.Bytes, size: u64, bytes: [u8]) {
+    for i in 0..size { out.push_byte((bytes.len >> 8 * (size - 1 - i) & 0xFF).to_u8()) }
+    out.push_bytes(bytes)
+}
+
+priv fn put_extension(mut out: std.bytes.Bytes, id: u16, body: [u8]) {
+    out.push_u16_be(id)
+    put_block(mut out, 2, body)
+}
+
+priv fn u16s(list: [u16]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in list {
+        out.push((x >> 8).to_u8())
+        out.push((x & 0xFF).to_u8())
+    }
+    out
+}
+
+/// A message in a record of its own, in the clear.
+priv fn Shake.say(mut s: Shake, kind: u8, body: [u8], mut tx: std.bytes.Bytes) {
+    let message = std.bytes.Bytes.new()
+    message.push_byte(kind)
+    put_block(mut message, 3, body)
+    s.said.push_bytes(message.view_of())
+    put_record(mut tx, HANDSHAKE, message.view_of())
+}
+
+priv fn put_record(mut tx: std.bytes.Bytes, kind: u8, body: [u8]) {
+    tx.push_byte(kind)
+    tx.push_u16_be(0x0303)
+    put_block(mut tx, 2, body)
+}
+
+/// Says hello.
+fn Shake.begin(mut s: Shake, mut tx: std.bytes.Bytes) {
+    let m = std.bytes.Bytes.new()
+    m.push_u16_be(0x0303)
+    m.push_bytes(s.random[..32])
+    m.push_byte(0)
+    let suites = [x.code for x in SUITES]
+    suites.push(FALLBACK)
+    put_block(mut m, 2, u16s(suites))
+    // No compression.
+    m.push_bytes([1, 0])
+    let e = std.bytes.Bytes.new()
+    if s.host is .Dns { name } {
+        let list = std.bytes.Bytes.new()
+        list.push_byte(0)
+        put_block(mut list, 2, name)
+        let body = std.bytes.Bytes.new()
+        put_block(mut body, 2, list.view_of())
+        put_extension(mut e, 0, body.view_of())
+    }
+    for (id, list) in [(10u16, u16s([X25519, P256, P384])), (13, u16s(SIGNATURES)), (16, std.bytes.of_str("\u{8}http/1.1"))] {
+        let body = std.bytes.Bytes.new()
+        put_block(mut body, 2, list)
+        put_extension(mut e, id, body.view_of())
+    }
+    // Points as they are, the extended secret, and that this is no renegotiation.
+    put_extension(mut e, 11, [1, 0])
+    put_extension(mut e, 23, [])
+    put_extension(mut e, 0xFF01, [0])
+    put_block(mut m, 2, e.view_of())
+    s.say(1, m.view_of(), mut tx)
+}
+
+/// Goes on with what has arrived. Answers the keys once both sides are ready.
+fn Shake.hear(mut s: Shake, roots: tls.TrustStore, bytes: [u8], mut tx: std.bytes.Bytes) -> Option<Keys> fails { Error } {
+    s.rx.push_bytes(bytes)
+    while record_in(s.rx, s.changed)? is .Some((kind, end)) {
+        if s.changed {
+            // The first one with the new key is the last of the handshake.
+            let keys = s.keys()
+            let body = s.rx.view_range(5, end).to_vec()
+            let r = try s.finish(mut keys, kind, body)
+            if r is .Err(e) {
+                keys.wipe()
+                fail e
+            }
+            s.rx.consume(end)
+            return .Some(keys)
+        }
+        let body = s.rx.view_range(5, end).to_vec()
+        s.rx.consume(end)
+        match kind {
+            ALERT => check_alert(body)?
+            CHANGE => {
+                if body != [1u8] || s.next != FINISHED || !s.inbox.is_empty() { fail wrong("it changes keys too early") }
+                s.changed = true
+            }
+            HANDSHAKE => {
+                if body.is_empty() { fail wrong("an empty record") }
+                s.inbox.push_bytes(body)
+                while s.inbox.len() >= 4 {
+                    let n = std.bytes.load_u32_be(s.inbox.view_of(), 0) & 0xFF_FFFF
+                    if n.to_u64() + s.said.len() > MAX_HANDSHAKE { fail wrong("a message is too long") }
+                    if s.inbox.len() < 4 + n.to_u64() { break }
+                    let message = s.inbox.view_range(0, 4 + n.to_u64()).to_vec()
+                    s.inbox.consume(message.len())
+                    s.message(roots, message, mut tx)?
+                }
+            }
+            _ => fail wrong("a record of kind $kind")
+        }
+    }
+    .None
+}
+
+/// The kind of the first record in `rx` and where it ends, once all of it is there.
+fn record_in(rx: std.bytes.Bytes, sealed: bool) -> Option<(u8, u64)> fails { Error } {
+    if rx.len() < 5 { return .None }
+    let head = rx.view_of()
+    let n = head[3].to_u64() << 8 | head[4].to_u64()
+    if head[1] != 3 || head[0] < CHANGE || head[0] > DATA { fail .Failed("it doesn't speak TLS; is it http:?") }
+    // Those before the keys may still name an older version.
+    if sealed && head[2] != 3 { fail wrong("a record of another version") }
+    if n > MAX_TEXT + MAX_EXTRA { fail wrong("a record is too long") }
+    if rx.len() < 5 + n { .None } else { .Some((head[0], 5 + n)) }
+}
+
+/// `unrecognized_name` as a warning means nothing. Everything else is the end.
+priv fn check_alert(body: [u8]) fails { Error } {
+    if body.len != 2 { fail wrong("an alert of ${body.len} bytes") }
+    match body[1] {
+        112 if body[0] == 1 => {}
+        86 => fail .Failed("it knows a newer TLS than what came through, so somebody may be in between")
+        40 | 70 | 71 => fail .Failed("it shares no safe TLS version or cipher with us")
+        code => fail .Failed("it refuses the TLS connection (alert $code)")
+    }
+}
+
+/// One message of the server, with its head.
+priv fn Shake.message(mut s: Shake, roots: tls.TrustStore, message: Vec<u8>, mut tx: std.bytes.Bytes) fails { Error } {
+    let kind = message[0]
+    // It may ask for a certificate of ours, and asks again for a hello when it wants to.
+    if kind == 0 { return }
+    if kind != s.next && !(kind == CERTIFICATE_REQUEST && s.next == HELLO_DONE && !s.asked) { fail wrong("message $kind instead of ${s.next}") }
+    let c = Cut { bytes: message[4..].to_vec() }
+    match kind {
+        SERVER_HELLO => {
+            s.hello(mut c)?
+            s.next = CERTIFICATE
+        }
+        CERTIFICATE => {
+            s.check_certificates(roots, mut c)?
+            s.next = KEY_EXCHANGE
+        }
+        KEY_EXCHANGE => {
+            s.exchange(mut c)?
+            s.next = HELLO_DONE
+        }
+        CERTIFICATE_REQUEST => {
+            s.asked = true
+            s.said.push_bytes(message)
+            return
+        }
+        _ => {
+            c.end()?
+            s.said.push_bytes(message)
+            s.answer(mut tx)?
+            s.next = FINISHED
+            return
+        }
+    }
+    c.end()?
+    s.said.push_bytes(message)
+}
+
+priv fn Shake.hello(mut s: Shake, mut c: Cut) fails { Error } {
+    let version = c.number(2)?
+    if version != 0x0303 { fail .Failed("it only speaks versions of TLS that are not safe any more") }
+    s.server_random = c.take(32)?
+    // A server that knows TLS 1.3 says so here, where nobody in between can change it.
+    if std.bytes.eq(s.server_random[24..31], b"DOWNGRD") { fail .Failed("it knows a newer TLS than what came through, so somebody may be in between") }
+    let _ = c.block(1)?
+    let code = c.number(2)?
+    let i = SUITES.find_index({ x => x.code.to_u64() == code }) ?? fail wrong("a cipher that nobody offered")
+    s.suite = SUITES[i]
+    if c.number(1)? != 0 { fail wrong("compression") }
+    let safe = false
+    if c.at < c.bytes.len() {
+        let all = Cut { bytes: c.block(2)? }
+        let seen: Vec<u64> = []
+        while all.at < all.bytes.len() {
+            let id = all.number(2)?
+            let body = all.block(2)?
+            if seen.contains(id) { fail wrong("an extension comes twice") }
+            seen.push(id)
+            match id {
+                0xFF01 => {
+                    if body != [0u8] { fail wrong("a renegotiation that never was") }
+                    safe = true
+                }
+                16 => if body != std.bytes.of_str("\0\u{9}\u{8}http/1.1") { fail wrong("a protocol that nobody offered") }
+                23 => s.extended = true
+                0 | 11 => {}
+                _ => fail wrong("an extension that nobody asked for")
+            }
+        }
+    }
+    if !safe { fail .Failed("its TLS has a known hole (no secure renegotiation)") }
+}
+
+/// Reads the certificates and checks that the first is the server's, and that somebody we trust says so.
+priv fn Shake.check_certificates(mut s: Shake, roots: tls.TrustStore, mut c: Cut) fails { Error } {
+    let list = Cut { bytes: c.block(3)? }
+    let spans: Vec<std.bytes.Span> = []
+    while list.at < list.bytes.len() {
+        let one = list.block(3)?
+        spans.push(std.bytes.Span { off: s.certificates.len().to_u32(), len: one.len().to_u32() })
+        s.certificates.append_copy(one)
+    }
+    let found = tls.verify_server_chain(roots, s.certificates, spans, s.host, s.now) catch { tls.CertRejected { fault, depth } => fail .Failed(tls_error(tls.Error.Cert { fault, depth })) }
+    // The key lies in the first of them, which starts where they all do.
+    if (found.leaf.key is .Rsa { .. }) == s.suite.curve { fail wrong("a certificate for another cipher") }
+    s.key = .Some(found.leaf.key)
+}
+
+/// The server's half of the key, and its signature.
+priv fn Shake.exchange(mut s: Shake, mut c: Cut) fails { Error } {
+    if c.number(1)? != 3 { fail wrong("a curve without a name") }
+    s.group = c.number(2)?.to_u16()
+    s.share = c.block(1)?
+    let signed = s.random[..32].to_vec()
+    signed.append_copy(s.server_random)
+    signed.push_bytes(c.bytes[..c.at])
+    let scheme = c.number(2)?.to_u16()
+    let signature = c.block(2)?
+    let hash: tls.HashAlg = match scheme >> 8 { 4 => .Sha256, 5 => .Sha384, _ => .Sha512 }
+    if !SIGNATURES.any({ x => x == scheme }) { fail wrong("a signature of a kind that nobody offered") }
+    let how: tls.SigAlg = if tls.SigScheme.from_code(scheme) is .Some(x) && scheme >> 8 == 8 { x.alg() } else if scheme & 0xFF == 1 { .RsaPkcs1 { hash } } else { .Ecdsa { hash } }
+    let key = s.key ?? fail wrong("no certificate")
+    tls.verify_signature(how, key, s.certificates, signed, signature) catch { tls.BadSignature { .. } => fail wrong("a wrong signature") }
+}
+
+/// Our half of the key, and that we are ready.
+priv fn Shake.answer(mut s: Shake, mut tx: std.bytes.Bytes) fails { Error } {
+    // Without a certificate of ours.
+    if s.asked { s.say(CERTIFICATE, [0, 0, 0], mut tx) }
+    let ours = std.bytes.Bytes.new()
+    let shared = std.bytes.Bytes.new()
+    let d: [u8; 48] = [0; 48]
+    for i in 0..48u64 { d[i] = s.random[32 + i] }
+    let small: [u8; 32] = [0; 32]
+    for i in 0..32u64 { small[i] = d[i] }
+    let bad = wrong("a wrong half of the key")
+    match s.group {
+        X25519 => {
+            if s.share.len() != 32 { fail bad }
+            let theirs: [u8; 32] = [0; 32]
+            for i in 0..32u64 { theirs[i] = s.share[i] }
+            ours.push_bytes(std.crypto.x25519_public(small))
+            shared.push_bytes(std.crypto.x25519_shared(small, theirs) catch { _ => fail bad })
+        }
+        P256 => {
+            if !tls.p256_scalar_valid(small) { fail .Failed("the random numbers were no good; try again") }
+            tls.p256_public(small, mut ours)
+            let x = tls.p256_shared(small, s.share) catch { tls.BadKeyShare { .. } => fail bad }
+            shared.push_bytes(x.expose())
+            x.wipe()
+        }
+        P384 => {
+            if !tls.p384_scalar_valid(d) { fail .Failed("the random numbers were no good; try again") }
+            tls.p384_public(d, mut ours)
+            let x = tls.p384_shared(d, s.share) catch { tls.BadKeyShare { .. } => fail bad }
+            shared.push_bytes(x.expose())
+            x.wipe()
+        }
+        _ => fail wrong("a curve that nobody offered")
+    }
+    let body = std.bytes.Bytes.new()
+    put_block(mut body, 1, ours.view_of())
+    s.say(16, body.view_of(), mut tx)
+    let seed: Vec<u8> = if s.extended { s.digest() } else { [] }
+    if !s.extended {
+        seed.push_bytes(s.random[..32])
+        seed.append_copy(s.server_random)
+    }
+    s.secret = expand(s.suite.hash, shared.view_of(), if s.extended { "extended master secret" } else { "master secret" }, seed, 48)
+    shared.zeroize()
+    put_record(mut tx, CHANGE, [1])
+    let proof = expand(s.suite.hash, s.secret.view_of(), "client finished", s.digest(), 12)
+    let message = std.bytes.Bytes.new()
+    message.push_byte(FINISHED)
+    put_block(mut message, 3, proof.view_of())
+    s.said.push_bytes(message.view_of())
+    let keys = s.keys()
+    keys.write.seal(HANDSHAKE, message.view_of(), mut tx)
+    keys.wipe()
+}
+
+/// The last word of the server: it saw the same handshake.
+priv fn Shake.finish(s: Shake, mut keys: Keys, kind: u8, body: [u8]) fails { Error } {
+    // Ours was the first with its key.
+    keys.write.seq = 1
+    let got = std.bytes.Bytes.new()
+    keys.read.open(kind, body, mut got)?
+    if kind == ALERT { check_alert(got.view_of())? }
+    let proof = expand(s.suite.hash, s.secret.view_of(), "server finished", s.digest(), 12)
+    let want = std.bytes.Bytes.new()
+    want.push_byte(FINISHED)
+    put_block(mut want, 3, proof.view_of())
+    if kind != HANDSHAKE || !std.crypto.ct_eq(got.view_of(), want.view_of()) { fail wrong("the handshake was changed on its way") }
+}
+
+priv fn Shake.digest(s: Shake) -> Vec<u8> {
+    let out: Vec<u8> = Vec.zeroed_u8(s.suite.hash.len())
+    tls.hash_into(s.suite.hash, s.said.view_of(), mut out)
+    out
+}
+
+/// The keys of both directions.
+priv fn Shake.keys(s: Shake) -> Keys {
+    let seed = s.server_random.clone()
+    seed.push_bytes(s.random[..32])
+    let k = s.suite.aead.key_len()
+    let salt: u64 = if s.suite.aead is .ChaCha20Poly1305 { 12 } else { 4 }
+    let all = expand(s.suite.hash, s.secret.view_of(), "key expansion", seed, 2 * k + 2 * salt)
+    let write = Half.new(s.suite.aead, all.view_range(0, k), all.view_range(2 * k, 2 * k + salt))
+    let read = Half.new(s.suite.aead, all.view_range(k, 2 * k), all.view_range(2 * k + salt, 2 * k + 2 * salt))
+    all.zeroize()
+    Keys { read, write }
+}
+
+/// The function that makes keys out of secrets (RFC 5246 §5).
+priv fn expand(hash: tls.HashAlg, secret: [u8], label: str, seed: [u8], size: u64) -> std.bytes.Bytes {
+    let start = std.bytes.of_str(label)
+    start.push_bytes(seed)
+    let out = std.bytes.Bytes.new()
+    let a = start.clone()
+    let block: Vec<u8> = Vec.zeroed_u8(hash.len())
+    while out.len() < size {
+        tls.hmac_into(hash, secret, a, mut block)
+        a = block.clone()
+        let both = a.clone()
+        both.append_copy(start)
+        tls.hmac_into(hash, secret, both, mut block)
+        out.push_bytes(block[..std.num.min(block.len(), size - out.len())])
+    }
+    out
+}
+
+fn Keys.wipe(move k: Keys) {
+    let Keys { read, write } = move k
+    read.wipe()
+    write.wipe()
+}
+
+// --- Records ------------------------------------------------------------------------------------
+
+priv fn Half.new(alg: tls.AeadAlg, key: [u8], salt: [u8]) -> Half {
+    let iv: [u8; 12] = [0; 12]
+    for i in 0..salt.len { iv[i] = salt[i] }
+    Half { key: tls.AeadKey.new(alg, key), iv }
+}
+
+priv fn Half.wipe(move h: Half) {
+    let Half { key, .. } = move h
+    key.wipe()
+}
+
+/// The nonce of the next record: with GCM its last eight bytes travel along.
+priv fn Half.nonce(h: Half, sent: [u8]) -> [u8; 12] {
+    let out = h.iv
+    for i in 0..8u64 { out[4 + i] = if h.key.alg() is .ChaCha20Poly1305 { h.iv[4 + i] ^ (h.seq >> 8 * (7 - i) & 0xFF).to_u8() } else { sent[i] } }
+    out
+}
+
+/// What else the cipher vouches for: which record it is, its kind and the length of its text.
+priv fn Half.around(h: Half, kind: u8, len: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_be(h.seq)
+    out.push_byte(kind)
+    out.push_u16_be(0x0303)
+    out.push_u16_be(len.to_u16())
+    out
+}
+
+/// Adds a record with this text to `tx`.
+fn Half.seal(mut h: Half, kind: u8, text: [u8], mut tx: std.bytes.Bytes) {
+    let body = std.bytes.Bytes.new()
+    let number = std.bytes.Bytes.new()
+    number.push_u64_be(h.seq)
+    if !(h.key.alg() is .ChaCha20Poly1305) { body.push_bytes(number.view_of()) }
+    h.key.seal(h.nonce(number.view_of()), h.around(kind, text.len).view_of(), text, mut body)
+    h.seq += 1
+    put_record(mut tx, kind, body.view_of())
+}
+
+/// Adds the text of a record to `out`, if nobody changed it.
+fn Half.open(mut h: Half, kind: u8, body: [u8], mut out: std.bytes.Bytes) fails { Error } {
+    let sent: u64 = if h.key.alg() is .ChaCha20Poly1305 { 0 } else { 8 }
+    if body.len < sent + 16 || body.len > sent + 16 + MAX_TEXT { fail wrong("a record of a wrong length") }
+    let text = body.len - sent - 16
+    h.key.open(h.nonce(body), h.around(kind, text).view_of(), body[sent..], mut out) catch { tls.BadTag { .. } => fail wrong("a record was changed on its way") }
+    h.seq += 1
+}
+
+// --- On the wire --------------------------------------------------------------------------------
+
+/// The handshake with a server that has no TLS 1.3.
+fn Net.encrypt_older(n: Net, mut h: Hand, move fd: std.os.Fd, host: str, until: u64) -> Older from {} needs { Outside } fails { Error } {
+    let wire = tls.io.Wire.new(move fd)
+    let r = try n.shake_older(mut h, mut wire, host, until)
+    match move r {
+        .Ok((keys, rx)) => Older { wire, keys, rx }
+        .Err(e) => {
+            wire.close()
+            fail e
+        }
+    }
+}
+
+priv fn Net.shake_older(n: Net, mut h: Hand, mut wire: tls.io.Wire, host: str, until: u64) -> (Keys, std.bytes.Bytes) needs { Outside } fails { Error } {
+    let name = tls.ServerName.parse(host) catch { tls.BadServerName { .. } => fail .Failed("$host is not a name a server can have") }
+    let random = std.sys.Random.bytes(80) ?? []
+    if random.len() != 80 { fail .Failed("The system gives no random numbers") }
+    let s = Shake { host: name, random, now: std.sys.Clock.wall(), suite: SUITES[0] }
+    let tx = std.bytes.Bytes.new()
+    s.begin(mut tx)
+    let rx = std.bytes.Bytes.new()
+    let roots = n.roots()?
+    let r: Result<Keys, Error> = try {
+        loop {
+            wire.queue_write(tx.view_of())
+            tx.clear()
+            let sent = wire.drain() catch { e => fail Error.Failed("Could not connect to $host: ${tls_error(e)}") }
+            let want: std.sys.InterestFlag = if sent { .Readable } else { .Writable }
+            if !h.wait_ready(n, wire.borrow(), want, until)? { fail Error.Failed("Could not connect to $host: it doesn't finish the TLS handshake") }
+            if !sent { continue }
+            match wire.receive() {
+                .Moved { .. } => wire.take_read(mut rx)
+                .Blocked => continue
+                .Ended => fail Error.Failed("Could not connect to $host: it closed the connection")
+                .Failed { error } => fail Error.Failed("Could not connect to $host: ${tls_error(error)}")
+            }
+            let got = std.sync.Shared.with(roots, { r => try s.hear(r, rx.view_of(), mut tx) })
+            rx.clear()
+            match move got {
+                .Ok(.Some(keys)) => break keys
+                .Ok(.None) => {}
+                .Err(.Failed(why)) => fail Error.Failed("Could not connect to $host: $why")
+                .Err(.Aborted) => fail Error.Aborted
+            }
+        }
+    }
+    roots.release()
+    (r?, s.rx)
+}
+
+fn Older.borrow(o: Older) -> std.os.BorrowedFd from { o } { o.wire.borrow() }
+
+/// Sends some of `bytes`, and answers how many it took.
+fn Older.write(mut o: Older, bytes: [u8]) -> u64 {
+    if o.over || o.wire.wants_write() { return 0 }
+    let tx = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < bytes.len {
+        let end = std.num.min(bytes.len, at + MAX_TEXT)
+        o.keys.write.seal(DATA, bytes[at..end], mut tx)
+        at = end
+    }
+    o.wire.queue_write(tx.view_of())
+    at
+}
+
+/// Adds what the server sent to `out`.
+fn Older.read(mut o: Older, mut out: std.bytes.Bytes) -> tls.io.Flow needs { Outside } fails { Error } {
+    let before = out.len()
+    while !o.over {
+        while record_in(o.rx, true)? is .Some((kind, end)) {
+            let body = o.rx.view_range(5, end).to_vec()
+            o.rx.consume(end)
+            if kind == DATA {
+                o.keys.read.open(kind, body, mut out)?
+                continue
+            }
+            let text = std.bytes.Bytes.new()
+            o.keys.read.open(kind, body, mut text)?
+            match kind {
+                // `close_notify`: that was all.
+                ALERT if text.len() == 2 && text.view_of()[1] == 0 => { o.over = true; break }
+                ALERT => check_alert(text.view_of())?
+                // It wants to start over. We never do, and most servers go on without.
+                HANDSHAKE if std.bytes.eq(text.view_of(), [0, 0, 0, 0]) => {
+                    let tx = std.bytes.Bytes.new()
+                    o.keys.write.seal(ALERT, [1, 100], mut tx)
+                    o.wire.queue_write(tx.view_of())
+                }
+                _ => fail wrong("a record of kind $kind")
+            }
+        }
+        if out.len() > before { return .Moved { n: out.len() - before } }
+        if o.over { break }
+        match o.wire.receive() {
+            .Moved { .. } => o.wire.take_read(mut o.rx)
+            // Without a last word something may be missing.
+            .Ended => return .Failed { error: tls.Error.Truncated { at: .Connected } }
+            other => return other
+        }
+    }
+    .Ended
+}
+
+fn Older.close(move o: Older) needs { Outside } {
+    let Older { wire, keys, .. } = move o
+    keys.wipe()
+    wire.close()
+}

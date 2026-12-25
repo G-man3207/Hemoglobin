@@ -92,21 +92,25 @@ def patterns(words, shapes, calendar, clocks):
     for key, pattern in formats['availableFormats'].items():
         # Calendars with eras of their own have `yyyy` where others have `y`.
         short = key.replace('yyyy', 'y')
-        if set(key) <= set(FIELDS) and not re.search('EB|vvvv', key) and (short == key or short not in formats['availableFormats']): shapes[short] = quoted(pattern)
+        if set(key) <= set(FIELDS) and not re.search('EB|vvvv', key) and (short == key or short not in formats['availableFormats']):
+            # Swiss German has the year of the week once, where everybody has the year.
+            shapes[short] = quoted(pattern).replace('Y', 'y')
     shapes['G'] = 'G'
     # Scripts ask for `EEE` and never for `E`, so how wide that is in the pattern doesn't matter.
     for key, pattern in shapes.items():
         shapes[key] = re.sub(r"'[^']*'|G+|E+|c+", lambda m: m[0] if m[0][0] == "'" or 'EE' in key and m[0][0] != 'G' else m[0][0], pattern)
-    # Between two days, between longer parts, and between a date with a time and another.
+    # Between two days, between longer parts, between a date with a time and another, and between two times.
     ends = formats['intervalFormats']
-    words['dash0'], words['dash1'], words['dash2'] = dash(ends['d']['d']), dash(ends['yMMMd']['y']), dash(ends['intervalFormatFallback'].replace('{0}', 'd').replace('{1}', 'd'))
+    for i, pattern in enumerate((ends['d']['d'], ends['yMMMd']['y'], ends['intervalFormatFallback'].replace('{0}', 'd').replace('{1}', 'd'), ends['Hm']['H'])):
+        words[f'dash{i}'] = dash(pattern)
     words['join'] = plain(clocks['dateTimeFormats']['medium']).replace('{0}', '0').replace('{1}', '1')
     # Nothing where the pattern for the same fields says it already.
     for i, key in enumerate(('yMMMMEEEEd', 'yMMMMd', 'yMMMd')):
         if shapes.get(key) == words[f'date{i}']: words[f'date{i}'] = ''
     # With a time zone, people ask for what the style shows.
     long = quoted(calendar['timeFormats']['long'])
-    if 'B' not in long: shapes['hmsv' if 'h' in long or 'K' in long else 'Hmsv'] = long.replace('z', 'v')
+    letters = {letter for letter, _ in split(long)}
+    if 'B' not in letters: shapes['hmsv' if letters & set('hK') else 'Hmsv'] = long.replace('z', 'v')
     for field, item in zip('GyMEdhmsv', ('Era', 'Year', 'Month', 'Day-Of-Week', 'Day', 'Hour', 'Minute', 'Second', 'Timezone')):
         words['+' + field] = re.sub(r'[{}]', '', formats['appendItems'][item])
 
@@ -197,8 +201,8 @@ def numbers(words, tag):
                           s['percentSign'], s['nan'], s['exponential'], s['approximatelySign'], x[f'miscPatterns-numberSystem-{system}']['range'][3:-3],
                           s.get('currencyDecimal', s['decimal']), s.get('currencyGroup', s['group'])])
         amount = ';'.join(below(p) for p in (x[f'percentFormats-numberSystem-{system}']['standard'], money['standard'], money['accounting']))
-        if system == 'latn' or signs != words['number']: words['number' + end] = signs
-        if system == 'latn' or amount != words['amount']: words['amount' + end] = amount
+        if system in ('latn', own) or signs != words['number']: words['number' + end] = signs
+        if system in ('latn', own) or amount != words['amount']: words['amount' + end] = amount
     for i, width in enumerate(('long', 'short')):
         words[f'compact{i}'] = compact(x[f'decimalFormats-numberSystem-{own}'][width]['decimalFormat'], tag.split('-')[0])
     # Symbols that differ from those of the parent, or after `*` those that aren't the code itself.
@@ -298,10 +302,10 @@ rows = {'': (common(0), common(1))}
 for t in sorted(full, key=lambda t: (len(line(t)), t)):
     chain = line(t)
     shapes, words = full[t]
-    lost = {k for c in chain for k in rows[c][0]} - set(shapes)
-    if lost and '--sizes' in sys.argv: print('lost', t, lost, file=sys.stderr)
     above, own, n = {k: v for c in reversed(chain) for k, v in rows[c][0].items()}, {}, -1
-    want = {key: [fitted({**above, **shapes}, w) for w in variants(key)] for key in shapes}
+    # What only the parent has would show here too, so it gets what this one shows without it.
+    for key in set(above) - set(shapes): shapes = {**shapes, key: fitted(full[t][0], widths(key)) or above[key]}
+    want = {key: [fitted(full[t][0], w) for w in variants(key)] for key in shapes}
     while n < len(own):
         # What is put in can change what others get.
         n = len(own)

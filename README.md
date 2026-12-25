@@ -104,6 +104,8 @@ The driver takes BiDi, too, at `ws://127.0.0.1:4444/session`.
 
 A plugin is a folder in `~/.config/hemo/plugins` with a `plugin.json` that says which pages and requests it is about. `page.js` runs in those pages. `main.js` runs on its own and gets `hemo`: `hemo.command(name, help, f)` adds a command to the command line, to MCP and to the window at once, and `hemo.on('request', f)` can block or redirect requests. `plugin/plugins.blood` has the details.
 
+One to use and to learn from is `plugin/examples/blocker`: copied there, it keeps out ads and trackers.
+
 ## How it is built
 
 <img src="docs/assets/processes.svg" alt="Pages, frames and workers each run in a sealed process and only exchange messages with the browser process, which alone reaches the network, files and the window.">

@@ -6,14 +6,16 @@ enum Source {
     Classic { text: str, url: str, line: u32 }
     /// A module whose whole graph is there.
     Module(u32)
-    /// It didn't come, or isn't valid.
+    /// A module that can't run, and what it throws instead.
+    Broken(js.Value)
+    /// It didn't come.
     Missing
 }
 
 enum ModuleState {
     Loading
     Ready(u32)
-    /// With the exception that importing it throws.
+    /// It isn't valid. Whoever imports it gets this exception.
     Failed(js.Value)
 }
 
@@ -28,16 +30,12 @@ struct Root {
 @derive(Copy)
 enum Waiter {
     Script(dom.NodeId)
+    /// `<link rel=modulepreload>`, which only wants the module itself.
+    Hint(dom.NodeId)
     /// The promise of `import()`.
     Import(js.Object)
     /// This page is one.
     Worker
-}
-
-/// `<script type=importmap>`
-struct ImportMap {
-    names: Vec<(str, str)>
-    scopes: Vec<(str, Vec<(str, str)>)>
 }
 
 @derive(Copy, Eq)
@@ -76,20 +74,27 @@ fn Page.prepare(mut p: Page, n: dom.NodeId, by_parser: bool) {
     let space = p.dom.nodes[n.i].space
     if !(space is .Html | .Svg) { return }
     let has_source = source_of(p.dom, n).is_some()
-    let text = p.dom.text_content(n)
-    if !has_source && text.is_empty() { return }
+    let text = web.own_text(p.dom, n)
+    let kind = script_kind(attr_of(p.dom, n, "type"), if space == .Html { attr_of(p.dom, n, "language") } else { .None })
+    let is_async = p.dom.has_attr(n, "async") || !by_parser && flags & dom.FORCE_ASYNC != 0
+    if kind == .Data || !has_source && text.is_empty() {
+        // Another script may make it one that runs.
+        if by_parser && !is_async { p.dom.nodes[n.i].flags |= dom.FORCE_ASYNC }
+        return
+    }
     p.dom.nodes[n.i].flags |= dom.STARTED
     let nonce = p.nonce_of(n)
     let ask = PolicyAsk { directive: "script-src-elem", text: text.clone(), nonce: nonce.clone(), integrity: p.dom.attr_or_empty(n, "integrity"), by_script: !by_parser, node: n }
-    let kind = script_kind(attr_of(p.dom, n, "type"), if space == .Html { attr_of(p.dom, n, "language") } else { .None })
-    if kind == .Data || kind == .Classic && p.dom.has_attr(n, "nomodule") { return }
+    if kind == .Classic && (p.dom.has_attr(n, "nomodule") || is_for_event(p.dom, n)) { return }
     if !has_source && !p.allows(ask) { return }
     if kind == .ImportMap {
-        p.add_import_map(text)
+        if has_source { p.tell(n, "error") } else if (try p.add_import_map(text)) is .Err(e) { p.report(e.value) }
         return
     }
-    let is_async = p.dom.has_attr(n, "async") || !by_parser && flags & dom.FORCE_ASYNC != 0
     let base = web.base_address(p)
+    // The parser is right behind it.
+    let line = if by_parser { std.num.max(p.loader.parser.line().saturating_sub((text.split("\n").len() - 1).to_u32()), 1) } else { 1 }
+    if !has_source && nonce != "" { p.loader.nonce = nonce.clone() }
     if has_source {
         let address = if source_of(p.dom, n) is .Some(x) { x.trim() } else { "" }
         let found: Option<url.Url> = if address == "" { .None } else { web.resolve(p, address) }
@@ -101,29 +106,19 @@ fn Page.prepare(mut p: Page, n: dom.NodeId, by_parser: bool) {
             p.tell(n, "error")
             return
         }
-        // What a module imports goes by its nonce.
-        if kind == .Module && nonce != "" { p.loader.nonce = nonce }
+        if nonce != "" { p.loader.nonce = nonce }
         if kind == .Module {
-            let key = p.want_module(u.text(), "", .Some(n))
-            p.loader.roots.push(Root { who: .Script(n), key, module: 0 })
+            p.wait_for(.Script(n), p.want_module(u.text(), "", .Some(n), .SameOrigin), 0)
         } else {
             p.load(u.text(), .Script, .Script(n), p.manner_of(n), p.dom.attr_or_empty(n, "integrity"))
         }
     } else if kind == .Module {
-        match try js.compile_module(mut p, text, base) {
-            .Ok(id) => {
-                p.need(id, base)
-                p.loader.roots.push(Root { who: .Script(n), key: "", module: id })
-            }
-            .Err(e) => {
-                p.report(e.value)
-                return
-            }
+        match try p.new_module(text, base, line, if p.manner_of(n).mode == .Cors { p.manner_of(n).credentials } else { .SameOrigin }) {
+            .Ok(id) => p.wait_for(.Script(n), "", id)
+            .Err(e) => p.loader.sources.insert(n.i, .Broken(e.value))
         }
     } else {
-        // The parser is right behind it.
-        let line = if by_parser { p.loader.parser.line().saturating_sub((text.split("\n").len() - 1).to_u32()) } else { 1 }
-        p.loader.sources.insert(n.i, .Classic { text: move text, url: base, line: std.num.max(line, 1) })
+        p.loader.sources.insert(n.i, .Classic { text: move text, url: base, line })
     }
     // Whose turn it is. A document in XML is there as a whole before its first script runs.
     if by_parser && p.loader.shape == .Xml && !is_async {
@@ -145,7 +140,12 @@ fn Page.prepare(mut p: Page, n: dom.NodeId, by_parser: bool) {
     } else {
         p.block_on(n)
     }
-    p.check_roots()
+}
+
+/// `<script for=x event=y>` ran at events in old versions of Internet Explorer. One for the `load` event of the window is like any other.
+priv fn is_for_event(d: dom.Dom, n: dom.NodeId) -> bool {
+    let (.Some(target), .Some(event)) = (attr_of(d, n, "for"), attr_of(d, n, "event")) else { return false }
+    !(target.trim().ascii_lower_str() == "window" && event.trim().ascii_lower_str() is "onload" | "onload()")
 }
 
 /// The parser stops until this script ran.
@@ -198,12 +198,17 @@ fn Page.run_next_script(mut p: Page) -> bool {
 /// Runs the script of an element as the next thing the page does.
 priv fn Page.run_script(mut p: Page, n: dom.NodeId) {
     let source = p.loader.sources.remove(n.i) ?? .Missing
+    // Meanwhile it went to another document.
+    if p.dom.nodes[n.i].doc != dom.DOCUMENT { return }
     match move source {
         .Missing => p.tell_first(n, "error")
         .Module(id) => {
-            // What it throws comes back as a rejected promise.
-            let _ = js.evaluate_module(mut p, id)
-            p.tell_first(n, "load")
+            js.run_module(mut p, id)
+            if source_of(p.dom, n).is_some() { p.tell_first(n, "load") }
+        }
+        .Broken(e) => {
+            p.report(e)
+            if source_of(p.dom, n).is_some() { p.tell_first(n, "load") }
         }
         .Classic { text, url, line } => match try js.compile_script(mut p, text, url, line) {
             .Err(e) => {
@@ -243,78 +248,88 @@ priv fn Page.run_nested(mut p: Page, n: dom.NodeId) {
 
 // --- Modules ------------------------------------------------------------------------------------
 
+/// Compiles a module, whose text begins in line `line` at `url`, and asks for what it imports.
+fn Page.new_module(mut p: Page, text: str, url: str, line: u32, credentials: Credentials) -> u32 fails { js.Throw } {
+    let id = js.compile_module(mut p, text, url, line)?
+    // A module with a name that means nothing is as bad as one with wrong syntax.
+    let wants: Vec<(str, str)> = []
+    for i in 0..p.vm.modules[id].requests.len() {
+        let (specifier, kind) = (p.vm.modules[id].requests[i].specifier.clone(), p.vm.modules[id].requests[i].kind.clone())
+        p.check_kind(kind)?
+        wants.push((p.resolve_module(specifier, url)?, kind))
+    }
+    let keys = [p.want_module(address, kind, .None, credentials) for (address, kind) in wants]
+    p.loader.needs.insert(id, move keys)
+    id
+}
+
+/// Throws if there are no modules of this kind here.
+priv fn Page.check_kind(mut p: Page, kind: str) fails { js.Throw } {
+    if kind is "" | "json" | "text" || kind == "css" && p.opening.kind != .Worker { return }
+    fail js.type_error(mut p, "Failed to load module script: \"$kind\" is not a valid module type.")
+}
+
 /// Makes sure that a module is there or on its way, and answers its place in `Loader.modules`. `by` is
-/// the element that asks, if one does.
-fn Page.want_module(mut p: Page, address: str, kind: str, by: Option<dom.NodeId>) -> str {
+/// the element that asks, if one does; otherwise `credentials` are those of the script that imports it.
+fn Page.want_module(mut p: Page, address: str, kind: str, by: Option<dom.NodeId>, credentials: Credentials) -> str {
     let key = "$kind $address"
     if p.loader.modules.contains(key) { return key }
-    let directive = match kind { "" => "script-src-elem", "css" => "style-src-elem", _ => "connect-src" }
-    if by.is_none() && !p.allows(PolicyAsk { directive, address: address.clone(), nonce: p.loader.nonce.clone(), by_script: true }) {
-        let e = js.type_error(mut p, "Failed to fetch dynamically imported module: ${shortest(address)}")
-        p.loader.modules.insert(key.clone(), .Failed(e.value))
+    let purpose: Purpose = match kind { "" => .Script, "css" => .Style, "json" => .Json, _ => .Text }
+    if by.is_none() && !p.allows(PolicyAsk { directive: directive_for(purpose), address: address.clone(), nonce: p.loader.nonce.clone(), by_script: true }) {
+        p.loader.gone.insert(key.clone(), "Failed to fetch dynamically imported module: ${shortest(address)}")
         return key
     }
-    p.loader.modules.insert(key.clone(), .Loading)
-    let how = Manner { mode: .Cors, credentials: .SameOrigin, holds: false }
-    let integrity = ""
+    let how = Manner { mode: .Cors, credentials, holds: false }
+    let integrity = p.loader.map.hashes.get_cloned(address) ?? ""
     if by is .Some(n) {
-        if p.dom.attr_or_empty(n, "crossorigin") == "use-credentials" { how.credentials = .Include }
-        integrity = p.dom.attr_or_empty(n, "integrity")
+        if p.manner_of(n).mode == .Cors { how.credentials = p.manner_of(n).credentials }
+        if attr_of(p.dom, n, "integrity") is .Some(own) { integrity = own }
     }
-    p.load(address, .Script, .Module(key.clone()), how, integrity)
+    if how.credentials == .Include { let _ = p.loader.with_cookies.insert(address.clone()) }
+    p.loader.modules.insert(key.clone(), .Loading)
+    p.load(address, purpose, .Module(key.clone()), how, integrity)
     key
 }
 
-/// Notes what a module imports, and asks for it.
-fn Page.need(mut p: Page, module: u32, base: str) {
-    let keys: Vec<str> = []
-    for i in 0..p.vm.modules[module].requests.len() {
-        let specifier = p.vm.modules[module].requests[i].specifier.clone()
-        let kind = p.vm.modules[module].requests[i].kind.clone()
-        match p.resolve_module(specifier, base) {
-            .Some(address) => keys.push(p.want_module(address, kind, .None))
-            .None => {
-                let key = "? $specifier"
-                let e = js.type_error(mut p, unresolved(specifier))
-                p.loader.modules.insert(key.clone(), .Failed(e.value))
-                keys.push(move key)
-            }
-        }
-    }
-    p.loader.needs.insert(module, move keys)
-}
-
-priv fn unresolved(specifier: str) -> str {
-    "Failed to resolve module specifier \"$specifier\". Relative references must start with either \"/\", \"./\", or \"../\"."
+priv fn is_json(type: str) -> bool {
+    let parts = type.split("/")
+    type is "application/json" | "text/json" || type.ends_with("+json") && parts.len() == 2 && parts.all({ x => url.is_token(x) })
 }
 
 fn Page.module_came(mut p: Page, key: str, l: Load) {
-    let kind = key.split(" ")[0]
+    let kind = key[..key.find(" ") ?? 0]
     let type = essence(l.type())
-    let state: ModuleState = .Loading
-    if l.problem.is_some() {
-        state = .Failed(js.type_error(mut p, "Failed to fetch dynamically imported module: ${shortest(l.url)}").value)
-    } else {
-        if p.opening.worker != 0 { p.keep_file(ServiceFile { url: l.asked.clone(), media_type: l.type(), data: l.data.clone() }) }
-        let made: Result<u32, js.Throw> = if kind == "" {
-            if is_javascript(type) {
-                try js.compile_module(mut p, l.text(), l.url)
-            } else {
-                .Err(js.type_error(mut p, "Failed to load module script: Expected a JavaScript-or-Wasm module script but the server responded with a MIME type of \"$type\" for ${shortest(l.url)}."))
-            }
-        } else if kind == "json" {
-            try js.json_module(mut p, l.text(), l.url)
-        } else if kind == "css" {
-            try { js.value_module(mut p, l.url, web.sheet_object(mut p, l.text(), l.url)?) }
-        } else {
-            .Err(js.type_error(mut p, "Invalid import attribute type \"$kind\""))
-        }
-        state = match made { .Ok(id) => .Ready(id), .Err(e) => .Failed(e.value) }
+    let (fits, wanted) = match kind {
+        "" => (is_javascript(type), "JavaScript-or-Wasm")
+        "json" => (is_json(type), "JSON")
+        "css" => (type == "text/css", "CSS")
+        _ => (true, "")
     }
-    let ready: Option<u32> = if state is .Ready(id) { .Some(id) } else { .None }
-    p.loader.modules.insert(key.clone(), move state)
-    if ready is .Some(id) { p.need(id, l.url) }
-    p.check_roots()
+    if l.problem.is_some() || !fits {
+        let why = "Failed to fetch dynamically imported module: ${shortest(l.url)}"
+        if l.problem.is_none() {
+            why = "Failed to load module script: Expected a $wanted module script but the server responded with a MIME type of \"$type\" for ${shortest(l.url)}."
+            p.say(.Error, why.clone())
+        }
+        let _ = p.loader.modules.remove(key)
+        p.loader.gone.insert(key.clone(), move why)
+        p.check_roots(0)
+        return
+    }
+    if p.opening.worker != 0 { p.keep_file(ServiceFile { url: l.asked.clone(), media_type: l.type(), data: l.data.clone() }) }
+    let with_cookies = p.loader.with_cookies.contains(l.asked)
+    // It may come from somewhere else than it was asked for.
+    if with_cookies { let _ = p.loader.with_cookies.insert(l.url.clone()) }
+    let made = try {
+        match kind {
+            "" => p.new_module(l.text(), l.url, 1, if with_cookies { .Include } else { .SameOrigin })?
+            "json" => js.json_module(mut p, l.text(), l.url)?
+            "css" => js.value_module(mut p, l.url, web.sheet_object(mut p, l.text(), l.url)?)
+            _ => js.value_module(mut p, l.url, web.text_value(mut p, l.text()))
+        }
+    }
+    p.loader.modules.insert(key.clone(), match made { .Ok(id) => .Ready(id), .Err(e) => .Failed(e.value) })
+    p.check_roots(0)
 }
 
 /// How far the graph of a module is.
@@ -323,166 +338,100 @@ enum Graph {
     /// Every module in it.
     Whole(Vec<u32>)
     Broken(js.Value)
+    /// One of them didn't come, and why.
+    Gone(str)
+    /// This one didn't come when someone else wanted it.
+    Lost(str)
 }
 
-priv fn Loader.graph(l: Loader, key: str, module: u32) -> Graph {
-    let first = module
-    if key != "" {
-        match l.modules.get_cloned(key) ?? .Loading {
-            .Loading => { return .Waiting }
-            .Failed(e) => { return .Broken(e) }
-            .Ready(id) => { first = id }
-        }
-    }
-    let all: Vec<u32> = [first]
+priv fn Loader.graph(l: Loader, root: Root) -> Graph {
+    let all: Vec<u32> = if root.key == "" { [root.module] } else { [] }
+    let keys: Vec<str> = if root.key == "" { [] } else { [root.key.clone()] }
     let known: Set<u32> = Set.new()
-    let _ = known.insert(first)
     let waits = false
     let i: u64 = 0
-    while i < all.len() {
-        let id = all[i]
-        i += 1
-        let keys = l.needs.get_cloned(id) ?? []
+    loop {
         for k in keys {
-            match l.modules.get_cloned(k) ?? .Loading {
-                .Loading => { waits = true }
-                .Failed(e) => { return .Broken(e) }
-                .Ready(x) => { if known.insert(x) { all.push(x) } }
+            if l.gone.get_cloned(k) is .Some(why) { return .Gone(why) }
+            match l.modules.get_cloned(k) {
+                .None => { return .Lost(k.clone()) }
+                .Some(.Loading) => { waits = true }
+                .Some(.Failed(e)) => { return .Broken(e) }
+                .Some(.Ready(id)) => { if known.insert(id) { all.push(id) } }
             }
         }
+        if i == all.len() || root.who is .Hint(_) { break }
+        keys = l.needs.get_cloned(all[i]) ?? []
+        i += 1
     }
     if waits { .Waiting } else { .Whole(all) }
 }
 
-/// Hands whole graphs to those who wait for them.
-fn Page.check_roots(mut p: Page) {
-    let i: u64 = 0
+/// `who` waits for the module at `key`, or for `module` when that is empty, and for everything it imports.
+fn Page.wait_for(mut p: Page, who: Waiter, key: str, module: u32) {
+    p.loader.roots.push(Root { who, key: key.clone(), module })
+    p.check_roots(p.loader.roots.len() - 1)
+}
+
+/// Hands whole graphs to those who wait for them, beginning with the one at `first`.
+priv fn Page.check_roots(mut p: Page, first: u64) {
+    let i = first
     while i < p.loader.roots.len() {
-        let g = p.loader.graph(p.loader.roots[i].key, p.loader.roots[i].module)
+        let g = p.loader.graph(p.loader.roots[i])
+        if g is .Lost(key) {
+            let at = key.find(" ") ?? 0
+            let address = key[at + 1..].clone()
+            let _ = p.want_module(address, key[..at], .None, if p.loader.with_cookies.contains(address) { .Include } else { .SameOrigin })
+            continue
+        }
         if g is .Waiting {
             i += 1
             continue
         }
-        let .Some(root) = p.loader.roots.try_remove(i) else { return }
-        match g {
-            .Whole(all) => {
-                for id in all {
-                    let keys = p.loader.needs.get_cloned(id) ?? []
-                    for k in 0..keys.len() {
-                        if p.loader.modules.get_cloned(keys[k]) is .Some(.Ready(to)) { js.link_module(mut p.vm, id, k, to) }
-                    }
-                }
-                match root.who {
-                    .Script(n) => p.loader.sources.insert(n.i, .Module(all[0]))
-                    .Import(promise) => js.import_done(mut p, promise, all[0])
-                    .Worker => {
-                        // Nobody waits for a service worker that waits itself.
-                        if p.opening.worker != 0 && all.any({ id => p.vm.modules[id].awaits }) {
-                            let e = js.type_error(mut p, "Top-level await is not allowed in service workers")
-                            p.refuse_worker(e.value)
-                        } else { p.loader.runs = js.evaluate_module(mut p, all[0]) }
-                    }
+        let .Some(root) = p.loader.roots.try_remove(i) else { break }
+        if g is .Whole(all) {
+            for id in all {
+                let keys = p.loader.needs.get_cloned(id) ?? []
+                for k in 0..keys.len() {
+                    if p.loader.modules.get_cloned(keys[k]) is .Some(.Ready(to)) { js.link_module(mut p.vm, id, k, to) }
                 }
             }
-            .Broken(e) => match root.who {
-                .Script(n) => {
-                    p.report(e)
-                    p.loader.sources.insert(n.i, .Missing)
+            match root.who {
+                .Script(n) => p.loader.sources.insert(n.i, .Module(all[0]))
+                .Hint(n) => p.tell(n, "load")
+                .Import(promise) => js.import_done(mut p, promise, all[0])
+                .Worker => {
+                    // Nobody waits for a service worker that waits itself.
+                    if p.opening.worker != 0 && all.any({ id => p.vm.modules[id].awaits }) {
+                        let e = js.type_error(mut p, "Top-level await is not allowed in service workers")
+                        p.refuse_worker(e.value)
+                    } else { p.loader.runs = js.evaluate_module(mut p, all[0]) }
                 }
-                .Import(promise) => js.reject_promise(mut p, promise, e)
-                .Worker => p.refuse_worker(e)
             }
-            .Waiting => {}
-        }
-    }
-}
-
-/// Starts to load what running code asked for with `import(...)`.
-fn Page.take_imports(mut p: Page) {
-    if p.vm.imports.is_empty() { return }
-    for x in std.mem.take(mut p.vm.imports) {
-        if p.opening.worker != 0 {
-            let e = js.type_error(mut p, "import() is not allowed in service workers")
-            js.reject_promise(mut p, x.promise, e.value)
             continue
         }
-        let base = if x.referrer == "" { web.base_address(p) } else { x.referrer.clone() }
-        let .Some(address) = p.resolve_module(x.specifier, base) else {
-            let e = js.type_error(mut p, unresolved(x.specifier))
-            js.reject_promise(mut p, x.promise, e.value)
-            continue
+        match root.who {
+            .Script(n) => p.loader.sources.insert(n.i, if g is .Broken(e) { .Broken(e) } else { .Missing })
+            .Hint(n) => p.tell(n, if g is .Broken(_) { "load" } else { "error" })
+            .Import(_) | .Worker => {
+                let e = match g { .Broken(e) => e, .Gone(why) => js.type_error(mut p, why).value, _ => js.UNDEFINED }
+                if root.who is .Import(promise) { js.reject_promise(mut p, promise, e) } else { p.refuse_worker(e) }
+            }
         }
-        let key = p.want_module(address, x.kind, .None)
-        p.loader.roots.push(Root { who: .Import(x.promise), key, module: 0 })
     }
-    p.check_roots()
+    p.loader.gone = Map.new()
 }
 
-/// The address that a specifier means in the module at `base`: the import map first, then as an address.
-priv fn Page.resolve_module(p: Page, specifier: str, base: str) -> Option<str> {
-    let from: Option<url.Url> = try { .Some(url.parse(base, .None)?) } catch { url.BadUrl { .. } => .None }
-    let is_relative = specifier.starts_with("/") || specifier.starts_with("./") || specifier.starts_with("../")
-    let whole: Option<str> = try {
-        if is_relative {
-            let .Some(b) = from else { fail url.BadUrl { text: base.clone() } }
-            .Some(url.parse(specifier, .Some(b))?.text())
-        } else {
-            .Some(url.parse(specifier, .None)?.text())
-        }
-    } catch {
-        url.BadUrl { .. } => .None
+/// `import(specifier)` in a script at `referrer`: loads the module and runs it, then settles the promise.
+pub fn Page.import_module(mut p: Page, specifier: str, kind: str, referrer: str, promise: js.Object) {
+    let base = if referrer == "" { web.base_address(p) } else { referrer.clone() }
+    let key = try {
+        if p.opening.worker != 0 { fail js.type_error(mut p, "import() is not allowed in service workers") }
+        p.check_kind(kind)?
+        p.want_module(p.resolve_module(specifier, base)?, kind, .None, if p.loader.with_cookies.contains(base) { .Include } else { .SameOrigin })
     }
-    let name = whole.clone() ?? specifier.clone()
-    for (scope, names) in p.loader.map.scopes {
-        if base == scope || scope.ends_with("/") && base.starts_with(scope) {
-            if mapped(names, name) is .Some(address) { return .Some(address) }
-        }
+    match move key {
+        .Ok(key) => p.wait_for(.Import(promise), key, 0)
+        .Err(e) => js.reject_promise(mut p, promise, e.value)
     }
-    if mapped(p.loader.map.names, name) is .Some(address) { .Some(address) } else { whole }
-}
-
-/// Looks a name up in a part of an import map, whose names are in falling order.
-priv fn mapped(names: Vec<(str, str)>, name: str) -> Option<str> {
-    for (from, to) in names {
-        if from == name { return .Some(to.clone()) }
-        if from.ends_with("/") && name.starts_with(from) && to.ends_with("/") { return .Some("$to${name[from.len()..]}") }
-    }
-    .None
-}
-
-priv fn Page.add_import_map(mut p: Page, text: str) {
-    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
-    let .Some(v) = parsed else {
-        let text = "Failed to parse import map: invalid JSON"
-        p.out.push(.Console(Message { level: .Error, text, url: p.opening.url.clone(), line: 0, column: 0 }))
-        return
-    }
-    let base = web.base_address(p)
-    if v.get_view("imports") is .Some(x) { add_names(mut p.loader.map.names, x, base) }
-    if v.get_view("scopes") is .Some(.Object { keys, values }) {
-        for i in 0..keys.len() {
-            let .Some(scope) = p.resolve_module(keys.get(i), base) else { continue }
-            let names: Vec<(str, str)> = []
-            add_names(mut names, values.get(i), base)
-            p.loader.map.scopes.push((move scope, move names))
-        }
-        // The longest scope counts first.
-        p.loader.map.scopes.sort_by { a, b => b.0.cmp(a.0) }
-    }
-}
-
-priv fn add_names(mut names: Vec<(str, str)>, v: std.json.Value, base: str) {
-    let .Object { keys, values } = v else { return }
-    let b = url.parse(base, .None) catch { url.BadUrl { .. } => return }
-    for i in 0..keys.len() {
-        let .Some(to) = values.get(i).as_str() else { continue }
-        let name = keys.get(i).clone()
-        let address: Option<str> = try { .Some(url.parse(to, .Some(b))?.text()) } catch { url.BadUrl { .. } => .None }
-        let .Some(address) = address else { continue }
-        if name.starts_with("/") || name.starts_with("./") || name.starts_with("../") || name.contains("://") {
-            name = try { url.parse(name, .Some(b))?.text() } catch { url.BadUrl { .. } => name }
-        }
-        if !names.any({ x => x.0 == name }) { names.push((move name, move address)) }
-    }
-    names.sort_by { x, y => y.0.cmp(x.0) }
 }

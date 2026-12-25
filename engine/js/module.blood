@@ -87,21 +87,11 @@ pub fn Module.trace(m: Module, mut marker: Marker) {
 }
 
 /// A module to load: the specifier as written, and what it has to be: a script when `kind` is empty,
-/// `json` or `css` for a file whose content is the default export (see `value_module`), or something
-/// nobody knows, which has to fail.
+/// `json`, `css` or `text` for a file whose content is the default export (see `value_module`), or
+/// something nobody knows, which has to fail.
 pub struct ModuleRequest {
     pub specifier: str
     pub kind: str
-}
-
-/// `import(specifier)` by running code: load it, then settle `promise` with `import_done`.
-pub struct ImportRequest {
-    pub specifier: str
-    /// As in `ModuleRequest`.
-    pub kind: str
-    /// The URL of the script or module that asks.
-    pub referrer: str
-    pub promise: Object
 }
 
 /// What a built-in script and promises do for modules.
@@ -120,20 +110,24 @@ pub enum ModuleFn {
     /// The module of an `import()` is ready. `Args.data` is the promise.
     Imported(u32)
     NotImported
+    /// The module of a `<script>` threw.
+    Report
+    /// `import.meta.resolve(specifier)`. `Args.data` is the address of the module.
+    Resolve
 }
 
-/// Parses a module. The number names it from then on.
-pub fn compile_module(mut p: page.Page, source: str, url: str) -> u32 fails { Throw } {
+/// Parses a module, whose text begins in line `line` of its file. The number names it from then on.
+pub fn compile_module(mut p: page.Page, source: str, url: str, line: u32) -> u32 fails { Throw } {
     let id = p.vm.modules.len().to_u32()
     let unit = Unit {
-        top: .Module, url: url.clone(), base: url.clone(), module: id, line: 1, around: NO_OBJECT, flags: 0, evaluated: false,
+        top: .Module, url: url.clone(), base: url.clone(), module: id, line, around: NO_OBJECT, flags: 0, evaluated: false,
         dynamic: false, helpers: Map.new(),
     }
     let code = compile_unit(mut p, source.clone(), move unit)?
     let made = p.vm.exec.unit
     let info = std.mem.take(mut p.vm.exec.module_info) ?? ModuleInfo { requests: [], imports: [], exports: [], awaits: false }
     let requests: Vec<ModuleRequest> = []
-    for r in info.requests { requests.push(ModuleRequest { specifier: p.vm.text(r.specifier), kind: p.vm.text(r.kind) }) }
+    for r in info.requests { requests.push(ModuleRequest { specifier: p.vm.text(r.specifier), kind: if r.kind is .Some(k) { kind_named(p.vm.text(k)) } else { "" } }) }
     p.vm.modules.push(Module {
         url: url.clone(), links: Vec.filled(requests.len(), NOWHERE), requests: move requests, imports: info.imports.clone(),
         exports: info.exports.clone(), first_import: made.first_import, code, setup: made.setup, slots: made.slots,
@@ -147,7 +141,7 @@ pub fn compile_module(mut p: page.Page, source: str, url: str) -> u32 fails { Th
 /// A module that is no script: `value` is its default export.
 pub fn value_module(mut p: page.Page, url: str, value: Value) -> u32 {
     // An empty script always parses.
-    let id = (try compile_module(mut p, "", url)).ok() ?? 0
+    let id = (try compile_module(mut p, "", url, 1)).ok() ?? 0
     let name = p.vm.key("*default*")
     p.vm.exec.names.push(ScopeNames { names: [ScopeName { name, kind: .Const, slot: 0 }] })
     p.vm.modules[id].names = (p.vm.exec.names.len() - 1).to_u32()
@@ -506,6 +500,12 @@ priv fn module_call(mut p: page.Page, f: ModuleFn, a: Args) -> Value fails { Thr
             resolve_promise(mut p, a.data.as_obj(), o.value())
         }
         .NotImported => reject_promise(mut p, a.data.as_obj(), x)
+        .Report => p.report(x)
+        .Resolve => {
+            let specifier = to_text(mut p, x)?
+            let address = p.resolve_module(specifier, p.vm.text(a.data.as_str()))?
+            return p.vm.new_str(move address).value()
+        }
     }
     UNDEFINED
 }
@@ -640,7 +640,14 @@ priv fn module_failed(mut p: page.Page, m: u32, e: Value) {
 
 // --- `import()` and `import.meta` ---------------------------------------------------------------
 
-/// Answers an `ImportRequest`: evaluates `module` and gives the promise its namespace.
+/// Runs the module of a `<script>`. What it throws is an error like that of any script.
+pub fn run_module(mut p: page.Page, module: u32) {
+    let done = evaluate_module(mut p, module)
+    let error = p.vm.new_native("", 1, .Run(.Module(.Report)))
+    promise_then(mut p, done, UNDEFINED, error.value())
+}
+
+/// The module that an `import()` wants is there: evaluates it, and gives the promise its namespace.
 pub fn import_done(mut p: page.Page, promise: Object, module: u32) {
     let done = evaluate_module(mut p, module)
     let ok = p.vm.new_native_with("", 1, .Run(.Module(.Imported(module))), promise.value())
@@ -667,7 +674,7 @@ priv fn import_module(mut p: page.Page, specifier: Value, options: Value) -> Val
     match move asked {
         .Ok((text, kind)) => {
             let referrer = if p.vm.exec.running_source() is .Some(s) { p.vm.exec.sources[s].base.clone() } else { "" }
-            p.vm.imports.push(ImportRequest { specifier: text, kind, referrer, promise })
+            p.import_module(text, kind, referrer, promise)
         }
         .Err(e) => reject_promise(mut p, promise, e.value)
     }
@@ -689,11 +696,14 @@ priv fn import_kind(mut p: page.Page, options: Value) -> str fails { Throw } {
         if d.flags & ENUMERABLE == 0 { continue }
         let v = get(mut p, attributes.as_obj(), k)?
         if !v.is_str() { fail type_error(mut p, "Import attribute value must be a string") }
-        if k == Name.Type.key() { kind = p.vm.text(v.as_str()) } else { unknown = k }
+        if k == Name.Type.key() { kind = kind_named(p.vm.text(v.as_str())) } else { unknown = k }
     }
     if unknown != NO_KEY { fail type_error(mut p, "Import attribute '${p.vm.key_text(unknown)}' is not supported") }
     kind
 }
+
+/// The kind that a `type` names. An empty one is none of those there are.
+priv fn kind_named(type: str) -> str { if type == "" { "none" } else { type.clone() } }
 
 /// `import.meta`
 priv fn import_meta(mut p: page.Page) -> Value {
@@ -704,6 +714,8 @@ priv fn import_meta(mut p: page.Page) -> Value {
         let o = p.vm.add_obj(NO_OBJECT, .Plain, EXTENSIBLE)
         let url = p.vm.new_str(p.vm.modules[m].url.clone())
         p.vm.put(o, "url", url.value())
+        let resolve = p.vm.new_native_with("resolve", 1, .Run(.Module(.Resolve)), url.value())
+        p.vm.put(o, "resolve", resolve.value())
         p.vm.modules[m].meta = o
     }
     p.vm.modules[m].meta.value()

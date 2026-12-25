@@ -48,14 +48,17 @@ const C_BITMAP: u8 = 24
 const C_SPARSE: u8 = 25
 /// A DOMRect: whether it is a DOMRectReadOnly, and its four numbers.
 const C_RECT: u8 = 26
+/// An ArrayBuffer that `resize` can change: how long it can get, then the rest as in `C_BUFFER`.
+const C_RESIZABLE: u8 = 27
 
 /// Classes of built-in scripts whose objects can be copied: the part, the class, and the functions of the part
 /// that take one to pieces and make one of them.
-priv const OURS: [(str, str, str, str); 10] = [
+priv const OURS: [(str, str, str, str); 11] = [
     ("canvas", "ImageData", "imageParts", "imageOf"), ("blob", "FileList", "filesOf", "makeFileList"), ("crypto", "CryptoKey", "keyParts", "keyOf"),
     ("geometry", "DOMPoint", "partsOf", "pointFrom"), ("geometry", "DOMPointReadOnly", "partsOf", "fixedPointFrom"), ("geometry", "DOMMatrix", "partsOf", "matrixFrom"),
     ("geometry", "DOMMatrixReadOnly", "partsOf", "fixedMatrixFrom"), ("geometry", "DOMQuad", "partsOf", "quadFrom"),
     ("files", "FileSystemFileHandle", "handleParts", "handleFrom"), ("files", "FileSystemDirectoryHandle", "handleParts", "handleFrom"),
+    ("wasm", "Module", "moduleParts", "moduleFrom"),
 ]
 
 /// Work that is left to do while packing.
@@ -69,14 +72,14 @@ priv enum Packing {
 }
 
 /// Copies `v` into bytes. `transfer` has what goes along instead of being copied: buffers lose their
-/// bytes, and anything else ends up in `Packed.objects`.
-pub fn pack(mut p: page.Page, v: js.Value, transfer: [js.Value]) -> Packed fails { js.Throw } {
+/// bytes, and anything else ends up in `Packed.objects`. `kept`: the copy may outlive all pages, which not everything can.
+pub fn pack(mut p: page.Page, v: js.Value, transfer: [js.Value], kept: bool) -> Packed fails { js.Throw } {
     let out = Packed {}
     let seen: Map<u32, u32> = Map.new()
     let given: Map<u32, u32> = Map.new()
     for x in transfer {
         if p.vm.objs[x.obj_or_none().id].kind is .Buffer(id) {
-            if p.vm.buffers.cells[id].kept { fail dom_error(mut p, "DataCloneError", "The ArrayBuffer of a WebAssembly.Memory can't be transferred.") }
+            if p.vm.buffers.cells[id].kept { fail js.type_error(mut p, "The ArrayBuffer of a WebAssembly.Memory can't be transferred") }
             continue
         }
         if p.vm.objs[x.obj_or_none().id].kind is .Host { class: BITMAP, .. } { continue }
@@ -86,7 +89,10 @@ pub fn pack(mut p: page.Page, v: js.Value, transfer: [js.Value]) -> Packed fails
     let work: Vec<Packing> = [.Value(v)]
     while work.try_pop() is .Some(next) {
         match move next {
-            .Value(x) => pack_value(mut p, x, mut out, mut seen, given, mut work)?
+            .Value(x) => {
+                if kept && is_module(mut p, x) { fail not_cloneable(mut p, x) }
+                pack_value(mut p, x, mut out, mut seen, given, mut work)?
+            }
             .Values { all, at } => {
                 if at == all.len() { continue }
                 let x = all[at]
@@ -124,6 +130,7 @@ pub fn pack(mut p: page.Page, v: js.Value, transfer: [js.Value]) -> Packed fails
             }
         }
     }
+    for x in transfer { if p.vm.objs[x.obj_or_none().id].kind is .Buffer(id) && p.vm.buffers.cells[id].detached { fail dom_error(mut p, "DataCloneError", "An ArrayBuffer is detached and could not be cloned.") } }
     for x in transfer {
         detach(mut p, x)
         close_bitmap(mut p, x.obj_or_none())
@@ -237,18 +244,23 @@ priv fn pack_object(
             out.bytes.push_u32_le(all.len().to_u32())
             work.push(.Values { all: move all, at: 0 })
         }
-        .Buffer(_) => {
+        .Buffer(id) => {
+            if p.vm.buffers.cells[id].detached { fail not_cloneable(mut p, whole) }
             let bytes = bytes_in(p, whole) ?? []
-            out.bytes.push(C_BUFFER)
+            let max = p.vm.buffers.cells[id].max
+            if max > js.MAX_BUFFER { out.bytes.push(C_BUFFER) } else {
+                out.bytes.push(C_RESIZABLE)
+                out.bytes.push_u32_le(max.to_u32())
+            }
             out.bytes.push_u32_le(bytes.len().to_u32())
             out.bytes.push_bytes(bytes)
         }
         .View(w) => {
+            if p.vm.view_room(w).is_none() { fail not_cloneable(mut p, whole) }
             out.bytes.push(C_VIEW)
             out.bytes.push(view_number(w.kind))
             out.bytes.push_u32_le(w.offset)
-            // A view that follows its buffer stops following it.
-            out.bytes.push_u32_le((p.vm.view_room(w) ?? 0).to_u32())
+            out.bytes.push_u32_le(w.len)
             work.push(.Value(w.buffer.value()))
         }
         .Error => {
@@ -313,6 +325,11 @@ priv fn our_parts(mut p: page.Page, o: js.Object) -> Option<(u64, js.Value)> fai
     }
     come_home(mut p, home)
     .Some(r?)
+}
+
+/// Whether it is a `WebAssembly.Module`.
+priv fn is_module(mut p: page.Page, v: js.Value) -> bool {
+    v.is_obj() && p.web.api.parts[find_part("wasm") ?? 0].is_obj() && is_ours(p, v.as_obj()) && our_class(mut p, v.as_obj()) is .Some(i) && OURS[i].0 == "wasm"
 }
 
 priv fn our_class(mut p: page.Page, o: js.Object) -> Option<u64> {
@@ -501,6 +518,15 @@ priv fn unpack_object(mut p: page.Page, mut r: std.bytes.Reader, tag: u8) -> Opt
             let bytes = r.take(n.to_u64())?.to_vec()
             (p.vm.new_buffer(move bytes), .Props, 0)
         }
+        C_RESIZABLE => {
+            let max = r.u32_le()?.to_u64()
+            let n = r.u32_le()?.to_u64()
+            if n > max || max > js.MAX_BUFFER { return .None }
+            let bytes = r.take(n)?.to_vec()
+            let o = p.vm.new_buffer(move bytes)
+            if p.vm.objs[o.id].kind is .Buffer(id) { p.vm.buffers.cells[id].max = max }
+            (o, .Props, 0)
+        }
         C_VIEW => {
             let kind = r.u8()?
             if kind >= VIEW_KINDS.len() { return .None }
@@ -607,9 +633,9 @@ priv fn deliver(mut p: page.Page, mut r: std.bytes.Reader, mut x: Open, v: js.Va
     .Some(x.left > 0)
 }
 
-/// `structuredClone(v)`, without a transfer list.
-pub fn clone_value(mut p: page.Page, v: js.Value) -> js.Value fails { js.Throw } {
+/// `structuredClone(v)`, without a transfer list. `kept`: see `pack`.
+pub fn clone_value(mut p: page.Page, v: js.Value, kept: bool) -> js.Value fails { js.Throw } {
     if !v.is_obj() && !v.is_symbol() { return v }
-    let packed = pack(mut p, v, [])?
+    let packed = pack(mut p, v, [], kept)?
     unpack(mut p, packed) ?? fail dom_error(mut p, "DataCloneError", "The value could not be cloned.")
 }

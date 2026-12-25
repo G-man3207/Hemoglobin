@@ -107,3 +107,9 @@ A plugin is a folder in `~/.config/hemo/plugins` with a `plugin.json` that says 
 - In PDF files: filling in forms.
 - An audit of its TLS by somebody outside the project: version 1.3 is Blood's own package, and 1.2, for servers that have nothing newer, is `net/older.blood`.
 - HTTP/3; requests go over HTTP/2 and HTTP/1.1.
+
+## License
+
+Hemoglobin is free software under the [GNU General Public License, version 3](LICENSE).
+
+Its data about characters and languages comes from Unicode, under the [Unicode License](UNICODE-LICENSE.txt).

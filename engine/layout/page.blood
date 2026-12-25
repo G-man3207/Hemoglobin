@@ -74,10 +74,10 @@ priv fn Painter.paint(mut p: Painter, w: Scene, mut fonts: font.Fonts, step: Ste
             p.aside = b
         }
         .Close => {
-            p.enter(w, seat.pane)
+            // Whatever panes it is in end with the layer.
+            p.panes.truncate(p.layers.try_pop() ?? 0)
             p.canvas.pop_mixed(mix_of(w.style(b).blend))
             p.canvas.restore()
-            let _ = p.layers.try_pop()
         }
         .Frame => p.frame(w, mut fonts, b)
         .Content => p.content(w, mut fonts, b)
@@ -103,9 +103,15 @@ pub fn Painter.enter(mut p: Painter, w: Scene, to: u32) {
             path.push(at)
             at = w.s.panes[at].up
         }
-        // shortcut: what sticks out of a pane from inside a layer in it is still cut off there; open
-        // the layer farther out when a page shows it.
-        if at == last || p.panes.len() <= floor { break }
+        if at == last { break }
+        if p.panes.len() <= floor {
+            // shortcut: what sticks out of a pane from inside a layer in it is still cut off there; open
+            // the layer farther out when a page shows it.
+            p.canvas.save()
+            p.canvas.transform((w.s.panes[last].to_view.inverse() ?? paint.IDENTITY).after(w.s.panes[at].to_view))
+            p.panes.push(at)
+            break
+        }
         p.canvas.restore()
         p.panes.truncate(p.panes.len() - 1)
     }
@@ -346,38 +352,80 @@ priv fn field_offset(t: Tree, d: dom.Dom, seat: Seat, x: Box, px: f32, py: f32) 
 /// and run. Answers which boxes look different now and, if anybody `sees` it, which parts of the view they had until
 /// then.
 pub fn Tree.restyle(mut t: Tree, mut m: Memory, d: dom.Dom, c: css.Css, sees: bool) -> (Vec<BoxId>, Vec<Area>) {
-    let g: Option<Stage> = .None
-    if sees { g = .Some(t.take_stage(d, c)) }
-    t.stage = .None
+    let g: Option<Stage> = if sees { .Some(t.take_stage(d, c)) } else { std.mem.replace(mut t.stage, .None) }
+    let news = m.restyled(d, c)
     let out = t.redrawn(m, d, c)
+    // Whether everything keeps its place in the order of painting, whether a transform changed, and whose text has got a line or lost it.
+    let (stays, turned, lined): (bool, bool, Vec<BoxId>) = (out.is_empty(), false, [])
     if !out.is_empty() { t.drawn = .None }
+    let was = std.mem.take(mut m.of_node)
     m.note_styles(c)
     for run in mut t.runs {
+        // An ellipsis looks like the block that has no room, not like the text that it follows.
+        let is_dots = run.from == run.to && run.text is "…" | "..."
+        if !news[run.node.i] && !is_dots { continue }
         let b = run.parent
-        while b.is_some() && t.boxes[b.i].node.is_none() { b = t.boxes[b.i].parent }
+        while b.is_some() && (t.boxes[b.i].node.is_none() || is_dots && t.boxes[b.i].kind == .Inline) { b = t.boxes[b.i].parent }
         let x = t.boxes[b.i]
         // Of the text in a control, only a hint has another style than the box.
         let pseudo: css.Pseudo = if x.kind == .Replaced && run.style != x.style { .Placeholder } else { x.pseudo }
         // Elements with `display: contents` have no box, but their text has their style.
-        let style = pseudo_style(c, x.node, pseudo) ?? own_style(c, if d.kind(run.node) == .Text { css.flat_parent(d, run.node) } else { run.node })
+        let style = pseudo_style(c, x.node, pseudo) ?? own_style(c, if is_dots { x.node } else if d.kind(run.node) == .Text { css.flat_parent(d, run.node) } else { run.node })
         if (style != run.style || c.rewritten.contains(style)) && !(out.len() > 0 && out[out.len() - 1] == b) { out.push(b) }
         run.style = style
     }
     let moved: Vec<BoxId> = []
     for i in 0..t.boxes.len() {
-        let x = t.boxes[i]
-        // Boxes that only the layout needed have style 0 and keep it.
-        if x.style == 0 || x.node.is_none() { continue }
-        let style = if x.pseudo == .None { own_style(c, x.node) } else { pseudo_style(c, x.node, x.pseudo) ?? 0 }
-        if style == x.style && !c.rewritten.contains(style) { continue }
-        if c.styles[style].transform != 0 || c.styles[x.style].transform != 0 { moved.push(BoxId { i: i.to_u32() }) }
+        let (node, old, pseudo) = (t.boxes[i].node, t.boxes[i].style, t.boxes[i].pseudo)
+        if node.is_none() || !news[node.i] { continue }
+        let b = BoxId { i: i.to_u32() }
+        let style = if pseudo == .None { own_style(c, node) } else { pseudo_style(c, node, pseudo) ?? 0 }
+        // Boxes that only the layout needed have style 0 and keep it. Then that of the element still counts for the order.
+        let before = if old == 0 && pseudo == .None && node.i < was.len() { was[node.i] } else { old }
+        if style == before && !c.rewritten.contains(style) { continue }
+        stays = stays && if style == before { !c.reordered.contains(style) } else { css.same_order(c.styles[before], c.styles[style]) }
+        if (c.styles[before].text_decoration != 0) != (c.styles[style].text_decoration != 0) { lined.push(b) }
+        if old == 0 { continue }
+        if c.styles[style].transform != 0 || c.styles[old].transform != 0 {
+            moved.push(b)
+            turned = true
+            stays = stays && g is .Some(stage) && stage.turns(b)
+        }
         t.boxes[i].style = style
-        out.push(BoxId { i: i.to_u32() })
+        out.push(b)
     }
-    t.reach_again(mut m, d, c, moved)
+    if !t.reach_again(mut m, d, c, moved) { stays = false }
     let parts: Vec<Area> = []
-    if g is .Some(stage) { for b in out { parts.push(stage.part(t, c, b)) } }
+    let .Some(stage) = move g else { return (out, parts) }
+    if sees { for b in out { parts.push(stage.part(t, c, b)) } }
+    if stays {
+        for b in lined { stage.line(t, c, b) }
+        if turned { stage.turn() }
+        t.stage = .Some(move stage)
+    }
     (out, parts)
+}
+
+/// By node, whether its boxes or its text may have another style than `m` knows.
+priv fn Memory.restyled(m: Memory, d: dom.Dom, c: css.Css) -> Vec<bool> {
+    let out = Vec.filled<bool>(d.nodes.len(), false)
+    let all = [i.to_u32() for i in 0..c.of_node.len() if !is_same_style(c, m.of_node.get_cloned(i) ?? 0, c.of_node[i])]
+    if m.of_pseudo.keys_view() != c.of_pseudo.keys_view() || m.of_pseudo.values_view() != c.of_pseudo.values_view() || !c.rewritten.is_empty() {
+        for k in c.of_pseudo.keys_view() { if !is_same_style(c, m.of_pseudo.get_cloned(k) ?? 0, c.of_pseudo.get_cloned(k) ?? 0) { all.push(k.0) } }
+    }
+    for i in all {
+        out[i] = true
+        // Text has the style of the element that shows it.
+        let n = dom.NodeId { i }
+        let inside = if d.nodes[i].shadow.is_some() { d.nodes[i].shadow } else { n }
+        let at = d.nodes[inside.i].first
+        while at.is_some() {
+            if d.kind(at) == .Text { out[at.i] = true }
+            at = d.nodes[at.i].next
+        }
+        if d.is_tag(n, .Slot) { for x in d.assigned(n) { out[x.i] = true } }
+    }
+    out
 }
 
 /// The boxes of drawings in which something has another style than `m` knows. What is in a drawing has no box.

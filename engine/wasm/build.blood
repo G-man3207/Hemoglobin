@@ -1,0 +1,812 @@
+/// The body of a function: checked and turned into code in one go.
+///
+/// Every level of the stack has a place of its own in the frame, behind the locals. A value waits there, or is
+/// still in its local, or is a constant: most instructions can then take it from where it is, and nothing is
+/// copied. Whoever needs it in its own place calls `settle`.
+namespace wasm
+
+/// Where the code of a body starts, how many parameters and locals it has, and how many places its frame.
+@derive(Copy)
+struct Body { at: u32, params: u32, locals: u32, frame: u32 }
+
+@derive(Copy, Eq)
+priv enum Spot { Own, Local(u32), Constant(u64) }
+
+/// A value that waits on the stack. In code that is never reached its type may be anything.
+@derive(Copy)
+priv struct Operand { kind: Option<Type>, spot: Spot }
+
+@derive(Copy, Eq)
+priv enum Opener { Body, Block, Loop, If, Else }
+
+/// Something between a `block`, `loop` or `if` and its `end`.
+priv struct Block {
+    opener: Opener
+    signature: u32
+    /// How many values wait below it.
+    height: u64
+    /// Where a loop starts, and where an `if` jumps to its other half.
+    start: u64
+    /// Jumps to its end.
+    exits: Vec<u64> = []
+    /// Nothing gets to what follows now, so it makes no code. And nothing got to its start.
+    dead: bool
+    born_dead: bool
+    /// Behind a jump that is always taken, whatever is missing on the stack counts as there.
+    loose: bool = false
+}
+
+/// A condition that isn't a value yet, because a jump follows: the jump when it holds, and the one when not.
+@derive(Copy)
+priv struct Test { yes: Op, no: Op, a: u64, b: u64 }
+
+@derive(Copy)
+priv struct Span { from: u64 = 0, to: u64 = 0 }
+
+priv struct Builder {
+    code: Vec<u64>
+    locals: Vec<Type>
+    stack: Vec<Operand> = []
+    blocks: Vec<Block> = []
+    /// How many values wait in each local, and up to where on the stack there are none of those.
+    uses: Vec<u32>
+    settled: u64 = 0
+    most: u64 = 0
+    /// Where the last instruction starts if it just made the value on top, and where the code ended then.
+    fresh: Span = Span {}
+    cond: Option<Test> = .None
+    /// Only what start values may have.
+    constant: bool = false
+}
+
+priv const MAX_PLACES: u64 = 65_536
+
+// --- Code ---------------------------------------------------------------------------------------
+
+fn Builder.is_dead(b: Builder) -> bool { b.blocks[b.blocks.len() - 1].dead }
+
+fn Builder.emit(mut b: Builder, op: Op, x: u64, y: u64, z: u64) { if !b.is_dead() { b.code.push(Op.index(op) | x << 16 | y << 32 | z << 48) } }
+
+fn Builder.word(mut b: Builder, w: u64) { if !b.is_dead() { b.code.push(w) } }
+
+/// The place that belongs to a level of the stack.
+fn Builder.own(b: Builder, level: u64) -> u64 { b.locals.len() + level }
+
+fn Builder.put_constant(mut b: Builder, place: u64, v: u64) {
+    if v <= 0xFFFF_FFFF { return b.emit(.Small, place, v & 0xFFFF, v >> 16) }
+    b.emit(.Const, place, 0, 0)
+    b.word(v)
+}
+
+/// Copies a value that waits at `level` to a place.
+fn Builder.move_to(mut b: Builder, place: u64, x: Operand, level: u64) {
+    match x.spot {
+        .Own => if place != b.own(level) { b.emit(.Move, place, b.own(level), 0) }
+        .Local(i) => if place != i.to_u64() { b.emit(.Move, place, i.to_u64(), 0) }
+        .Constant(v) => b.put_constant(place, v)
+    }
+}
+
+/// Where a value from `level` can be read.
+fn Builder.read(mut b: Builder, x: Operand, level: u64) -> u64 {
+    match x.spot {
+        .Own => b.own(level)
+        .Local(i) => i.to_u64()
+        .Constant(v) => {
+            let place = b.own(level)
+            b.put_constant(place, v)
+            place
+        }
+    }
+}
+
+/// Brings the value at `level` to its own place.
+fn Builder.settle(mut b: Builder, level: u64) {
+    let x = b.stack[level]
+    if x.spot is .Local(i) { b.uses[i] -= 1 }
+    b.move_to(b.own(level), x, level)
+    b.stack[level].spot = .Own
+}
+
+fn Builder.settle_from(mut b: Builder, level: u64) { for i in level..b.stack.len() { if b.stack[i].spot != .Own { b.settle(i) } } }
+
+/// Before code that may run or not, or more than once: whatever waits in a local moves out of it.
+fn Builder.settle_locals(mut b: Builder) {
+    b.settled = std.num.min(b.settled, b.stack.len())
+    for i in b.settled..b.stack.len() { if b.stack[i].spot is .Local(_) { b.settle(i) } }
+    b.settled = b.stack.len()
+}
+
+fn Builder.push(mut b: Builder, kind: Type, spot: Spot) {
+    if spot is .Local(i) { b.uses[i] += 1 }
+    b.stack.push(Operand { kind: .Some(kind), spot })
+    b.most = std.num.max(b.most, b.stack.len())
+}
+
+/// An instruction whose result is a new value on the stack.
+fn Builder.make(mut b: Builder, op: Op, y: u64, z: u64, kind: Type) {
+    let at = b.code.len()
+    b.emit(op, b.own(b.stack.len()), y, z)
+    b.push(kind, .Own)
+    b.fresh = Span { from: at, to: b.code.len() }
+}
+
+priv fn text_of(t: Option<Type>) -> str { match t { .Some(.I32) => "i32", .Some(.I64) => "i64", .Some(.F32) => "f32", .Some(.F64) => "f64", .Some(.Func) => "funcref", .Some(.Extern) => "externref", .None => "a value" } }
+
+/// Takes the value on top away.
+fn Builder.off(mut b: Builder) -> Option<Operand> {
+    let x = b.stack.try_pop() ?? return .None
+    if x.spot is .Local(i) { b.uses[i] -= 1 }
+    b.settled = std.num.min(b.settled, b.stack.len())
+    .Some(x)
+}
+
+fn Builder.pop(mut b: Builder, r: Reader, want: Option<Type>) -> Operand fails { Bad } {
+    let k = b.blocks.len() - 1
+    if b.stack.len() <= b.blocks[k].height {
+        if !b.blocks[k].loose { fail r.bad("type mismatch: expected ${text_of(want)}, and the stack is empty") }
+        return Operand { kind: .None, spot: .Own }
+    }
+    let x = b.off() ?? Operand { kind: want, spot: .Own }
+    if want is .Some(w) && x.kind is .Some(have) && w != have { fail r.bad("type mismatch: expected ${text_of(want)}, found ${text_of(x.kind)}") }
+    x
+}
+
+// --- Blocks and jumps ---------------------------------------------------------------------------
+
+/// The types that whoever jumps to a block brings along.
+fn Builder.brings(b: Builder, s: Store, block: u64) -> Vec<Type> {
+    let kind = s.signature(b.blocks[block].signature)
+    if b.blocks[block].opener == .Loop { kind.params.clone() } else { kind.results.clone() }
+}
+
+/// Checks the values on top, which stay there. `known`: from now on they have these types, whatever they were.
+fn Builder.check_top(mut b: Builder, r: Reader, kinds: Vec<Type>, known: bool) fails { Bad } {
+    if kinds.is_empty() { return }
+    let held: Vec<Operand> = []
+    for i in 0..kinds.len() {
+        let kind = kinds[kinds.len() - 1 - i]
+        let x = b.pop(r, .Some(kind))?
+        held.push(if known { Operand { kind: .Some(kind), spot: x.spot } } else { x })
+    }
+    while held.try_pop() is .Some(x) {
+        if x.spot is .Local(i) { b.uses[i] += 1 }
+        b.stack.push(x)
+    }
+    b.most = std.num.max(b.most, b.stack.len())
+}
+
+/// Whether the `n` values on top have to move before a jump to a block.
+fn Builder.must_move(b: Builder, block: u64, n: u64) -> bool {
+    if n == 0 || b.is_dead() { return false }
+    let from = b.stack.len() - n
+    if block == 0 || from != b.blocks[block].height { return true }
+    for i in from..b.stack.len() { if b.stack[i].spot != .Own { return true } }
+    false
+}
+
+/// Copies the `n` values on top to where the end of a block expects them. For the whole body that is the
+/// start of the frame, which is where whoever called looks for them.
+fn Builder.move_out(mut b: Builder, block: u64, n: u64) {
+    if b.is_dead() { return }
+    let from = b.stack.len() - n
+    let to = if block == 0 { 0 } else { b.own(b.blocks[block].height) }
+    // A local that is about to be written may be another result: that goes to its own place first.
+    let apart = block == 0 && n > 1
+    if apart { for i in 0..n { if b.stack[from + i].spot is .Local(_) { b.move_to(b.own(from + i), b.stack[from + i], from + i) } } }
+    for i in 0..n {
+        let x = b.stack[from + i]
+        if apart && x.spot is .Local(_) { x.spot = .Own }
+        b.move_to(to + i, x, from + i)
+    }
+}
+
+/// The second word of a jump to a block.
+fn Builder.target(mut b: Builder, block: u64) {
+    if b.is_dead() { return }
+    if b.blocks[block].opener == .Loop { return b.word(b.blocks[block].start) }
+    b.blocks[block].exits.push(b.code.len())
+    b.word(0)
+}
+
+fn Builder.jump(mut b: Builder, block: u64, n: u64) {
+    b.move_out(block, n)
+    if block == 0 { return b.emit(.Return, 0, 0, 0) }
+    b.emit(.Jump, 0, 0, 0)
+    b.target(block)
+}
+
+/// Nothing gets behind this.
+fn Builder.die(mut b: Builder) {
+    let k = b.blocks.len() - 1
+    let height = b.blocks[k].height
+    while b.stack.len() > height { let _ = b.off() }
+    b.blocks[k].dead = true
+    b.blocks[k].loose = true
+}
+
+fn Builder.open(mut b: Builder, opener: Opener, signature: u32, height: u64) {
+    let dead = !b.blocks.is_empty() && b.is_dead()
+    b.blocks.push(Block { opener, signature, height, start: b.code.len(), dead, born_dead: dead })
+    b.fresh = Span {}
+}
+
+/// The condition on top, for a jump.
+fn Builder.take_test(mut b: Builder, r: Reader) -> Test fails { Bad } {
+    let x = b.pop(r, .Some(.I32))?
+    if std.mem.replace(mut b.cond, .None) is .Some(t) { return t }
+    Test { yes: .JumpIf, no: .JumpIfNot, a: b.read(x, b.stack.len()), b: 0 }
+}
+
+fn Builder.block_number(mut b: Builder, mut r: Reader) -> u64 fails { Bad } {
+    let depth = r.u32()?.to_u64()
+    if depth >= b.blocks.len() { fail r.bad("unknown label $depth") }
+    b.blocks.len() - 1 - depth
+}
+
+/// The signature that stands behind `block`, `loop` and `if`.
+fn Store.block_type(mut s: Store, mut r: Reader, m: Module) -> u32 fails { Bad } {
+    let first = if r.at < r.end { r.bytes[r.at] } else { 0 }
+    if first == 0x40 {
+        r.at += 1
+        return s.number_of([], [])
+    }
+    if first & 0xC0 == 0x40 { return s.number_of([], [r.type()?]) }
+    let i = r.leb(33, true)?
+    m.types.get_cloned(i) ?? fail r.bad("unknown type")
+}
+
+/// `else` and `end`: the block has its results, and what waited before it is on the stack again.
+fn Builder.close_half(mut b: Builder, s: Store, r: Reader) -> u64 fails { Bad } {
+    let k = b.blocks.len() - 1
+    let results = s.signature(b.blocks[k].signature).results.clone()
+    b.check_top(r, results, true)?
+    if b.stack.len() != b.blocks[k].height + results.len() { fail r.bad("type mismatch: values remain on the stack at the end of a block") }
+    results.len()
+}
+
+/// Reads a body, up to its last `end`. `named`: the functions that `ref.func` may name.
+fn Builder.body(mut b: Builder, mut s: Store, mut r: Reader, m: Module, counted: Option<u64>, mut named: Set<u32>) fails { Bad } {
+    while !b.blocks.is_empty() {
+        let code = r.byte()?
+        if b.own(b.most) + 3 > MAX_PLACES { fail r.bad("this function needs too much room") }
+        if b.constant && !(code is 0x0B | 0x23 | 0x41 | 0x42 | 0x43 | 0x44 | 0x6A | 0x6B | 0x6C | 0x7C | 0x7D | 0x7E | 0xD0 | 0xD2) { fail r.bad("a constant expression is required") }
+        match code {
+            0x00 => {
+                b.emit(.Unreachable, 0, 0, 0)
+                b.die()
+            }
+            0x01 => {}
+            0x02 | 0x03 | 0x04 => {
+                let signature = s.block_type(mut r, m)?
+                let cond: Option<Test> = if code == 0x04 { .Some(b.take_test(r)?) } else { .None }
+                let params = s.signature(signature).params.clone()
+                b.check_top(r, params, true)?
+                b.settle_locals()
+                let height = b.stack.len() - params.len()
+                b.settle_from(height)
+                b.open(match code { 0x02 => .Block, 0x03 => .Loop, _ => .If }, signature, height)
+                if cond is .Some(t) {
+                    b.emit(t.no, t.a, t.b, 0)
+                    let k = b.blocks.len() - 1
+                    b.blocks[k].start = b.code.len()
+                    b.word(0)
+                }
+            }
+            0x05 => {
+                let k = b.blocks.len() - 1
+                if b.blocks[k].opener != .If { fail r.bad("else without if") }
+                let n = b.close_half(s, r)?
+                b.move_out(k, n)
+                b.emit(.Jump, 0, 0, 0)
+                b.target(k)
+                b.die()
+                b.blocks[k].opener = .Else
+                b.blocks[k].dead = b.blocks[k].born_dead
+                b.blocks[k].loose = false
+                if !b.blocks[k].dead { b.code[b.blocks[k].start] = b.code.len() }
+                for t in s.signature(b.blocks[k].signature).params.clone() { b.push(t, .Own) }
+                b.fresh = Span {}
+            }
+            0x0B => {
+                let k = b.blocks.len() - 1
+                let n = b.close_half(s, r)?
+                let results = s.signature(b.blocks[k].signature).results.clone()
+                if b.blocks[k].opener == .If && s.signature(b.blocks[k].signature).params != results { fail r.bad("type mismatch: an if without else must give what it takes") }
+                b.move_out(k, n)
+                let .Some(old) = b.blocks.try_pop() else { return }
+                while b.stack.len() > old.height { let _ = b.off() }
+                if !old.born_dead {
+                    if old.opener == .If { b.code[old.start] = b.code.len() }
+                    for at in old.exits { b.code[at] = b.code.len() }
+                }
+                if b.blocks.is_empty() {
+                    // Jumps to the end of the body bring the results along, too.
+                    b.code.push(Op.index(.Return))
+                    return
+                }
+                for t in results { b.push(t, .Own) }
+                b.fresh = Span {}
+            }
+            0x0C => {
+                let k = b.block_number(mut r)?
+                let kinds = b.brings(s, k)
+                b.check_top(r, kinds, true)?
+                b.jump(k, kinds.len())
+                b.die()
+            }
+            0x0D => {
+                let k = b.block_number(mut r)?
+                let t = b.take_test(r)?
+                let kinds = b.brings(s, k)
+                b.check_top(r, kinds, true)?
+                if !b.must_move(k, kinds.len()) {
+                    b.emit(t.yes, t.a, t.b, 0)
+                    b.target(k)
+                } else {
+                    b.emit(t.no, t.a, t.b, 0)
+                    let over = b.code.len()
+                    b.word(0)
+                    b.jump(k, kinds.len())
+                    b.code[over] = b.code.len()
+                    b.fresh = Span {}
+                }
+            }
+            0x0E => b.table(s, mut r)?
+            0x0F => {
+                let kinds = b.brings(s, 0)
+                b.check_top(r, kinds, true)?
+                b.jump(0, kinds.len())
+                b.die()
+            }
+            0x10 => {
+                let i = r.u32()?
+                if i.to_u64() >= m.funcs.len() { fail r.bad("unknown function $i") }
+                let at = b.begin_call(s, r, m.funcs[i])?
+                if i.to_u64() < m.outer_funcs {
+                    b.emit(.CallOuter, at, 0, 0)
+                    b.word(i.to_u64())
+                } else {
+                    b.emit(.Call, at, 0, 0)
+                    b.word(m.first_body + i.to_u64() - m.outer_funcs)
+                }
+                b.end_call(s, m.funcs[i])
+            }
+            0x11 => {
+                let signature = r.known_type(m)?
+                let table = r.table_number(m)?
+                if m.tables[table].kind != .Func { fail r.bad("type mismatch: only functions can be called") }
+                let x = b.pop(r, .Some(.I32))?
+                let place = b.read(x, b.stack.len())
+                let at = b.begin_call(s, r, signature)?
+                b.emit(.CallTable, at, place, table)
+                b.word(signature.to_u64())
+                b.end_call(s, signature)
+            }
+            0x1A => { let _ = b.pop(r, .None)? }
+            0x1B | 0x1C => {
+                let want: Option<Type> = .None
+                if code == 0x1C {
+                    if r.u32()? != 1 { fail r.bad("invalid result arity") }
+                    want = .Some(r.type()?)
+                }
+                b.select(r, want)?
+            }
+            0x20 | 0x21 | 0x22 => {
+                let i = r.u32()?
+                let kind = b.locals.get_cloned(i.to_u64()) ?? fail r.bad("unknown local $i")
+                if code == 0x20 {
+                    b.push(kind, .Local(i))
+                    continue
+                }
+                let x = b.pop(r, .Some(kind))?
+                b.set_local(i, x)
+                if code == 0x22 { b.push(kind, .Local(i)) }
+            }
+            0x23 | 0x24 => {
+                let i = r.u32()?
+                let g = m.globals.get_cloned(i.to_u64()) ?? fail r.bad("unknown global $i")
+                if code == 0x23 {
+                    if b.constant && g.changes { fail r.bad("a constant expression is required") }
+                    b.make(.GetGlobal, i.to_u64() & 0xFFFF, i.to_u64() >> 16, g.kind)
+                } else {
+                    if !g.changes { fail r.bad("global $i is immutable") }
+                    let x = b.pop(r, .Some(g.kind))?
+                    let place = b.read(x, b.stack.len())
+                    b.emit(.SetGlobal, place, i.to_u64() & 0xFFFF, i.to_u64() >> 16)
+                }
+            }
+            0x25 | 0x26 => {
+                let table = r.table_number(m)?
+                let kind = m.tables[table].kind
+                let x = if code == 0x26 { b.pop(r, .Some(kind))? } else { Operand { kind: .None, spot: .Own } }
+                let value = if code == 0x26 { b.read(x, b.stack.len()) } else { 0 }
+                let i = b.pop(r, .Some(.I32))?
+                let at = b.read(i, b.stack.len())
+                if code == 0x25 { b.make(.TableGet, at, table, kind) } else { b.emit(.TableSet, value, at, table) }
+            }
+            0x3F | 0x40 => {
+                r.memory_number(m)?
+                if code == 0x3F {
+                    b.make(.MemorySize, 0, 0, .I32)
+                } else {
+                    b.emit(.MemoryGrow, b.take_top(r, [.I32])?, 0, 0)
+                    b.push(.I32, .Own)
+                }
+            }
+            0x41 => b.push(.I32, .Constant(r.leb(32, true)? & 0xFFFF_FFFF))
+            0x42 => b.push(.I64, .Constant(r.leb(64, true)?))
+            0x43 => {
+                let bytes = r.take(4)?
+                b.push(.F32, .Constant(std.bytes.load_u32_le(bytes, 0).to_u64()))
+            }
+            0x44 => {
+                let bytes = r.take(8)?
+                b.push(.F64, .Constant(std.bytes.load_u64_le(bytes, 0)))
+            }
+            0xD0 => {
+                let kind = r.ref_type()?
+                b.push(kind, .Constant(if kind == .Func { 0 } else { s.null }))
+            }
+            0xD1 => {
+                let x = b.pop(r, .None)?
+                if x.kind is .Some(k) && !k.is_ref() { fail r.bad("type mismatch: expected a reference") }
+                let place = b.read(x, b.stack.len())
+                b.make(.IsNull, place, 0, .I32)
+                b.word(if x.kind == .Some(.Extern) { s.null } else { 0 })
+                b.fresh.to = b.code.len()
+            }
+            0xD2 => {
+                let i = r.u32()?
+                if i.to_u64() >= m.funcs.len() { fail r.bad("unknown function $i") }
+                if b.constant { let _ = named.insert(i) } else if !named.contains(i) { fail r.bad("undeclared reference to function $i") }
+                b.make(.RefFunc, i.to_u64() & 0xFFFF, i.to_u64() >> 16, .Func)
+            }
+            0xFC => b.more(mut r, m, counted)?
+            0xFB | 0x14 | 0x15 | 0xD3 | 0xD4 | 0xD5 | 0xD6 => fail r.bad("typed references are not supported")
+            0x12 | 0x13 => fail r.bad("tail calls are not supported")
+            0xFD => fail r.bad("SIMD is not supported")
+            0xFE => fail r.bad("threads are not supported")
+            0x06 | 0x07 | 0x08 | 0x09 | 0x0A | 0x18 | 0x19 | 0x1F => fail r.bad("exceptions are not supported")
+            _ => {
+                if code >= 0x28 && code <= 0x3E { b.memory(mut r, m, code)? } else if code >= 0x45 && code <= 0xC4 { b.numeric(r, code)? } else { fail r.bad("invalid opcode 0x${std.text.fmt_hex_u64(code.to_u64(), 2)}") }
+            }
+        }
+    }
+}
+
+fn Reader.table_number(mut r: Reader, m: Module) -> u64 fails { Bad } {
+    let i = r.u32()?.to_u64()
+    if i >= m.tables.len() { fail r.bad("unknown table $i") }
+    i
+}
+
+fn Reader.memory_number(mut r: Reader, m: Module) fails { Bad } {
+    let i = r.u32()?
+    if i.to_u64() >= m.memories.len() { fail r.bad("unknown memory $i") }
+}
+
+/// Checks the values on top, brings each to its own place and takes them off. Answers the place of the first.
+fn Builder.take_top(mut b: Builder, r: Reader, kinds: Vec<Type>) -> u64 fails { Bad } {
+    b.check_top(r, kinds, true)?
+    let from = b.stack.len() - kinds.len()
+    b.settle_from(from)
+    while b.stack.len() > from { let _ = b.off() }
+    b.own(from)
+}
+
+/// The frame of whoever is called starts at its first parameter, so that nothing has to be copied.
+fn Builder.begin_call(mut b: Builder, s: Store, r: Reader, signature: u32) -> u64 fails { Bad } { b.take_top(r, s.signature(signature).params.clone())? }
+
+fn Builder.end_call(mut b: Builder, s: Store, signature: u32) {
+    for t in s.signature(signature).results.clone() { b.push(t, .Own) }
+    b.fresh = Span {}
+}
+
+fn Builder.set_local(mut b: Builder, i: u32, x: Operand) {
+    let level = b.stack.len()
+    // What waits in it still means the old value.
+    let k = level
+    while b.uses[i] > 0 && k > 0 {
+        k -= 1
+        if b.stack[k].spot == .Local(i) { b.settle(k) }
+    }
+    if x.spot == .Own && !b.is_dead() && b.fresh.from < b.fresh.to && b.fresh.to == b.code.len() && b.code[b.fresh.from] >> 16 & 0xFFFF == b.own(level) {
+        // The instruction that made it can write it there itself.
+        b.code[b.fresh.from] = b.code[b.fresh.from] & ~0xFFFF_0000u64 | i.to_u64() << 16
+        b.fresh = Span {}
+        return
+    }
+    b.move_to(i.to_u64(), x, level)
+}
+
+fn Builder.select(mut b: Builder, r: Reader, want: Option<Type>) fails { Bad } {
+    let cond = b.pop(r, .Some(.I32))?
+    let c = b.read(cond, b.stack.len())
+    let y = b.pop(r, want)?
+    let level = b.stack.len()
+    let x = b.pop(r, if want.is_some() { want } else { y.kind })?
+    let kind = if x.kind.is_some() { x.kind } else { y.kind }
+    if want.is_none() && kind is .Some(t) && t.is_ref() { fail r.bad("type mismatch: select needs a type for references") }
+    b.move_to(b.own(b.stack.len()), x, b.stack.len())
+    let other = b.read(y, level)
+    b.emit(.Select, b.own(b.stack.len()), other, c)
+    b.stack.push(Operand { kind, spot: .Own })
+}
+
+/// `br_table`: a list of targets behind the instruction. Where values have to move first, the target is a bit of
+/// code that does that.
+fn Builder.table(mut b: Builder, s: Store, mut r: Reader) fails { Bad } {
+    let n = r.how_many(65520)?
+    let blocks: Vec<u64> = []
+    for _ in 0..n + 1 { blocks.push(b.block_number(mut r)?) }
+    let x = b.pop(r, .Some(.I32))?
+    let place = b.read(x, b.stack.len())
+    let count = b.brings(s, blocks[n]).len()
+    let seen: Map<u64, u64> = Map.new()
+    for k in blocks {
+        if seen.contains(k) { continue }
+        seen.insert(k, 0)
+        let kinds = b.brings(s, k)
+        if kinds.len() != count { fail r.bad("type mismatch: the targets of a table take different values") }
+        b.check_top(r, kinds, false)?
+    }
+    if !b.is_dead() {
+        b.emit(.Table, place, n & 0xFFFF, n >> 16)
+        let words = b.code.len()
+        for _ in 0..n + 1 { b.code.push(0) }
+        for i in 0..n + 1 {
+            let k = blocks[i]
+            if b.must_move(k, count) {
+                let at = seen.get_cloned(k) ?? 0
+                if at == 0 {
+                    at = b.code.len()
+                    seen.insert(k, at)
+                    b.jump(k, count)
+                }
+                b.code[words + i] = at
+            } else if b.blocks[k].opener == .Loop {
+                b.code[words + i] = b.blocks[k].start
+            } else {
+                b.blocks[k].exits.push(words + i)
+            }
+        }
+    }
+    b.die()
+}
+
+// --- Numbers and memory -------------------------------------------------------------------------
+
+/// Whether a condition made now goes right into a jump, maybe turned around first.
+fn Reader.jump_follows(r: Reader) -> bool {
+    let at = if r.at < r.end && r.bytes[r.at] == 0x45 { r.at + 1 } else { r.at }
+    at < r.end && r.bytes[at] is 0x0D | 0x04
+}
+
+/// A number as the 16 bits that stand for it with their sign, if they can.
+priv fn short(v: u64, kind: Type) -> Option<u64> {
+    let wide = v.to_u16().to_i16().to_i64().to_u64()
+    if (if kind == .I32 { wide & 0xFFFF_FFFF } else { wide }) == v { .Some(v & 0xFFFF) } else { .None }
+}
+
+/// The instruction for a sum with a small number on the right.
+@overflow(wrap)
+priv fn with_constant(op: Op, v: u64) -> Option<(Op, u64)> {
+    let (with, k): (Op, Option<u64>) = match op {
+        .I32Add => (.I32AddK, short(v, .I32))
+        .I32Sub => (.I32AddK, short(0 - v & 0xFFFF_FFFF, .I32))
+        .I32Mul => (.I32MulK, short(v, .I32))
+        .I32And => (.I32AndK, short(v, .I32))
+        .I32Shl => (.I32ShlK, .Some(v & 31))
+        .I32ShrS => (.I32ShrSK, .Some(v & 31))
+        .I32ShrU => (.I32ShrUK, .Some(v & 31))
+        .I64Add => (.I64AddK, short(v, .I64))
+        .I64Sub => (.I64AddK, short(0 - v, .I64))
+        .I64And => (.I64AndK, short(v, .I64))
+        .I64Shl => (.I64ShlK, .Some(v & 63))
+        .I64ShrS => (.I64ShrSK, .Some(v & 63))
+        .I64ShrU => (.I64ShrUK, .Some(v & 63))
+        _ => return .None
+    }
+    if k is .Some(x) { .Some((with, x)) } else { .None }
+}
+
+/// The instructions from 0x45 to 0xC4.
+fn Builder.numeric(mut b: Builder, r: Reader, code: u8) fails { Bad } {
+    let (takes, count, gives) = SHAPES[code.to_u64() - 0x45]
+    let op = Op.at(Op.index(.I32Eqz) + code.to_u64() - 0x45)
+    let y = b.pop(r, .Some(takes))?
+    let level = b.stack.len()
+    let jumps = !b.is_dead() && r.jump_follows()
+    if count == 1 {
+        // These only call the same bits something else.
+        if op is .I64ExtendI32U | .I32ReinterpretF32 | .I64ReinterpretF64 | .F32ReinterpretI32 | .F64ReinterpretI64 { return b.push(gives, y.spot) }
+        if op == .I32Eqz && std.mem.replace(mut b.cond, .None) is .Some(t) {
+            b.cond = .Some(Test { yes: t.no, no: t.yes, ..t })
+            return b.push(.I32, .Own)
+        }
+        let place = b.read(y, level)
+        if op == .I32Eqz && jumps {
+            b.cond = .Some(Test { yes: .JumpIfNot, no: .JumpIf, a: place, b: 0 })
+            return b.push(.I32, .Own)
+        }
+        return b.make(op, place, 0, gives)
+    }
+    let x = b.pop(r, .Some(takes))?
+    if code >= 0x46 && code <= 0x4F && jumps {
+        b.cond = .Some(b.compare(code, x, y))
+        return b.push(.I32, .Own)
+    }
+    if y.spot is .Constant(v) && with_constant(op, v) is .Some((op, k)) {
+        let place = b.read(x, b.stack.len())
+        return b.make(op, place, k, gives)
+    }
+    // `1 + x` is `x + 1`.
+    if x.spot is .Constant(v) && op is .I32Add | .I32Mul | .I32And | .I64Add | .I64And && with_constant(op, v) is .Some((op, k)) {
+        let place = b.read(y, level)
+        return b.make(op, place, k, gives)
+    }
+    let left = b.read(x, b.stack.len())
+    let right = b.read(y, level)
+    b.make(op, left, right, gives)
+}
+
+/// A comparison of two numbers of 32 bits that a jump follows.
+fn Builder.compare(mut b: Builder, code: u8, x: Operand, y: Operand) -> Test {
+    let k: Option<u64> = if y.spot is .Constant(v) { short(v, .I32) } else { .None }
+    let left = b.read(x, b.stack.len())
+    if k is .Some(right) {
+        let (yes, no): (Op, Op) = match code {
+            0x46 => (.JumpEqK, .JumpNeK)
+            0x47 => (.JumpNeK, .JumpEqK)
+            0x48 => (.JumpLtSK, .JumpGeSK)
+            0x49 => (.JumpLtUK, .JumpGeUK)
+            0x4A => (.JumpGtSK, .JumpLeSK)
+            0x4B => (.JumpGtUK, .JumpLeUK)
+            0x4C => (.JumpLeSK, .JumpGtSK)
+            0x4D => (.JumpLeUK, .JumpGtUK)
+            0x4E => (.JumpGeSK, .JumpLtSK)
+            _ => (.JumpGeUK, .JumpLtUK)
+        }
+        return Test { yes, no, a: left, b: right }
+    }
+    let right = b.read(y, b.stack.len() + 1)
+    match code {
+        0x46 => Test { yes: .JumpEq, no: .JumpNe, a: left, b: right }
+        0x47 => Test { yes: .JumpNe, no: .JumpEq, a: left, b: right }
+        0x48 => Test { yes: .JumpLtS, no: .JumpGeS, a: left, b: right }
+        0x49 => Test { yes: .JumpLtU, no: .JumpGeU, a: left, b: right }
+        // What is greater on the left is less on the right.
+        0x4A => Test { yes: .JumpLtS, no: .JumpGeS, a: right, b: left }
+        0x4B => Test { yes: .JumpLtU, no: .JumpGeU, a: right, b: left }
+        0x4C => Test { yes: .JumpGeS, no: .JumpLtS, a: right, b: left }
+        0x4D => Test { yes: .JumpGeU, no: .JumpLtU, a: right, b: left }
+        0x4E => Test { yes: .JumpGeS, no: .JumpLtS, a: left, b: right }
+        _ => Test { yes: .JumpGeU, no: .JumpLtU, a: left, b: right }
+    }
+}
+
+/// The instructions from 0x28 to 0x3E: what does it, the type of the value, and its size as a power of two.
+priv const MEMORY: [(Op, Type, u32); 23] = [
+    (.Load32U, .I32, 2), (.Load64, .I64, 3), (.Load32U, .F32, 2), (.Load64, .F64, 3), (.Load8S32, .I32, 0), (.Load8U, .I32, 0), (.Load16S32, .I32, 1), (.Load16U, .I32, 1),
+    (.Load8S64, .I64, 0), (.Load8U, .I64, 0), (.Load16S64, .I64, 1), (.Load16U, .I64, 1), (.Load32S64, .I64, 2), (.Load32U, .I64, 2),
+    (.Store32, .I32, 2), (.Store64, .I64, 3), (.Store32, .F32, 2), (.Store64, .F64, 3), (.Store8, .I32, 0), (.Store16, .I32, 1), (.Store8, .I64, 0), (.Store16, .I64, 1), (.Store32, .I64, 2),
+]
+
+fn Builder.memory(mut b: Builder, mut r: Reader, m: Module, code: u8) fails { Bad } {
+    let (op, kind, size) = MEMORY[code.to_u64() - 0x28]
+    if m.memories.is_empty() { fail r.bad("unknown memory 0") }
+    let align = r.u32()?
+    if align >= 32 { fail r.bad("malformed memop flags") }
+    if align > size { fail r.bad("alignment must not be larger than natural") }
+    let offset = r.u32()?.to_u64()
+    let stores = code >= 0x36
+    let value: u64 = 0
+    if stores {
+        let v = b.pop(r, .Some(kind))?
+        value = b.read(v, b.stack.len())
+    }
+    let x = b.pop(r, .Some(.I32))?
+    let level = b.stack.len()
+    let address = b.read(x, level)
+    if offset > 0xFFFF {
+        b.emit(.Offset, b.own(level), address, 0)
+        b.word(offset)
+        address = b.own(level)
+        offset = 0
+    }
+    if stores { b.emit(op, value, address, offset) } else { b.make(op, address, offset, kind) }
+}
+
+/// The instructions behind 0xFC.
+fn Builder.more(mut b: Builder, mut r: Reader, m: Module, counted: Option<u64>) fails { Bad } {
+    let code = r.u32()?
+    if code < 8 {
+        let x = b.pop(r, .Some(if code & 2 == 0 { .F32 } else { .F64 }))?
+        let place = b.read(x, b.stack.len())
+        return b.make(Op.at(Op.index(.I32TruncSatF32S) + code.to_u64()), place, 0, if code < 4 { .I32 } else { .I64 })
+    }
+    let three: Vec<Type> = [.I32, .I32, .I32]
+    match code {
+        8 | 9 => {
+            let i = r.u32()?.to_u64()
+            if code == 8 { r.memory_number(m)? }
+            if i >= (counted ?? fail r.bad("data count section required")) { fail r.bad("unknown data segment $i") }
+            if i > 0xFFFF { fail r.bad("too many data segments") }
+            if code == 9 { return b.emit(.DropData, 0, i, 0) }
+            b.emit(.MemoryInit, b.take_top(r, three)?, i, 0)
+        }
+        10 => {
+            r.memory_number(m)?
+            r.memory_number(m)?
+            b.emit(.MemoryCopy, b.take_top(r, three)?, 0, 0)
+        }
+        11 => {
+            r.memory_number(m)?
+            b.emit(.MemoryFill, b.take_top(r, three)?, 0, 0)
+        }
+        12 | 13 => {
+            let i = r.u32()?.to_u64()
+            if i >= m.elements.len() { fail r.bad("unknown elem segment $i") }
+            if i > 0xFFFF { fail r.bad("too many element segments") }
+            if code == 13 { return b.emit(.DropElements, 0, i, 0) }
+            let table = r.table_number(m)?
+            if m.tables[table].kind != m.elements[i].kind { fail r.bad("type mismatch: the table holds another kind") }
+            b.emit(.TableInit, b.take_top(r, three)?, i, table)
+        }
+        14 => {
+            let to = r.table_number(m)?
+            let from = r.table_number(m)?
+            if m.tables[to].kind != m.tables[from].kind { fail r.bad("type mismatch: the tables hold different kinds") }
+            b.emit(.TableCopy, b.take_top(r, three)?, from, to)
+        }
+        15 => {
+            let table = r.table_number(m)?
+            b.emit(.TableGrow, b.take_top(r, [m.tables[table].kind, .I32])?, 0, table)
+            b.push(.I32, .Own)
+        }
+        16 => {
+            let table = r.table_number(m)?
+            b.make(.TableSize, 0, table, .I32)
+        }
+        17 => {
+            let table = r.table_number(m)?
+            b.emit(.TableFill, b.take_top(r, [.I32, m.tables[table].kind, .I32])?, 0, table)
+        }
+        _ => fail r.bad("invalid opcode 0xfc $code")
+    }
+}
+
+// --- What the module needs of it ----------------------------------------------------------------
+
+/// Reads the body of a function. Answers its number in `Store.bodies`.
+fn Store.read_body(mut s: Store, mut r: Reader, m: Module, signature: u32, counted: Option<u64>, mut named: Set<u32>) -> u32 fails { Bad } {
+    let locals = s.signature(signature).params.clone()
+    let params = locals.len()
+    for _ in 0..r.u32()? {
+        let n = r.u32()?.to_u64()
+        if locals.len() + n > MAX_LOCALS { fail r.bad("too many locals") }
+        let kind = r.type()?
+        for _ in 0..n { locals.push(kind) }
+    }
+    let b = Builder { code: std.mem.take(mut s.code), uses: Vec.filled(locals.len(), 0u32), locals: move locals }
+    s.build(mut b, mut r, m, signature, params, counted, mut named)?
+}
+
+/// Reads an expression that gives one value at the start.
+fn Store.read_value(mut s: Store, mut r: Reader, m: Module, kind: Type, mut named: Set<u32>) -> u32 fails { Bad } {
+    let signature = s.number_of([], [kind])
+    let b = Builder { code: std.mem.take(mut s.code), uses: [], locals: [], constant: true }
+    s.build(mut b, mut r, m, signature, 0, .None, mut named)?
+}
+
+fn Store.build(mut s: Store, mut b: Builder, mut r: Reader, m: Module, signature: u32, params: u64, counted: Option<u64>, mut named: Set<u32>) -> u32 fails { Bad } {
+    let at = b.code.len().to_u32()
+    b.open(.Body, signature, 0)
+    let done = try b.body(mut s, mut r, m, counted, mut named)
+    s.code = std.mem.take(mut b.code)
+    done?
+    if !b.constant && r.at != r.end { fail r.bad("operators remaining after the end of a function") }
+    s.bodies.push(Body { at, params: params.to_u32(), locals: b.locals.len().to_u32(), frame: (b.own(b.most) + 3).to_u32() })
+    (s.bodies.len() - 1).to_u32()
+}

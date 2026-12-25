@@ -57,12 +57,19 @@ struct State {
     news: Vec<(u64, page.In)> = []
     /// Connections that wait for another request.
     idle: Vec<Conn>
+    /// Those that take many at once.
+    trunks: Vec<Trunk>
     jar: Jar = Jar {}
     cache: Cache = Cache {}
     strict: Vec<Strict> = []
     consents: Vec<Consent> = []
+    logins: Vec<Login> = []
     /// The certificates we trust. The first secure connection loads them.
     roots: Option<std.sync.Shared<tls.TrustStore>> = .None
+    /// Servers without TLS 1.3, as far as we know.
+    older: Set<str>
+    /// Destinations that want one request after the other on a connection.
+    single: Set<str>
 }
 
 /// What we know of a page.
@@ -105,6 +112,8 @@ struct Job {
 enum Work {
     Load(Quest)
     Talk(Plan)
+    /// Look after a trunk. This job is of no page.
+    Carry
 }
 
 /// A host that wants `https:` only (`Strict-Transport-Security`).
@@ -139,7 +148,7 @@ const MAX_LASTING: u64 = 120
 /// Of one page, so that others get their turn.
 const MAX_PAGE_WORKING: u64 = 48
 const MAX_PAGE_LASTING: u64 = 30
-/// Of one page to one host, like other browsers.
+/// Of one page to one host, like other browsers, unless they share a connection.
 const MAX_HOST_WORKING: u64 = 6
 /// How many jobs one page may have, and how much of our memory they get.
 const MAX_JOBS: u64 = 4000
@@ -156,7 +165,7 @@ pub fn Net.new(move waker: std.sys.Waker, user_agent: str, languages: [str]) -> 
         if i > 0 { accept.push(";q=0.${std.num.max(10 - i.to_i64(), 1)}") }
     }
     Net {
-        state: std.sync.Shared.new_mutex(State { jobs: Vec.new_linear(), idle: Vec.new_linear() }),
+        state: std.sync.Shared.new_mutex(State { jobs: Vec.new_linear(), idle: Vec.new_linear(), trunks: Vec.new_linear(), older: Set.new(), single: Set.new() }),
         orders: std.sync.Channel.new(0), answers: std.sync.Channel.new(MAX_ANSWERS), waker: move waker,
         agent: user_agent.clone(), languages: move accept,
     }
@@ -207,9 +216,10 @@ pub fn Net.stop(n: Net) { let _ = n.orders.try_send(.Stop) }
 pub fn Net.close(move n: Net) needs { Outside } {
     let Net { state, orders, answers, waker, .. } = move n
     std.sync.Shared.release_mutex_with(move state, { move s =>
-        let State { jobs, idle, roots, .. } = move s
+        let State { jobs, idle, trunks, roots, .. } = move s
         for j in move jobs { j.release() }
         for c in move idle { c.close() }
+        for t in move trunks { t.close() }
         if move roots is .Some(r) { r.release() }
     })
     orders.release()
@@ -225,7 +235,7 @@ pub fn Net.navigate(n: Net, tab: u32, from: Option<u32>, move t: page.Navigation
     let key = n.add_page(tab)
     let (method, address, size) = (t.method.clone(), t.url.clone(), t.body.len() + t.url.len())
     let lost = from.is_some() && source.is_none()
-    let made = if lost { Result<Quest, Error>.Err(.Failed("The page that leads there is gone")) } else { try Quest.document(move t, move source, .None) }
+    let made = if lost { Result<Quest, Error>.Err(.Failed("The page that leads there is gone")) } else { try { n.take_login(Quest.document(move t, move source, .None)?) } }
     n.begin(key, 0, method, address, size, move made)
 }
 
@@ -387,6 +397,7 @@ fn Net.key(n: Net, tab: u32) -> Option<u64> {
 priv fn Net.work(n: Net, key: u64) needs { Outside } {
     let job = std.sync.Shared.with_mutex(n.state, { mut s => s.start(key) })
     if move job is .Some((tab, id, work)) { n.serve(key, tab, id, move work) }
+    n.lift_trunk(key)
     call(std.sync.Shared.with_mutex(n.state, { mut s =>
         let waiting = s.pass_turn(key)
         s.end(key)
@@ -405,6 +416,7 @@ priv fn Net.serve(n: Net, key: u64, tab: u64, id: u32, move work: Work) needs { 
             match move work {
                 .Load(q) => n.load(mut h, move q)
                 .Talk(p) => n.talk(mut h, move p)
+                .Carry => n.carry(mut h)
             }
         }
         .Err(_) => n.refuse(tab, id, "The system has no room for more connections")
@@ -420,7 +432,7 @@ fn Net.add(n: Net, tab: u64, id: u32, host: str, lasting: bool, size: u64, move 
 }
 
 /// Lets jobs start for which there is room now.
-priv fn Net.schedule(n: Net) {
+fn Net.schedule(n: Net) {
     let ready = std.sync.Shared.with_mutex(n.state, { mut s => s.choose() })
     for key in ready { let _ = n.orders.try_send(.Start(key)) }
 }
@@ -561,7 +573,7 @@ fn Net.idle_conn(n: Net, u: url.Url, from: Space, age: u64) -> Option<Conn> from
     loop {
         let found = std.sync.Shared.with_mutex(n.state, { mut s => s.take_idle(to, from, now - std.num.min(now, age)) })
         let .Some(c) = move found else { return .None }
-        if c.is_quiet() { return .Some(move c) }
+        if c.is_quiet(n) { return .Some(move c) }
         c.close()
     }
 }
@@ -604,7 +616,7 @@ fn State.job(s: State, key: u64) -> Option<u64> {
     .None
 }
 
-priv fn State.add(mut s: State, move j: Job) -> bool {
+fn State.add(mut s: State, move j: Job) -> bool {
     let count: u64 = 0
     for x in s.jobs.view_linear() { if x.tab == j.tab { count += 1 } }
     let fits = count < MAX_JOBS && s.bytes_of(j.tab) + j.size <= MAX_BYTES
@@ -661,7 +673,7 @@ priv fn State.choose(mut s: State) -> Vec<u64> {
         if all >= (if lasting { MAX_LASTING } else { MAX_WORKING }) { continue }
         if of_page >= (if lasting { MAX_PAGE_LASTING } else { MAX_PAGE_WORKING }) {
             full.push((tab, "", lasting))
-        } else if !lasting && !host.is_empty() && of_host >= MAX_HOST_WORKING {
+        } else if !lasting && !host.is_empty() && of_host >= MAX_HOST_WORKING && !s.trunks.view_linear().any({ t => t.host == host }) {
             full.push((tab, move host, lasting))
         } else {
             s.jobs[i].started = true
@@ -696,7 +708,7 @@ priv fn State.end(mut s: State, key: u64) {
     if move last is .Some(j) { j.release() }
 }
 
-priv fn Job.release(move j: Job) {
+fn Job.release(move j: Job) {
     let Job { waker, .. } = move j
     if move waker is .Some(w) { w.release() }
 }

@@ -182,7 +182,22 @@ priv fn Net.ask(n: Net, mut h: Hand, q: Quest) -> Reply from {} needs { Outside 
     }
     if !q.body.is_empty() || q.method == "POST" || q.method == "PUT" || q.method == "PATCH" { sent.push(("Content-Length", "${q.body.len()}")) }
 
+    // Who somebody is goes where their cookies go.
+    let knows = reach.is_some() && !q.sets("Authorization")
+    let said = if knows { n.login_for(q, .None, "") } else { "" }
+    if !said.is_empty() { sent.push(("Authorization", said.clone())) }
     let (conn, a) = n.exchange(mut h, q, from.space, sent)?
+    if knows && a.status == 401 && header(a.headers, "www-authenticate") is .Some(asked) {
+        let answer = n.login_for(q, .Some(asked), said)
+        if !answer.is_empty() {
+            n.hang_up(move conn)
+            sent.retain({ x => x.0 != "Authorization" })
+            sent.push(("Authorization", answer))
+            let (again, b) = n.exchange(mut h, q, from.space, sent)?
+            conn = move again
+            a = b
+        }
+    }
     if reach.is_some() { n.take_cookies(q.to, a, now) }
     if q.to.scheme == "https" { n.take_strictness(q.to.host ?? "", a, now) }
     let space = conn.space
@@ -190,7 +205,7 @@ priv fn Net.ask(n: Net, mut h: Hand, q: Quest) -> Reply from {} needs { Outside 
     let body = match begun {
         .Ok(b) => b
         .Err(why) => {
-            conn.close()
+            n.hang_up(move conn)
             fail why.clone()
         }
     }
@@ -242,17 +257,25 @@ priv fn Net.exchange(n: Net, mut h: Hand, q: Quest, from: Space, sent: [(str, st
     let head = write_request(q.method, q.to, sent)
     let repeatable = match q.method { "GET" | "HEAD" | "OPTIONS" | "PUT" | "DELETE" => true, _ => false }
     let fresh = false
+    let tries: u32 = 0
     loop {
         // Servers close idle connections after a few seconds. What must not arrive twice only goes
         // over one that was in use just now.
         let age: u64 = if fresh { 0 } else if repeatable { 60 * SECOND } else { 2 * SECOND }
-        let c = match move n.idle_conn(q.to, from, age) {
+        let c = match move n.join_trunk(destination(q.to), from, false) {
             .Some(c) => c
-            .None => n.connect(mut h, q.to, from)?
+            .None => match move n.idle_conn(q.to, from, age) {
+                .Some(c) => c
+                .None => n.connect(mut h, q.to, from, true)?
+            }
         }
         let sending: Result<(), Error> = try {
-            c.send(n, mut h, head.view_of())?
-            c.send(n, mut h, q.body)?
+            if c.line is .Stream(s, trunk) {
+                n.send_on(h.key, s, trunk, q, sent)
+            } else {
+                c.send(n, mut h, head.view_of())?
+                c.send(n, mut h, q.body)?
+            }
         }
         // A server may refuse a long body before it has all of it, so listen even then.
         let answer = if sending is .Err(.Aborted) { Result<Answer, Error>.Err(.Aborted) } else { try c.answer(n, mut h) }
@@ -261,7 +284,13 @@ priv fn Net.exchange(n: Net, mut h: Hand, q: Quest, from: Space, sent: [(str, st
             .Err(why) => {
                 let silent = c.rx.is_empty()
                 let again = c.used && silent && !(why is .Aborted)
-                c.close()
+                if c.line is .Stream(s, _) {
+                    // It has gone out for sure, but for one that the server refused.
+                    let refused = std.sync.Shared.with_mutex(s, { mut x => x.end is .Refused(_) })
+                    again = (again && repeatable || refused) && tries < 3
+                    tries += 1
+                }
+                n.hang_up(move c)
                 if !again {
                     if sending is .Err(first) { fail first.clone() }
                     fail why.clone()
@@ -276,13 +305,17 @@ priv fn Net.exchange(n: Net, mut h: Hand, q: Quest, from: Space, sent: [(str, st
 fn Conn.answer(mut c: Conn, n: Net, mut h: Hand) -> Answer needs { Outside } fails { Error } {
     let until = std.sys.Clock.now() + SILENCE
     let seen: u64 = 0
+    let is_stream = c.line is .Stream(_, _)
     loop {
-        if !c.rx.is_empty() && read_answer(mut c.rx, mut seen)? is .Some(a) {
+        if !is_stream && !c.rx.is_empty() && read_answer(mut c.rx, mut seen)? is .Some(a) {
             // `1xx` only announces the answer.
             if a.status >= 200 || a.status == 101 { return a }
             continue
         }
-        match c.receive(n, mut h, until)? {
+        let got = try c.receive(n, mut h, until)
+        // All of the answer may be here, up to its end.
+        if is_stream && c.take_answer() is .Some(a) { return a }
+        match got? {
             .Bytes | .Called => {}
             .End => fail .Failed("The server closed the connection without an answer")
             .Late => fail .Failed("The server doesn't answer")
@@ -413,7 +446,7 @@ priv fn article(p: page.Purpose) -> str {
 /// Keeps the connection for the next request if that is possible.
 fn Net.put_away(n: Net, move r: Reply) needs { Outside } {
     let Reply { conn, body, answer, .. } = move r
-    if body.done && answer.keeps && !(conn.line is .Closed) { n.keep_conn(move conn) } else { conn.close() }
+    if body.done && answer.keeps && !(conn.line is .Closed) { n.keep_conn(move conn) } else { n.hang_up(move conn) }
 }
 
 fn wall_seconds() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }

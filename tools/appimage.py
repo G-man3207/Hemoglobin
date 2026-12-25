@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""Puts a release build into an AppImage: one file that runs on any Linux for x86-64 with glibc 2.36, from 2022, or later.
+"""Builds the browser and puts it into an AppImage: one file that runs on any Linux for x86-64 with glibc 2.34, from 2021, or later.
 
-    blood build hemo.main -o ./hemo
-    tools/appimage.py ./hemo [Hemoglobin-x86_64.AppImage]
+    tools/appimage.py [-o Hemoglobin-x86_64.AppImage]
 
-Needs mksquashfs, from the package squashfs-tools. The part that mounts the file and starts what is in it is the runtime of the
-AppImage project; it is downloaded, and only taken with the checksum below.
+Needs blood, clang, and mksquashfs from the package squashfs-tools. The part that mounts the file and starts what is in it is the
+runtime of the AppImage project; it is downloaded, and only taken with the checksum below.
 """
+import argparse
 import base64
 import hashlib
+import os
 import pathlib
 import re
-import shutil
 import struct
 import subprocess
 import sys
@@ -31,19 +31,18 @@ def runtime():
     return data
 
 
-def drawn(hemo, size):
-    """The icon as a PNG of this size, drawn by the browser itself."""
-    svg = base64.b64encode((HERE / 'brand/icon.svg').read_bytes()).decode()
-    script = f'''(async () => {{
-        const image = new Image, canvas = document.createElement('canvas')
-        image.src = 'data:image/svg+xml;base64,{svg}'
-        await image.decode()
-        canvas.width = canvas.height = {size}
-        canvas.getContext('2d').drawImage(image, 0, 0, {size}, {size})
-        return canvas.toDataURL()
-    }})()'''
-    said = subprocess.run([hemo, '--once', 'open', 'about:blank', 'then', 'eval', script], check=True, capture_output=True, text=True).stdout
-    return base64.b64decode(re.search(r'data:image/png;base64,([\w+/=]+)', said)[1])
+def built(folder):
+    """A release build whose relocations aren't packed, as only glibc 2.36 and later can read that."""
+    clang = folder / 'clang'
+    # Of two such options the linker follows the last.
+    clang.write_text('''#!/bin/sh
+case " $* " in *" -c "*) exec clang "$@";; esac
+exec clang "$@" -Wl,-z,nopack-relative-relocs
+''')
+    clang.chmod(0o755)
+    hemo = folder / 'hemo'
+    subprocess.run(['blood', 'build', 'hemo.main', '-o', hemo], check=True, cwd=HERE, env={**os.environ, 'BLOOD_CC': str(clang)})
+    return hemo
 
 
 def loosened(elf):
@@ -67,37 +66,54 @@ def loosened(elf):
     return elf
 
 
+def drawn(hemo, size):
+    """The icon as a PNG of this size, drawn by the browser itself."""
+    svg = base64.b64encode((HERE / 'brand/icon.svg').read_bytes()).decode()
+    script = f'''(async () => {{
+        const image = new Image, canvas = document.createElement('canvas')
+        image.src = 'data:image/svg+xml;base64,{svg}'
+        await image.decode()
+        canvas.width = canvas.height = {size}
+        canvas.getContext('2d').drawImage(image, 0, 0, {size}, {size})
+        return canvas.toDataURL()
+    }})()'''
+    said = subprocess.run([hemo, '--once', 'open', 'about:blank', 'then', 'eval', script], check=True, capture_output=True, text=True).stdout
+    return base64.b64decode(re.search(r'data:image/png;base64,([\w+/=]+)', said)[1])
+
+
+def fill(app, hemo):
+    def put(path, data):
+        (app / path).parent.mkdir(parents=True, exist_ok=True)
+        (app / path).write_bytes(data)
+
+    put('usr/bin/hemo', loosened(hemo.read_bytes()))
+    (app / 'usr/bin/hemo').chmod(0o755)
+    for size in 16, 24, 32, 48, 64, 128, 256, 512:
+        put(SHARE / f'icons/hicolor/{size}x{size}/apps/hemoglobin.png', drawn(hemo, size))
+    for path, name in [
+        ('icons/hicolor/scalable/apps/hemoglobin.svg', 'brand/icon.svg'), ('applications/hemoglobin.desktop', 'packaging/hemoglobin.desktop'),
+        ('metainfo/io.hemoglobin.hemo.metainfo.xml', 'packaging/io.hemoglobin.hemo.metainfo.xml'),
+        ('doc/hemoglobin/LICENSE', 'LICENSE'), ('doc/hemoglobin/UNICODE-LICENSE.txt', 'UNICODE-LICENSE.txt'),
+    ]:
+        put(SHARE / path, (HERE / name).read_bytes())
+    # What the runtime starts, and what file managers and launchers look for.
+    (app / 'AppRun').symlink_to('usr/bin/hemo')
+    (app / 'hemoglobin.desktop').symlink_to(SHARE / 'applications/hemoglobin.desktop')
+    (app / 'hemoglobin.png').symlink_to(SHARE / 'icons/hicolor/256x256/apps/hemoglobin.png')
+    (app / '.DirIcon').symlink_to('hemoglobin.png')
+
+
 def main():
-    hemo = pathlib.Path(sys.argv[1]).resolve()
-    out = pathlib.Path(sys.argv[2] if len(sys.argv) > 2 else 'Hemoglobin-x86_64.AppImage').resolve()
+    options = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    options.add_argument('-o', default='Hemoglobin-x86_64.AppImage', metavar='FILE')
+    out = pathlib.Path(options.parse_args().o).resolve()
+    head = runtime()
     with tempfile.TemporaryDirectory() as folder:
-        app = pathlib.Path(folder) / 'app'
-
-        def put(path, data):
-            (app / path).parent.mkdir(parents=True, exist_ok=True)
-            (app / path).write_bytes(data)
-
-        put('usr/bin/hemo', loosened(hemo.read_bytes()))
-        (app / 'usr/bin/hemo').chmod(0o755)
-        for size in 16, 24, 32, 48, 64, 128, 256, 512:
-            put(SHARE / f'icons/hicolor/{size}x{size}/apps/hemoglobin.png', drawn(hemo, size))
-        for path, name in [
-            ('icons/hicolor/scalable/apps/hemoglobin.svg', 'brand/icon.svg'), ('applications/hemoglobin.desktop', 'packaging/hemoglobin.desktop'),
-            ('metainfo/io.hemoglobin.hemo.metainfo.xml', 'packaging/io.hemoglobin.hemo.metainfo.xml'),
-            ('doc/hemoglobin/LICENSE', 'LICENSE'), ('doc/hemoglobin/UNICODE-LICENSE.txt', 'UNICODE-LICENSE.txt'),
-        ]:
-            put(SHARE / path, (HERE / name).read_bytes())
-        # What the runtime starts, and what file managers and launchers look for.
-        (app / 'AppRun').symlink_to('usr/bin/hemo')
-        (app / 'hemoglobin.desktop').symlink_to(SHARE / 'applications/hemoglobin.desktop')
-        (app / 'hemoglobin.png').symlink_to(SHARE / 'icons/hicolor/256x256/apps/hemoglobin.png')
-        (app / '.DirIcon').symlink_to('hemoglobin.png')
-        packed = pathlib.Path(folder) / 'packed'
+        folder = pathlib.Path(folder)
+        app, packed = folder / 'app', folder / 'packed'
+        fill(app, built(folder))
         subprocess.run(['mksquashfs', app, packed, '-root-owned', '-noappend', '-comp', 'zstd', '-Xcompression-level', '19', '-all-time', '0', '-mkfs-time', '0', '-quiet', '-no-progress'], check=True)
-        with out.open('wb') as f:
-            f.write(runtime())
-            with packed.open('rb') as g:
-                shutil.copyfileobj(g, f)
+        out.write_bytes(head + packed.read_bytes())
     out.chmod(0o755)
     print(f'{out}: {out.stat().st_size / 1e6:.1f} MB')
 

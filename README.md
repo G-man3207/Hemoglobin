@@ -2,7 +2,7 @@
 
 A web browser written from scratch in [Blood](https://blood-lang.org), for Linux. The command is `hemo`.
 
-Nothing in it comes from another browser: the HTML and CSS engines, layout, fonts, painting, JavaScript, WebAssembly, the video decoders, the network code and the window are our own. It builds to one program of about 14 MB that needs nothing but the C library.
+Nothing in it comes from another browser: the HTML and CSS engines, layout, fonts, painting, JavaScript, WebAssembly, the video decoders, the network code and the window are our own. It builds to one program of about 19 MB that needs nothing but the C library.
 
 It is made for people and for agents. People get a small, quiet window. Agents get any page as short text, and act on it with commands that say what they changed.
 
@@ -17,7 +17,12 @@ Needs [Blood](https://blood-lang.org) 0.0.22; `workspace.blood` picks the versio
     blood pkg fetch
     blood build hemo.main -o ./hemo
 
-`tools/appimage.py ./hemo` puts that into an AppImage of 9 MB, which runs on any Linux for x86-64 with glibc 2.36 or later. The desktop file and what software centres show are in `packaging`.
+`tools/appimage.py` makes an AppImage of 10 MB instead, which also runs on older systems: any with glibc 2.34, such as Ubuntu 22.04. Both need a processor with AVX2.
+
+GNOME knows an app and its icon only by a desktop file. With `hemo` in the `PATH`:
+
+    install -Dm644 packaging/hemoglobin.desktop -t ~/.local/share/applications
+    install -Dm644 brand/icon.svg ~/.local/share/icons/hicolor/scalable/apps/hemoglobin.svg
 
 ## Browse
 
@@ -29,9 +34,9 @@ Needs [Blood](https://blood-lang.org) 0.0.22; `workspace.blood` picks the versio
     <img src="docs/assets/window-light.png" alt="An empty tab in the Hemoglobin window: the logo, the address bar in the middle, and below it five sites that the user often goes to.">
 </picture>
 
-An empty tab lists where you often go. It is drawn by the window, so no website can open or read it. PDF files open like pages.
+An empty tab lists where you often go, and after a start it can bring back the tabs of the last time. It is drawn by the window, so no website can open or read it. PDF files open like pages. The button at the front of the address says what a site keeps on your computer, and deletes it. Files from a file manager can be dropped on pages. Input methods for Chinese, Japanese and Korean work through IBus or Fcitx.
 
-`Ctrl+L` address, `Ctrl+T` new tab, `Ctrl+W` close, `Ctrl+Shift+T` open it again, `Ctrl+F` find, `Ctrl` with `+` and `-` zoom, `Alt+Left` back, `F5` reload, `F11` full screen.
+`Ctrl+L` address, `Ctrl+T` new tab, `Ctrl+W` close, `Ctrl+Shift+T` open it again, `Ctrl+F` find, `Ctrl` with `+` and `-` zoom, `Alt+Left` back, `F5` reload, `F11` full screen, `Ctrl+J` downloads, `Ctrl+Shift+Delete` clear history and data.
 
 ## Test with it
 

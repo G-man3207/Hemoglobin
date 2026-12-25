@@ -1,0 +1,212 @@
+/// What pages of one origin share, in whatever tabs they are: what a BroadcastChannel says, the locks of
+/// `navigator.locks`, SharedWorkers, and what is behind their `blob:` addresses.
+namespace hemo
+
+/// A lock that a page has, or waits for.
+struct Lock {
+    /// `Page.storage` of those who share it.
+    owner: str
+    name: str
+    page: u32
+    /// The page's own number for it.
+    id: u32
+    shared: bool
+    held: bool = false
+}
+
+/// Of one page.
+priv const MAX_LOCKS: u64 = 10_000
+
+/// `Out.Broadcast`
+fn Browser.broadcast(mut b: Browser, from: u32, name: str, data: Vec<u8>) {
+    for n in b.others_in(from) { if b.page(n) is .Some(i) { b.pages[i].send(.Broadcast { name: name.clone(), data: data.clone() }) } }
+}
+
+/// What pages have in common that share something: their storage, or without one only what the page has with the Workers that it
+/// started.
+fn Browser.circle(b: Browser, number: u32) -> str {
+    let i = b.page(number) ?? return ""
+    if b.pages[i].storage != "" { return b.pages[i].storage.clone() }
+    // The script in a `data:` address has an origin of its own.
+    if b.pages[i].kind is .Worker && b.pages[i].role is .Child(parent) && !b.pages[i].url.starts_with("data:") { b.circle(parent) } else { "null $number" }
+}
+
+/// The other pages in the circle of a page that are there.
+priv fn Browser.others_in(b: Browser, number: u32) -> Vec<u32> {
+    let circle = b.circle(number)
+    [p.number for p in b.pages if p.number != number && p.is_open && b.circle(p.number) == circle]
+}
+
+/// `Out.Lock`
+fn Browser.ask_lock(mut b: Browser, number: u32, id: u32, name: str, shared: bool, wish: page.LockWish) needs { Machine } {
+    let at = b.page(number) ?? return
+    let owner = b.pages[at].storage.clone()
+    if owner == "" || b.locks.count({ l => l.page == number }) >= MAX_LOCKS || b.locks.any({ l => l.page == number && l.id == id }) { return }
+    for n in [l.page for l in b.locks if l.held && l.owner == owner && l.name == name && !(l.shared && shared)] { let _ = b.oust(n) }
+    let i = b.page(number) ?? return
+    if wish is .Steal {
+        for (other, lost) in [(l.page, l.id) for l in b.locks if l.held && l.owner == owner && l.name == name] {
+            if b.page(other) is .Some(k) { b.pages[k].send(.Lock { id: lost, state: .Stolen }) }
+        }
+        b.locks.retain { l => !(l.held && l.owner == owner && l.name == name) }
+        // Nobody who waits comes first.
+        let _ = try b.locks.insert(0, Lock { owner: owner.clone(), name: name.clone(), page: number, id, shared })
+    } else if wish is .Now && b.locks.any({ l => l.owner == owner && l.name == name && !(l.held && l.shared && shared) }) {
+        return b.pages[i].send(.Lock { id, state: .Taken })
+    } else {
+        b.locks.push(Lock { owner: owner.clone(), name: name.clone(), page: number, id, shared })
+    }
+    b.pass_lock(owner, name)
+}
+
+/// `Out.Unlock`
+fn Browser.drop_lock(mut b: Browser, number: u32, id: u32) {
+    let i = b.locks.find_index({ l => l.page == number && l.id == id }) ?? return
+    let old = b.locks.try_remove(i) ?? return
+    b.pass_lock(old.owner, old.name)
+}
+
+/// Gives a lock to those who are next.
+priv fn Browser.pass_lock(mut b: Browser, owner: str, name: str) {
+    for k in 0..b.locks.len() {
+        if b.locks[k].held || b.locks[k].name != name || b.locks[k].owner != owner { continue }
+        let shared = b.locks[k].shared
+        if b.locks.any({ l => l.held && l.name == name && l.owner == owner && !(l.shared && shared) }) { return }
+        b.locks[k].held = true
+        if b.page(b.locks[k].page) is .Some(i) { b.pages[i].send(.Lock { id: b.locks[k].id, state: .Held }) }
+    }
+}
+
+/// Whether page `number` waits for a lock, or has one that another page waits for.
+fn Browser.is_in_line(b: Browser, number: u32) -> bool {
+    b.locks.any { l => !l.held && (l.page == number || b.locks.any({ x => x.held && x.page == number && x.owner == l.owner && x.name == l.name })) }
+}
+
+/// `Out.ListLocks`
+fn Browser.list_locks(mut b: Browser, number: u32, id: u32) {
+    let i = b.page(number) ?? return
+    let owner = b.pages[i].storage.clone()
+    let all = [page.KnownLock { name: l.name.clone(), shared: l.shared, held: l.held, client: b.client_id(l.page) } for l in b.locks if l.owner == owner]
+    b.pages[i].send(.Locks { id, all: move all })
+}
+
+/// A page is gone, and its locks are free.
+fn Browser.leave_locks(mut b: Browser, number: u32) {
+    let left = [(l.owner.clone(), l.name.clone()) for l in b.locks if l.page == number]
+    b.locks.retain { l => l.page != number }
+    for (owner, name) in left { b.pass_lock(owner, name) }
+}
+
+/// A SharedWorker. Otherwise it is like any Worker: that of the page which has it the longest.
+struct SharedWorker {
+    page: u32
+    /// Of those who can have it.
+    circle: str
+    url: str
+    name: str
+    module: bool
+    credentials: page.Credentials
+    /// The pages that have it, with what they call it.
+    users: Vec<(u32, u32)>
+}
+
+/// How many can have one.
+priv const MAX_USERS: u64 = 1000
+
+/// `new SharedWorker(..)`: gives a page the one that runs already. Answers false when there is none.
+fn Browser.join_shared(mut b: Browser, number: u32, c: page.Child) -> bool {
+    let circle = b.circle(number)
+    let k = b.shared.find_index({ w => w.circle == circle && w.url == c.url && w.name == c.name }) ?? return false
+    if b.shared[k].module != c.module || b.shared[k].credentials != c.credentials || b.shared[k].users.len() >= MAX_USERS {
+        b.tell_ended(number, c.id, "The SharedWorker with this name was started in another way")
+        return true
+    }
+    b.shared[k].users.push((number, c.id))
+    true
+}
+
+/// Notes that the new page `new` is one that others can have, too.
+fn Browser.note_shared(mut b: Browser, new: u32, number: u32, c: page.Child) {
+    b.shared.push(SharedWorker {
+        page: new, circle: b.circle(number), url: c.url.clone(), name: c.name.clone(), module: c.module, credentials: c.credentials, users: [(number, c.id)],
+    })
+}
+
+/// The SharedWorker that page `number` calls `id`.
+fn Browser.shared_as(b: Browser, number: u32, id: u32) -> Option<u64> { b.page(b.shared[b.shared.find_index({ w => w.users.contains((number, id)) })?].page) }
+
+/// The pages that hear how a child ends, with what they call it.
+fn Browser.users_of(b: Browser, number: u32) -> Vec<(u32, u32)> {
+    if b.shared.find_index({ w => w.page == number }) is .Some(k) { return b.shared[k].users.clone() }
+    let i = b.page(number) ?? return []
+    if b.pages[i].role is .Child(parent) { [(parent, b.pages[i].child)] } else { [] }
+}
+
+/// A page is gone. The SharedWorkers that others have stay, with the next of those.
+fn Browser.leave_shared(mut b: Browser, number: u32) {
+    b.shared.retain { w => w.page != number }
+    for k in 0..b.shared.len() {
+        b.shared[k].users.retain { u => u.0 != number }
+        let i = b.page(b.shared[k].page) ?? continue
+        if b.shared[k].users.is_empty() || b.pages[i].role != .Child(number) { continue }
+        let (next, child) = b.shared[k].users[0]
+        b.pages[i].role = .Child(next)
+        b.pages[i].child = child
+    }
+}
+
+/// A page wants something that another page of its origin made an address for.
+struct BlobAsk {
+    id: u32
+    page: u32
+    /// The page's number for it.
+    request: u32
+    url: str
+    /// Those that haven't answered yet.
+    left: Vec<u32>
+}
+
+/// `Out.Fetch` for a `blob:` address
+fn Browser.find_blob(mut b: Browser, number: u32, r: page.Request) {
+    let left = b.others_in(number)
+    let id = b.take_number()
+    for n in left { if b.page(n) is .Some(k) { b.pages[k].send(.FindBlob { id, url: r.url.clone() }) } }
+    b.blob_asks.push(BlobAsk { id, page: number, request: r.id, url: r.url.clone(), left: move left })
+    b.end_blobs()
+}
+
+/// `Out.Blob`
+fn Browser.hear_blob(mut b: Browser, number: u32, id: u32, move found: Option<(str, Vec<u8>)>) {
+    let k = b.blob_asks.find_index({ a => a.id == id && a.left.contains(number) }) ?? return
+    b.blob_asks[k].left.retain { n => n != number }
+    let .Some((kind, data)) = move found else { return b.end_blobs() }
+    let a = b.blob_asks.try_remove(k) ?? return
+    let i = b.page(a.page) ?? return
+    let headers: Vec<(str, str)> = [("content-length", "${data.len()}")]
+    if kind != "" { headers.push(("content-type", one_line(kind))) }
+    b.pages[i].send(.Head(page.Head { id: a.request, url: a.url.clone(), redirected: false, status: 200, status_text: "OK", headers, visibility: .Basic }))
+    b.pages[i].send(.Body { id: a.request, data: move data, done: true })
+}
+
+/// Whoever asks for something that nobody has hears of that.
+priv fn Browser.end_blobs(mut b: Browser) {
+    for (number, id) in [(a.page, a.request) for a in b.blob_asks if a.left.is_empty()] {
+        if b.page(number) is .Some(i) { b.pages[i].send(.Failed { id, message: "There is nothing behind this address" }) }
+    }
+    b.blob_asks.retain { a => !a.left.is_empty() }
+}
+
+/// A page is gone, and with it what it made addresses for.
+fn Browser.leave_blobs(mut b: Browser, number: u32) {
+    b.blob_asks.retain { a => a.page != number }
+    for a in mut b.blob_asks { a.left.retain { n => n != number } }
+    b.end_blobs()
+}
+
+/// What scripts call a page. It says nothing about how many there were.
+fn Browser.client_id(b: Browser, number: u32) -> str {
+    let bytes = b.secret.clone()
+    bytes.push_bytes(std.bytes.of_str("$number"))
+    let h = hex(std.crypto.sha256(bytes)[..16])
+    "${h[..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..]}"
+}

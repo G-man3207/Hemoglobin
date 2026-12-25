@@ -1,0 +1,414 @@
+/// IndexedDB. A database belongs to an origin, and one page at a time has it to itself, with a copy of all that is in it:
+/// transactions run there, and nobody has to ask for each of them. The browser keeps what they changed, tells the next
+/// page what that hasn't seen yet, and writes it down when the profile has a name. What the records mean only pages know.
+namespace hemo
+
+struct Databases {
+    all: Vec<Database> = []
+    /// Where the counts of databases that come begin: above those of all that were forgotten.
+    count: u64 = 1
+    /// How many bytes went to the disk since the folder was tidied, or nothing before the first time.
+    written: Option<u64> = .None
+}
+
+struct Database {
+    /// `Page.storage` of those who may use it.
+    owner: str
+    name: str
+    /// 0 as long as nobody has made it.
+    version: u64 = 0
+    /// Its stores and indexes, as the pages write them down.
+    schema: Vec<u8> = []
+    /// Goes up with every change. The schema is from the one at `schema_at`.
+    count: u64
+    schema_at: u64
+    /// By the number of the store, in four bytes, and the key of the record. Both are in the order of the bytes.
+    records: std.BTreeMap<Vec<u8>, Kept>
+    /// Keys that went away, and since when, for pages that saw them. What went before `gone_since` nobody knows any more.
+    gone: Vec<(u64, Vec<u8>)> = []
+    gone_since: u64
+    size: u64
+    /// The page that has it, or 0, and those that wait for it, with the count that each has seen.
+    holder: u32 = 0
+    line: Vec<(u32, u64)> = []
+    /// Pages whose scripts have it open.
+    open: Vec<u32> = []
+    /// The page that waits until nobody else has it open, and those that haven't answered yet.
+    clearing: Option<(u32, Vec<u32>)> = .None
+    /// When a page got it last.
+    used: u64 = 0
+    /// How long its file is, or 0 when that has to be written anew.
+    on_disk: u64 = 0
+}
+
+struct Kept {
+    /// The count when it was written.
+    at: u64
+    value: Vec<u8>
+}
+
+/// One transaction. A file begins with a `Heading` and then has one of these after the other, each after its length.
+@derive(bind.Pack)
+struct Change {
+    version: u64
+    schema: Option<Vec<u8>>
+    /// Stores that are gone.
+    dropped: Vec<u32>
+    records: Vec<page.DbRecord>
+}
+
+@derive(bind.Pack)
+priv struct Heading { format: u32, owner: str, name: str }
+
+/// Another one when what pages write down changes: then what is on the disk doesn't count any more.
+priv const DB_FORMAT: u32 = 1
+/// How much one origin may keep, and all of them together. A page knows how much room there is, so whoever goes further
+/// than `DB_SLACK` beyond that is up to no good.
+const MAX_OWNER: u64 = 200 * 1024 * 1024
+const MAX_KEPT_DATABASES: u64 = 1024 * 1024 * 1024
+priv const DB_SLACK: u64 = 64 * 1024 * 1024
+const MAX_DATABASES: u64 = 10_000
+/// How many keys that went away are remembered.
+const MAX_GONE: u64 = 10_000
+/// A message to a page has records up to about this size.
+const DB_PIECE: u64 = 8 * 1024 * 1024
+
+fn Database.new(owner: str, name: str, count: u64) -> Database {
+    Database { owner: owner.clone(), name: name.clone(), count, schema_at: count, gone_since: count, records: std.BTreeMap.new(), size: name.len() }
+}
+
+// --- What pages ask -----------------------------------------------------------------------------
+
+/// The place of a database that a page may use, if somebody asked for it before.
+priv fn Browser.known_database(b: Browser, number: u32, name: str) -> Option<u64> {
+    let owner = b.pages[b.page(number)?].storage.clone()
+    if owner == "" { .None } else { b.databases.all.find_index { d => d.owner == owner && d.name == name } }
+}
+
+/// The same, and otherwise what is on the disk of it.
+fn Browser.database(mut b: Browser, number: u32, name: str) -> Option<u64> needs { Machine } {
+    if b.known_database(number, name) is .Some(k) { return .Some(k) }
+    let owner = b.pages[b.page(number)?].storage.clone()
+    if owner == "" { return .None }
+    if b.databases.all.len() >= MAX_DATABASES || name.len() > DB_PIECE {
+        b.lose_page(number, "it wanted too many databases")
+        return .None
+    }
+    let d = Database.new(owner, name, b.databases.count)
+    if b.profile.folder != "" { d.read(b.profile.folder) }
+    b.databases.all.push(move d)
+    .Some(b.databases.all.len() - 1)
+}
+
+/// `Out.DbTake`
+fn Browser.take_database(mut b: Browser, number: u32, name: str, seen: u64) needs { Machine } {
+    let k = b.database(number, name) ?? return
+    if b.databases.all[k].holder == number || b.databases.all[k].line.any({ w => w.0 == number }) { return }
+    b.databases.all[k].line.push((number, seen))
+    let holder = b.databases.all[k].holder
+    if holder == 0 { b.lend_database(k) } else if !b.oust(holder) && b.databases.all[k].line.len() == 1 && b.page(holder) is .Some(i) { b.pages[i].send(.DbWanted(name.clone())) }
+}
+
+/// `Out.DbGive`
+fn Browser.give_database(mut b: Browser, number: u32, name: str) needs { Machine } {
+    let k = b.known_database(number, name) ?? return
+    if b.databases.all[k].holder != number { return }
+    b.databases.all[k].holder = 0
+    b.lend_database(k)
+    b.forget_databases()
+}
+
+/// Gives a database that nobody has to the first page that waits for it.
+priv fn Browser.lend_database(mut b: Browser, k: u64) needs { std.sys.Clock } {
+    let (number, seen) = b.databases.all[k].line.try_remove(0) ?? return
+    let i = b.page(number) ?? return b.lend_database(k)
+    b.databases.all[k].holder = number
+    b.databases.all[k].used = std.sys.Clock.now()
+    let owner = b.databases.all[k].owner.clone()
+    let name = b.databases.all[k].name.clone()
+    let (starts, pieces) = b.databases.all[k].since(seen)
+    for n in 0..pieces.len() { b.pages[i].send(.DbRecords { name: name.clone(), starts: starts && n == 0, records: pieces[n].clone() }) }
+    b.pages[i].send(.DbYours {
+        name: name.clone(), count: b.databases.all[k].count, version: b.databases.all[k].version,
+        schema: if seen < b.databases.all[k].schema_at { .Some(b.databases.all[k].schema.clone()) } else { .None },
+        room: b.room_for(owner),
+        shared: b.databases.all[k].open.any({ n => n != number }),
+    })
+    if !b.databases.all[k].line.is_empty() { b.pages[i].send(.DbWanted(name)) }
+}
+
+/// How many more bytes an origin may keep.
+priv fn Browser.room_for(b: Browser, owner: str) -> u64 {
+    std.num.min(MAX_OWNER.saturating_sub(b.databases.size({ d => d.owner == owner })), MAX_KEPT_DATABASES.saturating_sub(b.databases.size({ d => !d.is_idle() })))
+}
+
+/// What a page has to hear that has seen `seen` changes, in pieces, and whether that is everything there is.
+priv fn Database.since(d: Database, seen: u64) -> (bool, Vec<Vec<page.DbRecord>>) {
+    let starts = seen < d.gone_since || seen < d.schema_at
+    let out: Vec<Vec<page.DbRecord>> = [[]]
+    let size: u64 = 0
+    if !starts {
+        for (at, key) in d.gone { if at > seen && !d.records.contains(key) { out[0].push(record_of(key, .None)) } }
+    }
+    d.records.for_each { key, kept =>
+        if starts || kept.at > seen {
+            size += key.len() + kept.value.len()
+            if size > DB_PIECE {
+                out.push([])
+                size = 0
+            }
+            let last = out.len() - 1
+            out[last].push(record_of(key, .Some(kept.value.clone())))
+        }
+    }
+    if !starts && out[0].is_empty() { out = [] }
+    (starts, out)
+}
+
+priv fn record_of(key: Vec<u8>, move value: Option<Vec<u8>>) -> page.DbRecord {
+    page.DbRecord { store: std.bytes.load_u32_be(key, 0), key: key.slice(4, key.len()), value: move value }
+}
+
+priv fn key_of(store: u32, key: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = [(store >> 24).to_u8(), (store >> 16).to_u8(), (store >> 8).to_u8(), store.to_u8()]
+    out.append_copy(key)
+    out
+}
+
+/// How many bytes those databases take that `which` is true for.
+priv fn Databases.size(x: Databases, which: |Database| -> bool) -> u64 {
+    let sum: u64 = 0
+    for d in x.all { if which(d) { sum += d.size } }
+    sum
+}
+
+/// `Out.DbChange`: what a transaction did. With the version 0 the database is gone.
+fn Browser.change_database(mut b: Browser, number: u32, name: str, move c: Change) needs { Machine } {
+    let k = b.known_database(number, name) ?? return
+    if b.databases.all[k].holder != number { return b.lose_page(number, "it changed a database that it doesn't have") }
+    b.databases.all[k].apply(c)
+    let owner = b.databases.all[k].owner.clone()
+    if b.databases.size({ d => d.owner == owner }) > MAX_OWNER + DB_SLACK || b.databases.size({ d => !d.is_idle() }) > MAX_KEPT_DATABASES + DB_SLACK {
+        return b.lose_page(number, "it wanted to keep too much")
+    }
+    if b.profile.folder != "" {
+        let more = b.databases.all[k].write(b.profile.folder, c)
+        if b.databases.written is .Some(n) && n + more < MAX_KEPT_DATABASES / 4 { b.databases.written = .Some(n + more) } else {
+            tidy_databases("${b.profile.folder}/databases", MAX_KEPT_DATABASES)
+            b.databases.written = .Some(0)
+        }
+    }
+}
+
+fn Database.apply(mut d: Database, c: Change) {
+    d.count += 1
+    let at = d.count
+    if c.version == 0 || !c.dropped.is_empty() {
+        let all: Vec<Vec<u8>> = []
+        d.records.for_each { key, _ => if c.version == 0 || c.dropped.contains(std.bytes.load_u32_be(key, 0)) { all.push(key.clone()) } }
+        for key in all { d.forget(key) }
+        d.schema_at = at
+    }
+    for r in c.records {
+        let key = key_of(r.store, r.key)
+        let had = d.forget(key)
+        if r.value is .Some(value) {
+            d.size += key.len() + value.len()
+            d.records.insert(move key, Kept { at, value: value.clone() })
+        } else if had { d.gone.push((at, move key)) }
+    }
+    if d.gone.len() > MAX_GONE {
+        d.gone_since = d.gone[MAX_GONE / 2].0
+        d.gone = d.gone.slice(MAX_GONE / 2 + 1, d.gone.len())
+    }
+    if c.schema is .Some(schema) {
+        d.schema = schema.clone()
+        d.schema_at = at
+    }
+    d.version = c.version
+}
+
+priv fn Database.forget(mut d: Database, key: Vec<u8>) -> bool {
+    let old = d.records.remove(key)
+    let .Some(kept) = move old else { return false }
+    d.size -= key.len() + kept.value.len()
+    true
+}
+
+/// `Out.DbClear`: a newer version is coming, or the database goes. Everybody else who has it open hears of it.
+fn Browser.clear_database(mut b: Browser, number: u32, name: str, old: u64, new: u64) needs { Machine } {
+    let k = b.known_database(number, name) ?? return
+    // Those that sleep can't make way.
+    for n in b.databases.all[k].open.clone() { let _ = b.oust(n) }
+    let k = b.known_database(number, name) ?? return
+    let others = b.databases.all[k].open.filter { n => n != number }
+    b.databases.all[k].clearing = .Some((number, others.clone()))
+    for n in others { if b.page(n) is .Some(i) { b.pages[i].send(.DbClose { name: name.clone(), old, new }) } }
+    b.check_clearing(k)
+}
+
+/// `Out.DbOpened`: whether a page has a database open. That is its answer to `In.DbClose`, too.
+fn Browser.note_open_database(mut b: Browser, number: u32, name: str, on: bool) needs { Machine } {
+    let k = b.known_database(number, name) ?? return
+    b.databases.all[k].open.retain { n => n != number }
+    if on { b.databases.all[k].open.push(number) }
+    if b.databases.all[k].clearing is .Some((asker, left)) { b.databases.all[k].clearing = .Some((asker, left.filter({ n => n != number }))) }
+    b.check_clearing(k)
+    b.forget_databases()
+}
+
+/// Tells the page that waits for the others how it stands, once all of them have answered.
+priv fn Browser.check_clearing(mut b: Browser, k: u64) {
+    let .Some((asker, left)) = b.databases.all[k].clearing else { return }
+    if !left.is_empty() { return }
+    let shared = b.databases.all[k].open.any { n => n != asker }
+    if !shared { b.databases.all[k].clearing = .None }
+    if b.page(asker) is .Some(i) { b.pages[i].send(.DbCleared { name: b.databases.all[k].name.clone(), shared }) }
+}
+
+/// `Out.DbList`: the databases of an origin and their versions.
+fn Browser.list_databases(mut b: Browser, number: u32, id: u32) needs { Machine } {
+    let i = b.page(number) ?? return
+    let owner = b.pages[i].storage.clone()
+    if owner != "" && b.profile.folder != "" {
+        for name in names_in(folder_of(b.profile.folder, owner)) { let _ = b.database(number, name) }
+    }
+    let all: Vec<(str, u64)> = []
+    for d in b.databases.all { if d.owner == owner && d.version != 0 { all.push((d.name.clone(), d.version)) } }
+    let used = b.databases.size { d => d.owner == owner }
+    if b.page(number) is .Some(i) { b.pages[i].send(.DbNames { id, all, used, room: b.room_for(owner) }) }
+    b.forget_databases()
+}
+
+/// A page is gone, and has no database any more.
+fn Browser.leave_databases(mut b: Browser, number: u32) needs { Machine } {
+    for k in 0..b.databases.all.len() {
+        b.databases.all[k].line.retain { w => w.0 != number }
+        b.databases.all[k].open.retain { n => n != number }
+        if b.databases.all[k].clearing is .Some((asker, left)) {
+            b.databases.all[k].clearing = if asker == number { .None } else { .Some((asker, left.filter({ n => n != number }))) }
+            b.check_clearing(k)
+        }
+        if b.databases.all[k].holder == number {
+            b.databases.all[k].holder = 0
+            b.lend_database(k)
+        }
+    }
+    b.forget_databases()
+}
+
+priv fn Database.is_idle(d: Database) -> bool { d.holder == 0 && d.line.is_empty() && d.open.is_empty() && d.clearing.is_none() }
+
+/// Forgets databases that nobody uses: those that are gone or on the disk, and of the others, when all together are too
+/// much, what nobody used for the longest time.
+priv fn Browser.forget_databases(mut b: Browser) {
+    let is_kept = b.profile.folder != ""
+    let i: u64 = 0
+    while i < b.databases.all.len() {
+        if b.databases.all[i].is_idle() && (is_kept || b.databases.all[i].version == 0) { b.databases.forget(i) } else { i += 1 }
+    }
+    while b.databases.size({ _ => true }) > MAX_KEPT_DATABASES {
+        let oldest: Option<u64> = .None
+        for i in 0..b.databases.all.len() {
+            if b.databases.all[i].is_idle() && (oldest is .None || oldest is .Some(k) && b.databases.all[i].used < b.databases.all[k].used) { oldest = .Some(i) }
+        }
+        b.databases.forget(oldest ?? return)
+    }
+}
+
+priv fn Databases.forget(mut x: Databases, i: u64) {
+    x.count = std.num.max(x.count, x.all[i].count + 1)
+    let _ = x.all.try_remove(i)
+}
+
+// --- On the disk --------------------------------------------------------------------------------
+
+fn folder_of(profile: str, owner: str) -> str { "$profile/databases/${file_name(owner)}" }
+
+/// Reads what is on the disk. What was cut off when the computer stopped doesn't count.
+priv fn Database.read(mut d: Database, profile: str) needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read("${folder_of(profile, d.owner)}/${file_name(d.name)}") ?? return
+    let at: u64 = 0
+    while next_piece(bytes, at) is .Some((from, to)) {
+        if at == 0 {
+            let head = unpack<Heading>(bytes[from..to]) ?? return
+            if head.format != DB_FORMAT || head.owner != d.owner || head.name != d.name { return }
+        } else {
+            let c = unpack<Change>(bytes[from..to]) ?? break
+            d.apply(c)
+        }
+        at = to
+    }
+    if at == bytes.len() { d.on_disk = at }
+    d.gone = []
+    d.gone_since = d.count
+    d.schema_at = d.count
+}
+
+/// Where the piece at `at` is, after its length.
+priv fn next_piece(bytes: Vec<u8>, at: u64) -> Option<(u64, u64)> {
+    if at + 4 > bytes.len() { return .None }
+    let to = at + 4 + std.bytes.load_u32_le(bytes, at).to_u64()
+    if to > bytes.len() { .None } else { .Some((at + 4, to)) }
+}
+
+priv fn add_piece(mut out: std.bytes.Bytes, piece: Vec<u8>) {
+    out.push_u32_le(piece.len().to_u32())
+    out.push_bytes(piece)
+}
+
+/// The names of the databases in a folder.
+fn names_in(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(folder) ?? [] {
+        let bytes = std.sys.Fs.read("$folder/${e.name}") ?? continue
+        let (from, to) = next_piece(bytes, 0) ?? continue
+        if (try unpack<Heading>(bytes[from..to])) is .Ok(head) { out.push(head.name.clone()) }
+    }
+    out
+}
+
+/// Writes a change down: at the end of the file, or all of it anew when most of that is old. Answers how much that was.
+priv fn Database.write(mut d: Database, profile: str, c: Change) -> u64 needs { std.sys.Fs, std.os.Libc } {
+    let folder = folder_of(profile, d.owner)
+    let file = "$folder/${file_name(d.name)}"
+    let before = std.mem.replace(mut d.on_disk, 0)
+    if d.version == 0 {
+        std.sys.Fs.remove(file) ?? ()
+        return 0
+    }
+    let out = std.bytes.Bytes.new()
+    if before != 0 && before < d.size * 2 + 1024 * 1024 {
+        add_piece(mut out, pack(c))
+        if (try append(file, out.view_of())).is_ok() { d.on_disk = before + out.len() }
+        return out.len()
+    }
+    make_private(folder)
+    add_piece(mut out, pack(Heading { format: DB_FORMAT, owner: d.owner.clone(), name: d.name.clone() }))
+    let (_, pieces) = d.since(0)
+    for i in 0..pieces.len() {
+        add_piece(mut out, pack(Change { version: d.version, schema: if i == 0 { .Some(d.schema.clone()) } else { .None }, dropped: [], records: pieces[i].clone() }))
+    }
+    if (try std.sys.Fs.write_atomic(file, out.view_of())).is_ok() { d.on_disk = out.len() }
+    out.len()
+}
+
+/// Takes the files away that nobody changed for the longest time, when all together are more than `most`.
+priv fn tidy_databases(folder: str, most: u64) needs { std.sys.Fs } {
+    let all: Vec<(i64, u64, str)> = []
+    let sum: u64 = 0
+    for owner in std.sys.Fs.list(folder) ?? [] {
+        for e in std.sys.Fs.list("$folder/${owner.name}") ?? [] {
+            let path = "$folder/${owner.name}/${e.name}"
+            let about = std.sys.Fs.stat(path) ?? continue
+            sum += about.len
+            all.push((about.modified.ns, about.len, move path))
+        }
+    }
+    all.sort_by({ a, b => a.0.cmp(b.0) })
+    for (_, size, path) in all {
+        if sum <= most { return }
+        std.sys.Fs.remove(path) ?? ()
+        sum -= size
+    }
+}

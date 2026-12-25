@@ -1,0 +1,338 @@
+/// WebDriver BiDi, https://w3c.github.io/webdriver-bidi/: what a session makes of the messages from its WebSockets. Commands
+/// run side by side, each as a `Task`. `contexts.blood` and `scripts.blood` have most of them, `events.blood` what a suite
+/// hears without asking.
+namespace hemo.driver
+
+/// A command as it came. `id` is the number that the suite has for it.
+struct Message { id: str, name: str, params: std.json.Value }
+
+/// What a session keeps for BiDi.
+struct Talk {
+    /// It has a WebSocket.
+    is_on: bool = false
+    inbox: Vec<(u32, str)> = []
+    tasks: Vec<Task> = []
+    watched: Vec<Watched> = []
+    /// The windows and frames that suites know of, and the entries of the log before anybody listened.
+    known: Vec<Known> = []
+    log: Vec<(Place, u32, str)> = []
+    /// The sandboxes in the pages: the page, its number for them, and their names.
+    boxes: Vec<(u32, u32, str)> = []
+    /// The realms that suites know of: where, for which user, and their names.
+    realms: Vec<(Place, u32, str)> = []
+    last: u32 = 0
+    intercepts: Vec<Intercept> = []
+    collectors: Vec<Collector> = []
+    collected: Vec<Collected> = []
+    /// Requests that the suite holds back, and in which phase: `net.HOLD_SENT`.
+    blocked: Vec<(u64, u32)> = []
+    /// What becomes of dialogs, by user, for those that have a say of their own.
+    prompts: Vec<(u32, Vec<(str, str)>)> = []
+    /// Pages whose documents nobody asked for: the empty ones of new windows. And ways that led nowhere.
+    quiet: Vec<u32> = []
+    failed: Vec<u32> = []
+    /// Pages in which somebody is to choose files, and whether that can be more than one.
+    picks: Vec<(u32, bool)> = []
+    /// A page that a command sent to another place in its document, and the number for that.
+    within: Option<(u32, u32)> = .None
+}
+
+/// A command at work.
+struct Task {
+    socket: u32
+    id: str
+    name: str
+    params: std.json.Value
+    /// What it is about, if it says so.
+    place: Place = Place { tab: 0 }
+    phase: Phase = .Begins
+    due: u64 = std.u64.MAX
+    /// The page that was asked for something, and under which number; or the number of a run of the browser.
+    page: u32 = 0
+    asked: u32 = 0
+    /// The document was there, and this is what the command says of it, even if the page goes elsewhere meanwhile.
+    came: str = ""
+    /// The actions that are still to come, by tick, and the next one.
+    ticks: Vec<str> = []
+    tick: u64 = 0
+}
+
+@derive(Copy, Eq)
+enum Phase {
+    Begins
+    /// A page works on it.
+    Asked
+    /// The browser makes a picture, or a PDF.
+    Making
+    /// The document of page `page` has to come as far as the command says.
+    Arriving
+    /// The desktop moves the window, until `due`.
+    Settling
+}
+
+/// What comes next for a task.
+enum Step {
+    Done(str)
+    /// A page does something: its number, what, and with which parameters besides its own names, as JSON.
+    Ask(u32, str, str)
+    /// The browser runs one of its commands.
+    Make(str, str)
+    /// The document in a page with this number is on its way, or in one that isn't known yet.
+    Arrive(u32)
+    Settle
+    /// Nothing can go on before there is news.
+    Wait
+}
+
+/// Whoever wants to hear of some events: everywhere, or only in some tabs or for some users.
+struct Watched { id: str, events: Vec<str>, tabs: Vec<u32>, users: Vec<u32> }
+
+// --- Messages -----------------------------------------------------------------------------------
+
+fn success(id: str, result: str) -> str { "{\"type\":\"success\",\"id\":$id,\"result\":$result}" }
+
+/// `id` is `null` when nobody knows which command it is about.
+fn refusal(id: str, code: str, message: str) -> str { "{\"type\":\"error\",\"id\":$id,\"error\":${hemo.quoted(code)},\"message\":${hemo.quoted(message)},\"stacktrace\":\"\"}" }
+
+/// Reads a command. A failure has the number of it as `data`.
+fn read_message(text: str) -> Message fails { Failure } {
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => fail Failure { code: "invalid argument", message: "The message is no JSON", data: "null" } }
+    let n = if v.get_view("id") is .Some(x) && x.is_number() { x.as_f64() ?? -1.0 } else { -1.0 }
+    let id = if n >= 0.0 && n <= MOST && n == n.floor() { "${n.to_u64()}" } else { "null" }
+    let name = if v.get_view("method") is .Some(x) { x.as_str() ?? "" } else { "" }
+    if id == "null" || name == "" { fail Failure { code: "invalid argument", message: "A command needs an \"id\" and a \"method\"", data: id } }
+    let shape = shape_of(name) ?? ""
+    if !name.contains(".") || shape_of(name).is_none() { fail Failure { code: "unknown command", message: "There is no command $name", data: id } }
+    let params = v.get("params") ?? std.json.Value.Null
+    if !fits_shape(params, shape, 0) { fail Failure { code: "invalid argument", message: "$name takes ${if shape == "" { "{}" } else { shape }}", data: id } }
+    Message { id, name, params }
+}
+
+/// Says something to a WebSocket, or with 0 to all of them.
+fn say(socket: u32, text: str) needs { std.os.Libc } { answer(socket, 0, text, false) }
+
+// --- Tasks --------------------------------------------------------------------------------------
+
+/// Goes on with everything that can. Answers whether anything did.
+fn Driver.talk_on(mut d: Driver, mut b: hemo.Browser) -> bool needs { hemo.Machine } {
+    if !d.talk.is_on { return false }
+    d.tell_events(mut b)
+    let moved = d.answer_dialogs(mut b)
+    for (socket, text) in move std.mem.take(mut d.talk.inbox) {
+        moved = true
+        let made = try read_message(text)
+        match move made {
+            .Err(e) => say(socket, refusal(e.data, e.code, e.message))
+            .Ok(m) => d.talk.tasks.push(Task { socket, id: m.id.clone(), name: m.name.clone(), params: m.params.clone() })
+        }
+    }
+    // Each gets one step, and those that aren't done stay in their order.
+    for t in move std.mem.take(mut d.talk.tasks) {
+        let t = t
+        loop {
+            if d.is_over { return true }
+            let r = try d.step_task(mut b, mut t)
+            match move r {
+                .Err(e) => {
+                    say(t.socket, refusal(t.id, if t.name == "input.setFiles" { e.code.clone() } else { bidi_code(e.code) }, e.message))
+                    moved = true
+                    break
+                }
+                .Ok(.Wait) => {
+                    d.talk.tasks.push(t)
+                    break
+                }
+                .Ok(.Done(result)) => {
+                    d.tell_events(mut b)
+                    d.is_over = t.name is "session.end" | "browser.close"
+                    answer(t.socket, 0, success(t.id, result), d.is_over)
+                    if d.is_over { d.end(mut b) }
+                    moved = true
+                    break
+                }
+                .Ok(.Ask(number, name, params)) => {
+                    t.phase = .Asked
+                    t.page = number
+                    t.asked = b.drive(t.page, name, "{\"here\":\"${t.place.name()}\",\"page\":${t.page}$params}")
+                }
+                .Ok(.Make(name, params)) => {
+                    t.phase = .Making
+                    t.asked = b.run(name, "{\"tab\":${t.place.tab}$params}")
+                }
+                .Ok(.Settle) => {
+                    t.phase = .Settling
+                    t.due = std.sys.Clock.now() + SETTLING
+                }
+                .Ok(.Arrive(number)) => {
+                    t.phase = .Arriving
+                    t.page = number
+                }
+            }
+        }
+    }
+    moved
+}
+
+/// Answers the dialogs that the suite doesn't want to see to.
+priv fn Driver.answer_dialogs(mut d: Driver, mut b: hemo.Browser) -> bool needs { hemo.Machine } {
+    let moved = false
+    for id in [t.id for t in b.tabs if t.dialog.is_some()] {
+        let i = b.tab(id) ?? continue
+        let .Some(x) = b.tabs[i].dialog else { continue }
+        let how = d.handler_in(b, id, prompt_name(x.kind))
+        if how == "ignore" { continue }
+        b.answer(id, if how == "accept" { .Some("") } else { .None })
+        moved = true
+    }
+    for (number, many) in move std.mem.take(mut d.talk.picks) {
+        let i = b.page(number) ?? continue
+        let (_, id) = b.top_of(number) ?? continue
+        let choice = b.guise(b.tab(id) ?? continue).choice
+        // Whoever ignores it can still give files to the field.
+        if choice.is_none() && d.handler_in(b, id, "file") == "ignore" { continue }
+        let files = if choice is .Some((true, paths)) && (many || paths.len() == 1) { read_files(paths) ?? [] } else { [] }
+        b.pages[i].send(.Picked(files))
+    }
+    moved
+}
+
+/// The names of BiDi for errors that classic WebDriver calls something else.
+priv fn bidi_code(code: str) -> str {
+    match code {
+        "no such window" => "no such frame"
+        "stale element reference" | "detached shadow root" | "no such element" | "no such shadow root" => "no such node"
+        "javascript error" | "timeout" | "script timeout" => "unknown error"
+        _ => code.clone()
+    }
+}
+
+/// Goes on with a task, if it can.
+priv fn Driver.step_task(mut d: Driver, mut b: hemo.Browser, mut t: Task) -> Step needs { hemo.Machine } fails { Failure } {
+    match t.phase {
+        .Begins => d.begin_task(mut b, mut t)?
+        .Asked => {
+            let i = b.replies.find_index({ r => r.0 == t.page && r.1 == t.asked }) ?? {
+                if b.page(t.page) is .Some(i) && b.pages[i].is_open { return .Wait }
+                let is_crashed = b.tab(t.place.tab) is .Some(k) && b.tabs[k].crashed != ""
+                if t.name.starts_with("input.") && !is_crashed {
+                    if !t.ticks.is_empty() && t.tick == t.ticks.len() { return .Done("{}") }
+                    // The actions go on in whatever came in its place.
+                    let n = d.need_page(b, t.place)?
+                    if !t.ticks.is_empty() { return if b.page(n) is .Some(i) && b.pages[i].reached is .Some(.Loaded) { d.next_tick_of(b, mut t)? } else { .Wait } }
+                }
+                let why = if b.tab(t.place.tab) is .Some(k) && b.tabs[k].crashed != "" { "crashed: ${b.tabs[k].crashed}" } else { "went away" }
+                fail Failure { code: "unknown error", message: "The page $why" }
+            }
+            let .Some((_, _, reply)) = b.replies.try_remove(i) else { return .Wait }
+            // It says what it wants, and nobody should take that for something else.
+            let text = text_of_reply(move reply)?
+            let value = (std.json.Value.parse(text) catch { std.json.Bad { .. } => fail Failure { code: "unknown error", message: "The page gave something that makes no sense" } }).encode()
+            d.go_on_with(mut b, mut t, with_contexts(b, t.page, value))?
+        }
+        .Making => {
+            let i = b.news.find_index({ n => n is .Answer(a) && a.id == t.asked }) ?? return .Wait
+            let .Some(.Answer(a)) = b.news.try_remove(i) else { return .Wait }
+            if a.failed || a.data.is_empty() { fail Failure { code: if b.tab(t.place.tab).is_none() { "unknown error" } else if t.name == "browsingContext.print" { "invalid argument" } else { "unable to capture screen" }, message: a.text.clone() } }
+            .Done("{\"data\":${hemo.quoted(std.enc.base64_str(a.data, .Standard))}}")
+        }
+        .Arriving => d.arrive_task(b, mut t)?
+        .Settling => if std.sys.Clock.now() < t.due { .Wait } else { .Done(d.window_text(b)) }
+    }
+}
+
+/// Does the first part of a command.
+priv fn Driver.begin_task(mut d: Driver, mut b: hemo.Browser, mut t: Task) -> Step needs { hemo.Machine } fails { Failure } {
+    if t.name.starts_with("session.") { return .Done(d.session_command(mut b, t)?) }
+    if t.name.starts_with("browser.") { return d.browser_command(mut b, mut t)? }
+    if t.name.starts_with("network.") { return d.network_command(mut b, mut t)? }
+    if t.name.starts_with("storage.") { return .Done(d.storage_command(mut b, t)?) }
+    if t.name.starts_with("emulation.") || t.name == "permissions.setPermission" { return .Done(d.emulation_command(mut b, t)?) }
+    if t.name.starts_with("browsingContext.") { return d.context_command(mut b, mut t)? }
+    if t.name.starts_with("script.") || t.name.starts_with("input.") { return d.script_command(mut b, mut t)? }
+    fail Failure { code: "unsupported operation", message: "This browser can't do ${t.name} yet" }
+}
+
+/// What a page says to a task goes to it.
+priv fn Driver.go_on_with(mut d: Driver, mut b: hemo.Browser, mut t: Task, move value: str) -> Step needs { hemo.Machine } fails { Failure } {
+    match t.name {
+        "input.performActions" | "input.releaseActions" => {
+            let v = std.json.Value.parse(value) ?? std.json.Value.Null
+            if v.get_view("devices") is .Some(x) { d.devices.insert(t.place.tab, x.encode()) }
+            if v.get_view("ticks") is .Some(x) { t.ticks = [(x.at_view(i) ?? std.json.Value.Null).encode() for i in 0..x.len()] }
+            d.next_tick_of(b, mut t)?
+        }
+        "browsingContext.navigate" => .Done("{\"navigation\":\"n${t.page}.${d.talk.last}\",\"url\":${hemo.quoted(b.url_of_page(t.page))}}")
+        "browsingContext.captureScreenshot" => .Make("screenshot", shot_text(b, t, (std.json.Value.parse(value) ?? std.json.Value.Null).as_str() ?? "")?)
+        "input.setFiles" if value == "\"files\"" => .Ask(t.page, "setFiles", ",\"params\":${t.params.encode()},\"files\":${files_text(texts(t.params, "files"))?}")
+        _ => .Done(value)
+    }
+}
+
+// --- `session` ----------------------------------------------------------------------------------
+
+/// All that a suite can hear of.
+const EVENTS: [str; 24] = [
+    "browsingContext.contextCreated", "browsingContext.contextDestroyed", "browsingContext.navigationStarted", "browsingContext.fragmentNavigated",
+    "browsingContext.historyUpdated", "browsingContext.domContentLoaded", "browsingContext.load", "browsingContext.downloadWillBegin", "browsingContext.downloadEnd",
+    "browsingContext.navigationAborted", "browsingContext.navigationCommitted", "browsingContext.navigationFailed", "browsingContext.userPromptClosed",
+    "browsingContext.userPromptOpened", "input.fileDialogOpened", "log.entryAdded", "network.authRequired", "network.beforeRequestSent", "network.fetchError",
+    "network.responseCompleted", "network.responseStarted", "script.message", "script.realmCreated", "script.realmDestroyed",
+]
+
+/// The events in a list, in which a module stands for all of its own.
+priv fn events_in(names: Vec<str>) -> Vec<str> fails { Failure } {
+    let out: Vec<str> = []
+    for name in names {
+        let found = [e.clone() for e in EVENTS if e == name || !name.contains(".") && e.starts_with("$name.")]
+        if found.is_empty() { fail bad("There is no event $name") }
+        for e in found { if !out.contains(e) { out.push(e.clone()) } }
+    }
+    out
+}
+
+priv fn Driver.session_command(mut d: Driver, mut b: hemo.Browser, t: Task) -> str needs { hemo.Machine } fails { Failure } {
+    match t.name {
+        "session.status" => "{\"ready\":false,\"message\":\"This connection has a session\"}"
+        "session.new" => fail Failure { code: "session not created", message: "This connection has a session" }
+        "session.subscribe" => {
+            let events = events_in(texts(t.params, "events"))?
+            let (contexts, users) = (texts(t.params, "contexts"), users_in(b, t.params)?)
+            if !contexts.is_empty() && !users.is_empty() { fail bad("Either \"contexts\" or \"userContexts\"") }
+            let tabs: Vec<u32> = []
+            for x in contexts { tabs.push(place_of(b, x)?.tab) }
+            let w = Watched { id: new_id(), events, tabs, users }
+            let id = w.id.clone()
+            d.catch_up(b, w)
+            d.talk.watched.push(w)
+            d.watch_net(b)
+            "{\"subscription\":\"$id\"}"
+        }
+        "session.unsubscribe" => {
+            let (events, ids) = (events_in(texts(t.params, "events"))?, texts(t.params, "subscriptions"))
+            if ids.is_empty() && events.is_empty() { fail bad("Either \"events\" or \"subscriptions\"") }
+            for id in ids { if !d.talk.watched.any({ w => w.id == id }) { fail bad("There is no subscription $id") } }
+            if !ids.is_empty() { d.talk.watched.retain({ w => !ids.contains(w.id) }) } else {
+                // By name only those for everything end.
+                for e in events { if !d.talk.watched.any({ w => w.tabs.is_empty() && w.users.is_empty() && w.events.contains(e) }) { fail bad("Nobody subscribed to $e") } }
+                for w in mut d.talk.watched { if w.tabs.is_empty() && w.users.is_empty() { w.events.retain({ e => !events.contains(e) }) } }
+                d.talk.watched.retain({ w => !w.events.is_empty() })
+            }
+            d.watch_net(b)
+            "{}"
+        }
+        _ => "{}"
+    }
+}
+
+/// A member of an object, if it is there.
+fn member(v: std.json.Value, name: str) -> Option<std.json.Value> { (try v.get(name)).ok() }
+
+fn text_at(params: std.json.Value, name: str) -> str { (params.get(name) ?? std.json.Value.Null).as_str() ?? "" }
+
+fn number_in(params: std.json.Value, name: str, usual: f64) -> f64 { (params.get(name) ?? std.json.Value.Null).as_f64() ?? usual }
+
+/// A list of texts among the parameters, or none.
+fn texts(params: std.json.Value, name: str) -> Vec<str> {
+    let v = params.get(name) ?? return []
+    [(v.at_view(i) ?? std.json.Value.Null).as_str() ?? "" for i in 0..v.len()]
+}

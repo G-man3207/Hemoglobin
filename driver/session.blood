@@ -1,0 +1,767 @@
+/// `hemo --driver`: one session of WebDriver, and its browser. The commands come from the front (`front.blood`) through
+/// standard input. Each is a job that goes on whenever the browser has news, so nothing here waits. What a command does in a
+/// page is in `engine/web/script/driver.blood`. Messages of WebDriver BiDi: `bidi.blood`.
+namespace hemo.driver
+
+pub struct Driver {
+    inbox: std.bytes.Bytes = std.bytes.Bytes.new()
+    orders: std.VecDeque<Order>
+    job: Option<Job> = .None
+    /// The session has ended, with the last answer or because the front is gone.
+    pub is_over: bool = false
+    wants: Wants
+    /// The answer to `New Session`, until the first page is there.
+    greeting: str
+    /// The tab that commands are about, and the frames in it down to the one they are about: each by the page around it and
+    /// the number that this page has for it.
+    tab: u32 = 0
+    frames: Vec<(u32, u32)> = []
+    /// Which keys and buttons are down, and where the pointers are, by tab: JSON that only the pages look into.
+    devices: Map<u32, str>
+    /// What a prompt gets when it is accepted.
+    typed: Option<str> = .None
+    /// The window as it is when it neither fills the screen nor is minimized, and how it is now.
+    normal: page.View
+    pose: hemo.Pose = .Normal
+    talk: Talk
+}
+
+/// A command at work.
+struct Job {
+    id: u32
+    verb: Verb
+    path: Vec<str>
+    params: std.json.Value
+    stage: Stage = .Arriving
+    /// When this began, and when the stage has to be over, on the clock of `std.sys.Clock.now`.
+    begun: u64
+    due: u64 = std.u64.MAX
+    /// The page that was asked for something, and under which number; or the number of a run of the browser.
+    page: u32 = 0
+    asked: u32 = 0
+    /// The actions that are still to come, by tick, and the next one.
+    ticks: Vec<str> = []
+    tick: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+enum Stage {
+    /// A document that is on its way comes first.
+    Arriving
+    /// A page works on it.
+    Asked
+    /// What it looks for isn't there yet, and it looks again when this is due.
+    Pausing
+    /// It may have led to another document, which has to be there.
+    Leaving
+    /// The browser makes a picture, or a PDF.
+    Making
+    /// The desktop moves the window.
+    Settling
+}
+
+/// What comes next for a job.
+enum Next {
+    /// It is done, with this value as JSON.
+    Done(str)
+    /// A page does something: its number, what, and with which parameters, as JSON.
+    Ask { page: u32, name: str, params: str }
+    /// The browser makes a picture or a PDF: the name of its command, and the parameters besides the tab.
+    Make(str, str)
+    Leave
+    Pause
+    Settle
+}
+
+/// How long to wait before looking for an element again.
+const PAUSE: u64 = 20_000_000
+/// How long a desktop may take to give the window another size or place. It doesn't say when it is done.
+const SETTLING: u64 = 300_000_000
+const MS: u64 = 1_000_000
+
+/// Runs a session until it ends or the front hangs up. The answer is the exit status.
+pub fn run(program: str) -> u8 needs { hemo.ui.Desk, std.tasks.Tasks } {
+    let d = Driver { orders: std.VecDeque.new(), wants: Wants {}, greeting: "", devices: Map.new(), normal: (Wants {}).view, talk: Talk {} }
+    while d.orders.is_empty() { if !d.hear() { return 1 } }
+    let first = d.orders.pop_front() ?? return 1
+    let n = first.path.len()
+    let made = try read_wants(first.body, first.path[n - 2], first.path[n - 1], first.method == "")
+    if made is .Err(e) { return refuse(first, e) }
+    if move made is .Ok((wants, greeting)) {
+        d.normal = wants.view
+        d.talk.is_on = wants.speaks
+        d.wants = wants
+        d.greeting = greeting
+    }
+    d.job = .Some(Job { id: first.id, verb: .NewSession, path: first.path.clone(), params: std.json.Value.Null, begun: 0 })
+    let (window, view) = (d.wants.window, d.wants.view)
+    let options = hemo.Options { program: program.clone(), view, window, driver: .Some(move d) }
+    let r = try {
+        if window { hemo.ui.open(options, ["about:blank"])? } else {
+            hemo.with_browser(move options, { mut b =>
+                let _ = b.open_tab("about:blank", true)
+                while b.driver is .Some(d) && !d.is_over { let _ = b.wait([], .None) }
+            })?
+        }
+        0u8
+    } catch {
+        hemo.window.NoDisplay { why } => refuse(first, Failure { code: "session not created", message: "The browser could not start: $why" })
+        std.sys.IoError { kind, .. } => refuse(first, Failure { code: "session not created", message: "The browser could not start: ${kind.message()}" })
+    }
+    r
+}
+
+/// There will be no session. A message of BiDi has its number in front of the path.
+priv fn refuse(first: Order, e: Failure) -> u8 needs { std.os.Libc } {
+    if first.method == "" { answer(first.id, 0, refusal(first.path[0], e.code, e.message), true) }
+    else { answer(first.id, status_of(e.code), error_body(e.code, e.message, e.data), true) }
+    1
+}
+
+fn answer(id: u32, status: u16, body: str, over: bool) needs { std.os.Libc } {
+    hemo.write_block(1, hemo.pack(Answered { id, status, body: body.clone(), over })) ?? ()
+}
+
+/// Reads what the front sent. Answers false when it is gone.
+priv fn Driver.hear(mut d: Driver) -> bool needs { std.os.Libc } {
+    let n = hemo.read_more(0, mut d.inbox) catch { std.os.Errno { code } => { if code == std.os.EINTR { return true } else { 0 } } }
+    while hemo.take_block(mut d.inbox) is .Some(block) {
+        let o: Order = hemo.unpack(block) ?? return false
+        if o.method == "" && o.path.is_empty() { d.talk.inbox.push((o.id, o.body.clone())) } else { d.orders.push_back(o) }
+    }
+    n > 0
+}
+
+// --- In the browser's loop ----------------------------------------------------------------------
+
+/// The front sent something.
+pub fn hear(mut b: hemo.Browser) needs { hemo.Machine } {
+    let .Some(d) = std.mem.replace(mut b.driver, .None) else { return }
+    if !d.hear() { d.end(mut b) }
+    b.driver = .Some(d)
+}
+
+/// Goes on with the commands, as far as they get.
+pub fn work(mut b: hemo.Browser) needs { hemo.Machine } {
+    let .Some(d) = std.mem.replace(mut b.driver, .None) else { return }
+    loop {
+        let moved = !d.is_over && d.step(mut b)
+        if !(d.talk_on(mut b) || moved) { break }
+    }
+    b.replies.clear()
+    b.driver = .Some(d)
+}
+
+/// When something is due next.
+pub fn Driver.next_due(d: Driver) -> u64 {
+    let due = if d.job is .Some(j) { j.due } else { std.u64.MAX }
+    for t in d.talk.tasks { due = std.num.min(due, t.due) }
+    due
+}
+
+fn Driver.end(mut d: Driver, mut b: hemo.Browser) {
+    d.is_over = true
+    b.news.push(.Quit)
+}
+
+/// Does one thing. Answers false when there is nothing to do before the browser has news.
+priv fn Driver.step(mut d: Driver, mut b: hemo.Browser) -> bool needs { hemo.Machine } {
+    let .Some(j) = std.mem.replace(mut d.job, .None) else {
+        let o = d.orders.pop_front() ?? return false
+        let made = try d.begin(o)
+        match move made {
+            .Ok(j) => d.job = .Some(j)
+            .Err(e) => answer(o.id, status_of(e.code), error_body(e.code, e.message, e.data), false)
+        }
+        return true
+    }
+    let r = try d.go_on(mut b, mut j)
+    match move r {
+        .Ok(.Some(next)) => if d.follow(mut b, mut j, move next) { d.job = .Some(j) }
+        .Ok(.None) => {
+            d.job = .Some(j)
+            return false
+        }
+        .Err(e) => answer(j.id, status_of(e.code), error_body(e.code, e.message, e.data), false)
+    }
+    true
+}
+
+priv fn Driver.begin(d: Driver, o: Order) -> Job needs { std.sys.Clock } fails { Failure } {
+    let verb = route(o.method, o.path)?
+    let params = if o.method == "POST" { read_object(o.body)? } else { std.json.Value.Null }
+    let now = std.sys.Clock.now()
+    Job { id: o.id, verb, path: o.path.clone(), params, begun: now, due: later(now, d.wants.load) }
+}
+
+priv fn later(now: u64, ms: Option<u64>) -> u64 { if ms is .Some(n) { now.saturating_add(n.saturating_mul(MS)) } else { std.u64.MAX } }
+
+/// Does what comes next. Answers whether the job goes on.
+priv fn Driver.follow(mut d: Driver, mut b: hemo.Browser, mut j: Job, move next: Next) -> bool needs { hemo.Machine } {
+    let now = std.sys.Clock.now()
+    match move next {
+        .Done(value) => {
+            if j.verb is .NewSession {
+                let is_bidi = j.path.len() == 3 && j.path[0] != "session"
+                let body = if is_bidi { success(j.path[0], value) } else { "{\"value\":$value}" }
+                hemo.write_block(1, hemo.pack(Answered { id: j.id, status: 200, body, over: false, speaks: d.talk.is_on })) ?? ()
+                return false
+            }
+            let over = j.verb is .DeleteSession || b.tabs.is_empty()
+            answer(j.id, 200, "{\"value\":$value}", over)
+            if over { d.end(mut b) }
+            return false
+        }
+        .Ask { page: number, name, params } => {
+            j.stage = .Asked
+            j.page = number
+            j.asked = b.drive(number, name, params)
+            j.due = if j.verb is .Execute | .ExecuteAsync { later(now, d.wants.script) } else { std.u64.MAX }
+        }
+        .Make(name, params) => {
+            j.stage = .Making
+            j.asked = b.run(name, "{\"tab\":${d.tab}$params}")
+            j.due = std.u64.MAX
+        }
+        .Leave => {
+            j.stage = .Leaving
+            j.due = later(now, d.wants.load)
+        }
+        .Settle => {
+            j.stage = .Settling
+            j.due = now + SETTLING
+        }
+        .Pause => {
+            j.stage = .Pausing
+            j.due = std.num.min(now + PAUSE, later(j.begun, d.wants.implicit))
+        }
+    }
+    true
+}
+
+/// Goes on with a job, if it can.
+priv fn Driver.go_on(mut d: Driver, mut b: hemo.Browser, mut j: Job) -> Option<Next> needs { hemo.Machine } fails { Failure } {
+    let now = std.sys.Clock.now()
+    match j.stage {
+        .Arriving => {
+            if d.tab == 0 { d.tab = b.active }
+            if !(j.verb is .DeleteSession | .GetTimeouts | .SetTimeouts | .GetWindow | .GetWindows | .SwitchToWindow | .CloseWindow | .NavigateTo) && !d.has_arrived(b) {
+                if now >= j.due { fail Failure { code: "timeout", message: "The page took too long to load" } }
+                return .None
+            }
+            j.begun = now
+            .Some(d.start(mut b, mut j)?)
+        }
+        .Pausing => {
+            if now < j.due { return .None }
+            .Some(d.start(mut b, mut j)?)
+        }
+        .Asked => {
+            if b.replies.find_index({ r => r.0 == j.page && r.1 == j.asked }) is .Some(i) {
+                let .Some((_, _, reply)) = b.replies.try_remove(i) else { return .None }
+                return .Some(d.answered(mut b, mut j, move reply)?)
+            }
+            // A dialog holds up the page, and whoever gives commands has to see to it.
+            if d.dialog(b) is .Some(_) { return .Some(.Done("null")) }
+            if b.page(j.page) is .Some(i) && b.pages[i].is_open {
+                if now >= j.due { fail Failure { code: "script timeout", message: "The script took longer than ${d.wants.script ?? 0} ms" } }
+                return .None
+            }
+            if j.verb is .Execute | .ExecuteAsync | .Find | .FindAll { fail Failure { code: "javascript error", message: "The page went away" } }
+            .Some(.Leave)
+        }
+        .Leaving => {
+            // Going back can bring frames something else, too.
+            let is_back = j.verb is .Back | .Forward && b.tab(d.tab) is .Some(t) && !b.children_of(b.tabs[t].live).all({ n => b.page(n) is .Some(i) && (b.pages[i].kind is .Worker || b.pages[i].reached is .Some(.Loaded)) })
+            if d.dialog(b).is_none() && (is_back || !d.has_arrived(b)) {
+                if now >= j.due { fail Failure { code: "timeout", message: "The page took too long to load" } }
+                return .None
+            }
+            .Some(d.arrived(mut b, mut j)?)
+        }
+        .Settling => if now < j.due { .None } else { .Some(.Done(rect_text(b))) }
+        .Making => {
+            let i = b.news.find_index({ n => n is .Answer(a) && a.id == j.asked }) ?? return .None
+            let .Some(.Answer(a)) = b.news.try_remove(i) else { return .None }
+            if a.failed || a.data.is_empty() { fail Failure { code: if j.verb is .Print { "invalid argument" } else { "unable to capture screen" }, message: a.text.clone() } }
+            .Some(.Done(hemo.quoted(std.enc.base64_str(a.data, .Standard))))
+        }
+    }
+}
+
+// --- Where commands go --------------------------------------------------------------------------
+
+priv fn no_window(what: str) -> Failure { Failure { code: "no such window", message: "The $what that commands are about is gone" } }
+
+/// The place of the tab that commands are about.
+priv fn Driver.tab_at(d: Driver, b: hemo.Browser) -> u64 fails { Failure } { b.tab(d.tab) ?? fail no_window("window") }
+
+/// The page of a frame, whether its document is there yet or not. One that is on its way counts more.
+fn frame_page(b: hemo.Browser, f: (u32, u32)) -> Option<u64> {
+    let coming = b.pages.find_index({ p => p.role == .Child(f.0) && p.child == f.1 && !p.is_open })
+    if coming.is_some() { coming } else { b.child(f.0, f.1) }
+}
+
+/// The number of the page that commands are about.
+priv fn Driver.page_now(d: Driver, b: hemo.Browser) -> u32 fails { Failure } {
+    let t = d.tab_at(b)?
+    if b.tabs[t].crashed != "" { fail Failure { code: "unknown error", message: "The page crashed: ${b.tabs[t].crashed}" } }
+    if d.frames.is_empty() { return b.tabs[t].live }
+    let i = frame_page(b, d.frames[d.frames.len() - 1]) ?? fail no_window("frame")
+    b.pages[i].number
+}
+
+/// Whether the document that commands are about has come as far as they want.
+priv fn Driver.has_arrived(d: Driver, b: hemo.Browser) -> bool {
+    let t = b.tab(d.tab) ?? return true
+    if b.tabs[t].crashed != "" || b.tabs[t].dialog.is_some() { return true }
+    // The first one of a tab has to be there anyway.
+    if b.tabs[t].live == 0 { return b.tabs[t].going.is_none() && !b.is_setting_out(t) }
+    if d.wants.strategy is .None { return true }
+    if b.is_setting_out(t) || d.frames.is_empty() && b.tabs[t].going.is_some() { return false }
+    let i = if d.frames.is_empty() { b.page(b.tabs[t].live) } else { frame_page(b, d.frames[d.frames.len() - 1]) } ?? return true
+    if !b.pages[i].is_open { return false }
+    match b.pages[i].reached { .Some(.Loaded) => true, .Some(.Parsed) => d.wants.strategy is .Eager, .None => false }
+}
+
+/// The name of what commands are about: of a tab, or of a frame.
+priv fn context_of(tab: u32, frames: [(u32, u32)]) -> str {
+    if frames.len() == 0 { return "w$tab" }
+    let (around, child) = frames[frames.len() - 1]
+    "f$around-$child"
+}
+
+priv fn Driver.dialog(d: Driver, b: hemo.Browser) -> Option<view hemo.Dialog> from { b } {
+    let t = b.tab(d.tab) ?? return .None
+    if b.tabs[t].dialog is .Some(x) { .Some(x) } else { .None }
+}
+
+/// Deals with an open dialog as the session wants it, before any other command.
+priv fn Driver.clear_dialog(mut d: Driver, mut b: hemo.Browser) needs { hemo.Machine } fails { Failure } {
+    let t = b.tab(d.tab) ?? return
+    let .Some(x) = b.tabs[t].dialog else { return }
+    let kind = match x.kind { .Alert => "alert", .Confirm => "confirm", .Prompt => "prompt", .Leave => "beforeUnload" }
+    let (message, initial) = (x.message.clone(), x.initial.clone())
+    let (how, tells) = d.wants.handler(kind)
+    if how != "ignore" { b.answer(d.tab, if how == "accept" { .Some(initial) } else { .None }) }
+    if tells { fail Failure { code: "unexpected alert open", message: "A dialog was open: $message", data: "{\"text\":${hemo.quoted(message)}}" } }
+}
+
+/// Has the page that commands are about do something.
+priv fn Driver.ask(d: Driver, b: hemo.Browser, name: str, params: str) -> Next fails { Failure } {
+    let number = d.page_now(b)?
+    .Ask { page: number, name: name.clone(), params: "{\"here\":${hemo.quoted(context_of(d.tab, d.frames))},\"page\":$number$params}" }
+}
+
+/// Of a parameter that has to be a text.
+priv fn text_of(j: Job, name: str) -> str fails { Failure } {
+    let v = j.params.get_view(name) ?? fail bad("\"$name\" is missing")
+    v.as_str() ?? fail bad("\"$name\" has to be a text")
+}
+
+/// `,"name":value` of a parameter as it came.
+priv fn passed(j: Job, name: str) -> str { if j.params.get_view(name) is .Some(v) { ",\"$name\":${v.encode()}" } else { "" } }
+
+// --- What each command does ---------------------------------------------------------------------
+
+priv fn Driver.start(mut d: Driver, mut b: hemo.Browser, mut j: Job) -> Next needs { hemo.Machine } fails { Failure } {
+    match j.verb {
+        .NewSession => return .Done(d.greeting.clone())
+        .DeleteSession => return .Done("null")
+        .GetTimeouts => return .Done(timeouts_text(d.wants))
+        .SetTimeouts => {
+            d.wants = read_timeouts(j.params, d.wants)?
+            return .Done("null")
+        }
+        .GetWindow => {
+            let _ = d.tab_at(b)?
+            return .Done(hemo.quoted("w${d.tab}"))
+        }
+        .GetWindows => return .Done(windows_text(b))
+        .SwitchToWindow => {
+            let handle = text_of(j, "handle")?
+            let t = b.tabs.find_index({ x => "w${x.id}" == handle }) ?? fail Failure { code: "no such window", message: "There is no window $handle" }
+            d.tab = b.tabs[t].id
+            d.frames = []
+            b.select(d.tab)
+            return .Done("null")
+        }
+        .AcceptAlert | .DismissAlert | .AlertText | .SendAlertText => return .Done(d.with_dialog(mut b, j)?)
+        .Screenshot => {
+            let _ = d.tab_at(b)?
+            d.clear_dialog(mut b)?
+            return .Make("screenshot", ",\"now\":true")
+        }
+        .NavigateTo => {
+            let address = text_of(j, "url")?
+            let _ = d.tab_at(b)?
+            let to = url.parse(address, .None) catch { url.BadUrl { .. } => fail bad("\"$address\" is not an address") }
+            d.clear_dialog(mut b)?
+            return d.navigate(mut b, to)?
+        }
+        .SetRect => check_rect(j)?
+        .NewWindow => if j.params.get_view("type") is .Some(v) && !v.is_null() && !v.is_str() { fail bad("\"type\" has to be a text") }
+        .SwitchToFrame => check_frame(j)?
+        .Find | .FindAll => {
+            let how = text_of(j, "using")?
+            if !(how is "css selector" | "link text" | "partial link text" | "tag name" | "xpath") { fail bad("There is no way to look for \"$how\"") }
+            let _ = text_of(j, "value")?
+        }
+        .Execute | .ExecuteAsync => {
+            let _ = text_of(j, "script")?
+            if !(j.params.get_view("args") is .Some(v) && v.is_array()) { fail bad("\"args\" has to be a list") }
+        }
+        .SendKeys => { let _ = text_of(j, "text")? }
+        .AddCookie => check_cookie(j)?
+        .Act => if !(j.params.get_view("actions") is .Some(v) && v.is_array()) { fail bad("\"actions\" has to be a list") }
+        .Print => { let _ = paper_text(j.params)? }
+        _ => {}
+    }
+    // Whatever is left needs the window, and most of it the frame, too.
+    let t = d.tab_at(b)?
+    let is_of_window = j.verb is .Print | .GetTitle | .Back | .Forward | .Refresh | .CloseWindow | .NewWindow | .GetRect | .SetRect | .Maximize | .Minimize | .FullScreen
+    if !is_of_window && !(j.verb is .SwitchToFrame && (j.params.get_view("id") ?? std.json.Value.Null).is_null()) && !(j.verb is .SwitchToParent) { let _ = d.page_now(b)? }
+    d.clear_dialog(mut b)?
+    let own = if j.path.len() > 3 { ",\"ref\":${hemo.quoted(j.path[3])}" } else { "" }
+    let named = if j.path.len() > 5 { ",\"name\":${hemo.quoted(j.path[5])}" } else { "" }
+    match j.verb {
+        .GetUrl => .Done(hemo.quoted(b.tabs[t].url))
+        .GetTitle => .Ask { page: b.tabs[t].live, name: "title", params: "{}" }
+        .Back | .Forward => {
+            b.go(d.tab, if j.verb is .Back { -1 } else { 1 })
+            .Leave
+        }
+        .Refresh => {
+            b.reload(d.tab)
+            .Leave
+        }
+        .CloseWindow => {
+            b.close_tab(d.tab)
+            .Done(windows_text(b))
+        }
+        .NewWindow => {
+            let id = b.open_tab("about:blank", false)
+            // Its pages may close it, as if one of them had opened it.
+            if b.tab(id) is .Some(i) { b.tabs[i].from_script = true }
+            let is_window = j.params.get_view("type") is .Some(v) && v.as_str() == .Some("window")
+            .Done("{\"handle\":\"w$id\",\"type\":\"${if is_window { "window" } else { "tab" }}\"}")
+        }
+        .GetRect => .Done(rect_text(b))
+        .SetRect => {
+            d.normal = wanted_rect(j.params, d.normal)
+            d.place(mut b, .Normal)
+        }
+        .Maximize => d.place(mut b, .Large)
+        .Minimize => d.place(mut b, .Away)
+        .FullScreen => .Ask { page: b.tabs[t].live, name: "fullScreen", params: "{}" }
+        .SwitchToFrame => {
+            let v = j.params.get_view("id") ?? fail bad("\"id\" is missing")
+            if v.is_null() {
+                d.frames = []
+                return .Done("null")
+            }
+            d.ask(b, "frame", passed(j, "id"))?
+        }
+        .SwitchToParent => {
+            if !d.frames.is_empty() {
+                // The one around it has to be there still.
+                if d.frames.len() > 1 && frame_page(b, d.frames[d.frames.len() - 2]).is_none() { fail no_window("frame") }
+                d.frames.truncate(d.frames.len() - 1)
+            }
+            .Done("null")
+        }
+        .Find | .FindAll => {
+            let from = if j.path.len() == 5 { "$own,\"in\":${hemo.quoted(j.path[2])}" } else { "" }
+            d.ask(b, "find", "$from,\"all\":${j.verb is .FindAll}${passed(j, "using")}${passed(j, "value")}")?
+        }
+        .ActiveElement => d.ask(b, "active", "")?
+        .Execute | .ExecuteAsync => d.ask(b, "execute", ",\"async\":${j.verb is .ExecuteAsync}${passed(j, "script")}${passed(j, "args")}")?
+        .Source => d.ask(b, "source", "")?
+        .Print => .Make("pdf", ",\"paper\":${paper_text(j.params)?}")
+        .SendKeys => d.ask(b, "sendKeys", "$own,\"strict\":${d.wants.strict_files}${passed(j, "text")}")?
+        .GetCookies | .GetCookie | .AddCookie | .DeleteCookie | .DeleteCookies => .Done(d.cookies(mut b, j)?)
+        .Act => d.ask(b, "actions", ",\"devices\":${d.devices.get_cloned(d.tab) ?? "null"}${passed(j, "actions")}")?
+        .Release => d.ask(b, "release", ",\"devices\":${d.devices.get_cloned(d.tab) ?? "null"}")?
+        .ElementScreenshot => d.ask(b, "show", own)?
+        .ShadowRoot => d.ask(b, "shadow", own)?
+        .IsSelected => d.ask(b, "isSelected", own)?
+        .IsDisplayed => d.ask(b, "isDisplayed", own)?
+        .IsEnabled => d.ask(b, "isEnabled", own)?
+        .Attribute => d.ask(b, "attribute", "$own$named")?
+        .Property => d.ask(b, "property", "$own$named")?
+        .Css => d.ask(b, "css", "$own$named")?
+        .Text => d.ask(b, "text", own)?
+        .TagName => d.ask(b, "tagName", own)?
+        .ElementRect => d.ask(b, "rect", own)?
+        .Role => d.ask(b, "role", own)?
+        .Label => d.ask(b, "label", own)?
+        .Click => d.ask(b, "click", own)?
+        .Clear => d.ask(b, "clear", own)?
+        _ => .Done("null")
+    }
+}
+
+/// A page did what it was asked for.
+priv fn Driver.answered(mut d: Driver, mut b: hemo.Browser, mut j: Job, move reply: page.Reply) -> Next needs { hemo.Machine } fails { Failure } {
+    let value = text_of_reply(move reply)?
+    match j.verb {
+        .SwitchToFrame => {
+            d.frames.push((j.page, (std.num.parse_u64(value) ?? 0).to_u32()))
+            .Done("null")
+        }
+        .Find | .FindAll if value == "[]" => {
+            if std.sys.Clock.now() < later(j.begun, d.wants.implicit) { return .Pause }
+            if j.verb is .FindAll { return .Done("[]") }
+            fail Failure { code: "no such element", message: "Nothing matches ${text_of(j, "value")?}" }
+        }
+        .Find => .Done(value[1..value.len() - 1].clone())
+        .Execute | .ExecuteAsync => .Done(with_windows(b, j.page, value))
+        .FullScreen => d.place(mut b, .Full)
+        .Act | .Release => {
+            let v = std.json.Value.parse(value) ?? std.json.Value.Null
+            if v.get_view("devices") is .Some(x) { d.devices.insert(d.tab, x.encode()) }
+            if v.get_view("ticks") is .Some(x) { j.ticks = [(x.at_view(i) ?? std.json.Value.Null).encode() for i in 0..x.len()] }
+            d.next_tick(b, mut j)?
+        }
+        .SendKeys if value == "\"files\"" => {
+            let files = files_text(text_of(j, "text")?.split("\n"))?
+            d.ask(b, "sendKeys", ",\"ref\":${hemo.quoted(j.path[3])},\"strict\":${d.wants.strict_files}${passed(j, "text")},\"files\":$files")?
+        }
+        .Click | .SendKeys | .Back | .Forward => .Leave
+        .ElementScreenshot => .Make("screenshot", ",\"now\":true,\"target\":${hemo.quoted("${if d.frames.is_empty() { "" } else { "f${j.page}" }}${(std.json.Value.parse(value) ?? std.json.Value.Null).as_str() ?? ""}")}")
+        _ => .Done(value)
+    }
+}
+
+/// The value in the answer of a page, as JSON.
+fn text_of_reply(move reply: page.Reply) -> str fails { Failure } {
+    match move reply {
+        .Text(text) => text
+        // `code|message`
+        .Failed(text) => {
+            let at = text.find("|") ?? text.len()
+            fail Failure { code: text[..at].clone(), message: text[std.num.min(at + 1, text.len())..].clone() }
+        }
+        .Data(_) | .InFrame(_) | .FramesFirst => fail Failure { code: "unknown error", message: "The page gave something else" }
+    }
+}
+
+/// Goes on with the actions, in whatever page is there now.
+priv fn Driver.next_tick(mut d: Driver, b: hemo.Browser, mut j: Job) -> Next fails { Failure } {
+    if j.tick < j.ticks.len() {
+        j.tick += 1
+        return d.ask(b, "tick", ",\"devices\":${d.devices.get_cloned(d.tab) ?? "null"},\"tick\":${j.ticks[j.tick - 1]}")?
+    }
+    if j.verb is .Release { let _ = d.devices.remove(d.tab) }
+    .Done("null")
+}
+
+/// The document that a command led to is there.
+priv fn Driver.arrived(mut d: Driver, mut b: hemo.Browser, mut j: Job) -> Next needs { hemo.Machine } fails { Failure } {
+    if j.verb is .Act | .Release { return d.next_tick(b, mut j)? }
+    let t = b.tab(d.tab) ?? return .Done("null")
+    // Whoever only moves within a document has to hear of it first.
+    if j.verb is .Back | .Forward && j.page == 0 && b.tabs[t].dialog.is_none() { return .Ask { page: b.tabs[t].live, name: "rest", params: "{}" } }
+    if j.verb is .NavigateTo | .Refresh | .Back | .Forward { d.frames = [] }
+    if j.verb is .NavigateTo | .Refresh | .Click && b.tabs[t].trouble != "" {
+        let why = b.tabs[t].trouble.clone()
+        fail Failure { code: if std.text.lower(why).contains("certificate") { "insecure certificate" } else { "unknown error" }, message: why }
+    }
+    .Done("null")
+}
+
+priv fn Driver.navigate(mut d: Driver, mut b: hemo.Browser, to: url.Url) -> Next needs { hemo.Machine } fails { Failure } {
+    let t = d.tab_at(b)?
+    let bare = to.clone()
+    bare.fragment = .None
+    if to.fragment.is_some() && b.tabs[t].url.split("#")[0] == bare.text() && b.tabs[t].trouble == "" {
+        return .Ask { page: b.tabs[t].live, name: "moveTo", params: "{\"url\":${hemo.quoted(to.text())}}" }
+    }
+    d.frames = []
+    let is_same = b.tabs[t].url == to.text() || b.tabs[t].url == "about:blank" && b.tabs[t].visits.len() <= 1
+    b.load(d.tab, .None, hemo.typed(to.text()), if is_same { .Replace } else { .Push })
+    .Leave
+}
+
+priv fn windows_text(b: hemo.Browser) -> str { "[${std.text.join([("\"w${t.id}\"") for t in b.tabs], ",")}]" }
+
+/// What the commands about dialogs do.
+priv fn Driver.with_dialog(mut d: Driver, mut b: hemo.Browser, j: Job) -> str needs { hemo.Machine } fails { Failure } {
+    let text = if j.verb is .SendAlertText { text_of(j, "text")? } else { "" }
+    let t = d.tab_at(b)?
+    let .Some(x) = b.tabs[t].dialog else { fail Failure { code: "no such alert", message: "No dialog is open" } }
+    let (kind, message, initial) = (x.kind, x.message.clone(), x.initial.clone())
+    match j.verb {
+        .AlertText => return hemo.quoted(message)
+        .SendAlertText => {
+            if kind is .Alert | .Confirm { fail Failure { code: "element not interactable", message: "This dialog takes no text" } }
+            if !(kind is .Prompt) { fail Failure { code: "unsupported operation", message: "This dialog takes no text" } }
+            d.typed = .Some(text)
+        }
+        .AcceptAlert => b.answer(d.tab, .Some(std.mem.replace(mut d.typed, .None) ?? initial))
+        _ => {
+            d.typed = .None
+            b.answer(d.tab, .None)
+        }
+    }
+    "null"
+}
+
+priv fn check_frame(j: Job) fails { Failure } {
+    let v = j.params.get_view("id") ?? fail bad("\"id\" is missing")
+    if v.is_null() { return }
+    let n = v.as_f64() ?? -1.0
+    if v.is_number() && n >= 0.0 && n <= 65535.0 && n == n.floor() || v.is_object() && v.get_view(ELEMENT).is_some() { return }
+    fail bad("A frame is a number, an element, or null, not ${v.encode()}")
+}
+
+const ELEMENT: str = "element-6066-11e4-a52e-4f735466cecf"
+const FRAME: str = "frame-075b-4da1-b6ba-e579c2d3230a"
+const WINDOW: str = "window-fcc6-11e5-b4f8-330a88ab9d7f"
+
+/// Pages have numbers of their own for the tabs that they opened, and what is around them: `?7`. This puts in the names.
+priv fn with_windows(b: hemo.Browser, number: u32, value: str) -> str {
+    let parts = value.split("{\"$WINDOW\":\"?")
+    let out = parts[0].clone()
+    for x in parts[1..] {
+        let end = x.find("\"") ?? 0
+        let place = place_named(b, number, x[..end])
+        let kind = if place is .Some(p) && p.around != 0 { FRAME } else { WINDOW }
+        out.push("{\"$kind\":\"${if place is .Some(p) { p.name() } else { "" }}${x[end..]}")
+    }
+    out
+}
+
+/// The same for BiDi.
+fn with_contexts(b: hemo.Browser, number: u32, value: str) -> str {
+    let parts = value.split("{\"context\":\"?")
+    let out = parts[0].clone()
+    for x in parts[1..] {
+        let end = x.find("\"") ?? 0
+        out.push("{\"context\":\"${if place_named(b, number, x[..end]) is .Some(p) { p.name() } else { "" }}${x[end..]}")
+    }
+    out
+}
+
+/// What page `number` calls `?id`.
+priv fn place_named(b: hemo.Browser, number: u32, id: str) -> Option<Place> {
+    let id = (std.num.parse_u64(id) ?? 0).to_u32()
+    if b.opened_tab(number, id) is .Some(t) { return .Some(Place { tab: b.tabs[t].id }) }
+    place_at(b, b.pages[b.meant(number, id)?].number)
+}
+
+/// The files at these paths, for a file field.
+// shortcut: they go to the page as base64 in one message, send them like `Command.Upload` once suites upload films
+fn files_text(paths: Vec<str>) -> str needs { std.sys.Fs } fails { Failure } {
+    let out = [("{\"name\":${hemo.quoted(x.name)},\"type\":${hemo.quoted(x.media_type)},\"data\":\"${std.enc.base64_str(x.data, .Standard)}\"}") for x in read_files(paths)?]
+    "[${std.text.join(out, ",")}]"
+}
+
+fn read_files(paths: Vec<str>) -> Vec<page.Upload> needs { std.sys.Fs } fails { Failure } {
+    let out: Vec<page.Upload> = []
+    for path in paths {
+        let data = std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail bad("The file \"$path\" can't be read: ${kind.message()}") }
+        let parts = path.split("/")
+        out.push(page.Upload { name: parts[parts.len() - 1].clone(), media_type: std.mime.from_path(path) ?? "application/octet-stream", data })
+    }
+    out
+}
+
+// --- The window ---------------------------------------------------------------------------------
+
+priv fn check_rect(j: Job) fails { Failure } {
+    for (name, least) in [("width", 0.0f64), ("height", 0.0), ("x", -2147483648.0), ("y", -2147483648.0)] {
+        let v = j.params.get_view(name) ?? continue
+        let n = v.as_f64() ?? 0.0
+        if !v.is_null() && !(v.is_number() && n >= least && n <= 2147483647.0) { fail bad("\"$name\" can't be ${v.encode()}") }
+    }
+}
+
+fn rect_text(b: hemo.Browser) -> str {
+    let v = b.options.view
+    "{\"x\":${v.left.to_i32()},\"y\":${v.top.to_i32()},\"width\":${v.width.to_u32()},\"height\":${v.height.to_u32()}}"
+}
+
+/// The window where `Set Window Rect` wants it.
+fn wanted_rect(params: std.json.Value, old: page.View) -> page.View {
+    page.View { width: side(params, "width", old.width).max(50.0), height: side(params, "height", old.height).max(50.0), left: side(params, "x", old.left), top: side(params, "y", old.top), ..old }
+}
+
+priv fn side(params: std.json.Value, name: str, was: f32) -> f32 { if params.get_view(name) is .Some(x) && x.is_number() { (x.as_f64() ?? 0.0).to_f32().clamp(-10000.0, 10000.0).floor() } else { was } }
+
+/// Changes how the window is on the screen, and answers with where that is.
+fn Driver.place(mut d: Driver, mut b: hemo.Browser, pose: hemo.Pose) -> Next {
+    d.pose = pose
+    if pose != .Full { b.leave_full(d.tab) }
+    b.put_away(pose == .Away)
+    let v = d.normal
+    if b.options.window {
+        b.news.push(.Place { pose, view: v })
+        return .Settle
+    }
+    b.resize(if pose is .Large | .Full { page.View { left: 0.0, top: 0.0, width: v.screen_width, height: v.screen_height, ..v } } else { v })
+    .Done(rect_text(b))
+}
+
+// --- Cookies ------------------------------------------------------------------------------------
+
+priv fn check_cookie(j: Job) fails { Failure } {
+    let .Some(c) = j.params.get_view("cookie") else { fail bad("\"cookie\" is missing") }
+    if !c.is_object() { fail bad("\"cookie\" has to be an object") }
+    for name in ["name", "value"] { if !(c.get_view(name) is .Some(v) && v.is_str()) { fail bad("\"$name\" of the cookie has to be a text") } }
+    for name in ["path", "domain"] { if c.get_view(name) is .Some(v) && !v.is_str() { fail bad("\"$name\" of the cookie has to be a text") } }
+    for name in ["secure", "httpOnly"] { if c.get_view(name) is .Some(v) && !v.is_bool() { fail bad("\"$name\" of the cookie has to be true or false") } }
+    if c.get_view("expiry") is .Some(v) {
+        let n = if v.is_number() { v.as_f64() ?? -1.0 } else { -1.0 }
+        if !(n >= 0.0 && n <= MOST && n == n.floor()) { fail bad("\"expiry\" of the cookie has to be a whole number") }
+    }
+    if c.get_view("sameSite") is .Some(v) && !((v.as_str() ?? "") is "None" | "Lax" | "Strict") { fail bad("\"sameSite\" of the cookie is None, Lax or Strict") }
+}
+
+/// What the commands about cookies do. They are about those that the page gets.
+priv fn Driver.cookies(d: Driver, mut b: hemo.Browser, j: Job) -> str needs { hemo.Machine } fails { Failure } {
+    let i = b.page(d.page_now(b)?) ?? fail no_window("page")
+    let u = url.parse(b.pages[i].url, .None) catch { url.BadUrl { .. } => fail no_window("page") }
+    let user = b.tabs[d.tab_at(b)?].user
+    let all = b.net.cookies_for(u, user)
+    let name = if j.path.len() > 3 { j.path[3].clone() } else { "" }
+    match j.verb {
+        .GetCookies => return "[${std.text.join([cookie_text(c) for c in all], ",")}]"
+        .GetCookie => {
+            let k = all.find_index({ c => c.name == name }) ?? fail Failure { code: "no such cookie", message: "This page has no cookie \"$name\"" }
+            return cookie_text(all[k])
+        }
+        .AddCookie => {
+            let c = made_cookie(j, u)?
+            if !b.net.set_cookie(c, user) { fail Failure { code: "unable to set cookie", message: "Cookies can't have such a name or value" } }
+        }
+        // One that is over takes the old one with it.
+        _ => for c in all { if j.verb is .DeleteCookies || c.name == name { let _ = b.net.set_cookie(hemo.net.Cookie { expires: .Some(0), ..c.clone() }, user) } }
+    }
+    "null"
+}
+
+priv fn cookie_text(c: hemo.net.Cookie) -> str {
+    let end = if c.expires is .Some(t) { ",\"expiry\":$t" } else { "" }
+    let site = match c.same_site { .Strict => "Strict", .Lax => "Lax", .None => "None" }
+    "{\"name\":${hemo.quoted(c.name)},\"value\":${hemo.quoted(c.value)},\"path\":${hemo.quoted(c.path)},\"domain\":${hemo.quoted("${if c.host_only { "" } else { "." }}${c.domain}")},\"secure\":${c.secure},\"httpOnly\":${c.http_only},\"sameSite\":\"$site\"$end}"
+}
+
+/// The cookie that a suite wants for the page at `u`.
+priv fn made_cookie(j: Job, u: url.Url) -> hemo.net.Cookie fails { Failure } {
+    let all = hemo.Params { all: j.params.get("cookie") ?? std.json.Value.Null }
+    let host = u.host ?? ""
+    let wanted = all.text("domain") ?? ""
+    let domain = std.text.lower(if wanted.starts_with(".") { wanted[1..].clone() } else { wanted })
+    let fits = domain == "" || domain == host || host.ends_with(".$domain") && http.parse_ip(host).is_none()
+    if !(u.scheme is "http" | "https") || host == "" || !fits { fail Failure { code: "invalid cookie domain", message: "The page ${u.origin()} can't have a cookie for \"$wanted\"" } }
+    let on = all.all
+    hemo.net.Cookie {
+        name: all.text("name") ?? "", value: all.text("value") ?? "", domain: if domain == "" { host.clone() } else { domain.clone() },
+        host_only: domain == "" || !domain.contains(".") || http.parse_ip(domain).is_some(), path: all.text("path") ?? "/", secure: is_on(on, "secure"), http_only: is_on(on, "httpOnly"),
+        same_site: match all.text("sameSite") ?? "" { "None" => .None, "Strict" => .Strict, _ => .Lax },
+        expires: if on.get_view("expiry") is .Some(v) { .Some((v.as_f64() ?? 0.0).to_i64()) } else { .None },
+    }
+}
+
+priv fn is_on(v: std.json.Value, name: str) -> bool { if v.get_view(name) is .Some(x) { x.as_bool() ?? false } else { false } }

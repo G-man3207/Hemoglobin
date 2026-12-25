@@ -45,7 +45,11 @@ pub struct Loader {
     pictures: Map<str, PictureState>
     /// `<img loading=lazy>` that nobody has come near yet.
     lazy: Vec<dom.NodeId>
+    /// The whole page is wanted now, not only what is near the view.
+    shows_all: bool
 
+    /// Its scripts want it printed once it has loaded.
+    prints: bool = false
     /// Where to go by itself, and when: `<meta http-equiv=refresh>`.
     pub refresh: Option<(f64, str)>
     /// Where the page was scrolled to when the user left it.
@@ -53,6 +57,10 @@ pub struct Loader {
     /// What the browser knows of the title and the icon.
     title: str
     icon: str
+    /// The browser knows that the script of this service worker has run, or that it can't.
+    announced: bool = false
+    /// The promise of the module that this Worker is.
+    runs: js.Object = js.NO_OBJECT
     stage: Phase
     /// How many tasks may still go before the `load` event of the window.
     patience: u32
@@ -129,7 +137,7 @@ fn Loader.new() -> Loader {
         parser: html.Parser.new(), decoder: html.Decoder.new(.None), parsing: .Idle, shape: .Html, whole: [], loads: [],
         arrived: std.VecDeque.new(), scout: html.Scout.new(), ahead: [], fonts: Set.new(), sources: Map.new(), waiting: dom.NONE, late: [], in_order: [],
         any_order: [], modules: Map.new(), needs: Map.new(), roots: [], map: ImportMap { names: [], scopes: [] },
-        links: Map.new(), blocking: [], imports: [], shown: Map.new(), pictures: Map.new(), lazy: [], refresh: .None,
+        links: Map.new(), blocking: [], imports: [], shown: Map.new(), pictures: Map.new(), lazy: [], shows_all: false, refresh: .None,
         scroll: .None, title: "", icon: "", stage: .Parsing, patience: 1000, began: 0.0, leaving: .None,
     }
 }
@@ -197,6 +205,7 @@ fn Loader.is_quiet(l: Loader) -> bool {
 fn Page.open(mut p: Page, move o: Opening) {
     p.vm.zone_offset = o.zone_offset
     p.vm.zone_name = o.zone_name.clone()
+    p.css.told = o.costume.features.clone()
     if o.languages.len() > 0 { p.vm.locale = o.languages[0].clone() }
     p.loader.scroll = if o.scroll_y > 0.0 { .Some(o.scroll_y) } else { .None }
     p.started = p.now - o.waited.max(0.0).min(600000.0)
@@ -207,6 +216,7 @@ fn Page.open(mut p: Page, move o: Opening) {
     // The page around a frame gives it the focus.
     p.focused = p.opening.kind != .Frame
     web.opened(mut p)
+    if web.preload_call(mut p) is .Some((f, words)) { p.first.push_back(.Call { f, this: js.UNDEFINED, args: [words] }) }
     for i in 0..p.opening.scripts.len() {
         let made = try js.compile_script(mut p, p.opening.scripts[i].clone(), "plugin", 1)
         match made {
@@ -256,7 +266,20 @@ priv fn manner_in(crossorigin: Option<str>) -> Manner {
 
 fn attr_of(d: dom.Dom, n: dom.NodeId, name: str) -> Option<str> { if d.attr(n, name) is .Some(v) { .Some(v.to_owned()) } else { .None } }
 
-/// Asks for a file. The page itself knows what is behind `data:` and `blob:`.
+/// A script that a service worker imported before: its media type and its text.
+pub fn Opening.kept_file(o: Opening, address: str) -> Option<(str, Vec<u8>)> {
+    let i = o.files.find_index({ f => f.url == address })?
+    .Some((o.files[i].media_type.clone(), o.files[i].data.clone()))
+}
+
+/// This service worker imported that, and has it from now on.
+pub fn Page.keep_file(mut p: Page, move f: ServiceFile) {
+    if p.opening.worker == 0 || p.opening.files.any({ x => x.url == f.url }) { return }
+    p.opening.files.push(f.clone())
+    p.out.push(.Service { id: 0, ask: .Keep(move f) })
+}
+
+/// Asks for a file. The page itself knows what is behind `data:`, and behind each `blob:` that it made.
 fn Page.load(mut p: Page, address: str, purpose: Purpose, move what: What, how: Manner, integrity: str) {
     if !(what is .Ahead { .. }) {
         let same: What = .Ahead { purpose, mode: how.mode, credentials: how.credentials, integrity: integrity.clone() }
@@ -274,12 +297,10 @@ fn Page.load(mut p: Page, address: str, purpose: Purpose, move what: What, how: 
     }
     let id = p.take_id()
     let load = Load { id, what: move what, asked: address.clone(), url: address.clone(), head: .None, data: [], problem: .None, holds: how.holds }
-    if address.starts_with("data:") || address.starts_with("blob:") {
-        let found: Option<(str, Vec<u8>)> = if address.starts_with("blob:") {
-            web.blob_at(mut p, address)
-        } else {
-            try { .Some(url.data(url.parse(address, .None)?)?) } catch { url.BadUrl { .. } => .None }
-        }
+    let known = p.opening.kept_file(address)
+    if known.is_none() { known = web.blob_at(mut p, address) }
+    if address.starts_with("data:") || known.is_some() {
+        let found: Option<(str, Vec<u8>)> = if known.is_some() { move known } else { try { .Some(url.data(url.parse(address, .None)?)?) } catch { url.BadUrl { .. } => .None } }
         match move found {
             .Some((type, data)) => {
                 load.head = .Some(Head {
@@ -413,10 +434,19 @@ fn Page.encoding_for(p: Page, n: dom.NodeId) -> str {
 }
 
 /// The media type of a file, with its parameters.
-fn Load.type(l: Load) -> str {
-    let .Some(h) = l.head else { return "" }
-    for (name, value) in h.headers { if name == "content-type" { return value.clone() } }
-    ""
+fn Load.type(l: Load) -> str { if l.head is .Some(h) { type_in(h.headers) } else { "" } }
+
+/// Servers name several, or write `text/html, charset=utf-8`: the last one that is a type counts.
+priv fn type_in(headers: Vec<(str, str)>) -> str {
+    let found = ""
+    for (name, value) in headers {
+        if name != "content-type" { continue }
+        for part in value.split(",") {
+            let kind = essence(part)
+            if kind.contains("/") && kind != "*/*" { found = part.trim().clone() }
+        }
+    }
+    found
 }
 
 /// `text/html` out of `Text/HTML; charset=utf-8`.
@@ -430,8 +460,7 @@ priv fn charset_in(type: str) -> Option<str> { web.charset_of(type) }
 priv fn Page.begin_document(mut p: Page, h: Head) {
     p.loader.began = p.now
     web.note_moment(mut p, .ResponseStart)
-    let type = ""
-    for (name, value) in h.headers { if name == "content-type" { type = value.clone() } }
+    let type = type_in(h.headers)
     p.loader.decoder = html.Decoder.new(charset_in(type))
     let kind = essence(type)
     p.loader.shape = if p.opening.kind == .Worker {
@@ -521,14 +550,24 @@ priv fn Page.start_worker(mut p: Page) {
                 p.loader.roots.push(Root { who: .Worker, key: "", module: id })
                 p.check_roots()
             }
-            .Err(e) => p.report(e.value)
+            .Err(e) => p.refuse_worker(e.value)
         }
         return
     }
     match try js.compile_script(mut p, text, address, 1) {
-        .Ok(f) => p.ended(js.run(mut p, f, js.UNDEFINED, []))
-        .Err(e) => p.report(e.value)
+        .Ok(f) => {
+            if p.opening.worker != 0 { p.then = .Service }
+            p.ended(js.run(mut p, f, js.UNDEFINED, []))
+        }
+        .Err(e) => p.refuse_worker(e.value)
     }
+}
+
+/// The script of this Worker can't run, so that is all of it.
+fn Page.refuse_worker(mut p: Page, e: js.Value) {
+    let message = web.log_error(mut p, e, false)
+    p.out.push(.Threw { message, over: true })
+    p.loader.announced = true
 }
 
 /// Parses until a script has to run or the input is used up.
@@ -604,6 +643,7 @@ priv fn Page.next_phase(mut p: Page) -> bool {
                 let name = web.text_value(mut p, type.clone())
                 p.tasks.push_front(.Call { f: p.web.hooks[web.Hook.index(.Dispatch)], this: js.UNDEFINED, args: [window, name] })
             }
+            if p.loader.prints { web.print_later(mut p) }
             p.tell_title()
             p.out.push(.Reached(.Loaded))
             if p.loader.icon == "" { p.find_icon() }
@@ -651,7 +691,11 @@ fn Page.tell_title(mut p: Page) {
 
 /// Asks the browser for another document, here or in another window.
 pub fn Page.leave(mut p: Page, move n: Navigation) {
-    if !n.new_tab && n.download.is_none() && n.window == 0 && n.target == "" { p.loader.leaving = .Some(n.url.clone()) }
+    if !n.new_tab && n.download.is_none() && n.window == 0 && n.target == "" {
+        // A script that is asked can't lead elsewhere.
+        n.asks = !(web.may_leave(mut p) ?? return)
+        p.loader.leaving = .Some(n.url.clone())
+    }
     p.out.push(.Navigate(move n))
 }
 
@@ -710,7 +754,7 @@ pub fn Page.react(mut p: Page, styles: [dom.NodeId]) fails { js.Throw } {
             // The parser hands its own over when they are complete.
             .Script => { if on && !by_parser { p.prepare(n, false) } }
             .Link => p.took_link(n, on, by_parser)
-            .Img => p.took_picture(n)
+            .Img | .Input => p.took_picture(n)
             .Source => {
                 let around = p.dom.nodes[n.i].parent
                 if around.is_some() && (p.dom.is_tag(around, .Video) || p.dom.is_tag(around, .Audio)) { web.film_changed(mut p, around)? }
@@ -732,4 +776,10 @@ pub fn Page.react(mut p: Page, styles: [dom.NodeId]) fails { js.Throw } {
     }
     p.fetch_imports()
     for n in styles { p.sheet_done(n, true) }
+}
+
+test "the type of a file is the last one in its headers that is a type" {
+    let of = [("text/html, charset=utf-8", "text/html"), ("text/css; charset=x, */*", "text/css; charset=x"), ("a/b , c/d", "c/d"), ("nonsense", ""), ("", "")]
+    for (value, type) in of { assert type_in([("server", "x/y"), ("content-type", value.clone())]) == type }
+    assert type_in([("content-type", "a/b"), ("content-type", "c/d")]) == "c/d"
 }

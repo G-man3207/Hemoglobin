@@ -1,0 +1,289 @@
+/// `hemo driver`: W3C WebDriver (https://w3c.github.io/webdriver/) and WebDriver BiDi (https://w3c.github.io/webdriver-bidi/),
+/// for test suites that know browsers only that way. This process talks HTTP and WebSocket (`socket.blood`) with them, on this
+/// computer only. Every session is a browser in a process of its own (`session.blood`), so one that crashes takes no other
+/// along. What a command means is up to that process.
+namespace hemo.driver
+
+/// What a session gets from here. `id` comes back with the answer. `path` is the whole address; the first command, which
+/// makes the session, has the name of that behind it, and where its WebSocket is. Messages of a WebSocket have the method "".
+@derive(bind.Pack)
+struct Order { id: u32, method: str, path: Vec<str>, body: str }
+
+/// The answer to a command, or something that all WebSockets of the session hear: that has the number 0.
+@derive(bind.Pack)
+struct Answered {
+    id: u32
+    status: u16
+    body: str
+    /// The session ends with this.
+    over: bool
+    /// The session takes WebSockets.
+    speaks: bool = false
+}
+
+/// Someone who gives commands.
+struct Caller {
+    fd: i32
+    inbox: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// How far `http` has looked for the end of the head.
+    scanned: u64 = 0
+    outbox: buf<u8>
+    sent: u64 = 0
+    /// The command that a session works on for it, or 0. The next one waits until then.
+    waits: u32 = 0
+    /// It hangs up after this answer.
+    leaves: bool = false
+    is_full: bool = false
+    /// It speaks BiDi over a WebSocket, which has this number: a session, or as long as it has none only about that.
+    socket: u32 = 0
+    session: str = ""
+    /// What came so far of a message in several frames.
+    pieces: Vec<u8> = []
+}
+
+struct Session {
+    id: str
+    process: hemo.Process
+    /// The commands it hasn't answered yet.
+    asked: Vec<u32> = []
+    /// Its first command, `New Session`, went well.
+    is_open: bool = false
+    speaks: bool = false
+    is_full: bool = false
+}
+
+struct Front {
+    program: str
+    port: u16
+    poll: std.sys.Poller
+    listener: i32
+    callers: Vec<Caller> = []
+    sessions: Vec<Session> = []
+    last: u32 = 0
+}
+
+const PORT: u16 = 4444
+/// Files and long scripts come in one piece.
+const MAX_BODY: u64 = 256 * 1024 * 1024
+const MAX_CALLERS: u64 = 1000
+const MAX_SESSIONS: u64 = 100
+
+/// Serves until somebody stops this process. The answer is the exit status.
+pub fn serve(program: str, port: u16) -> u8 needs { hemo.Machine, std.sys.Stdio } {
+    let r = try {
+        let poll = std.sys.Poll.open()?
+        let listener = std.os.into_raw(std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?)
+        let f = Front { program: program.clone(), port, poll: move poll, listener }
+        std.sys.Poll.register(mut f.poll, listener, token_of(listener), std.sys.Interest.of(.Readable))?
+        std.sys.Stdio.write_out("WebDriver on http://127.0.0.1:$port\n")?
+        while true { f.turn()? }
+    }
+    if r is .Err(e) { std.sys.Stdio.eprintln("hemo: Port $port can't be used: ${e.kind.message()}") }
+    1
+}
+
+priv fn token_of(fd: i32) -> std.sys.Token { std.sys.Token { raw: fd.to_u64() } }
+
+priv fn Front.turn(mut f: Front) needs { hemo.Machine, std.sys.Stdio } fails { std.sys.IoError } {
+    let events: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut f.poll, mut events, .None)?
+    for e in events {
+        let fd = e.token.raw.to_i32()
+        if fd == f.listener { f.accept() }
+        else if f.callers.find_index({ c => c.fd == fd }) is .Some(i) { if e.readable || e.hangup || e.error { f.hear_caller(i) } }
+        else if f.sessions.find_index({ s => s.process.fd == fd }) is .Some(i) { if e.readable || e.hangup || e.error { f.hear_session(i) } }
+    }
+    f.flush()
+}
+
+priv fn Front.accept(mut f: Front) needs { hemo.Machine } {
+    let door = std.os.from_raw(f.listener)
+    let got = try std.sys.Net.accept_nonblocking(door)
+    let _ = std.os.into_raw(move door)
+    let .Ok(c) = move got else { return }
+    let fd = std.os.into_raw(move c)
+    if f.callers.len() >= MAX_CALLERS || (try std.sys.Poll.register(mut f.poll, fd, token_of(fd), std.sys.Interest.of(.Readable))).is_err() { return std.sys.close_raw(fd) }
+    f.callers.push(Caller { fd, outbox: std.buf.new<u8>() })
+}
+
+/// Sends what is waiting, and hangs up where that was the last.
+priv fn Front.flush(mut f: Front) needs { hemo.Machine } {
+    let done: Vec<i32> = []
+    for i in 0..f.callers.len() {
+        let full = hemo.send_rest(f.callers[i].fd, mut f.callers[i].outbox, mut f.callers[i].sent)
+        if full != f.callers[i].is_full { f.watch(f.callers[i].fd, full) }
+        f.callers[i].is_full = full
+        if f.callers[i].leaves && !full { done.push(f.callers[i].fd) }
+    }
+    for i in 0..f.sessions.len() {
+        let full = f.sessions[i].process.flush()
+        if full != f.sessions[i].is_full { f.watch(f.sessions[i].process.fd, full) }
+        f.sessions[i].is_full = full
+    }
+    for fd in done { if f.callers.find_index({ c => c.fd == fd }) is .Some(i) { f.lose_caller(i) } }
+}
+
+priv fn Front.watch(mut f: Front, fd: i32, full: bool) needs { hemo.Machine } {
+    let interest = std.sys.Interest.of(.Readable)
+    std.sys.Poll.modify(mut f.poll, fd, token_of(fd), if full { interest.with(.Writable) } else { interest }) ?? ()
+}
+
+/// It is gone. What it asked for goes on, and nobody hears the answer.
+priv fn Front.lose_caller(mut f: Front, i: u64) needs { hemo.Machine } {
+    let fd = f.callers[i].fd
+    std.sys.Poll.deregister(mut f.poll, fd) ?? ()
+    std.sys.close_raw(fd)
+    let _ = f.callers.try_remove(i)
+}
+
+// --- What callers want --------------------------------------------------------------------------
+
+priv fn Front.hear_caller(mut f: Front, i: u64) needs { hemo.Machine } {
+    let n = hemo.read_more(f.callers[i].fd, mut f.callers[i].inbox) catch { std.os.Errno { code } => { if code == std.os.EINTR || code == std.os.EAGAIN { return } else { 0 } } }
+    if n == 0 || f.callers[i].inbox.len() > MAX_BODY + 1024 * 1024 { return f.lose_caller(i) }
+    f.obey(i)
+}
+
+/// Takes the next command of a caller, once the one before is answered.
+priv fn Front.obey(mut f: Front, i: u64) needs { hemo.Machine } {
+    if f.callers[i].socket != 0 { return f.hear_socket(i) }
+    while f.callers[i].waits == 0 && !f.callers[i].leaves {
+        let limits = http.ConnLimits { max_body: MAX_BODY }
+        let made = http.next_request_with_limits(f.callers[i].inbox.view_of(), mut f.callers[i].scanned, limits)
+        match made {
+            .More => return
+            .Refused { status, .. } => {
+                f.callers[i].leaves = true
+                f.callers[i].say(status, error_body("unknown error", "This is not a request that can be read", ""))
+            }
+            .Whole { req } => {
+                let c = read_command(f.callers[i].inbox.view_of(), req)
+                f.callers[i].inbox.consume(req.wire_len())
+                f.callers[i].scanned = 0
+                f.callers[i].leaves = !req.head.keep_alive
+                f.pass_on(i, move c)
+                if f.callers[i].socket != 0 { return f.hear_socket(i) }
+            }
+        }
+    }
+}
+
+/// A request, as far as it matters here. `key`: what it says to get a WebSocket.
+struct Request { method: str, path: Vec<str>, body: Option<str>, host: str, is_from_page: bool, key: str }
+
+priv fn read_command(rx: [u8], r: http.WireRequest) -> Request {
+    let path = http.path(rx, r.head)
+    let parts = [std.text.from_utf8_lossy(url.percent_decode(x)) for x in path.split("/")]
+    // What comes before the first slash.
+    let _ = parts.try_remove(0)
+    let (from, size) = (r.body.off.to_u64(), r.body.len.to_u64())
+    Request {
+        method: r.head.method.name(), path: parts, body: (try std.bytes.to_str(rx[from..from + size])).ok(), host: header(rx, r.head, "host"),
+        // Browsers say so themselves, and no script can keep them from it.
+        is_from_page: has_header(rx, r.head, "origin") || !(header(rx, r.head, "sec-fetch-site") is "" | "none"),
+        key: if std.text.lower(header(rx, r.head, "upgrade")) == "websocket" { header(rx, r.head, "sec-websocket-key") } else { "" },
+    }
+}
+
+priv fn has_header(rx: [u8], head: http.RequestHead, name: str) -> bool { (try http.header(rx, head, name)).is_ok() }
+
+priv fn header(rx: [u8], head: http.RequestHead, name: str) -> str {
+    let at = http.header(rx, head, name) ?? return ""
+    std.text.from_utf8_lossy(rx[at.off.to_u64()..at.off.to_u64() + at.len.to_u64()])
+}
+
+/// Whether a request was meant for this computer. Any website can have its name lead here, but the browser that follows
+/// it there still says that name.
+priv fn is_local(address: str) -> bool {
+    let host = std.text.lower(address)
+    let name = if host.starts_with("[") { host.split("]")[0].replace("[", "") } else { host.split(":")[0].clone() }
+    name == "localhost" || name == "::1" || http.parse_ip(name) is .Some(.V4 { addr }) && addr >> 24 == 127
+}
+
+/// Answers a command, or gives it to its session.
+priv fn Front.pass_on(mut f: Front, i: u64, move r: Request) needs { hemo.Machine } {
+    if !is_local(r.host) || r.is_from_page {
+        f.callers[i].leaves = true
+        return f.callers[i].say(403, error_body("unknown error", "Only programs on this computer may use this, not websites", ""))
+    }
+    if r.key != "" && r.method == "GET" { return f.open_socket(i, r) }
+    let verb = route(r.method, r.path) catch { Failure { code, message, data } => return f.callers[i].say(status_of(code), error_body(code, message, data)) }
+    if verb is .Status { return f.callers[i].say(200, "{\"value\":{\"ready\":${f.sessions.len() < MAX_SESSIONS},\"message\":\"${f.sessions.len()} sessions are open\"}}") }
+    let .Some(body) = r.body else { return f.callers[i].say(400, error_body("invalid argument", "The body is not UTF-8", "")) }
+    let k = if verb is .NewSession {
+        f.start_session() ?? return f.callers[i].say(500, error_body("session not created", "No other browser could start", ""))
+    } else {
+        f.sessions.find_index({ s => s.id == r.path[1] && s.is_open }) ?? return f.callers[i].say(404, error_body("invalid session id", "There is no session ${r.path[1]}", ""))
+    }
+    if verb is .NewSession { r.path.append_move(f.address_of(k)) }
+    f.last += 1
+    f.callers[i].waits = f.last
+    f.sessions[k].asked.push(f.last)
+    f.sessions[k].process.send(Order { id: f.last, method: r.method.clone(), path: r.path.clone(), body })
+}
+
+fn Caller.say(mut c: Caller, status: u16, body: str) {
+    let why = match status { 200 => "OK", 400 => "Bad Request", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", _ => "Internal Server Error" }
+    let end = if c.leaves { "Connection: close\r\n" } else { "" }
+    c.outbox.push_str("HTTP/1.1 $status $why\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-cache\r\n${end}Content-Length: ${body.len()}\r\n\r\n")
+    c.outbox.push_str(body)
+}
+
+// --- Sessions -----------------------------------------------------------------------------------
+
+/// Starts a browser. Answers its place in `sessions`.
+fn Front.start_session(mut f: Front) -> Option<u64> needs { hemo.Machine } {
+    if f.sessions.len() >= MAX_SESSIONS { return .None }
+    let env = [("${x.0}=${x.1}") for x in std.sys.Env.vars()]
+    let id = new_id()
+    let made = try hemo.Process.start(f.program, "--driver", env)
+    let .Ok(p) = move made else { return .None }
+    if id == "" || (try std.sys.Poll.register(mut f.poll, p.fd, token_of(p.fd), std.sys.Interest.of(.Readable))).is_err() {
+        p.stop()
+        return .None
+    }
+    f.sessions.push(Session { id, process: move p })
+    .Some(f.sessions.len() - 1)
+}
+
+/// A name for a session that nobody can guess: a UUID.
+priv fn new_id() -> str needs { std.sys.Random } {
+    let b = std.sys.Random.bytes(16) ?? return ""
+    b[6] = b[6] & 0x0F | 0x40
+    b[8] = b[8] & 0x3F | 0x80
+    let h = hemo.hex(b)
+    "${h[..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..]}"
+}
+
+priv fn Front.hear_session(mut f: Front, k: u64) needs { hemo.Machine, std.sys.Stdio } {
+    let ended = f.sessions[k].process.read()
+    loop {
+        let next: Option<Answered> = f.sessions[k].process.take() ?? .None
+        let .Some(r) = next else { break }
+        if !r.over { f.sessions[k].is_open = true }
+        f.sessions[k].speaks = f.sessions[k].speaks || r.speaks
+        f.sessions[k].asked.retain({ id => id != r.id })
+        f.tell_sockets(r.id, f.sessions[k].id.clone(), r.body)
+        if r.id != 0 { f.answer(r.id, r.status, r.body) }
+        if r.over { return f.end_session(k, "") }
+    }
+    if ended is .Ended(words) { f.end_session(k, words) }
+}
+
+priv fn Front.answer(mut f: Front, id: u32, status: u16, body: str) needs { hemo.Machine } {
+    let i = f.callers.find_index({ c => c.waits == id }) ?? return
+    f.callers[i].waits = 0
+    f.callers[i].say(status, body)
+    f.obey(i)
+}
+
+/// A session is over. Whoever waited for it hears why.
+priv fn Front.end_session(mut f: Front, k: u64, words: str) needs { hemo.Machine, std.sys.Stdio } {
+    std.sys.Poll.deregister(mut f.poll, f.sessions[k].process.fd) ?? ()
+    let s = f.sessions.try_remove(k) ?? return
+    let lost = s.asked.clone()
+    s.process.stop()
+    if words != "" { std.sys.Stdio.eprintln("hemo: The browser of session ${s.id} ended: $words") }
+    f.leave_sockets(s.id, s.is_open || words != "")
+    for id in lost { f.answer(id, 500, error_body("unknown error", "The browser of this session ended: $words", "")) }
+}

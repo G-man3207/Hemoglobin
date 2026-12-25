@@ -14,6 +14,8 @@ enum Then {
     Timer
     /// An agent's command waits for what it gives.
     Command
+    /// It is that of a service worker: when it throws, there is none.
+    Service
 }
 
 pub enum Status {
@@ -32,7 +34,7 @@ const LATE: f64 = 50.0
 fn Page.hear_own(mut p: Page, move m: In, now: f64) {
     p.tick(now)
     match move m {
-        .For(_) | .Drop => {}
+        .For(_) | .Drop | .Sleep(_) => {}
         .Prefix(text) => p.opening.prefix = move text
         .Start { view, seed, picture, .. } => {
             p.view = view
@@ -61,10 +63,14 @@ fn Page.hear_own(mut p: Page, move m: In, now: f64) {
         .Font { id, data } => {
             let _ = p.loader.fonts.remove(id)
             p.fonts.loaded(id, move data)
+            // Where one is missing the next in line is wanted, and a script may stand still for it.
+            p.ask_fonts()
         }
         .Resize(view) => {
             p.view = view
             p.styled = std.u64.MAX
+            // Whoever asks for the layout or a picture before the next frame gets the new one.
+            p.effect = .Layout
             p.screen.resized = true
         }
         .Shown(on) => {
@@ -77,7 +83,12 @@ fn Page.hear_own(mut p: Page, move m: In, now: f64) {
             web.traversed(mut p, url, move state)
             p.loader.scroll = .Some(scroll_y)
         }
-        .Cookies(text) => { p.opening.cookies = move text }
+        .HistoryLength(n) => { p.web.api.history_length = n }
+        .Leave(what) => {
+            let word = web.text_value(mut p, match what { .Ask => "ask", .Go => "go", .Rest => "rest", .Back => "back" })
+            p.first.push_back(.Call { f: p.web.hooks[web.Hook.index(.Leave)], this: js.UNDEFINED, args: [word] })
+        }
+        .Cookies(text) => web.change_cookies(mut p, text)
         .Stay => { p.loader.leaving = .None }
         .WindowAt { id, url } => {
             if url == "" { p.stop_waiting_for_tab(id) }
@@ -87,18 +98,23 @@ fn Page.hear_own(mut p: Page, move m: In, now: f64) {
             if id != OPENER && p.near_tab(p.realm, id) is .Some(realm) { p.let_go(realm) }
             web.window_gone(mut p, id)
         }
-        .Stored { key, old, new, url } => web.stored(mut p, key, old, new, url)
+        .Stored { session, key, old, new, url, heard } => web.stored(mut p, session, key, old, new, url, heard)
         .Place(place) => {
             p.opening.place = place
             let f = p.web.hooks[web.Hook.index(.Placed)]
             if !f.is_undefined() { p.later(.Call { f, this: js.UNDEFINED, args: [] }) }
         }
+        .Dress(c) => p.dress(move c)
         .Answer(text) => web.got_answer(mut p, move text)
         .SocketOpened { id, protocol } => web.socket_opened(mut p, id, protocol)
         .SocketText { id, text } => web.socket_text(mut p, id, move text)
         .SocketData { id, data } => web.socket_data(mut p, id, move data)
         .SocketClosed { id, code, reason, clean } => web.socket_closed(mut p, id, code, reason, clean)
-        .Do { id, command } => p.agent.queue.push_back((id, move command))
+        .Do { id, command } => if command is .Drive { .. } { p.inbox.push_back(.Do { id, command }) } else { p.agent.queue.push_back((id, move command)) }
+        .FindBlob { id, url } => {
+            let found = web.blob_at(mut p, url)
+            p.out.push(.Blob { id, found })
+        }
         .ChildPicture { id, x, y, width, height, pixels } => p.child_picture(id, x, y, width, height, pixels)
         .Paint => {
             p.update_layout()
@@ -107,6 +123,22 @@ fn Page.hear_own(mut p: Page, move m: In, now: f64) {
         }
         // What the user does waits for its turn, in order.
         other => p.inbox.push_back(move other)
+    }
+}
+
+/// Another costume.
+priv fn Page.dress(mut p: Page, move c: Costume) {
+    p.opening.user_agent = c.user_agent.clone()
+    p.opening.languages = c.languages.clone()
+    if c.languages.len() > 0 { p.vm.locale = c.languages[0].clone() }
+    p.vm.zone_name = c.zone_name.clone()
+    let was = std.mem.replace(mut p.opening.costume, move c)
+    p.css.told = p.opening.costume.features.clone()
+    p.css.cascade.changed = true
+    p.screen.resized = true
+    if was.is_offline != p.opening.costume.is_offline {
+        let window = p.vm.global.value()
+        web.fire_later(mut p, window, if was.is_offline { "online" } else { "offline" }, js.UNDEFINED)
     }
 }
 
@@ -139,6 +171,12 @@ fn Page.work_own(mut p: Page, now: f64) -> Status {
         match t { .Call { f, this, args } => p.ended(js.run(mut p, f, this, args)) }
         return .Busy
     }
+    if p.web.api.closing {
+        // This Worker closed itself. What it did until the end of that script counts, and nothing comes after.
+        if !p.web.api.closed { p.out.push(.Close) }
+        p.web.api.closed = true
+        return .Idle(.None)
+    }
     if p.next_thing() { return .Busy }
     p.profile.part = .Rest
     .Idle(p.wakes_at())
@@ -160,7 +198,11 @@ priv fn Page.run_jobs(mut p: Page) -> bool {
         let .Promise(id) = p.vm.objs[promise.id].kind else { continue }
         if p.vm.promises.cells[id].handled { continue }
         p.vm.promises.cells[id].handled = true
-        web.report_rejection(mut p, promise)
+        // What a module script throws is an error like that of any script.
+        let error = p.vm.promises.cells[id].result
+        if promise == p.loader.runs && p.opening.worker != 0 && !p.loader.announced { p.refuse_worker(error) }
+        else if promise == p.loader.runs || p.vm.modules.any({ m => m.promise == promise }) { p.report(error) }
+        else { web.report_rejection(mut p, promise) }
     }
     true
 }
@@ -175,7 +217,7 @@ fn Page.ended(mut p: Page, r: js.Outcome) {
         p.command_ran(r)
         return
     }
-    if r is .Threw(e) { p.report(e) }
+    if r is .Threw(e) { if then is .Service { p.refuse_worker(e) } else { p.report(e) } }
     match then {
         .Timer => web.timer_done(mut p)
         .Script(n) => { p.script_over = n }
@@ -216,6 +258,10 @@ priv fn Page.next_thing(mut p: Page) -> bool {
     if due <= p.now - LATE && p.turns % 4 == 0 { return p.fire_timer() }
     // A Worker hears nothing before its script has run.
     let is_deaf = p.opening.kind == .Worker && (p.loader.stage != .Loaded || p.loader.roots.any({ r => r.who is .Worker }))
+    if !is_deaf && p.opening.worker != 0 && !p.loader.announced {
+        p.loader.announced = true
+        p.out.push(.Service { id: 0, ask: .Ready { fetches: web.hears(mut p, "fetch") } })
+    }
     if !is_deaf && p.inbox.pop_front() is .Some(m) {
         p.user_did(move m)
         return true

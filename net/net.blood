@@ -59,7 +59,8 @@ struct State {
     idle: Vec<Conn>
     /// Those that take many at once.
     trunks: Vec<Trunk>
-    jar: Jar = Jar {}
+    /// One for each user: `Who.user`.
+    jars: Vec<(u32, Jar)> = []
     cache: Cache = Cache {}
     strict: Vec<Strict> = []
     consents: Vec<Consent> = []
@@ -70,6 +71,7 @@ struct State {
     older: Set<str>
     /// Destinations that want one request after the other on a connection.
     single: Set<str>
+    watch: Watch = Watch {}
 }
 
 /// What we know of a page.
@@ -78,6 +80,7 @@ struct Tab {
     /// for an old page gets to a new one.
     number: u32
     key: u64
+    who: Who = Who {}
     /// Nothing until the document's answer begins.
     document: Option<Document> = .None
     held: bool = false
@@ -86,6 +89,8 @@ struct Tab {
     log: Vec<Entry> = []
     /// `document.cookie` as the page knows it.
     cookies: str = ""
+    /// Where the answers lead that this page only knows as `Visibility.OpaqueRedirect`: request, status and address.
+    leads: Vec<(u32, u16, str)> = []
 }
 
 /// A request or a socket, waiting or at work.
@@ -99,11 +104,17 @@ struct Job {
     host: str
     /// It stays open for as long as the page likes, so it doesn't stand in the way of others.
     lasting: bool
+    /// It goes on when the page is gone.
+    outlives: bool = false
+    is_socket: bool = false
     started: bool = false
     stopped: bool = false
     waker: Option<std.sys.Waker> = .None
     /// What the page sends over a socket.
     mail: Vec<Mail> = []
+    /// In which phase it waits for a word, `HOLD_SENT` and so on, and what the word was.
+    holding: u32 = 0
+    word: Option<Word> = .None
     /// About how many bytes the page gave it, and how many its thread has gathered.
     size: u64
     gathered: u64 = 0
@@ -230,9 +241,9 @@ pub fn Net.close(move n: Net) needs { Outside } {
 /// Loads the document of page `tab`, a number that the caller picks. The answer comes as request 0.
 /// `from` is the page that leads there; `None` when the user typed the address, or an agent asked.
 /// `t.by_user` must be what the browser saw, not what a page claims.
-pub fn Net.navigate(n: Net, tab: u32, from: Option<u32>, move t: page.Navigation) {
+pub fn Net.navigate(n: Net, tab: u32, from: Option<u32>, move t: page.Navigation, who: Who = Who {}) {
     let source: Option<Document> = if from is .Some(f) && n.key(f) is .Some(k) { n.document(k) } else { .None }
-    let key = n.add_page(tab)
+    let key = n.add_page(tab, who)
     let (method, address, size) = (t.method.clone(), t.url.clone(), t.body.len() + t.url.len())
     let lost = from.is_some() && source.is_none()
     let made = if lost { Result<Quest, Error>.Err(.Failed("The page that leads there is gone")) } else { try { n.take_login(Quest.document(move t, move source, .None)?) } }
@@ -240,15 +251,33 @@ pub fn Net.navigate(n: Net, tab: u32, from: Option<u32>, move t: page.Navigation
 }
 
 /// Makes a new page of a number, and answers its key.
-fn Net.add_page(n: Net, tab: u32) -> u64 {
+fn Net.add_page(n: Net, tab: u32, who: Who) -> u64 {
     n.forget(tab)
     let key = std.sync.next_unique_id()
-    std.sync.Shared.with_mutex(n.state, { mut s => s.pages.push(Tab { number: tab, key }) })
+    std.sync.Shared.with_mutex(n.state, { mut s => s.pages.push(Tab { number: tab, key, who: who.clone() }) })
     key
 }
 
-/// Starts a request of page `tab`.
-pub fn Net.fetch(n: Net, tab: u32, move r: page.Request) {
+/// The requests of a page are like this from now on.
+pub fn Net.dress(n: Net, tab: u32, who: Who) { std.sync.Shared.with_mutex(n.state, { mut s => for p in mut s.pages { if p.number == tab { p.who = who.clone() } } }) }
+
+fn Net.who_of(n: Net, tab: u32) -> Who {
+    std.sync.Shared.with_mutex(n.state, { mut s => if s.pages.find_index({ p => p.number == tab }) is .Some(i) { s.pages[i].who.clone() } else { Who {} } })
+}
+
+/// Forgets a user, and with them their cookies.
+pub fn Net.drop_user(n: Net, user: u32) { std.sync.Shared.with_mutex(n.state, { mut s => s.jars.retain({ j => j.0 != user }) }) }
+
+/// Where the cookies of a user are.
+fn State.jar(mut s: State, user: u32) -> u64 {
+    if s.jars.find_index({ j => j.0 == user }) is .Some(i) { return i }
+    s.jars.push((user, Jar {}))
+    s.jars.len() - 1
+}
+
+/// Starts a request of page `tab`. `passes_on`: it is a service worker, which may give the answer to a page. `hops`: how often
+/// this request was sent elsewhere already.
+pub fn Net.fetch(n: Net, tab: u32, move r: page.Request, passes_on: bool = false, hops: u32 = 0) {
     let key = n.key(tab) ?? return
     let (id, method, address) = (r.id, r.method.clone(), r.url.clone())
     let size = r.url.len() + r.method.len() + r.referrer.len() + r.referrer_policy.len() + r.integrity.len()
@@ -256,13 +285,18 @@ pub fn Net.fetch(n: Net, tab: u32, move r: page.Request) {
     // There are several copies of all but the body.
     size = 4 * size + r.body.len()
     let from = n.document(key)
-    let made = if from is .Some(d) { try Quest.of(move r, d) } else { Result<Quest, Error>.Err(.Failed("This page has no document yet")) }
+    let made = if from is .Some(d) { try { Quest { passes_on, hops, ..Quest.of(move r, d)? } } } else { Result<Quest, Error>.Err(.Failed("This page has no document yet")) }
     n.begin(key, id, method, address, size, move made)
 }
 
 fn Net.begin(n: Net, tab: u64, id: u32, method: str, address: str, size: u64, move made: Result<Quest, Error>) {
     match move made {
         .Ok(q) => {
+            let q = q
+            let (page, who) = std.sync.Shared.with_mutex(n.state, { mut s => if s.tab(tab) is .Some(i) { (s.pages[i].number, s.pages[i].who.clone()) } else { (0u32, Who {}) } })
+            q.page = page
+            q.who = who
+            if q.who.fresh && !(q.cache is .NoStore) { q.cache = .Reload }
             let lasting = false
             for i in 0..q.headers.len() { if q.headers[i].1.contains("text/event-stream") { lasting = true } }
             n.add(tab, id, q.to.authority(), lasting, size, .Load(q))
@@ -284,6 +318,15 @@ fn Entry.refused(method: str, address: str, why: str) -> Entry {
 pub fn Net.abort(n: Net, tab: u32, id: u32) {
     let key = n.key(tab) ?? return
     call(std.sync.Shared.with_mutex(n.state, { mut s => s.stop(key, .Some(id)) }))
+}
+
+/// Closes what stays open for as long as a page likes: sockets and streams of events. Answers what the page has to hear
+/// of that.
+pub fn Net.end_lasting(n: Net, tab: u32) -> Vec<page.In> {
+    let key = n.key(tab) ?? return []
+    let all = std.sync.Shared.with_mutex(n.state, { mut s => [(j.id, j.is_socket) for j in s.jobs.view_linear() if j.tab == key && j.lasting && !j.stopped] })
+    for (id, _) in all { n.abort(tab, id) }
+    all.map { x => if x.1 { page.In.SocketClosed { id: x.0, code: 1006, reason: "", clean: false } } else { page.In.Failed { id: x.0, message: "The page slept" } } }
 }
 
 /// The page is gone. Stops all it wanted; `take` gives nothing more for it.
@@ -324,7 +367,7 @@ pub fn Net.move_page(n: Net, tab: u32, address: str) -> bool needs { std.sys.Clo
     let to = url.parse(address, .None) catch { url.BadUrl { .. } => return false }
     let moved = std.sync.Shared.with_mutex(n.state, { mut s => s.move_page(key, to) })
     // Some cookies are only for some paths.
-    if moved { n.change_cookies(wall_seconds(), { _ => () }) }
+    if moved { n.change_cookies(n.who_of(tab).user, wall_seconds(), { _ => () }) }
     moved
 }
 
@@ -345,42 +388,57 @@ pub fn Net.set_page_cookie(n: Net, tab: u32, line: str) needs { std.sys.Clock } 
     let d = n.document(n.key(tab) ?? return) ?? return
     if !d.has_cookies() { return }
     let now = wall_seconds()
-    n.change_cookies(now, { mut j => j.receive(d.cookie_url(), line, true, now) })
+    n.change_cookies(n.who_of(tab).user, now, { mut j => j.receive(d.cookie_url(), line, true, now) })
 }
 
-pub fn Net.cookies(n: Net) -> Vec<Cookie> needs { std.sys.Clock } {
+/// The cookies that the page of an address gets from its own site, also those that scripts don't see.
+pub fn Net.cookies_for(n: Net, u: url.Url, user: u32) -> Vec<Cookie> needs { std.sys.Clock } {
     let now = wall_seconds()
     std.sync.Shared.with_mutex(n.state, { mut s =>
-        s.jar.expire(now)
-        s.jar.kept.map({ k => k.cookie.clone() })
+        let k = s.jar(user)
+        s.jars[k].1.expire(now)
+        [s.jars[k].1.kept[i].cookie.clone() for i in s.jars[k].1.find(u, .Strict, false)]
+    })
+}
+
+pub fn Net.cookies(n: Net, user: u32 = 0) -> Vec<Cookie> needs { std.sys.Clock } {
+    let now = wall_seconds()
+    std.sync.Shared.with_mutex(n.state, { mut s =>
+        let k = s.jar(user)
+        s.jars[k].1.expire(now)
+        s.jars[k].1.kept.map({ x => x.cookie.clone() })
     })
 }
 
 /// Sets a cookie, whatever a server may. Answers false when its name or value can't be sent.
-pub fn Net.set_cookie(n: Net, move c: Cookie) -> bool needs { std.sys.Clock } {
+pub fn Net.set_cookie(n: Net, move c: Cookie, user: u32 = 0) -> bool needs { std.sys.Clock } {
     if !is_clean(c.name) || !is_clean(c.value) || c.name.contains(";") || c.value.contains(";") { return false }
     let now = wall_seconds()
-    n.change_cookies(now, { mut j => j.put(c.clone(), now) })
+    n.change_cookies(user, now, { mut j => j.put(c.clone(), now) })
     true
 }
 
 /// Removes the cookies of `domain` and what is below it, or all when it's empty.
 pub fn Net.clear_cookies(n: Net, domain: str) needs { std.sys.Clock } {
-    n.change_cookies(wall_seconds(), { mut j => j.clear(domain) })
+    n.change_cookies(0, wall_seconds(), { mut j => j.clear(domain) })
 }
 
 /// The cookies that outlive the browser, to be put in a file.
-pub fn Net.save_cookies(n: Net) -> Vec<u8> { std.sync.Shared.with_mutex(n.state, { mut s => s.jar.save() }) }
+pub fn Net.save_cookies(n: Net) -> Vec<u8> { std.sync.Shared.with_mutex(n.state, { mut s => s.jars[s.jar(0)].1.save() }) }
 
 pub fn Net.load_cookies(n: Net, bytes: [u8]) needs { std.sys.Clock } fails { std.Malformed } {
     let now = wall_seconds()
-    std.sync.Shared.with_mutex(n.state, { mut s => s.jar.load(bytes, now)? })
+    std.sync.Shared.with_mutex(n.state, { mut s =>
+        let k = s.jar(0)
+        s.jars[k].1.load(bytes, now)?
+    })
 }
 
-/// Changes cookies and tells the pages that see another `document.cookie` afterwards.
-priv fn Net.change_cookies(n: Net, now: i64, change: (mut Jar) -> ()) {
+/// Changes the cookies of a user and tells the pages that see another `document.cookie` afterwards.
+priv fn Net.change_cookies(n: Net, user: u32, now: i64, change: (mut Jar) -> ()) {
     let heard = std.sync.Shared.with_mutex(n.state, { mut s =>
-        change(mut s.jar)
+        let k = s.jar(user)
+        change(mut s.jars[k].1)
         s.tell_cookies(now)
     })
     if heard { n.waker.wake() }
@@ -426,7 +484,7 @@ priv fn Net.serve(n: Net, key: u64, tab: u64, id: u32, move work: Work) needs { 
 
 /// Queues a job, or refuses it when the page has too many.
 fn Net.add(n: Net, tab: u64, id: u32, host: str, lasting: bool, size: u64, move work: Work) {
-    let job = Job { key: std.sync.next_unique_id(), tab, id, work: .Some(work), host: host.clone(), lasting, size }
+    let job = Job { key: std.sync.next_unique_id(), tab, id, outlives: work is .Load(q) && q.keepalive, is_socket: work is .Talk(_), work: .Some(work), host: host.clone(), lasting, size }
     let fits = std.sync.Shared.with_mutex(n.state, { mut s => s.add(move job) })
     if fits { n.schedule() } else { n.refuse(tab, id, "This page wants too much at once") }
 }
@@ -493,7 +551,8 @@ fn Net.set_document(n: Net, tab: u64, d: Document) needs { std.sys.Clock } {
     let now = wall_seconds()
     std.sync.Shared.with_mutex(n.state, { mut s =>
         if s.tab(tab) is .Some(i) {
-            s.pages[i].cookies = if d.has_cookies() { s.jar.header(d.cookie_url(), .Strict, true, now) } else { "" }
+            let k = s.jar(s.pages[i].who.user)
+            s.pages[i].cookies = if d.has_cookies() { s.jars[k].1.header(d.cookie_url(), .Strict, true, now) } else { "" }
             s.pages[i].document = .Some(d.clone())
         }
     })
@@ -504,15 +563,18 @@ fn Net.note(n: Net, tab: u64, e: Entry) {
     std.sync.Shared.with_mutex(n.state, { mut s => if s.tab(tab) is .Some(i) { s.pages[i].note(e) } })
 }
 
-fn Net.cookie_header(n: Net, u: url.Url, reach: SameSite, now: i64) -> str {
-    std.sync.Shared.with_mutex(n.state, { mut s => s.jar.header(u, reach, false, now) })
+fn Net.cookie_header(n: Net, q: Quest, reach: SameSite, now: i64) -> str {
+    std.sync.Shared.with_mutex(n.state, { mut s =>
+        let k = s.jar(q.who.user)
+        s.jars[k].1.header(q.to, reach, false, now)
+    })
 }
 
-/// Takes in the cookies of an answer from `u`.
-fn Net.take_cookies(n: Net, u: url.Url, a: Answer, now: i64) {
+/// Takes in the cookies of an answer.
+fn Net.take_cookies(n: Net, q: Quest, a: Answer, now: i64) {
     let lines: Vec<str> = []
     for i in 0..a.headers.len() { if a.headers[i].0 == "set-cookie" && lines.len() < MAX_PER_SITE { lines.push(a.headers[i].1.clone()) } }
-    if !lines.is_empty() { n.change_cookies(now, { mut j => for line in lines { j.receive(u, line, false, now) } }) }
+    if !lines.is_empty() { n.change_cookies(q.who.user, now, { mut j => for line in lines { j.receive(q.to, line, false, now) } }) }
 }
 
 /// Takes in `Strict-Transport-Security`.
@@ -718,7 +780,7 @@ priv fn State.stop(mut s: State, tab: u64, id: Option<u32>) -> Vec<std.sys.Waker
     let wakers: Vec<std.sys.Waker> = Vec.new_linear()
     let idle: Vec<u64> = []
     for i in 0..s.jobs.len_linear() {
-        if s.jobs[i].tab != tab || id is .Some(x) && s.jobs[i].id != x { continue }
+        if s.jobs[i].tab != tab || (if id is .Some(x) { s.jobs[i].id != x } else { s.jobs[i].outlives }) { continue }
         s.jobs[i].stopped = true
         if !s.jobs[i].started { idle.push(s.jobs[i].key) }
         if s.jobs[i].waker is .Some(w) { wakers.push_linear(w.share()) }
@@ -755,7 +817,8 @@ priv fn State.tell_cookies(mut s: State, now: i64) -> bool {
     for i in 0..s.pages.len() {
         let d = s.pages[i].document.clone() ?? continue
         if !d.has_cookies() { continue }
-        let text = s.jar.header(d.cookie_url(), .Strict, true, now)
+        let k = s.jar(s.pages[i].who.user)
+        let text = s.jars[k].1.header(d.cookie_url(), .Strict, true, now)
         if text != s.pages[i].cookies {
             s.news.push((s.pages[i].key, .Cookies(text.clone())))
             s.pages[i].cookies = move text

@@ -127,17 +127,30 @@ class Body {
   // in between: looking for its `then` would let a page see or change the bytes.
   read(ok, no) {
     if (this.unusable) return no(new TypeError('body stream already read'))
+    const chunks = new List
+    this.pour(chunk => chunks.push(chunk), () => ok($.joinBytes(chunks)), no)
+  }
+
+  // Gives the bytes on as they come: `next` gets each part, then comes `end`, or `no` with what went wrong. Answers
+  // with what to do when nobody wants the rest.
+  pour(next, end, no) {
     this.used = true
-    if (this.bytes) return ok($.copyBytes(this.bytes))
+    if (this.bytes) {
+      next($.copyBytes(this.bytes))
+      end()
+      return () => {}
+    }
     if (!this.#stream) {
       const flow = this.#flow
       flow.tell = () => {
+        while (flow.chunks.length) next(flow.chunks.shift())
         if (flow.failed) no(flow.error)
-        else if (flow.done) ok($.joinBytes(flow.chunks))
+        else if (flow.done) end()
       }
-      return flow.tell()
+      flow.tell()
+      return reason => flow.drop?.(reason)
     }
-    const s = this.#s, chunks = new List
+    const s = this.#s
     $.use('streams').lock(s)
     const step = () => s.read({
       chunk(chunk) {
@@ -146,13 +159,14 @@ class Body {
           $.handled(s.cancel(e))
           return no(e)
         }
-        chunks.push($.copyBytes(chunk))
+        next($.copyBytes(chunk))
         $.when(resolved(), step)
       },
-      close: () => ok($.joinBytes(chunks)),
+      close: end,
       error: no,
     })
     step()
+    return reason => $.handled(s.cancel(reason))
   }
 
   clone() {
@@ -205,14 +219,15 @@ const extract = value => {
   if (isObject(value)) {
     if ($.isBytes(value)) return [new Body($.copyBytes(value)), null]
     if ($.isBlob(value)) return [new Body($.blobBytes(value)), $.blobType(value) || null]
-    const form = $.loaded('formdata')
-    if (form?.isFormData(value)) {
+    // All of these may come from another page of this process, so it isn't enough to look at parts that are loaded.
+    const form = $.use('formdata')
+    if (form.isFormData(value)) {
       const [type, bytes] = form.encodeMultipart(form.listOf(value))
       return [new Body(bytes), type]
     }
-    if ($.loaded('url')?.isParams(value)) return [new Body($.encodeText(`${value}`)), 'application/x-www-form-urlencoded;charset=UTF-8']
-    const streams = $.loaded('streams')
-    if (streams?.isReadable(value)) {
+    if ($.use('url').isParams(value)) return [new Body($.encodeText(`${value}`)), 'application/x-www-form-urlencoded;charset=UTF-8']
+    const streams = $.use('streams')
+    if (streams.isReadable(value)) {
       const s = streams.readableOf(value)
       if (s.reader || s.disturbed) throw new TypeError('The provided ReadableStream is locked or has been read from')
       return [new Body(value), null]
@@ -428,7 +443,7 @@ const mixin = (Class, stateOf) => {
 const POLICIES = ['', 'no-referrer', 'no-referrer-when-downgrade', 'same-origin', 'origin', 'strict-origin', 'origin-when-cross-origin', 'strict-origin-when-cross-origin', 'unsafe-url']
 const HREF = 0, ORIGIN = 1, USER = 3, PASSWORD = 4
 
-let requestOf
+let requestOf, isRequest
 
 class Request {
   // Its parts, with `body`, `referrer` ('client', '' for none, or an address), and `blob`: what a `blob:`
@@ -460,15 +475,12 @@ class Request {
       policy: referrerPolicy !== undefined ? word(referrerPolicy, POLICIES, 'ReferrerPolicy') : undefined,
     }
     let r
-    if (from) r = { ...from.#r, body: null }
+    if (from) r = { ...from.#r, body: null, destination: '' }
     else {
       const parts = $.resolveUrl(input)
       if (!parts) throw new TypeError(`Failed to construct 'Request': Failed to parse URL from ${input}`)
       if (parts[USER] || parts[PASSWORD]) throw new TypeError(`Failed to construct 'Request': Request cannot be constructed from a URL that includes credentials: ${input}`)
-      r = {
-        method: 'GET', url: parts[HREF], body: null, referrer: 'client', policy: '', mode: 'cors', credentials: 'same-origin',
-        cache: 'default', redirect: 'follow', integrity: '', keepalive: false, made: null, blob: $.blobAt(parts[HREF]),
-      }
+      r = blank(parts[HREF])
     }
     if (window !== undefined && window !== null) throw new TypeError('Failed to construct \'Request\': member window is not null')
     const any = [body, cache, credentials, duplex, headers, integrity, keepalive, method, mode, priority, redirect, referrer, referrerPolicy, signal, window]
@@ -534,8 +546,7 @@ class Request {
   get url() { return this.#r.url }
   get headers() { return this.#headers }
   get destination() {
-    this.#r
-    return ''
+    return this.#r.destination ?? ''
   }
   get referrer() { return this.#r.referrer === 'client' ? 'about:client' : this.#r.referrer }
   get referrerPolicy() { return this.#r.policy }
@@ -572,17 +583,29 @@ class Request {
   }
 
   static {
+    isRequest = v => isObject(v) && #r in v
     requestOf = request => ({ r: request.#r, headers: listOf(request.#headers), signal: request.#signal })
     mixin(this, request => ({ body: request.#r.body, headers: () => listOf(request.#headers) }))
   }
 }
 
+// The parts of one that nobody said anything about.
+const blank = url => ({
+  method: 'GET', url, body: null, referrer: 'client', policy: '', mode: 'cors', credentials: 'same-origin',
+  cache: 'default', redirect: 'follow', integrity: '', keepalive: false, made: null, blob: $.blobAt(url),
+})
+// One that somebody else has made.
+const makeRequest = (url, headers, more = {}) => new Request(KEY, { ...blank(url), ...more, made: makeHeaders('immutable', headers) })
+
 // --- Response -------------------------------------------------------------------------------------
 
 const isBodyless = status => status === 101 || status === 103 || status === 204 || status === 205 || status === 304
 
+let responseOf, isResponse
+
 class Response {
-  // `{ type, url, redirected, status, statusText, body }`
+  // `{ type, url, redirected, status, statusText, body }`, and when scripts can't see it, where it is from in `asked`, and the
+  // number of that request in `id`
   #r = { type: 'default', url: '', redirected: false, status: 200, statusText: '', body: null }
   #headers
 
@@ -655,7 +678,11 @@ class Response {
     return new Response(KEY, { r: { ...r, body: r.body && r.body.clone() }, headers: makeHeaders(guard, listOf(this.#headers)) })
   }
 
-  static { mixin(this, response => ({ body: response.#r.body, headers: () => listOf(response.#headers) })) }
+  static {
+    isResponse = v => isObject(v) && #r in v
+    responseOf = response => ({ r: response.#r, headers: listOf(response.#headers) })
+    mixin(this, response => ({ body: response.#r.body, headers: () => listOf(response.#headers) }))
+  }
 }
 
 const copyInto = (headers, from) => {
@@ -711,7 +738,7 @@ const send = ({ r, headers, signal }) => {
       const isHidden = visibility === 'opaque' || visibility === 'opaqueRedirect'
       const body = isHidden || isBodyless(status) || r.method === 'HEAD' ? null : new Body(flow)
       $.resolve(out, makeResponse(isHidden
-        ? { type: TYPES[visibility], url: visibility === 'opaque' ? '' : url, status: 0 }
+        ? { type: TYPES[visibility], url: visibility === 'opaque' ? '' : url, status: 0, asked: r.url, id }
         : { type: TYPES[visibility], url, redirected, status, statusText, body }, isHidden ? [] : headers))
     } else if (what === 'body') flow.push(rest[0])
     else if (what === 'done') {
@@ -725,11 +752,11 @@ const send = ({ r, headers, signal }) => {
   }
   const go = bytes => {
     if (settled) return
-    id = $.send(got, r.method, r.url, headers, bytes, r.mode, r.credentials, r.cache, r.redirect, r.referrer, r.policy, r.integrity, r.blob)
+    id = $.send(got, r.method, r.url, headers, bytes, r.mode === 'navigate' ? 'same-origin' : r.mode, r.credentials, r.cache, r.redirect, r.referrer, r.policy, r.integrity, r.blob, r.keepalive)
   }
   r.body ? r.body.read(go, e => { if (!settled) $.reject(out, e) }) : go()
   return out
 }
 
-$.part({ fetch, Headers, Request, Response, send })
+$.part({ fetch, Headers, Request, Response, send, isRequest, requestOf, makeRequest, isResponse, responseOf, makeResponse, isBodyless })
 "##

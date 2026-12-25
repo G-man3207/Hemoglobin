@@ -69,6 +69,11 @@ Puppeteer, and whatever else speaks [WebDriver BiDi](https://w3c.github.io/webdr
 
     const browser = await puppeteer.connect({ browserWSEndpoint: 'ws://127.0.0.1:4444/session', protocol: 'webDriverBiDi' })
 
+Puppeteer and Playwright can also start it themselves, the way they start browsers for BiDi:
+
+    puppeteer.launch({ browser: 'firefox', executablePath: './hemo' })
+    playwright.firefox.launch({ channel: 'moz-firefox', executablePath: './hemo' })
+
 - Every session is a browser of its own, with its own cookies, so suites can run side by side.
 - `hemo:options` can have `window` (true shows one), `width`, `height`, `scale`, `dark` and `touch`.
 - Pages with bad certificates never open, so a session that wants `acceptInsecureCerts` is refused.

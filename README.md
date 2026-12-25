@@ -34,7 +34,7 @@ GNOME knows an app and its icon only by a desktop file. With `hemo` in the `PATH
     <img src="docs/assets/window-light.png" alt="An empty tab in the Hemoglobin window: the logo, the address bar in the middle, and below it five sites that the user often goes to.">
 </picture>
 
-An empty tab lists where you often go, and after a start it can bring back the tabs of the last time. It is drawn by the window, so no website can open or read it. PDF files open like pages. The button at the front of the address says what a site keeps on your computer, and deletes it.
+An empty tab lists where you often go, and after a start it can bring back the tabs of the last time. It is drawn by the window, so no website can open or read it. PDF files open like pages. The button at the front of the address says what a site keeps on your computer, and deletes it. Files from a file manager can be dropped on pages. Input methods for Chinese, Japanese and Korean work through IBus or Fcitx.
 
 `Ctrl+L` address, `Ctrl+T` new tab, `Ctrl+W` close, `Ctrl+Shift+T` open it again, `Ctrl+F` find, `Ctrl` with `+` and `-` zoom, `Alt+Left` back, `F5` reload, `F11` full screen, `Ctrl+J` downloads, `Ctrl+Shift+Delete` clear history and data.
 

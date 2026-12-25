@@ -1,0 +1,375 @@
+namespace media
+
+// Opus (RFC 6716 with the changes of RFC 8251): each packet has frames of 2.5 to 60 milliseconds, which are made by one of
+// two halves or by both. `silk.blood` is for speech, `celt.blood` for music.
+
+/// Unpacks the sound of a track. The samples are always 48,000 a second.
+pub struct Opus {
+    pub channels: u32
+    /// How much louder everything has to be.
+    priv gain: f32
+    priv streams: Vec<OpusStream>
+    /// How many of those have two channels, which come first.
+    priv pairs: u64
+    /// Which of all their channels each one here is, or 255 for silence.
+    priv places: Vec<u8>
+}
+
+/// One or two channels.
+priv struct OpusStream {
+    channels: u64
+    silk: Silk
+    celt: Celt
+    /// How the last frame was made.
+    last: Half
+    /// It ended with a bit of music, so that music can follow.
+    was_ready: bool
+}
+
+@derive(Copy, Eq)
+priv enum Half { None, Speech, Both, Music }
+
+/// `setup` is what WebM and Ogg have, `OpusHead`, or the same without the name and the other way around, as in MP4.
+pub fn Opus.new(setup: [u8]) -> Opus fails { Broken } {
+    let is_little = setup.len >= 8 && std.bytes.load_u64_be(setup, 0) == 0x4F70_7573_4865_6164
+    let b = if is_little { setup[8..] } else { setup }
+    if b.len < 11 { fail Broken { why: "Opus without its parameters" } }
+    let (channels, family) = (b[1].to_u64(), b[10])
+    let gain = (if is_little { std.bytes.load_u16_le(b, 8) } else { std.bytes.load_u16_be(b, 8) }).to_i16().to_f32() / 256.0
+    let (count, pairs, places): (u64, u64, Vec<u8>) = if family == 0 { (1, channels - std.num.min(channels, 1), [0, 1]) } else {
+        if b.len < 13 + channels { fail Broken { why: "Opus without its parameters" } }
+        (b[11].to_u64(), b[12].to_u64(), b[13..13 + channels].to_vec())
+    }
+    if channels == 0 || channels > 8 || family == 0 && channels > 2 || count == 0 || count > 8 || pairs > count { fail Broken { why: "Opus with $channels channels" } }
+    // The order is that of Vorbis, where the middle comes second and the low one last.
+    let order: [u8] = match channels {
+        3 if family == 1 => [0, 2, 1]
+        5 if family == 1 => [0, 2, 1, 3, 4]
+        6 if family == 1 => [0, 2, 1, 5, 3, 4]
+        7 if family == 1 => [0, 2, 1, 6, 5, 3, 4]
+        8 if family == 1 => [0, 2, 1, 7, 5, 6, 3, 4]
+        _ => [0, 1, 2, 3, 4, 5, 6, 7]
+    }
+    Opus {
+        channels: channels.to_u32(), gain: 10.0f32.pow(gain / 20.0), pairs, places: [places[order[i]] for i in 0..channels],
+        streams: [OpusStream { channels: if i < pairs { 2 } else { 1 }, silk: Silk.new(), celt: Celt.new(), last: .None, was_ready: false } for i in 0..count],
+    }
+}
+
+/// Forgets what came before, after a jump.
+pub fn Opus.reset(mut o: Opus) {
+    for s in mut o.streams {
+        s.silk = Silk.new()
+        s.celt.reset()
+        s.last = .None
+        s.was_ready = false
+    }
+}
+
+/// How many samples a packet has, by its first two bytes.
+pub fn Opus.length(data: [u8]) -> u64 {
+    if data.len == 0 { return 0 }
+    let count: u64 = match data[0] & 3 { 0 => 1, 3 => if data.len > 1 { (data[1] & 63).to_u64() } else { 0 }, _ => 2 }
+    count * frame_length(data[0])
+}
+
+/// How many samples a frame has.
+priv fn frame_length(first: u8) -> u64 {
+    let size = (first >> 3 & 3).to_u64()
+    if first & 128 != 0 { 120 << size } else if first & 96 == 96 { 480 << (size & 1) } else if size == 3 { 2880 } else { 480 << size }
+}
+
+/// Unpacks a packet: numbers from -1 to 1 for each channel, in turns.
+pub fn Opus.push(mut o: Opus, data: [u8]) -> Vec<f32> fails { Broken } {
+    let all: Vec<Vec<f32>> = []
+    let at: u64 = 0
+    let length = Opus.length(data)
+    for i in 0..o.streams.len() {
+        // All but the last one say how long they are.
+        let (frames, first, used) = split_packet(data[at..], i + 1 < o.streams.len())?
+        at += used
+        let out: [Vec<f32>; 2] = [[], []]
+        for frame in frames { o.streams[i].frame(first, frame, mut out) }
+        if out[0].len() != length { fail Broken { why: "streams of different lengths" } }
+        // Both are the same when there is only one, unless a packet had two all the same.
+        if o.streams[i].channels == 1 { for k in 0..length { out[0][k] = (out[0][k] + out[1][k]) * 0.5 } }
+        all.push(std.mem.take(mut out[0]))
+        if o.streams[i].channels == 2 { all.push(std.mem.take(mut out[1])) }
+    }
+    let count = o.channels.to_u64()
+    let out: Vec<f32> = Vec.filled(length * count, 0.0)
+    for c in 0..count {
+        if o.places[c].to_u64() >= all.len() { continue }
+        let source: view Vec<f32> = all[o.places[c]]
+        for i in 0..length { out[i * count + c] = source[i] * o.gain }
+    }
+    out
+}
+
+/// The frames of a packet, its first byte, and how many bytes it took.
+priv fn split_packet(b: [u8], says_length: bool) -> (Vec<Vec<u8>>, u8, u64) fails { Broken } {
+    if b.len == 0 { fail Broken { why: "a packet without anything" } }
+    let first = b[0]
+    let (i, end) = (1u64, b.len)
+    let is_even = first & 3 != 2
+    let count: u64 = match first & 3 { 0 => 1, 3 => 0, _ => 2 }
+    if count == 0 {
+        if end < 2 { fail Broken { why: "a packet that ends too early" } }
+        count = (b[1] & 63).to_u64()
+        is_even = b[1] & 128 == 0
+        i = 2
+        // Some bytes at the end are only there to make it longer.
+        if b[1] & 64 != 0 {
+            loop {
+                if i >= end { fail Broken { why: "a packet that ends too early" } }
+                let more = b[i].to_u64()
+                i += 1
+                if std.num.min(more, 254) > end - i { fail Broken { why: "a packet that ends too early" } }
+                end -= std.num.min(more, 254)
+                if more < 255 { break }
+            }
+        }
+        if count == 0 || count * frame_length(first) > 5760 { fail Broken { why: "a packet of more than 120 milliseconds" } }
+    }
+    let sizes: Vec<u64> = []
+    if !is_even { for _ in 1..count { sizes.push(read_size(b, mut i, end)?) } }
+    let sum: u64 = 0
+    for x in sizes { sum += x }
+    // The last size follows from the others, unless there is something behind it.
+    let last = if says_length { read_size(b, mut i, end)? } else if is_even { (end - i) / count } else if sum <= end - i { end - i - sum } else { end }
+    if is_even {
+        if !says_length && (end - i) % count != 0 { fail Broken { why: "frames that should have the same size" } }
+        for _ in 1..count { sizes.push(last) }
+        sum = last * (count - 1)
+    }
+    sizes.push(last)
+    if sum + last > end - i || last > 1275 { fail Broken { why: "a packet that ends too early" } }
+    let out: Vec<Vec<u8>> = []
+    for size in sizes {
+        out.push(b[i..i + size].to_vec())
+        i += size
+    }
+    (out, first, if says_length { i + (b.len - end) } else { b.len })
+}
+
+priv fn read_size(b: [u8], mut i: u64, end: u64) -> u64 fails { Broken } {
+    if i >= end { fail Broken { why: "a packet that ends too early" } }
+    let size = b[i].to_u64()
+    i += 1
+    if size >= 252 {
+        if i >= end { fail Broken { why: "a packet that ends too early" } }
+        size += b[i].to_u64() * 4
+        i += 1
+    }
+    size
+}
+
+/// Unpacks a frame, and adds its samples to the two channels in `out`.
+priv fn OpusStream.frame(mut s: OpusStream, first: u8, data: Vec<u8>, mut out: [Vec<f32>; 2]) {
+    let n = frame_length(first)
+    let half: Half = if first & 128 != 0 { .Music } else if first & 96 == 96 { .Both } else { .Speech }
+    let count: u64 = if first & 4 != 0 { 2 } else { 1 }
+    let start = out[0].len()
+    // Nothing was sent, because there was nothing to hear, or it got lost.
+    // shortcut: silence, a soft noise like the one before when calls sound chopped
+    if data.len() <= 1 {
+        for _ in 0..n { for c in 0..2u64 { out[c].push(0.0) } }
+        return
+    }
+    let wide = first >> 3
+    // The highest band there is, by what the sender kept.
+    let bands: u64 = match half {
+        .Music => [13u64, 17, 19, 21][wide >> 2 & 3]
+        .Both => if wide < 14 { 19 } else { 21 }
+        _ => if wide < 4 { 13 } else { 17 }
+    }
+    let size = data.len()
+    let r = Range.new(data.clone())
+    if half != .Music {
+        if s.last == .Music { s.silk = Silk.new() }
+        s.silk.push(mut r, count, if half == .Both { 16 } else { [8u64, 12, 16][wide >> 2] }, n / 240, mut out)
+    }
+    // Where speech follows music or the other way round, there can be some music in its own bytes at the end that goes with
+    // both.
+    let (extra, is_front) = (0u64, false)
+    if half != .Music && r.used() + (if half == .Both { 37 } else { 17 }) <= 8 * size && (half == .Speech || r.bit(12)) {
+        is_front = r.bit(1)
+        extra = if half == .Both { r.uniform(256).to_u64() + 2 } else { size - (r.used() + 7) / 8 }
+        if extra > size || (size - extra) * 8 < r.used() { extra = 0 }
+        r.size = size - extra
+    }
+    let bit: [Vec<f32>; 2] = [[], []]
+    if extra > 0 && is_front {
+        let own = Range.new(data.slice(size - extra, size))
+        s.celt.push(mut own, count, 0, bands, 1, mut bit)
+    }
+
+    let sound: [Vec<f32>; 2] = [[], []]
+    if half != .Music && s.last is .Both | .Music && half != s.last && !(extra > 0 && is_front && (s.was_ready || s.last == .Music)) {
+        // What the last frame has left of music fades out.
+        let silence = Range.new([255, 255])
+        s.celt.push(mut silence, count, 0, bands, 0, mut sound)
+        for c in 0..2u64 { for i in 0..120u64 { out[c][start + i] = out[c][start + i] + sound[c][i] } }
+        sound = [[], []]
+    }
+    if half != .Speech {
+        if s.last != half && s.last != .None && !s.was_ready { s.celt.reset() }
+        let shift: u64 = if n == 120 { 0 } else if n == 240 { 1 } else if n == 480 { 2 } else { 3 }
+        s.celt.push(mut r, count, if half == .Both { 17 } else { 0 }, bands, shift, mut sound)
+        for c in 0..2u64 { if half == .Music { out[c].append_copy(sound[c]) } else { for i in 0..n { out[c][start + i] = out[c][start + i] + sound[c][i] } } }
+    }
+
+    if extra > 0 && !is_front {
+        s.celt.reset()
+        let own = Range.new(data.slice(size - extra, size))
+        s.celt.push(mut own, count, 0, bands, 1, mut bit)
+        let at = start + n - 120
+        for c in 0..2u64 { for i in 0..120u64 { out[c][at + i] = s.celt.blend(out[c][at + i], bit[c][120 + i], i) } }
+    } else if extra > 0 {
+        for c in 0..2u64 {
+            for i in 0..120u64 {
+                out[c][start + i] = bit[c][i]
+                out[c][start + 120 + i] = s.celt.blend(bit[c][120 + i], out[c][start + 120 + i], i)
+            }
+        }
+    }
+    s.last = half
+    s.was_ready = extra > 0 && !is_front
+}
+
+// --- Range decoder ------------------------------------------------------------------------------
+
+/// Where symbols come from (section 4.1): each takes as much of a number as it is likely. Plain bits come from the end.
+struct Range {
+    priv data: Vec<u8>
+    /// How many bytes there are, which can become fewer.
+    size: u64
+    priv at: u64
+    priv range: u32
+    /// How far the number is from the top of the range.
+    priv down: u32
+    /// The last byte, of which one bit is still to come.
+    priv last: u32
+    /// How many bits were used, with those that wait in `range`.
+    total: u64
+    priv plain: u64
+    /// The part of the range that one of the choices takes. See `Range.find`.
+    priv unit: u32
+}
+
+fn Range.new(move data: Vec<u8>) -> Range {
+    let r = Range { size: data.len(), data: move data, at: 0, range: 128, down: 0, last: 0, total: 9, plain: 0, unit: 0 }
+    r.last = r.byte()
+    r.down = 127 - (r.last >> 1)
+    r.fill()
+    r
+}
+
+priv fn Range.byte(mut r: Range) -> u32 {
+    let x = if r.at < r.size { r.data[r.at].to_u32() } else { 0 }
+    r.at += 1
+    x
+}
+
+priv fn Range.fill(mut r: Range) {
+    while r.range <= 1 << 23 {
+        r.range = r.range << 8
+        let next = r.byte()
+        let sym = (r.last << 7 | next >> 1) & 255
+        r.last = next
+        r.down = (r.down << 8) + (255 - sym) & 0x7FFF_FFFF
+        r.total += 8
+    }
+}
+
+/// A symbol, by how likely each one is. All of that adds up to 256.
+fn Range.symbol(mut r: Range, odds: [u8]) -> u64 { r.choose(odds, 8) }
+
+/// The same for odds that add up to another power of 2.
+@overflow(wrap)
+fn Range.choose(mut r: Range, odds: [u8], bits: u32) -> u64 {
+    let unit = r.range >> bits
+    let (left, top, i) = (1u32 << bits, r.range, 0u64)
+    loop {
+        left -= odds[i].to_u32()
+        let low = unit * left
+        if r.down >= low {
+            r.down -= low
+            r.range = top - low
+            r.fill()
+            return i
+        }
+        top = low
+        i += 1
+    }
+}
+
+/// A bit that is only set once in `1 << rare`.
+@overflow(wrap)
+fn Range.bit(mut r: Range, rare: u32) -> bool {
+    let low = r.range >> rare
+    let is_set = r.down < low
+    if is_set { r.range = low } else {
+        r.down -= low
+        r.range -= low
+    }
+    r.fill()
+    is_set
+}
+
+/// A place among `count`. `take` has to follow, with the range of places that this one belongs to.
+@overflow(wrap)
+fn Range.find(mut r: Range, count: u32) -> u32 {
+    r.unit = r.range / count
+    count - std.num.min(r.down / r.unit + 1, count)
+}
+
+@overflow(wrap)
+fn Range.take(mut r: Range, from: u32, to: u32, count: u32) {
+    let low = r.unit * (count - to)
+    r.down -= low
+    r.range = if from > 0 { r.unit * (to - from) } else { r.range - low }
+    r.fill()
+}
+
+/// A number below `count`, all of which are as likely.
+fn Range.uniform(mut r: Range, count: u32) -> u32 {
+    let most = count - 1
+    let bits = 32 - most.leading_zeros()
+    if bits <= 8 {
+        let x = r.find(count)
+        r.take(x, x + 1, count)
+        return x
+    }
+    let low = bits - 8
+    let high = (most >> low) + 1
+    let x = r.find(high)
+    r.take(x, x + 1, high)
+    std.num.min(x << low | r.plain_bits(low), most)
+}
+
+/// Bits from the end, the lowest first.
+fn Range.plain_bits(mut r: Range, n: u32) -> u32 {
+    let first = r.plain / 8
+    let out: u64 = 0
+    for k in 0..5u64 { if first + k < r.size { out |= r.data[r.size - 1 - first - k].to_u64() << (8 * k) } }
+    out = out >> (r.plain & 7) & ((1u64 << n) - 1)
+    r.plain += n.to_u64()
+    r.total += n.to_u64()
+    out.to_u32()
+}
+
+/// How many bits were used, rounded up.
+fn Range.used(r: Range) -> u64 { r.total + r.range.leading_zeros().to_u64() - 32 }
+
+/// The same in eighths of a bit.
+fn Range.eighths(r: Range) -> i32 {
+    let bits = 32 - r.range.leading_zeros()
+    let x = r.range >> (bits - 16)
+    for _ in 0..3 {
+        x = x * x >> 15
+        bits = bits * 2 + (x >> 16)
+        x = x >> (x >> 16)
+    }
+    (r.total * 8).to_i32() - bits.to_i32()
+}

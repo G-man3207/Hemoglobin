@@ -1,0 +1,402 @@
+namespace media
+
+// WebM, which is a part of Matroska (RFC 9559): elements in elements, as EBML (RFC 8794) has them. A segment holds
+// what there is to know about the tracks, and then clusters of blocks with the samples.
+
+/// A file that comes in pieces.
+pub struct Webm {
+    pub tracks: Vec<Track>
+    /// In seconds, or 0 if the file doesn't say.
+    pub duration: f64
+    /// The bytes that are still of use, and where in the file the first of them is.
+    priv held: Vec<u8>
+    priv start: u64
+    /// Where the next element is, and where the last one ends.
+    priv at: u64
+    priv end: u64
+    /// Where the content of the segment starts, from which all places count.
+    priv segment: u64
+    /// Seconds in a unit of time.
+    priv unit: f64
+    /// Where the cluster is, and its time in units.
+    priv cluster: u64
+    priv time: i64
+    /// By track.
+    priv more: Vec<Lane>
+    /// Times where unpacking can start, in units, and the clusters that have them.
+    priv index: Vec<(i64, u64)>
+    /// Where the index of the file is, until it was read, and the time that a jump looks for in it.
+    priv index_at: Option<u64>
+    priv jump: Option<f64>
+}
+
+/// What else there is to know about a track.
+@derive(Copy)
+priv struct Lane {
+    /// How long a sample lasts, or 0, and by how much all are late. In seconds.
+    lasts: f64
+    late: f64
+    /// When the last sample was shown.
+    last: f64
+    /// Pictures only make sense from the next key frame on.
+    waits: bool
+}
+
+priv const EBML: u64 = 0x1A45_DFA3
+priv const SEGMENT: u64 = 0x1853_8067
+priv const SEEK_HEAD: u64 = 0x114D_9B74
+priv const INFO: u64 = 0x1549_A966
+priv const TRACKS: u64 = 0x1654_AE6B
+priv const CUES: u64 = 0x1C53_BB6B
+priv const CLUSTER: u64 = 0x1F43_B675
+priv const TIMESTAMP: u64 = 0xE7
+priv const SIMPLE_BLOCK: u64 = 0xA3
+priv const BLOCK_GROUP: u64 = 0xA0
+
+pub fn Webm.new() -> Webm {
+    Webm { tracks: [], duration: 0.0, held: [], start: 0, at: 0, end: MAX_PLACE, segment: 0, unit: 0.001, cluster: 0, time: 0, more: [], index: [], index_at: .None, jump: .None }
+}
+
+/// Where in the file it goes on, or `None` at its end.
+pub fn Webm.wants(w: Webm) -> Option<u64> {
+    let end = w.start + w.held.len()
+    if w.at >= w.end { .None } else if w.at >= w.start && w.at <= end { .Some(end) } else { .Some(w.at) }
+}
+
+/// Takes bytes from the place `at` in the file, and answers the samples that are complete with them.
+pub fn Webm.feed(mut w: Webm, at: u64, bytes: [u8]) -> Vec<Sample> fails { Broken } {
+    if at >= MAX_PLACE { fail Broken { why: "a file without an end" } }
+    let end = w.start + w.held.len()
+    if at > end || at < w.start || w.held.is_empty() {
+        w.held = bytes.to_vec()
+        w.start = at
+    } else if at + bytes.len() > end {
+        w.held.push_bytes(bytes[end - at..])
+    }
+    let out: Vec<Sample> = []
+    while w.read_element(mut out)? {}
+    if w.at > w.start {
+        let gone = std.num.min(w.at - w.start, w.held.len())
+        w.held = w.held.slice(gone, w.held.len())
+        w.start += gone
+    }
+    out
+}
+
+/// Goes back or on to the last key frame up to a time, as far as the file says where those are. Answers `false` before
+/// the first samples came.
+pub fn Webm.seek(mut w: Webm, time: f64) -> bool {
+    if w.index_at is .Some(at) {
+        w.at = at
+        w.jump = .Some(time)
+        return true
+    }
+    w.go(time)
+    !w.index.is_empty()
+}
+
+/// Goes to a time that the index has.
+priv fn Webm.go(mut w: Webm, time: f64) {
+    // shortcut: without an index in the file it goes on from the last cluster that was seen, guess the place from the
+    // size of the file when jumps in such files take too long
+    if w.index.is_empty() { return }
+    let i = w.index.len() - 1
+    while i > 0 && w.index[i].0.to_f64() * w.unit > time { i -= 1 }
+    w.at = w.index[i].1
+    for i in 0..w.more.len() { w.more[i].waits = w.tracks[i].is_video }
+}
+
+/// Forgets what is only half there, since something new starts at `at`: for `SourceBuffer.abort()`.
+pub fn Webm.restart(mut w: Webm, at: u64) {
+    w.held = []
+    w.start = at
+    w.at = at
+}
+
+/// The id and the size of the element at `at`, and how many bytes those two take. `None` when some are missing.
+priv fn element(b: [u8], at: u64) -> Option<(u64, u64, u64)> fails { Broken } {
+    let .Some((id, n)) = vint(b, at)? else { return .None }
+    let .Some((size, m)) = vint(b, at + n)? else { return .None }
+    // Nothing but ones is a size that nobody knew.
+    let marker = 1u64 << (7 * m)
+    let is_open = size == marker * 2 - 1
+    .Some((id, if is_open { MAX_PLACE } else { size - marker }, n + m))
+}
+
+/// A number whose first bits say how many bytes it has, with the 1 behind them still in it.
+priv fn vint(b: [u8], at: u64) -> Option<(u64, u64)> fails { Broken } {
+    if at >= b.len() { return .None }
+    let n = b[at].leading_zeros().to_u64() + 1
+    if n > 8 { fail Broken { why: "a number of more than 8 bytes" } }
+    if at + n > b.len() { return .None }
+    .Some((be(b, at, n)?, n))
+}
+
+/// The elements in an element: their ids and where their content is.
+priv fn elements(b: [u8]) -> Vec<(u64, u64, u64)> fails { Broken } {
+    let out: Vec<(u64, u64, u64)> = []
+    let i: u64 = 0
+    while element(b, i)? is .Some((id, size, head)) {
+        if size > b.len() - i - head { fail Broken { why: "an element that is larger than the one around it" } }
+        out.push((id, i + head, i + head + size))
+        i += head + size
+    }
+    out
+}
+
+/// A number that is all of `b`.
+priv fn count_of(b: [u8]) -> u64 fails { Broken } { be(b, 0, std.num.min(b.len(), 8))? }
+
+priv fn float_of(b: [u8]) -> f64 fails { Broken } {
+    match b.len() {
+        4 => f32.from_bits(be(b, 0, 4)?.to_u32()).to_f64()
+        8 => f64.from_bits(be(b, 0, 8)?)
+        _ => 0.0
+    }
+}
+
+/// Reads the next element at the top, in the segment or in a cluster. Answers `false` when it isn't there yet.
+priv fn Webm.read_element(mut w: Webm, mut out: Vec<Sample>) -> bool fails { Broken } {
+    if w.at < w.start || w.at >= w.start + w.held.len() { return false }
+    let i = w.at - w.start
+    let .Some((id, size, head)) = element(w.held, i)? else { return false }
+    let from = w.at + head
+    match id {
+        // What is in these comes as if they weren't there, so it doesn't matter whether they say where they end.
+        SEGMENT => {
+            w.segment = from
+            w.end = from + size
+            w.at = from
+            return true
+        }
+        CLUSTER => {
+            w.cluster = w.at
+            w.at = from
+            return true
+        }
+        EBML | SEEK_HEAD | INFO | TRACKS | CUES | TIMESTAMP | SIMPLE_BLOCK | BLOCK_GROUP => {}
+        _ => {
+            if size >= MAX_PLACE || from + size >= MAX_PLACE { fail Broken { why: "an element without an end" } }
+            w.at = from + size
+            return true
+        }
+    }
+    if size > MAX_BOX { fail Broken { why: "an element of $size bytes" } }
+    if w.held.len() - i - head < size { return false }
+    let b = w.held.slice(i + head, i + head + size)
+    w.at = from + size
+    match id {
+        SEEK_HEAD => {
+            for (_, a, z) in elements(b)? {
+                let (what, place) = (0u64, 0u64)
+                for (id, c, d) in elements(b[a..z])? {
+                    match id {
+                        0x53AB => { what = count_of(b[a + c..a + d])? }
+                        0x53AC => { place = count_of(b[a + c..a + d])? }
+                        _ => {}
+                    }
+                }
+                if what == CUES && place < MAX_PLACE { w.index_at = .Some(w.segment + place) }
+            }
+        }
+        INFO => {
+            let units = 0.0
+            for (id, a, z) in elements(b)? {
+                match id {
+                    0x2AD7B1 => { w.unit = count_of(b[a..z])?.to_f64() / 1_000_000_000.0 }
+                    0x4489 => { units = float_of(b[a..z])? }
+                    _ => {}
+                }
+            }
+            if units > 0.0 && units < 1e18 { w.duration = units * w.unit }
+        }
+        TRACKS => { for (id, a, z) in elements(b)? { if id == 0xAE && w.tracks.len() < MAX_TRACKS { w.read_lane(b[a..z])? } } }
+        CUES => { w.read_index(b)? }
+        TIMESTAMP => { w.time = std.num.min(count_of(b)?, MAX_PLACE).to_i64() }
+        SIMPLE_BLOCK => { w.read_block(b, .None, 0.0, mut out)? }
+        BLOCK_GROUP => {
+            let (block, lasts, cut, is_key) = ((0u64, 0u64), 0.0f64, 0.0f64, true)
+            for (id, a, z) in elements(b)? {
+                match id {
+                    0xA1 => { block = (a, z) }
+                    0x9B => { lasts = count_of(b[a..z])?.to_f64() * w.unit }
+                    0xFB => { is_key = false }
+                    // What a decoder should throw away at the end.
+                    0x75A2 => { cut = count_of(b[a..z])?.to_f64() / 1_000_000_000.0 }
+                    _ => {}
+                }
+            }
+            w.read_block(b[block.0..block.1], .Some((lasts, is_key)), cut, mut out)?
+        }
+        _ => {}
+    }
+    true
+}
+
+/// Reads what is said about a track.
+priv fn Webm.read_lane(mut w: Webm, b: [u8]) fails { Broken } {
+    let t = Track { id: 0, codec: .Other, name: "", is_video: false, width: 0, height: 0, rate: 0, channels: 0, setup: [], duration: w.duration, language: "" }
+    let l = Lane { lasts: 0.0, late: 0.0, last: 0.0, waits: false }
+    let (kind, codec, shown, is_locked) = (0u64, "", (0u64, 0u64, 0u64), false)
+    for (id, a, z) in elements(b)? {
+        let c = b[a..z]
+        match id {
+            0xD7 => { t.id = count_of(c)?.to_u32() }
+            0x83 => { kind = count_of(c)? }
+            0x86 => { codec = std.text.from_utf8_lossy(c.to_vec()) }
+            0x63A2 => { t.setup = c.to_vec() }
+            0x23E383 => { l.lasts = count_of(c)?.to_f64() / 1_000_000_000.0 }
+            0x56AA => { l.late = count_of(c)?.to_f64() / 1_000_000_000.0 }
+            0x22B59C => { t.language = std.text.from_utf8_lossy(c.to_vec()) }
+            // Packed once more, or under lock and key.
+            0x6D80 => { is_locked = true }
+            0xE0 => {
+                for (id, from, to) in elements(c)? {
+                    match id {
+                        0xB0 => { t.width = count_of(c[from..to])?.to_u32() }
+                        0xBA => { t.height = count_of(c[from..to])?.to_u32() }
+                        0x54B0 => { shown.0 = count_of(c[from..to])? }
+                        0x54BA => { shown.1 = count_of(c[from..to])? }
+                        0x54B2 => { shown.2 = count_of(c[from..to])? }
+                        _ => {}
+                    }
+                }
+            }
+            0xE1 => {
+                for (id, from, to) in elements(c)? {
+                    match id {
+                        0xB5 => { t.rate = float_of(c[from..to])?.max(0.0).min(1e6).to_u32() }
+                        0x9F => { t.channels = count_of(c[from..to])?.to_u32() }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    t.is_video = kind == 1
+    // Only a size in dots is one; there are also shapes and inches.
+    if shown.0 > 0 && shown.1 > 0 && shown.2 == 0 {
+        t.width = shown.0.to_u32()
+        t.height = shown.1.to_u32()
+    }
+    let (kind_of_codec, name) = match codec {
+        _ if is_locked => (Codec.Other, codec)
+        "V_VP9" => (Codec.Vp9, "vp9")
+        "A_OPUS" => (Codec.Opus, "opus")
+        "V_MPEG4/ISO/AVC" if t.setup.len() >= 7 => (Codec.H264, "avc1.${hex(t.setup[1])}${hex(t.setup[2])}${hex(t.setup[3])}")
+        "A_AAC" if !t.setup.is_empty() => (Codec.Aac, "mp4a.40.${aac_type(t.setup)}")
+        "A_MPEG/L3" => (Codec.Mp3, "mp3")
+        _ => (Codec.Other, codec)
+    }
+    t.codec = kind_of_codec
+    t.name = name
+    if t.codec == .Opus { t.rate = 48000 }
+    w.tracks.push(move t)
+    w.more.push(l)
+}
+
+/// Reads where key frames are.
+priv fn Webm.read_index(mut w: Webm, b: [u8]) fails { Broken } {
+    w.index_at = .None
+    let index: Vec<(i64, u64)> = []
+    for (id, a, z) in elements(b)? {
+        if id != 0xBB { continue }
+        let c = b[a..z]
+        let (time, place) = (0i64, 0u64)
+        for (id, from, to) in elements(c)? {
+            match id {
+                0xB3 => { time = std.num.min(count_of(c[from..to])?, MAX_PLACE).to_i64() }
+                0xB7 => { for (id, e, f) in elements(c[from..to])? { if id == 0xF1 { place = count_of(c[from + e..from + f])? } } }
+                _ => {}
+            }
+        }
+        if place < MAX_PLACE { index.push((time, w.segment + place)) }
+    }
+    if !index.is_empty() {
+        index.sort_by_key { x => x.0 }
+        w.index = move index
+    }
+    if w.jump is .Some(time) {
+        w.jump = .None
+        w.go(time)
+    }
+}
+
+/// Reads a block: the samples of a track at one time, which is often just one. `group` is how long they last and whether
+/// unpacking can start there, if the block doesn't say so itself, and `cut` how much there is too much.
+priv fn Webm.read_block(mut w: Webm, b: [u8], group: Option<(f64, bool)>, cut: f64, mut out: Vec<Sample>) fails { Broken } {
+    let .Some((id, i)) = vint(b, 0)? else { return }
+    let number = id - (1u64 << (7 * i))
+    let later = be(b, i, 2)?.to_i64()
+    if later >= 1 << 15 { later -= 1 << 16 }
+    let flags = be(b, i + 2, 1)?
+    i += 3
+    let t = w.tracks.len()
+    loop {
+        // Text and pictures nobody asked for.
+        if t == 0 { return }
+        t -= 1
+        if w.tracks[t].id.to_u64() == number { break }
+    }
+    let is_video = w.tracks[t].is_video
+    let is_key = !is_video || (if group is .Some(g) { g.1 } else { flags & 0x80 != 0 })
+    let units = w.time + later
+    let time = units.to_f64() * w.unit
+    if is_key && (is_video || !w.tracks.any { x => x.is_video }) && (w.index.is_empty() || units > w.index[w.index.len() - 1].0) { w.index.push((units, w.cluster)) }
+    if w.more[t].waits && !is_key { return }
+    w.more[t].waits = false
+
+    // Several samples can share a block, and then their sizes come first.
+    let count: u64 = 1
+    let lacing = flags >> 1 & 3
+    if lacing != 0 {
+        count = be(b, i, 1)? + 1
+        i += 1
+    }
+    let sizes: Vec<u64> = []
+    let total: u64 = 0
+    for n in 1..count {
+        let size: u64 = 0
+        match lacing {
+            1 => {
+                loop {
+                    let x = be(b, i, 1)?
+                    i += 1
+                    size += x
+                    if x < 255 { break }
+                }
+            }
+            2 => { size = (b.len() - std.num.min(i, b.len())) / count }
+            _ => {
+                let .Some((x, m)) = vint(b, i)? else { fail Broken { why: "a block that ends too early" } }
+                i += m
+                let marker = 1u64 << (7 * m)
+                // After the first there is only by how much the size changes.
+                if n == 1 { size = x - marker } else {
+                    let now = sizes[n - 2].to_i64() + (x - marker).to_i64() - (marker / 2).to_i64() + 1
+                    if now < 0 { fail Broken { why: "a sample of $now bytes" } }
+                    size = now.to_u64()
+                }
+            }
+        }
+        total += size
+        if total > b.len() { fail Broken { why: "samples that are larger than their block" } }
+        sizes.push(size)
+    }
+    if i + total > b.len() { fail Broken { why: "samples that are larger than their block" } }
+    sizes.push(b.len() - i - total)
+
+    let l = w.more[t]
+    // Packets of Opus say how long they are. What else nobody says is as long as the time since the last one.
+    let since = time - l.last
+    let lasts = if w.tracks[t].codec == .Opus { Opus.length(b[i..]).to_f64() / 48000.0 } else if group is .Some(g) && g.0 > 0.0 { g.0 / count.to_f64() } else if l.lasts > 0.0 { l.lasts } else if since > 0.0 && since < 1.0 { since / count.to_f64() } else { 1.0 / 30.0 }
+    w.more[t].last = time
+    for n in 0..count {
+        let shown = time - l.late + n.to_f64() * lasts
+        if sizes[n] > 0 {
+            out.push(Sample { track: t.to_u32(), time: shown, decode: shown, lasts: (if n + 1 == count { lasts - cut } else { lasts }).max(0.0), is_key, data: b[i..i + sizes[n]].to_vec() })
+        }
+        i += sizes[n]
+    }
+}

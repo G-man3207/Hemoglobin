@@ -29,6 +29,7 @@ priv const STEP: f64 = 1.0
 priv struct Own {
     style: u32 = 0
     transform: u32 = 0
+    turns: u32 = 0
     box_shadow: u32 = 0
     text_shadow: u32 = 0
     filter: u32 = 0
@@ -67,9 +68,11 @@ priv struct Change {
 
 /// An animation of an element.
 @derive(Copy)
-priv struct Run {
+struct Run {
     id: u32
     how: Animation
+    /// What the style said of that last. A script may have changed it since.
+    said: Animation
     start: f64
     rate: f64
     /// The time in it where it stands still.
@@ -77,23 +80,29 @@ priv struct Run {
     stage: Stage
     round: f64
     hand: Hand
+    /// The element that its timeline is about, if that is another. Times on a timeline that isn't the clock are shares of
+    /// it, and a start that is NaN is where the range of the animation begins.
+    on: dom.NodeId
+    gauge: Option<Gauge>
+    seen: Option<Seen>
 }
 
 @derive(Copy, Eq)
-priv enum Stage { Waiting, Running, Over }
+enum Stage { Waiting, Running, Over }
 
 /// Who says whether a run stands still: `animation-play-state` until a script does. With `Nobody` a script has
 /// called it off, and it has no effect.
 @derive(Copy, Eq)
-priv enum Hand { Style, Script, Nobody }
+enum Hand { Style, Script, Nobody }
 
 /// Those that scripts make have no name.
 priv fn Run.is_scripted(r: Run) -> bool { r.how.name == dom.NO_WORD }
 
 /// How an element looks at some point of an animation: a block of declarations in `@keyframes`.
 pub struct Pose {
-    /// From 0 to 1.
+    /// From 0 to 1, or how far it is on a stretch of the timeline.
     at: f32
+    of: Option<Stretch>
     block: Block
     id: u32
     /// How it goes on from here, if that is said.
@@ -135,6 +144,11 @@ pub struct Motion {
     pub how: Animation
     pub start: f64
     pub held: Option<f64>
+    /// The timeline that `how` means, and what that is about.
+    pub line: Timeline
+    pub on: dom.NodeId
+    /// It waits for that to go somewhere.
+    pub is_unseen: bool
 }
 
 /// The types of the events, but for capital letters.
@@ -177,66 +191,87 @@ pub fn Css.next_move(c: Css) -> Option<f64> {
 /// Whether `update` has something to do although the document didn't change.
 pub fn Css.is_due(c: Css) -> bool { c.next_move() is .Some(t) && t <= c.now }
 
+/// Whether something happened to transitions and animations that nobody asked for yet.
+pub fn Css.has_motion_events(c: Css) -> bool { !c.cascade.events.is_empty() }
+
 /// What happened to transitions and animations since the last time someone asked.
 pub fn Css.take_motion_events(mut c: Css) -> Vec<MotionEvent> { std.mem.take(mut c.cascade.events) }
 
 /// The transitions and animations of styles that still have a say, or will have.
-pub fn Css.motions(c: Css) -> Vec<Motion> {
+pub fn Css.motions(c: Css, d: dom.Dom) -> Vec<Motion> {
     let out: Vec<Motion> = []
     for m in c.cascade.movers {
         for y in m.changes {
-            let how = Animation {
-                name: dom.NO_WORD, duration: (y.duration / 1000.0).to_f32(), delay: (y.delay / 1000.0).to_f32(), easing: y.easing, rounds: 1.0,
-                way: .Normal, fill: .Backwards, paused: false,
-            }
-            out.push(Motion { id: y.id, node: m.node, pseudo: m.pseudo, is_transition: true, name: y.label(c), how, start: y.start, held: y.held })
+            let how = Animation { duration: (y.duration / 1000.0).to_f32(), delay: (y.delay / 1000.0).to_f32(), easing: y.easing, fill: .Backwards, ..NO_ANIMATION }
+            out.push(Motion { id: y.id, node: m.node, pseudo: m.pseudo, is_transition: true, name: y.label(c), how, start: y.start, held: y.held, line: .Auto, on: dom.NONE, is_unseen: false })
         }
     }
     for m in c.cascade.movers {
         for r in m.runs {
-            if r.is_scripted() || r.hand == .Nobody || r.stage == .Over && !(r.how.fill is .Forwards | .Both) { continue }
-            out.push(Motion { id: r.id, node: m.node, pseudo: m.pseudo, is_transition: false, name: c.words.text(r.how.name).to_owned(), how: r.how, start: r.start, held: r.held })
+            if r.is_scripted() || r.hand == .Nobody || r.stage == .Over && !(r.how.fill is .Forwards | .Both) && r.how.timeline == .Auto { continue }
+            let (line, on) = c.cascade.timeline_of(c, d, m.node, r)
+            out.push(Motion {
+                id: r.id, node: m.node, pseudo: m.pseudo, is_transition: false, name: c.words.text(r.how.name).to_owned(), how: r.how, start: r.start, held: r.held, line, on,
+                is_unseen: r.how.timeline.is_line() && r.seen.is_none(),
+            })
         }
     }
     out
 }
 
-/// Starts an animation that a script made. Its frames are places from 0 to 1, each with a timing function
-/// or "" and with declarations. Answers the number it goes by.
-pub fn Css.animate(mut c: Css, mut d: dom.Dom, n: dom.NodeId, pseudo: Pseudo, frames: Vec<(f32, str, str)>, how: Animation) -> u32 {
+/// Starts an animation that a script made. Its frames are places from 0 to 1 or on a stretch of the timeline, each with a
+/// timing function or "" and with declarations. `on` is the element that the timeline is about. Answers the number it goes by.
+pub fn Css.animate(mut c: Css, mut d: dom.Dom, n: dom.NodeId, pseudo: Pseudo, frames: Vec<(f32, Option<Stretch>, str, str)>, how: Animation, on: dom.NodeId = dom.NONE) -> u32 {
     let k = c.take_cascade()
     k.start(mut c, mut d)
     let s = Sheet.new(c.base)
     let poses: Vec<Pose> = []
     let sheet = k.put_sheet(Sheet.new(""))
-    for (at, easing, text) in frames {
+    for (at, of, easing, text) in frames {
         let decls = k.read_decls(mut c, mut s, text)
         let block = Block { sheet, text: (s.texts.len() - 1).to_u32(), decls, flags: s.flags(c, decls) }
         k.next_pose += 1
-        poses.push(Pose { at, block, id: k.next_pose, easing: c.easing_of(easing), props: s.posed_props(decls), names: s.posed_names(decls) })
+        poses.push(Pose { at, of, block, id: k.next_pose, easing: c.easing_of(easing), props: s.posed_props(decls), names: s.posed_names(decls) })
     }
     k.sheets[sheet] = move s
     k.next_run += 1
     let id = k.next_run
     k.scripted.insert(id, Scripted { sheet, poses: move poses })
     let i = k.mover_of(n, pseudo)
-    k.movers[i].runs.push(Run { id, how, start: c.now, rate: 1.0, held: .None, stage: .Waiting, round: 0.0, hand: .Script })
+    k.movers[i].runs.push(Run { id, how, said: how, start: if how.timeline == .Auto { c.now } else { std.f64.NAN }, rate: 1.0, held: .None, stage: .Waiting, round: 0.0, hand: .Script, on, gauge: .None, seen: .None })
     k.stir(mut d, i)
     c.cascade = move k
     id
 }
 
-/// Changes how a script wants an animation to run: since when, how fast, and where it stands still if it does.
+/// Changes how a script wants an animation to run: since when, how fast, and where it stands still if it does. Answers whether it
+/// is there.
 // shortcut: a transition keeps its duration, delay and timing function, take those too when a page changes them
-pub fn Css.steer(mut c: Css, mut d: dom.Dom, id: u32, how: Animation, start: f64, rate: f64, held: Option<f64>) {
+pub fn Css.steer(mut c: Css, mut d: dom.Dom, id: u32, how: Animation, on: dom.NodeId, start: f64, rate: f64, held: Option<f64>) -> bool {
     if c.cascade.change_at(id) is .Some((i, j)) {
         c.cascade.movers[i].changes[j] = Change { start, rate, held, ..c.cascade.movers[i].changes[j] }
         c.cascade.stir(mut d, i)
-        return
+        return true
     }
+    c.retime(mut d, id, how, on)
+    let .Some((i, j)) = c.cascade.run_at(id) else { return false }
+    c.cascade.movers[i].runs[j] = Run { start, rate, held, hand: .Script, ..c.cascade.movers[i].runs[j] }
+    true
+}
+
+/// The same for how it runs alone. When it does stays up to the style.
+pub fn Css.retime(mut c: Css, mut d: dom.Dom, id: u32, how: Animation, on: dom.NodeId) {
     let .Some((i, j)) = c.cascade.run_at(id) else { return }
     let r = c.cascade.movers[i].runs[j]
-    c.cascade.movers[i].runs[j] = Run { how: Animation { name: r.how.name, ..how }, start, rate, held, hand: .Script, ..r }
+    // Scripts know the timeline that a name stands for.
+    let is_same = c.cascade.timeline_of(c, d, c.cascade.movers[i].node, r) == (how.timeline, on)
+    if !is_same || how.start != r.how.start || how.end != r.how.end {
+        r.gauge = .None
+        r.seen = .None
+    }
+    r.how = Animation { name: r.how.name, timeline: if is_same { r.how.timeline } else { how.timeline }, paused: r.how.paused, ..how }
+    if !is_same { r.on = on }
+    c.cascade.movers[i].runs[j] = r
     c.cascade.stir(mut d, i)
 }
 
@@ -253,7 +288,7 @@ pub fn Css.stop(mut c: Css, mut d: dom.Dom, id: u32) {
         let r = k.movers[i].runs[j]
         // The style still names it, so it has to stay.
         if r.is_scripted() { let _ = k.movers[i].runs.try_remove(j) } else { k.movers[i].runs[j].hand = .Nobody }
-        if !r.is_scripted() && r.stage != .Over { k.tell_run(c, i, .AnimationCancel, r, (c.now - r.start - r.delay()).max(0.0)) }
+        if !r.is_scripted() && r.stage != .Over { k.tell_run(c, i, .AnimationCancel, r, (r.time(c) - r.delay()).max(0.0)) }
         k.stir(mut d, i)
     }
     c.cascade = move k
@@ -261,12 +296,17 @@ pub fn Css.stop(mut c: Css, mut d: dom.Dom, id: u32) {
 
 /// Reads a timing function from a script.
 pub fn Css.easing_of(mut c: Css, text: str) -> Option<Easing> {
+    let list = c.timing_of(.TransitionTimingFunction, text) ?? return .None
+    if list.easings.len() == 1 { .Some(list.easings[0]) } else { .None }
+}
+
+/// Reads one of the longhands of `transition` or `animation` from a script.
+pub fn Css.timing_of(mut c: Css, p: Prop, text: str) -> Option<Timing> {
     let v = tokenize(mut c.words, text)
     let (a, b) = trim(v, 0, v.len())
     let x = Cx.new(Style.initial(), NO_VIEW)
-    let r = Reader.new(x, .TransitionTimingFunction, v.view_of()[a..b])
-    let .Ok(out) = try r.easing(mut c) else { return .None }
-    if r.done() { .Some(out) } else { .None }
+    if !apply(mut c, mut x, p, v.view_of()[a..b]) { return .None }
+    .Some(if p is .TransitionTimingFunction { x.transition } else { x.animation })
 }
 
 /// Where a run is: its mover, and the place there.
@@ -305,7 +345,7 @@ pub fn Cascade.moves(k: Cascade, n: dom.NodeId) -> bool {
 }
 
 /// Has the next update look at a mover.
-priv fn Cascade.stir(mut k: Cascade, mut d: dom.Dom, i: u64) {
+fn Cascade.stir(mut k: Cascade, mut d: dom.Dom, i: u64) {
     k.movers[i].due = 0.0
     d.version += 1
 }
@@ -316,7 +356,10 @@ priv fn Cascade.let_go(mut k: Cascade, i: u64) {
     let _ = k.mover_at.remove(mover_key(m.node, m.pseudo))
     k.spare_entries.push(m.own)
     if i < k.movers.len() { k.mover_at.insert(mover_key(k.movers[i].node, k.movers[i].pseudo), i.to_u32()) }
-    for r in m.runs { if k.scripted.remove(r.id) is .Some(it) { k.drop_sheet(it.sheet) } }
+    for r in m.runs {
+        let _ = k.pinned.remove(r.id)
+        if k.scripted.remove(r.id) is .Some(it) { k.drop_sheet(it.sheet) }
+    }
 }
 
 /// Marks the elements that look different by now, so that the update comes by.
@@ -368,7 +411,7 @@ priv fn Cascade.cancel(mut k: Cascade, c: Css, i: u64) {
     for x in std.mem.take(mut k.movers[i].changes) { k.tell(c, i, .TransitionCancel, x, x.time(c).max(0.0)) }
     let kept: Vec<Run> = []
     for r in std.mem.take(mut k.movers[i].runs) {
-        if r.is_scripted() { kept.push(r) } else if r.stage != .Over && r.hand != .Nobody { k.tell_run(c, i, .AnimationCancel, r, (c.now - r.start - r.delay()).max(0.0)) }
+        if r.is_scripted() { kept.push(r) } else if r.stage != .Over && r.hand != .Nobody { k.tell_run(c, i, .AnimationCancel, r, (r.time(c) - r.delay()).max(0.0)) }
     }
     k.movers[i].runs = move kept
 }
@@ -380,7 +423,7 @@ priv fn Cascade.cancel(mut k: Cascade, c: Css, i: u64) {
 pub fn Cascade.move_on(mut k: Cascade, mut c: Css, d: dom.Dom, mut fonts: font.Fonts, x: Spot) -> u32 {
     let found = k.mover_at.get_cloned(mover_key(x.n, x.pseudo))
     let (transition, animation) = (c.styles[x.base].transition, c.styles[x.base].animation)
-    if found is .None && transition == 0 && animation == 0 { return x.plain }
+    if found is .None && transition == 0 && (animation == 0 || c.animations[animation].names.all({ w => w == dom.NO_WORD })) { return x.plain }
     let was = if x.was != NOTHING { x.was } else if found is .Some(i) { k.movers[i].base } else { x.shown }
     let gone = x.hidden || c.styles[x.base].display == .None
     let starts = transition != 0 && !gone && !x.fresh && x.shown != 0 && was != x.base && was != NOTHING && was != 0
@@ -403,35 +446,52 @@ pub fn Cascade.move_on(mut k: Cascade, mut c: Css, d: dom.Dom, mut fonts: font.F
 priv fn Cascade.match_runs(mut k: Cascade, c: Css, i: u64, list: u32) {
     let old = std.mem.take(mut k.movers[i].runs)
     let runs: Vec<Run> = []
-    for a in c.animations[list] {
+    for a in c.animations_of(list) {
         if !k.poses.contains(a.name) { continue }
         if old.find_index({ r => r.how.name == a.name }) is .Some(j) {
             let r = old[j]
             let _ = old.try_remove(j)
-            if r.hand != .Style { runs.push(Run { how: a, ..r }); continue }
+            let how = r.how.follow(r.said, a)
+            if how.timeline != r.how.timeline { r = r.moved_to(c, how) }
+            r.how = how
+            r.said = a
+            if r.hand != .Style {
+                runs.push(r)
+                continue
+            }
             if a.paused && r.held is .None {
-                r.held = .Some(c.now - r.start)
+                r.held = .Some(r.time(c))
             } else if !a.paused && r.held is .Some(time) {
                 r.held = .None
-                r.start = c.now - time
+                r.start = if how.timeline == .Auto { c.now - time } else if r.seen is .Some(s) { s.now - time } else { std.f64.NAN }
             }
-            r.how = a
             runs.push(r)
         } else {
-            let held: Option<f64> = if a.paused { .Some(0.0) } else { .None }
+            let held: Option<f64> = if a.paused { .Some(if a.timeline.is_line() { std.f64.NAN } else { 0.0 }) } else { .None }
             k.next_run += 1
-            runs.push(Run { id: k.next_run, how: a, start: c.now, rate: 1.0, held, stage: .Waiting, round: 0.0, hand: .Style })
+            runs.push(Run { id: k.next_run, how: a, said: a, start: if a.timeline == .Auto { c.now } else { std.f64.NAN }, rate: 1.0, held, stage: .Waiting, round: 0.0, hand: .Style, on: dom.NONE, gauge: .None, seen: .None })
         }
     }
     for r in old {
-        if r.is_scripted() { runs.push(r) } else if r.stage != .Over && r.hand != .Nobody { k.tell_run(c, i, .AnimationCancel, r, (c.now - r.start - r.delay()).max(0.0)) }
+        if r.is_scripted() { runs.push(r) } else if r.stage != .Over && r.hand != .Nobody { k.tell_run(c, i, .AnimationCancel, r, (r.time(c) - r.delay()).max(0.0)) }
     }
     k.movers[i].runs = move runs
 }
 
+/// What a script made of an animation, now that its style says something else: what the script left alone goes along.
+priv fn Animation.follow(a: Animation, was: Animation, now: Animation) -> Animation {
+    Animation {
+        name: now.name, duration: if a.duration == was.duration { now.duration } else { a.duration }, delay: if a.delay == was.delay { now.delay } else { a.delay },
+        easing: if a.easing == was.easing { now.easing } else { a.easing }, rounds: if a.rounds == was.rounds { now.rounds } else { a.rounds }, first: a.first, rest: a.rest,
+        way: if a.way == was.way { now.way } else { a.way }, fill: if a.fill == was.fill { now.fill } else { a.fill }, paused: now.paused,
+        timeline: if a.timeline == was.timeline { now.timeline } else { a.timeline }, start: if a.start == was.start { now.start } else { a.start },
+        end: if a.end == was.end { now.end } else { a.end },
+    }
+}
+
 /// Sets off, turns around and ends transitions, now that the style without motion is another.
 priv fn Cascade.match_changes(mut k: Cascade, mut c: Css, i: u64, x: Spot) {
-    let items = c.transitions[c.styles[x.base].transition].clone()
+    let items = c.transitions_of(c.styles[x.base].transition)
     let goal = c.styles[x.base]
     // What shows, in entries that stay as they are.
     let before = x.shown
@@ -550,31 +610,55 @@ priv fn Run.delay(r: Run) -> f64 { millis(r.how.delay) }
 
 /// Where a run stands: its stage, the round it is in, and how far it is through its poses, unless it has
 /// no effect now.
-priv fn Run.place(r: Run, c: Css) -> (Stage, f64, Option<f64>) {
+fn Run.place(r: Run, c: Css) -> (Stage, f64, Option<f64>) {
     let a = r.how
-    let once = millis(a.duration)
+    let once = millis(a.duration.max(0.0))
     let rounds = a.rounds.to_f64()
     let whole = if once == 0.0 || rounds == 0.0 { 0.0 } else { once * rounds }
-    let time = (r.held ?? (c.now - r.start) * r.rate) - r.delay()
-    if c.still {
+    let delay = r.delay()
+    let at_end = false
+    let time = r.time(c)
+    if a.timeline.is_line() {
+        // What stands still does so wherever the timeline is.
+        let stands = r.held is .Some(t) && !t.is_nan()
+        let s = r.seen ?? if stands { Seen { now: 0.0, from: 0.0, to: 100.0, at_end: false } } else { return (.Waiting, 0.0, .None) }
+        // It fills its range, whatever the times are: those only say how large its parts are next to each other.
+        let size = (s.to - s.from).max(0.0)
+        let all = (delay + whole + millis(a.rest)).max(0.0)
+        if a.duration < 0.0 || all == 0.0 || all.is_infinite() {
+            delay = 0.0
+            whole = if a.duration >= 0.0 || rounds == 0.0 || rounds.is_infinite() { 0.0 } else { size }
+        } else {
+            delay *= size / all
+            whole *= size / all
+        }
+        once = if whole == 0.0 { 0.0 } else { whole / rounds }
+        at_end = s.at_end
+        // Where it has to meet an end, a bit of a pixel doesn't matter.
+        for end in [delay, delay + whole] { if (time - end).abs() < 1.0e-4 { time = end } }
+    }
+    time -= delay
+    if c.still && a.timeline == .Auto {
         // One without an end doesn't even begin.
         if whole.is_infinite() { return (.Waiting, 0.0, .None) }
         time = whole
     }
-    let stage: Stage = if time < 0.0 { .Waiting } else if time < whole { .Running } else { .Over }
+    // At the ends of a timeline it still shows, since nothing can go further.
+    let is_before = time < 0.0 || time == 0.0 && r.rate < 0.0 && !at_end
+    let stage: Stage = if is_before { .Waiting } else if time < whole || time == whole && whole > 0.0 && (at_end || r.rate < 0.0) { .Running } else { .Over }
     let counts = match stage {
         .Waiting => a.fill is .Backwards | .Both
         .Running => true
         .Over => a.fill is .Forwards | .Both
     }
-    let all = match stage {
+    let all = a.first.to_f64() + match stage {
         .Waiting => 0.0
-        .Running => time / once
+        .Running => if time == whole { rounds } else { time / once }
         .Over => if rounds.is_infinite() { 1.0 } else { rounds }
     }
     let round = all.floor()
     let part = all - round
-    if stage == .Over && part == 0.0 && all > 0.0 {
+    if stage != .Waiting && time >= whole && part == 0.0 && all > 0.0 && rounds > 0.0 {
         round -= 1.0
         part = 1.0
     }
@@ -588,7 +672,46 @@ priv fn Run.place(r: Run, c: Css) -> (Stage, f64, Option<f64>) {
     (stage, round, if counts { .Some(if back { 1.0 - part } else { part }) } else { .None })
 }
 
+/// The time in a run, which is NaN while nobody knows how far its timeline is.
+fn Run.time(r: Run, c: Css) -> f64 {
+    if r.held is .Some(time) { return time }
+    match r.how.timeline {
+        .Auto => (c.now - r.start) * r.rate
+        .None => 0.0
+        _ => {
+            let .Some(s) = r.seen else { return std.f64.NAN }
+            (s.now - (if !r.start.is_nan() { r.start } else if r.rate < 0.0 { s.to } else { s.from })) * r.rate
+        }
+    }
+}
+
+/// How long all of a run takes: by the clock, or as a share of its timeline.
+priv fn Run.length(r: Run) -> f64 {
+    if r.how.timeline.is_line() { return if r.seen is .Some(s) { s.to - s.from } else { 100.0 } }
+    if r.how.duration > 0.0 { millis(r.how.duration) * r.how.rounds.to_f64() + r.delay() } else { r.delay() }
+}
+
+/// The same run once it goes as `how` says, with another timeline. By the clock, or while it stands still, it has come as far as before.
+priv fn Run.moved_to(r: Run, c: Css, how: Animation) -> Run {
+    let x = Run { how, gauge: .None, seen: .None, ..r }
+    let time = r.time(c) / r.length() * x.length()
+    if !(time.abs() < std.f64.INFINITY) { time = 0.0 }
+    if r.held.is_some() { x.held = .Some(time) }
+    x.start = if how.timeline == .Auto { c.now - time } else { std.f64.NAN }
+    x
+}
+
 priv fn Cascade.poses_of(k: Cascade, r: Run) -> view Vec<Pose> from { k } {
+    if r.how.timeline.is_line() {
+        if k.pinned.get_view(r.id) is .Some(all) { return all }
+    } else if k.plain_poses.get_view(r.how.name) is .Some(all) {
+        return all
+    }
+    k.unpinned_poses(r)
+}
+
+/// Its poses with places as they were given.
+fn Cascade.unpinned_poses(k: Cascade, r: Run) -> view Vec<Pose> from { k } {
     if r.is_scripted() {
         if k.scripted.get_view(r.id) is .Some(it) { return it.poses }
     } else if k.poses.get_view(r.how.name) is .Some(all) {
@@ -663,7 +786,7 @@ priv fn Cascade.show(mut k: Cascade, mut c: Css, d: dom.Dom, mut fonts: font.Fon
         k.tell_stage(c, i, r, stage, round)
         k.movers[i].runs[j].stage = stage
         k.movers[i].runs[j].round = round
-        if r.held is .None && !c.still {
+        if r.held is .None && !c.still && r.how.timeline == .Auto {
             if stage == .Running { due = c.now + STEP }
             if stage == .Waiting { due = due.min(r.start + r.delay() / r.rate) }
         }
@@ -721,10 +844,14 @@ priv fn Cascade.show(mut k: Cascade, mut c: Css, d: dom.Dom, mut fonts: font.Fon
 
 /// Tells scripts what an animation went through since the last time.
 priv fn Cascade.tell_stage(mut k: Cascade, c: Css, i: u64, r: Run, stage: Stage, round: f64) {
-    let once = millis(r.how.duration)
+    let once = millis(r.how.duration.max(0.0))
     let whole = if once == 0.0 { 0.0 } else { once * r.how.rounds.to_f64() }
-    if r.stage == .Waiting && stage != .Waiting { k.tell_run(c, i, .AnimationStart, r, (-r.delay()).clamp(0.0, whole)) }
-    if r.stage == .Running && stage == .Running && round > r.round { k.tell_run(c, i, .AnimationIteration, r, round * once) }
+    let begin = (-r.delay()).clamp(0.0, whole)
+    // It can also go backwards, and then it starts at its end.
+    if r.stage == .Waiting && stage != .Waiting { k.tell_run(c, i, .AnimationStart, r, begin) }
+    if r.stage == .Over && stage != .Over { k.tell_run(c, i, .AnimationStart, r, whole) }
+    if r.stage == .Running && stage == .Running && round != r.round { k.tell_run(c, i, .AnimationIteration, r, round.max(r.round) * once) }
+    if r.stage != .Waiting && stage == .Waiting { k.tell_run(c, i, .AnimationEnd, r, begin) }
     if r.stage != .Over && stage == .Over { k.tell_run(c, i, .AnimationEnd, r, whole) }
 }
 
@@ -759,9 +886,63 @@ priv fn poses_around(poses: Vec<Pose>, t: f64, counts: (Pose) -> bool) -> (Optio
     (low, high, if to > from { (t - from) / (to - from) } else { 0.0 }, easing)
 }
 
+/// The frames of an animation that a style set off, for `getKeyframes()`: where each is, the stretch that is on, its own timing
+/// function or "", and what it says, as names and computed values in turn. The first is how the element looks without it, with all
+/// of those names. A transition has two frames.
+pub fn Css.frames_of(mut c: Css, d: dom.Dom, mut fonts: font.Fonts, id: u32) -> Vec<(f32, Option<Stretch>, str, Vec<str>)> {
+    let k = c.take_cascade()
+    let out: Vec<(f32, Option<Stretch>, str, Vec<str>)> = []
+    if k.run_at(id) is .Some((i, j)) {
+        let (n, pseudo, r, base) = (k.movers[i].node, k.movers[i].pseudo, k.movers[i].runs[j], k.movers[i].base)
+        let from = if pseudo == .None { k.rows[n.i].from } else { c.of_node[n.i] }
+        let x = Spot { n, pseudo, list: k.rows[n.i].list, from, base, plain: base, was: NOTHING, shown: 0, fresh: false, hidden: false }
+        let all: Vec<Pose> = []
+        for pose in 0..k.unpinned_poses(r).len() { all.push(k.unpinned_poses(r)[pose].clone()) }
+        let plain = c.styles[if base == NOTHING { 0 } else { base }]
+        let rest: Vec<str> = []
+        out.push((0.0, .None, "", []))
+        for pose in all {
+            let s = c.styles[k.pose_style(mut c, d, mut fonts, x, pose.block, pose.id)]
+            let says: Vec<str> = []
+            for at in pose.block.decls.from..pose.block.decls.to {
+                let decl = k.sheets[pose.block.sheet].decls[at]
+                if decl.important || decl.prop == .Custom { continue }
+                for q in decl.prop.longhands() {
+                    let p = q.physical(s.direction)
+                    if p.moving_parts(s.direction).is_empty() { continue }
+                    let name = Prop.name(Prop.index(p))
+                    if !rest.contains(name) {
+                        rest.push(name.clone())
+                        rest.push(c.value_text(fonts, plain, p))
+                    }
+                    says.push(name.clone())
+                    says.push(c.value_text(fonts, s, p))
+                }
+            }
+            out.push((pose.at, pose.of, if pose.easing is .Some(e) { c.easing_text(e) } else { "" }, move says))
+        }
+        out[0].3 = move rest
+    }
+    if k.change_at(id) is .Some((i, j)) {
+        let y = k.movers[i].changes[j]
+        out.push((0.0, .None, "", []))
+        for (at, style) in [(0.0f32, y.from), (1.0, y.to)] {
+            let s = c.styles[style]
+            let name = if y.prop == .Custom { y.label(c) } else { Prop.name(Prop.index(y.name)).clone() }
+            out.push((at, .None, "linear", [move name, if y.prop == .Custom { k.vars.values[k.vars.get(s.vars, y.custom)].text.clone() } else { c.value_text(fonts, s, y.name) }]))
+        }
+    }
+    c.cascade = move k
+    out
+}
+
 /// The number of the style that `x` has in a pose of a run.
 priv fn Cascade.posed(mut k: Cascade, mut c: Css, d: dom.Dom, mut fonts: font.Fonts, x: Spot, r: Run, pose: u64) -> u32 {
     let (block, id) = (k.poses_of(r)[pose].block, k.poses_of(r)[pose].id)
+    k.pose_style(mut c, d, mut fonts, x, block, id)
+}
+
+priv fn Cascade.pose_style(mut k: Cascade, mut c: Css, d: dom.Dom, mut fonts: font.Fonts, x: Spot, block: Block, id: u32) -> u32 {
     let m = k.lists[x.list]
     let hinted = x.pseudo == .None && may_have_hints(d, x.n)
     let key = (x.from.to_u64() << 32 | x.list.to_u64() << 3 | x.pseudo.index(), id)
@@ -805,7 +986,7 @@ priv fn Prop.moving_parts(p: Prop, d: Direction) -> Vec<Prop> {
     for q in all {
         let r = q.physical(d).carrier()
         // These say how others move, or would change what a style is made of.
-        if r is .Custom | .Direction | .ColorScheme | .Display | .WillChange || Prop.index(r) >= Prop.index(.TransitionProperty) && Prop.index(r) <= Prop.index(.AnimationPlayState) { continue }
+        if r is .Custom | .Direction | .ColorScheme | .Display | .WillChange || Prop.index(r) >= Prop.index(.TransitionProperty) && Prop.index(r) <= Prop.index(.TimelineScope) { continue }
         if !out.contains(r) { out.push(r) }
     }
     out
@@ -868,10 +1049,16 @@ priv fn Css.put_between(mut c: Css, mut own: Own, p: Prop, from: u32, to: u32, t
     let b = c.styles[to]
     match p {
         .Transform => {
-            s.transform = if a.transform == b.transform { a.transform } else {
-                let list = mix_transforms(c.transforms[a.transform], c.transforms[b.transform], t)
-                rewrite(mut c.transforms, mut own.transform, move list, mut stirred)
-            }
+            s.transform = a.transform
+            s.turns = a.turns
+            if a.transform == b.transform && a.turns == b.turns { return }
+            // The three in front each go on their own.
+            let turns = mix_turns(c.turns[a.turns], c.turns[b.turns], t)
+            let list: Vec<Transform> = []
+            for x in turns { if x is .Some(one) { list.push(one) } }
+            list.append_move(mix_transforms(c.without_turns(a), c.without_turns(b), t))
+            s.turns = rewrite(mut c.turns, mut own.turns, move turns, mut stirred)
+            s.transform = rewrite(mut c.transforms, mut own.transform, move list, mut stirred)
         }
         .BoxShadow => {
             s.box_shadow = if a.box_shadow != b.box_shadow && mix_shadows(c.shadows[a.box_shadow], c.shadows[b.box_shadow], t) is .Some(list) {
@@ -939,6 +1126,7 @@ priv fn rewrite<T: Eq>(mut table: Vec<T>, mut slot: u32, move value: T, mut stir
 priv fn Css.settled(mut c: Css, own: Own, s: Style) -> Style {
     let out = s
     if s.transform == own.transform { out.transform = intern(mut c.transforms, mut c.known, 6, c.transforms[s.transform].clone()) }
+    if s.turns == own.turns { out.turns = intern(mut c.turns, mut c.known, 17, c.turns[s.turns].clone()) }
     if s.box_shadow == own.box_shadow { out.box_shadow = intern(mut c.shadows, mut c.known, 5, c.shadows[s.box_shadow].clone()) }
     if s.text_shadow == own.text_shadow { out.text_shadow = intern(mut c.shadows, mut c.known, 5, c.shadows[s.text_shadow].clone()) }
     if s.filter == own.filter { out.filter = intern(mut c.filters, mut c.known, 7, c.filters[s.filter].clone()) }
@@ -972,6 +1160,29 @@ priv fn Transform.is_like(a: Transform, b: Transform) -> bool {
         .Skew { .. } => b is .Skew { .. }
         .Matrix { .. } => b is .Matrix { .. }
     }
+}
+
+/// The functions of `transform` alone.
+priv fn Css.without_turns(c: Css, s: Style) -> Vec<Transform> {
+    let all: view Vec<Transform> = c.transforms[s.transform]
+    let n: u64 = 0
+    for x in c.turns[s.turns] { if x.is_some() { n += 1 } }
+    all.slice(std.num.min(n, all.len()), all.len())
+}
+
+/// `translate`, `rotate` and `scale`.
+priv fn mix_turns(a: Vec<Option<Transform>>, b: Vec<Option<Transform>>, t: f32) -> Vec<Option<Transform>> {
+    let out: Vec<Option<Transform>> = []
+    for i in 0..3u64 {
+        let (x, y) = (a.get_cloned(i) ?? .None, b.get_cloned(i) ?? .None)
+        out.push(match (x, y) {
+            (.Some(from), .Some(to)) => .Some(css.Mix.mix(from, to, t))
+            (.Some(from), .None) => .Some(css.Mix.mix(from, from.idle(), t))
+            (.None, .Some(to)) => .Some(css.Mix.mix(to.idle(), to, t))
+            _ => .None
+        })
+    }
+    out
 }
 
 /// Functions of the same kind meet in pairs.

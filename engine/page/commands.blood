@@ -10,8 +10,9 @@ pub struct Agent {
     command: Command
     began: f64
     doing: Doing
-    /// What the page looked like before, and what to say about the action.
-    before: Vec<str>
+    /// What had the focus before, whether nothing did because that was gone, and what to say about the action.
+    focus: str
+    was_lost: bool = false
     note: str
     /// What a script gave that will be known later. In `Vm.roots` as long as it counts.
     promise: js.Object
@@ -54,13 +55,10 @@ const QUIET_IN_MOTION: f64 = 300.0
 const BUSY: f64 = 10_000.0
 /// A script of an agent may take this long.
 const PATIENCE: f64 = 30_000.0
-/// An answer with more lines is cut.
-const MAX_LINES: u64 = 600
-const MAX_CHANGES: u64 = 60
 
 fn Agent.new() -> Agent {
     Agent {
-        queue: std.VecDeque.new(), busy: false, id: 0, command: .Type { text: "" }, began: 0.0, doing: .Runs, before: [], note: "",
+        queue: std.VecDeque.new(), busy: false, id: 0, command: .Type { text: "" }, began: 0.0, doing: .Runs, focus: "", note: "",
         promise: js.NO_OBJECT, quiet: 0.0, version: (0, 0), asked: Map.new(),
     }
 }
@@ -90,12 +88,11 @@ fn Page.agent_step(mut p: Page) -> bool {
                 return true
             }
             p.vm.roots.clear()
-            p.vm.promises.cells[id].handled = true
             p.command_gave(if status == .Rejected { .Threw(result) } else { .Done(result) })
         }
         .Settles => {
             if !p.has_settled(REST) { return false }
-            p.tell_changes()
+            p.tell_sight()
         }
         .Waits => { return p.check_condition() }
     }
@@ -105,7 +102,6 @@ fn Page.agent_step(mut p: Page) -> bool {
 priv fn Page.reply(mut p: Page, move r: Reply) {
     p.agent.busy = false
     p.loader.shows_all = false
-    p.agent.before = []
     p.out.push(.Reply { id: p.agent.id, reply: move r })
 }
 
@@ -129,10 +125,12 @@ priv fn Page.start_command(mut p: Page) {
     if p.agent.command is .Type { .. } | .Press { .. } | .Key { .. } && p.frame_in(p.dom.focus) is .Some(id) { return p.reply(.InFrame(id)) }
     match p.agent.command {
         .Snapshot { target } => {
-            let r = try p.lines_of(target.clone())
-            p.reply(match r { .Ok(lines) => .Text(joined(lines)), .Err(e) => .Failed(p.message_of(e.value)) })
+            let all = target == ""
+            let r = try p.target_or_page(target.clone())
+            p.reply(match r { .Ok(n) => .Shows(p.sight(if all { dom.DOCUMENT } else { n })), .Err(e) => .Failed(p.message_of(e.value)) })
         }
         .Profile => p.reply(.Text(p.profile_text()))
+        .Audit => p.reply(.Shows(Sight { lines: p.audit() }))
         .Text { target } => {
             let r = try p.target_or_page(target.clone())
             p.reply(match r { .Ok(n) => .Text(web.inner_text(mut p, n)), .Err(e) => .Failed(p.message_of(e.value)) })
@@ -141,7 +139,7 @@ priv fn Page.start_command(mut p: Page) {
             let all = target == ""
             let r = try p.target_or_page(target.clone())
             p.reply(match r {
-                .Ok(n) => .Text(html.serialize(p.dom, if all { dom.DOCUMENT } else { n }, !all))
+                .Ok(n) => .Text(htm.serialize(p.dom, if all { dom.DOCUMENT } else { n }, !all))
                 .Err(e) => .Failed(p.message_of(e.value))
             })
         }
@@ -156,7 +154,9 @@ priv fn Page.start_command(mut p: Page) {
             p.agent.doing = .Waits
         }
         _ => {
-            p.agent.before = p.snapshot(dom.DOCUMENT)
+            p.agent.focus = web.reference(p, p.dom.focus)
+            p.agent.was_lost = p.has_lost_focus()
+            p.web.input.aims = []
             p.then = .Command
             let c = p.agent.command.clone()
             match web.act(mut p, c) { .Some(r) => p.ended(r), .None => p.reply(.Failed("The page can't do that.")) }
@@ -169,18 +169,6 @@ priv fn Page.target_or_page(mut p: Page, target: str) -> dom.NodeId fails { js.T
     if target != "" { return web.find_target(mut p, target)? }
     let body = p.dom.body()
     if body.is_some() { body } else if p.dom.html().is_some() { p.dom.html() } else { dom.DOCUMENT }
-}
-
-priv fn Page.lines_of(mut p: Page, target: str) -> Vec<str> fails { js.Throw } {
-    if target == "" { return p.snapshot(dom.DOCUMENT) }
-    let n = web.find_target(mut p, target)?
-    p.snapshot(n)
-}
-
-priv fn joined(lines: Vec<str>) -> str {
-    if lines.len() <= MAX_LINES { return std.text.join(lines, "\n") }
-    let shown = std.text.join(lines.slice(0, MAX_LINES), "\n")
-    "$shown\n(${lines.len() - MAX_LINES} more lines. Ask for a part of the page with a selector, such as main or #content.)"
 }
 
 /// The message of an exception, without its class.
@@ -202,7 +190,11 @@ fn Page.command_ran(mut p: Page, r: js.Outcome) {
             js.resolve_promise(mut p, promise, v)
         }
         p.agent.promise = promise
+        // Who asked hears of it when that fails, and not the page.
+        if p.vm.objs[promise.id].kind is .Promise(id) { p.vm.promises.cells[id].handled = true }
         p.vm.roots.push(promise.value())
+        // The answer says how it ended, so it is no news for the console.
+        if p.vm.objs[promise.id].kind is .Promise(id) { p.vm.promises.cells[id].handled = true }
         p.agent.doing = .Hopes
         return
     }
@@ -231,36 +223,20 @@ priv fn Page.command_gave(mut p: Page, r: js.Outcome) {
     }
 }
 
-/// Says what an action changed.
-priv fn Page.tell_changes(mut p: Page) {
-    let out: Vec<str> = []
-    if p.agent.note != "" { out.push(p.agent.note.clone()) }
-    if p.loader.leaving is .Some(to) {
-        out.push("Left for $to")
-        p.reply(.Text(std.text.join(out, "\n")))
-        return
-    }
+/// Says what there is after an action. The browser knows what was there before.
+priv fn Page.tell_sight(mut p: Page) {
+    let note = p.agent.note.clone()
+    if p.loader.leaving is .Some(to) { return p.reply(.Left { note, to: to.clone() }) }
     p.update_layout()
-    let after = p.snapshot(dom.DOCUMENT)
-    let news = changes(p.agent.before, after)
-    if news.is_empty() {
-        if out.is_empty() { out.push("Nothing changed that can be read.") }
-    } else if news.len() > 8 && size_of(news) > size_of(after) {
-        // Shorter than all that went and all that came.
-        out.push("The page is another one now:")
-        out.push(joined(after))
-    } else {
-        for i in 0..std.num.min(news.len(), MAX_CHANGES) { out.push(news[i].clone()) }
-        if news.len() > MAX_CHANGES { out.push("(${news.len() - MAX_CHANGES} more changes)") }
-    }
-    p.reply(.Text(std.text.join(out, "\n")))
+    let at = p.dom.focus
+    let is_meant = at.is_none() || web.reference(p, at) == p.agent.focus || p.web.input.aims.any({ n => p.dom.is_inside(n, at) || p.dom.is_inside(at, n) })
+    let focus = if is_meant { "" } else { p.focus_said() }
+    let lost = p.has_lost_focus() && !p.agent.was_lost
+    p.reply(.Did { note, sight: p.sight(dom.DOCUMENT), focus, lost })
 }
 
-priv fn size_of(lines: Vec<str>) -> u64 {
-    let out: u64 = 0
-    for x in lines { out += x.len() }
-    out
-}
+/// Whether nothing has the focus because what had it, or was used last, is gone or hidden.
+priv fn Page.has_lost_focus(p: Page) -> bool { p.dom.focus.is_none() && p.dom.start.is_some() && (p.dom.start_gone || !web.shows(p, p.dom.start)) }
 
 // --- Rest ---------------------------------------------------------------------------------------
 
@@ -328,6 +304,8 @@ priv fn Page.check_condition(mut p: Page) -> bool {
     let .Wait { condition, timeout } = p.agent.command else { return false }
     let limit = timeout.to_f64()
     let late = p.now >= p.agent.began + limit
+    // Whoever waited in vain hears whether the page still does something.
+    if !(condition is .Settled) { let _ = p.has_settled(limit) }
     let what = condition.clone()
     match what {
         .Settled => {
@@ -358,7 +336,7 @@ priv fn Page.check_condition(mut p: Page) -> bool {
         .Text(t) => "\"$t\" didn't show up in $timeout ms."
         _ => "It isn't true after $timeout ms."
     }
-    p.reply(.Failed("$text The page: ${p.unrest()}."))
+    p.reply(.Failed("$text ${if p.agent.restless { "The page isn't at rest yet: ${p.unrest()}." } else { "The page is at rest, so waiting longer won't help." }}"))
     true
 }
 

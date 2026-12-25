@@ -47,7 +47,7 @@ Every command prints what an agent, or a person at a terminal, wants to know nex
     + checkbox "Buy bread" e43
     + 3 left
 
-- `e13` is a reference. Commands also take a CSS selector or `"text=Add"`.
+- `e13` is a reference. Commands also take a CSS selector, `"text=Add"`, or a point of a screenshot such as `120,300`.
 - Actions go the way of a real mouse and keyboard. What a person couldn't click, because it is hidden, disabled or covered, is refused with the reason.
 - Answers end with what went wrong meanwhile: errors in the console, failed requests, dialogs, crashes. The exit status is 1 when a step failed.
 - The first command starts a browser in the background, and the next ones use it. `--once` leaves nothing running, for scripts and CI. `--session NAME` keeps several apart.

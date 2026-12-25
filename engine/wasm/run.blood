@@ -1,0 +1,580 @@
+/// The machine that runs the code of `build.blood`.
+///
+/// A call has a frame of places on `Store.stack`: parameters, locals, and what waits. Functions from outside are
+/// not called from here: `go_on` stops and says which one is wanted, and goes on once its results are there. So
+/// they can come back in and call something else meanwhile.
+namespace wasm
+
+/// Where a call goes on when the one it made is over.
+@derive(Copy)
+struct Frame { pc: u32, base: u32, instance: u32 }
+
+@derive(Copy, Eq)
+pub enum Stop {
+    /// The call that `begin` started is over. Its results are where its parameters were.
+    Done
+    /// This function from outside is wanted. Its parameters are there on the stack, and its results go there.
+    Outside(u32, u64)
+    Trapped(Trap)
+}
+
+/// What the loop can't do itself.
+@derive(Copy)
+priv enum Halt {
+    Stop(Stop)
+    /// Another instance goes on, with another memory.
+    Turn
+    /// The memory grows by the number at this place, and its old size goes there.
+    Grow(u64)
+}
+
+const STACK: u64 = 1 << 20
+priv const MAX_FRAMES: u64 = 50_000
+
+// --- From outside -------------------------------------------------------------------------------
+
+/// How many calls are at work, for `give_up`.
+pub fn Store.depth(s: Store) -> u64 { s.frames.len() }
+
+/// Starts a function of a module with these arguments. Answers where on the stack its results will be. `go_on`
+/// runs it.
+pub fn Store.begin(mut s: Store, func: u32, args: [u64]) -> u64 fails { Trap } {
+    let .Own(body, instance) = s.funcs[func].kind else { fail Trap.NoFunction }
+    s.enter(instance, body, args)?
+}
+
+fn Store.enter(mut s: Store, instance: u32, body: u32, args: [u64]) -> u64 fails { Trap } {
+    if s.stack.is_empty() { s.stack = Vec.filled(STACK, 0u64) }
+    let base = s.top.to_u64()
+    let b = s.bodies[body]
+    if base + b.frame.to_u64() + 1 > STACK || s.frames.len() + 2 > MAX_FRAMES { fail Trap.TooDeep }
+    for i in 0..args.len { s.stack[base + i] = args[i] }
+    for i in args.len..b.locals.to_u64() { s.stack[base + i] = 0 }
+    // Who waits below, and a mark that has nowhere to go on.
+    s.frames.push(Frame { pc: s.pc, base: s.base, instance: s.instance })
+    s.frames.push(Frame { pc: 0, base: s.top, instance: 0 })
+    s.pc = b.at
+    s.base = base.to_u32()
+    s.instance = instance
+    base
+}
+
+/// Runs until the call is over or something from outside is wanted.
+pub fn Store.go_on(mut s: Store) -> Stop {
+    loop {
+        let memory = s.instances[s.instance].memories.get_cloned(0)
+        let bytes: Vec<u8> = if memory is .Some(m) { std.mem.take(mut s.memories[m].bytes) } else { [] }
+        let code = std.mem.take(mut s.code)
+        let stack = std.mem.take(mut s.stack)
+        let halt = run(mut s, code, mut stack, mut bytes)
+        s.code = move code
+        s.stack = move stack
+        if memory is .Some(m) { s.memories[m].bytes = move bytes }
+        match halt {
+            .Stop(x) => return x
+            .Turn => {}
+            .Grow(at) => {
+                let more = s.stack[at].to_u32()
+                let old = if memory is .Some(m) { s.memories[m].grow(more) } else { Option<u32>.None }
+                s.stack[at] = (old ?? std.u32.MAX).to_u64()
+            }
+        }
+    }
+}
+
+/// Forgets the calls above `depth`: one of them trapped, or something from outside failed.
+pub fn Store.give_up(mut s: Store, depth: u64) {
+    if s.frames.len() < depth + 2 { return }
+    s.top = s.frames[depth + 1].base
+    s.come_back(s.frames[depth])
+    s.frames.truncate(depth)
+}
+
+fn Store.come_back(mut s: Store, f: Frame) {
+    s.pc = f.pc
+    s.base = f.base
+    s.instance = f.instance
+}
+
+pub fn Store.at(s: Store, place: u64) -> u64 { s.stack[place] }
+
+pub fn Store.put(mut s: Store, place: u64, v: u64) { s.stack[place] = v }
+
+// --- The loop -----------------------------------------------------------------------------------
+
+/// A function from outside is wanted.
+@inline(never)
+fn Store.leave(mut s: Store, func: u32, at: u64, pc: u64, base: u64) -> Halt {
+    let kind = s.signature(s.funcs[func].signature)
+    let room = std.num.max(kind.params.len(), kind.results.len())
+    s.pc = pc.to_u32()
+    s.base = base.to_u32()
+    s.top = (at + room).to_u32()
+    .Stop(.Outside(func, at))
+}
+
+/// The function that a table has at a place, if it has this signature.
+fn Store.in_table(s: Store, table: u64, i: u64, signature: u64) -> u32 fails { Trap } {
+    let t = s.instances[s.instance].tables[table]
+    if i >= s.tables[t].items.len() { fail Trap.Table }
+    let v = s.tables[t].items[i]
+    if v == 0 { fail Trap.NoFunction }
+    let func = (v - 1).to_u32()
+    if s.funcs[func].signature.to_u64() != signature { fail Trap.WrongFunction }
+    func
+}
+
+@inline(always)
+priv fn bit(x: bool) -> u64 { if x { 1 } else { 0 } }
+
+@inline(always)
+priv fn small(x: u64) -> i32 { x.to_u16().to_i16().to_i32() }
+
+/// NaN if one of them is. `-0` is less than `0`.
+priv fn least(x: f64, y: f64) -> f64 { if x.is_nan() || y.is_nan() { x + y } else if x == y { if x.to_bits() >> 63 != 0 { x } else { y } } else if x < y { x } else { y } }
+
+/// A sum makes every NaN a quiet one.
+priv fn nearest(x: f64) -> f64 { if x.is_nan() { x + x } else { x.round_ties_even() } }
+
+priv fn greatest(x: f64, y: f64) -> f64 { if x.is_nan() || y.is_nan() { x + y } else if x == y { if x.to_bits() >> 63 != 0 { y } else { x } } else if x > y { x } else { y } }
+
+@inline(never)
+@overflow(wrap)
+priv fn run(mut s: Store, code: [u64], mut stack: [u64], mut mem: [u8]) -> Halt {
+    let pc = s.pc.to_u64()
+    let base = s.base.to_u64()
+    loop {
+        let w = code[pc]
+        pc += 1
+        let a = base + (w >> 16 & 0xFFFF)
+        let b = base + (w >> 32 & 0xFFFF)
+        let c = base + (w >> 48)
+        match Op.at(w & 0xFFFF) {
+            .Move => { stack[a] = stack[b] }
+            .Small => { stack[a] = w >> 32 }
+            .Const => {
+                stack[a] = code[pc]
+                pc += 1
+            }
+            .Select => if stack[c] == 0 { stack[a] = stack[b] }
+            .GetGlobal => { stack[a] = s.globals[s.instances[s.instance].globals[w >> 32]].value }
+            .SetGlobal => { s.globals[s.instances[s.instance].globals[w >> 32]].value = stack[a] }
+            .RefFunc => { stack[a] = s.instances[s.instance].funcs[w >> 32].to_u64() + 1 }
+            .IsNull => {
+                stack[a] = bit(stack[b] == code[pc])
+                pc += 1
+            }
+
+            // --- The way through the code
+            .Jump => pc = code[pc]
+            .JumpIf => pc = if stack[a] != 0 { code[pc] } else { pc + 1 }
+            .JumpIfNot => pc = if stack[a] == 0 { code[pc] } else { pc + 1 }
+            .JumpEq => pc = if stack[a] == stack[b] { code[pc] } else { pc + 1 }
+            .JumpNe => pc = if stack[a] != stack[b] { code[pc] } else { pc + 1 }
+            .JumpLtS => pc = if stack[a].to_i32() < stack[b].to_i32() { code[pc] } else { pc + 1 }
+            .JumpGeS => pc = if stack[a].to_i32() >= stack[b].to_i32() { code[pc] } else { pc + 1 }
+            .JumpLtU => pc = if stack[a] < stack[b] { code[pc] } else { pc + 1 }
+            .JumpGeU => pc = if stack[a] >= stack[b] { code[pc] } else { pc + 1 }
+            .JumpEqK => pc = if stack[a].to_i32() == small(w >> 32) { code[pc] } else { pc + 1 }
+            .JumpNeK => pc = if stack[a].to_i32() != small(w >> 32) { code[pc] } else { pc + 1 }
+            .JumpLtSK => pc = if stack[a].to_i32() < small(w >> 32) { code[pc] } else { pc + 1 }
+            .JumpGeSK => pc = if stack[a].to_i32() >= small(w >> 32) { code[pc] } else { pc + 1 }
+            .JumpLtUK => pc = if stack[a].to_u32() < small(w >> 32).to_u32() { code[pc] } else { pc + 1 }
+            .JumpGeUK => pc = if stack[a].to_u32() >= small(w >> 32).to_u32() { code[pc] } else { pc + 1 }
+            .JumpGtSK => pc = if stack[a].to_i32() > small(w >> 32) { code[pc] } else { pc + 1 }
+            .JumpLeSK => pc = if stack[a].to_i32() <= small(w >> 32) { code[pc] } else { pc + 1 }
+            .JumpGtUK => pc = if stack[a].to_u32() > small(w >> 32).to_u32() { code[pc] } else { pc + 1 }
+            .JumpLeUK => pc = if stack[a].to_u32() <= small(w >> 32).to_u32() { code[pc] } else { pc + 1 }
+            .Table => pc = code[pc + std.num.min(stack[a], w >> 32)]
+            .Call => {
+                let callee = s.bodies[code[pc]]
+                if a + callee.frame.to_u64() > stack.len || s.frames.len() >= MAX_FRAMES { return .Stop(.Trapped(.TooDeep)) }
+                s.frames.push(Frame { pc: (pc + 1).to_u32(), base: base.to_u32(), instance: s.instance })
+                for i in a + callee.params.to_u64()..a + callee.locals.to_u64() { stack[i] = 0 }
+                pc = callee.at.to_u64()
+                base = a
+            }
+            .CallOuter | .CallTable => {
+                let func: u32 = if Op.at(w & 0xFFFF) == .CallOuter { s.instances[s.instance].funcs[code[pc]] } else {
+                    s.in_table(w >> 48, stack[b], code[pc]) catch { t => return .Stop(.Trapped(t)) }
+                }
+                pc += 1
+                let .Own(body, instance) = s.funcs[func].kind else { return s.leave(func, a, pc, base) }
+                let callee = s.bodies[body]
+                if a + callee.frame.to_u64() > stack.len || s.frames.len() >= MAX_FRAMES { return .Stop(.Trapped(.TooDeep)) }
+                s.frames.push(Frame { pc: pc.to_u32(), base: base.to_u32(), instance: s.instance })
+                for i in a + callee.params.to_u64()..a + callee.locals.to_u64() { stack[i] = 0 }
+                pc = callee.at.to_u64()
+                base = a
+                if instance != s.instance {
+                    s.pc = pc.to_u32()
+                    s.base = base.to_u32()
+                    s.instance = instance
+                    return .Turn
+                }
+            }
+            .Return => {
+                let f = s.frames.try_pop() ?? return .Stop(.Trapped(.Unreachable))
+                if f.pc == 0 {
+                    s.top = f.base
+                    if s.frames.try_pop() is .Some(below) { s.come_back(below) }
+                    return .Stop(.Done)
+                }
+                pc = f.pc.to_u64()
+                base = f.base.to_u64()
+                if f.instance != s.instance {
+                    s.come_back(f)
+                    return .Turn
+                }
+            }
+            .Unreachable => return .Stop(.Trapped(.Unreachable))
+
+            // --- Memory
+            .Load8U => {
+                let at = stack[b] + (w >> 48)
+                if at + 1 > mem.len { return .Stop(.Trapped(.Memory)) }
+                stack[a] = mem[at].to_u64()
+            }
+            .Load8S32 => {
+                let at = stack[b] + (w >> 48)
+                if at + 1 > mem.len { return .Stop(.Trapped(.Memory)) }
+                stack[a] = mem[at].to_i8().to_i32().to_u32().to_u64()
+            }
+            .Load8S64 => {
+                let at = stack[b] + (w >> 48)
+                if at + 1 > mem.len { return .Stop(.Trapped(.Memory)) }
+                stack[a] = mem[at].to_i8().to_i64().to_u64()
+            }
+            .Load16U => {
+                let at = stack[b] + (w >> 48)
+                if at + 2 > mem.len { return .Stop(.Trapped(.Memory)) }
+                stack[a] = std.bytes.load_u16_le(mem, at).to_u64()
+            }
+            .Load16S32 => {
+                let at = stack[b] + (w >> 48)
+                if at + 2 > mem.len { return .Stop(.Trapped(.Memory)) }
+                stack[a] = std.bytes.load_i16_le(mem, at).to_i32().to_u32().to_u64()
+            }
+            .Load16S64 => {
+                let at = stack[b] + (w >> 48)
+                if at + 2 > mem.len { return .Stop(.Trapped(.Memory)) }
+                stack[a] = std.bytes.load_i16_le(mem, at).to_i64().to_u64()
+            }
+            .Load32U => {
+                let at = stack[b] + (w >> 48)
+                if at + 4 > mem.len { return .Stop(.Trapped(.Memory)) }
+                stack[a] = std.bytes.load_u32_le(mem, at).to_u64()
+            }
+            .Load32S64 => {
+                let at = stack[b] + (w >> 48)
+                if at + 4 > mem.len { return .Stop(.Trapped(.Memory)) }
+                stack[a] = std.bytes.load_i32_le(mem, at).to_i64().to_u64()
+            }
+            .Load64 => {
+                let at = stack[b] + (w >> 48)
+                if at + 8 > mem.len { return .Stop(.Trapped(.Memory)) }
+                stack[a] = std.bytes.load_u64_le(mem, at)
+            }
+            .Store8 => {
+                let at = stack[b] + (w >> 48)
+                if at + 1 > mem.len { return .Stop(.Trapped(.Memory)) }
+                mem[at] = stack[a].to_u8()
+            }
+            .Store16 => {
+                let at = stack[b] + (w >> 48)
+                if at + 2 > mem.len { return .Stop(.Trapped(.Memory)) }
+                std.bytes.store_u16_le_slice(mut mem, at, stack[a].to_u16())
+            }
+            .Store32 => {
+                let at = stack[b] + (w >> 48)
+                if at + 4 > mem.len { return .Stop(.Trapped(.Memory)) }
+                std.bytes.store_u32_le_slice(mut mem, at, stack[a].to_u32())
+            }
+            .Store64 => {
+                let at = stack[b] + (w >> 48)
+                if at + 8 > mem.len { return .Stop(.Trapped(.Memory)) }
+                std.bytes.store_u64_le_slice(mut mem, at, stack[a])
+            }
+            .Offset => {
+                stack[a] = stack[b] + code[pc]
+                pc += 1
+            }
+            .MemorySize => { stack[a] = mem.len / PAGE }
+            .MemoryGrow => {
+                s.pc = pc.to_u32()
+                s.base = base.to_u32()
+                return .Grow(a)
+            }
+            .MemoryCopy => {
+                let (to, from, n) = (stack[a], stack[a + 1], stack[a + 2])
+                if to + n > mem.len || from + n > mem.len { return .Stop(.Trapped(.Memory)) }
+                std.slice.copy_within(mut mem, to, from, n)
+            }
+            .MemoryFill => {
+                let (to, n) = (stack[a], stack[a + 2])
+                if to + n > mem.len { return .Stop(.Trapped(.Memory)) }
+                let v = stack[a + 1].to_u8()
+                for i in to..to + n { mem[i] = v }
+            }
+            .MemoryInit => {
+                let (to, from, n) = (stack[a], stack[a + 1], stack[a + 2])
+                let data: view Vec<u8> = s.instances[s.instance].data[w >> 32 & 0xFFFF]
+                if to + n > mem.len || from + n > data.len() { return .Stop(.Trapped(.Memory)) }
+                for i in 0..n { mem[to + i] = data[from + i] }
+            }
+            .DropData => { s.instances[s.instance].data[w >> 32 & 0xFFFF] = [] }
+
+            // --- Tables
+            .TableGet => {
+                let t = s.instances[s.instance].tables[w >> 48]
+                stack[a] = s.tables[t].items.get_cloned(stack[b]) ?? return .Stop(.Trapped(.Table))
+            }
+            .TableSet => {
+                let t = s.instances[s.instance].tables[w >> 48]
+                if stack[b] >= s.tables[t].items.len() { return .Stop(.Trapped(.Table)) }
+                s.tables[t].items[stack[b]] = stack[a]
+            }
+            .TableSize => { stack[a] = s.tables[s.instances[s.instance].tables[w >> 48]].items.len() }
+            .TableGrow => {
+                let t = s.instances[s.instance].tables[w >> 48]
+                stack[a] = (s.tables[t].grow(stack[a + 1].to_u32(), stack[a]) ?? std.u32.MAX).to_u64()
+            }
+            .TableCopy | .TableFill | .TableInit => {
+                if s.move_items(Op.at(w & 0xFFFF), w >> 32 & 0xFFFF, w >> 48, stack[a], stack[a + 1], stack[a + 2]) is .Some(t) { return .Stop(.Trapped(t)) }
+            }
+            .DropElements => { s.instances[s.instance].elements[w >> 32 & 0xFFFF] = [] }
+
+            // --- Sums
+            .I32AddK => { stack[a] = (stack[b].to_i32() + small(w >> 48)).to_u32().to_u64() }
+            .I32MulK => { stack[a] = (stack[b].to_i32() * small(w >> 48)).to_u32().to_u64() }
+            .I32AndK => { stack[a] = stack[b] & small(w >> 48).to_u32().to_u64() }
+            .I32ShlK => { stack[a] = (stack[b].to_u32() << (w >> 48).to_u32()).to_u64() }
+            .I32ShrSK => { stack[a] = (stack[b].to_i32() >> (w >> 48).to_i32()).to_u32().to_u64() }
+            .I32ShrUK => { stack[a] = stack[b] >> (w >> 48) }
+            .I64AddK => { stack[a] = stack[b] + small(w >> 48).to_i64().to_u64() }
+            .I64AndK => { stack[a] = stack[b] & small(w >> 48).to_i64().to_u64() }
+            .I64ShlK => { stack[a] = stack[b] << (w >> 48) }
+            .I64ShrSK => { stack[a] = (stack[b].to_i64() >> (w >> 48).to_i64()).to_u64() }
+            .I64ShrUK => { stack[a] = stack[b] >> (w >> 48) }
+
+            .I32Eqz => { stack[a] = bit(stack[b] == 0) }
+            .I32Eq => { stack[a] = bit(stack[b] == stack[c]) }
+            .I32Ne => { stack[a] = bit(stack[b] != stack[c]) }
+            .I32LtS => { stack[a] = bit(stack[b].to_i32() < stack[c].to_i32()) }
+            .I32LtU => { stack[a] = bit(stack[b] < stack[c]) }
+            .I32GtS => { stack[a] = bit(stack[b].to_i32() > stack[c].to_i32()) }
+            .I32GtU => { stack[a] = bit(stack[b] > stack[c]) }
+            .I32LeS => { stack[a] = bit(stack[b].to_i32() <= stack[c].to_i32()) }
+            .I32LeU => { stack[a] = bit(stack[b] <= stack[c]) }
+            .I32GeS => { stack[a] = bit(stack[b].to_i32() >= stack[c].to_i32()) }
+            .I32GeU => { stack[a] = bit(stack[b] >= stack[c]) }
+            .I64Eqz => { stack[a] = bit(stack[b] == 0) }
+            .I64Eq => { stack[a] = bit(stack[b] == stack[c]) }
+            .I64Ne => { stack[a] = bit(stack[b] != stack[c]) }
+            .I64LtS => { stack[a] = bit(stack[b].to_i64() < stack[c].to_i64()) }
+            .I64LtU => { stack[a] = bit(stack[b] < stack[c]) }
+            .I64GtS => { stack[a] = bit(stack[b].to_i64() > stack[c].to_i64()) }
+            .I64GtU => { stack[a] = bit(stack[b] > stack[c]) }
+            .I64LeS => { stack[a] = bit(stack[b].to_i64() <= stack[c].to_i64()) }
+            .I64LeU => { stack[a] = bit(stack[b] <= stack[c]) }
+            .I64GeS => { stack[a] = bit(stack[b].to_i64() >= stack[c].to_i64()) }
+            .I64GeU => { stack[a] = bit(stack[b] >= stack[c]) }
+            .F32Eq => { stack[a] = bit(std.f32.from_bits(stack[b].to_u32()) == std.f32.from_bits(stack[c].to_u32())) }
+            .F32Ne => { stack[a] = bit(std.f32.from_bits(stack[b].to_u32()) != std.f32.from_bits(stack[c].to_u32())) }
+            .F32Lt => { stack[a] = bit(std.f32.from_bits(stack[b].to_u32()) < std.f32.from_bits(stack[c].to_u32())) }
+            .F32Gt => { stack[a] = bit(std.f32.from_bits(stack[b].to_u32()) > std.f32.from_bits(stack[c].to_u32())) }
+            .F32Le => { stack[a] = bit(std.f32.from_bits(stack[b].to_u32()) <= std.f32.from_bits(stack[c].to_u32())) }
+            .F32Ge => { stack[a] = bit(std.f32.from_bits(stack[b].to_u32()) >= std.f32.from_bits(stack[c].to_u32())) }
+            .F64Eq => { stack[a] = bit(std.f64.from_bits(stack[b]) == std.f64.from_bits(stack[c])) }
+            .F64Ne => { stack[a] = bit(std.f64.from_bits(stack[b]) != std.f64.from_bits(stack[c])) }
+            .F64Lt => { stack[a] = bit(std.f64.from_bits(stack[b]) < std.f64.from_bits(stack[c])) }
+            .F64Gt => { stack[a] = bit(std.f64.from_bits(stack[b]) > std.f64.from_bits(stack[c])) }
+            .F64Le => { stack[a] = bit(std.f64.from_bits(stack[b]) <= std.f64.from_bits(stack[c])) }
+            .F64Ge => { stack[a] = bit(std.f64.from_bits(stack[b]) >= std.f64.from_bits(stack[c])) }
+            .I32Clz => { stack[a] = stack[b].to_u32().leading_zeros().to_u64() }
+            .I32Ctz => { stack[a] = stack[b].to_u32().trailing_zeros().to_u64() }
+            .I32Popcnt => { stack[a] = stack[b].popcount() }
+            .I32Add => { stack[a] = (stack[b].to_u32() + stack[c].to_u32()).to_u64() }
+            .I32Sub => { stack[a] = (stack[b].to_u32() - stack[c].to_u32()).to_u64() }
+            .I32Mul => { stack[a] = (stack[b].to_u32() * stack[c].to_u32()).to_u64() }
+            .I32DivS => {
+                if stack[c] == 0 { return .Stop(.Trapped(.DivideByZero)) }
+                let (x, y) = (stack[b].to_i32(), stack[c].to_i32())
+                if y == -1 && x == std.i32.MIN { return .Stop(.Trapped(.DivideTooLarge)) }
+                stack[a] = (x / y).to_u32().to_u64()
+            }
+            .I32DivU => {
+                if stack[c] == 0 { return .Stop(.Trapped(.DivideByZero)) }
+                stack[a] = stack[b] / stack[c]
+            }
+            .I32RemS => {
+                if stack[c] == 0 { return .Stop(.Trapped(.RemainderByZero)) }
+                let (x, y) = (stack[b].to_i32(), stack[c].to_i32())
+                stack[a] = if y == -1 { 0 } else { (x % y).to_u32().to_u64() }
+            }
+            .I32RemU => {
+                if stack[c] == 0 { return .Stop(.Trapped(.RemainderByZero)) }
+                stack[a] = stack[b] % stack[c]
+            }
+            .I32And => { stack[a] = stack[b] & stack[c] }
+            .I32Or => { stack[a] = stack[b] | stack[c] }
+            .I32Xor => { stack[a] = stack[b] ^ stack[c] }
+            .I32Shl => { stack[a] = (stack[b].to_u32() << (stack[c].to_u32() & 31)).to_u64() }
+            .I32ShrS => { stack[a] = (stack[b].to_i32() >> (stack[c].to_i32() & 31)).to_u32().to_u64() }
+            .I32ShrU => { stack[a] = stack[b] >> (stack[c] & 31) }
+            .I32Rotl => { stack[a] = stack[b].to_u32().rotate_left(stack[c].to_u32()).to_u64() }
+            .I32Rotr => { stack[a] = stack[b].to_u32().rotate_right(stack[c].to_u32()).to_u64() }
+            .I64Clz => { stack[a] = stack[b].leading_zeros() }
+            .I64Ctz => { stack[a] = stack[b].trailing_zeros() }
+            .I64Popcnt => { stack[a] = stack[b].popcount() }
+            .I64Add => { stack[a] = stack[b] + stack[c] }
+            .I64Sub => { stack[a] = stack[b] - stack[c] }
+            .I64Mul => { stack[a] = stack[b] * stack[c] }
+            .I64DivS => {
+                if stack[c] == 0 { return .Stop(.Trapped(.DivideByZero)) }
+                let (x, y) = (stack[b].to_i64(), stack[c].to_i64())
+                if y == -1 && x == std.i64.MIN { return .Stop(.Trapped(.DivideTooLarge)) }
+                stack[a] = (x / y).to_u64()
+            }
+            .I64DivU => {
+                if stack[c] == 0 { return .Stop(.Trapped(.DivideByZero)) }
+                stack[a] = stack[b] / stack[c]
+            }
+            .I64RemS => {
+                if stack[c] == 0 { return .Stop(.Trapped(.RemainderByZero)) }
+                let (x, y) = (stack[b].to_i64(), stack[c].to_i64())
+                stack[a] = if y == -1 { 0 } else { (x % y).to_u64() }
+            }
+            .I64RemU => {
+                if stack[c] == 0 { return .Stop(.Trapped(.RemainderByZero)) }
+                stack[a] = stack[b] % stack[c]
+            }
+            .I64And => { stack[a] = stack[b] & stack[c] }
+            .I64Or => { stack[a] = stack[b] | stack[c] }
+            .I64Xor => { stack[a] = stack[b] ^ stack[c] }
+            .I64Shl => { stack[a] = stack[b] << (stack[c] & 63) }
+            .I64ShrS => { stack[a] = (stack[b].to_i64() >> (stack[c] & 63).to_i64()).to_u64() }
+            .I64ShrU => { stack[a] = stack[b] >> (stack[c] & 63) }
+            .I64Rotl => { stack[a] = stack[b].rotate_left(stack[c]) }
+            .I64Rotr => { stack[a] = stack[b].rotate_right(stack[c]) }
+            .F32Abs => { stack[a] = stack[b] & 0x7FFF_FFFF }
+            .F32Neg => { stack[a] = stack[b] ^ 0x8000_0000 }
+            .F32Ceil => { stack[a] = std.f32.from_bits(stack[b].to_u32()).ceil().to_bits().to_u64() }
+            .F32Floor => { stack[a] = std.f32.from_bits(stack[b].to_u32()).floor().to_bits().to_u64() }
+            .F32Trunc => { stack[a] = std.f32.from_bits(stack[b].to_u32()).trunc().to_bits().to_u64() }
+            .F32Nearest => { stack[a] = nearest(std.f32.from_bits(stack[b].to_u32()).to_f64()).to_f32().to_bits().to_u64() }
+            .F32Sqrt => { stack[a] = std.f32.from_bits(stack[b].to_u32()).sqrt().to_bits().to_u64() }
+            .F32Add => { stack[a] = (std.f32.from_bits(stack[b].to_u32()) + std.f32.from_bits(stack[c].to_u32())).to_bits().to_u64() }
+            .F32Sub => { stack[a] = (std.f32.from_bits(stack[b].to_u32()) - std.f32.from_bits(stack[c].to_u32())).to_bits().to_u64() }
+            .F32Mul => { stack[a] = (std.f32.from_bits(stack[b].to_u32()) * std.f32.from_bits(stack[c].to_u32())).to_bits().to_u64() }
+            .F32Div => { stack[a] = (std.f32.from_bits(stack[b].to_u32()) / std.f32.from_bits(stack[c].to_u32())).to_bits().to_u64() }
+            .F32Min => { stack[a] = least(std.f32.from_bits(stack[b].to_u32()).to_f64(), std.f32.from_bits(stack[c].to_u32()).to_f64()).to_f32().to_bits().to_u64() }
+            .F32Max => { stack[a] = greatest(std.f32.from_bits(stack[b].to_u32()).to_f64(), std.f32.from_bits(stack[c].to_u32()).to_f64()).to_f32().to_bits().to_u64() }
+            .F32Copysign => { stack[a] = stack[b] & 0x7FFF_FFFF | stack[c] & 0x8000_0000 }
+            .F64Abs => { stack[a] = stack[b] & 0x7FFF_FFFF_FFFF_FFFF }
+            .F64Neg => { stack[a] = stack[b] ^ 1 << 63 }
+            .F64Ceil => { stack[a] = std.f64.from_bits(stack[b]).ceil().to_bits() }
+            .F64Floor => { stack[a] = std.f64.from_bits(stack[b]).floor().to_bits() }
+            .F64Trunc => { stack[a] = std.f64.from_bits(stack[b]).trunc().to_bits() }
+            .F64Nearest => { stack[a] = nearest(std.f64.from_bits(stack[b])).to_bits() }
+            .F64Sqrt => { stack[a] = std.f64.from_bits(stack[b]).sqrt().to_bits() }
+            .F64Add => { stack[a] = (std.f64.from_bits(stack[b]) + std.f64.from_bits(stack[c])).to_bits() }
+            .F64Sub => { stack[a] = (std.f64.from_bits(stack[b]) - std.f64.from_bits(stack[c])).to_bits() }
+            .F64Mul => { stack[a] = (std.f64.from_bits(stack[b]) * std.f64.from_bits(stack[c])).to_bits() }
+            .F64Div => { stack[a] = (std.f64.from_bits(stack[b]) / std.f64.from_bits(stack[c])).to_bits() }
+            .F64Min => { stack[a] = least(std.f64.from_bits(stack[b]), std.f64.from_bits(stack[c])).to_bits() }
+            .F64Max => { stack[a] = greatest(std.f64.from_bits(stack[b]), std.f64.from_bits(stack[c])).to_bits() }
+            .F64Copysign => { stack[a] = stack[b] & 0x7FFF_FFFF_FFFF_FFFF | stack[c] & (1 << 63) }
+            .I32WrapI64 => { stack[a] = stack[b] & 0xFFFF_FFFF }
+            .I32TruncF32S => {
+                let x = std.f32.from_bits(stack[b].to_u32()).to_f64()
+                if !(x > -2147483649.0 && x < 2147483648.0) { return .Stop(.Trapped(.NoInteger)) }
+                stack[a] = x.to_i32().to_u32().to_u64()
+            }
+            .I32TruncF32U => {
+                let x = std.f32.from_bits(stack[b].to_u32()).to_f64()
+                if !(x > -1.0 && x < 4294967296.0) { return .Stop(.Trapped(.NoInteger)) }
+                stack[a] = x.to_u32().to_u64()
+            }
+            .I32TruncF64S => {
+                let x = std.f64.from_bits(stack[b])
+                if !(x > -2147483649.0 && x < 2147483648.0) { return .Stop(.Trapped(.NoInteger)) }
+                stack[a] = x.to_i32().to_u32().to_u64()
+            }
+            .I32TruncF64U => {
+                let x = std.f64.from_bits(stack[b])
+                if !(x > -1.0 && x < 4294967296.0) { return .Stop(.Trapped(.NoInteger)) }
+                stack[a] = x.to_u32().to_u64()
+            }
+            .I64ExtendI32S => { stack[a] = stack[b].to_i32().to_i64().to_u64() }
+            .I64ExtendI32U => { stack[a] = stack[b] }
+            .I64TruncF32S => {
+                let x = std.f32.from_bits(stack[b].to_u32()).to_f64()
+                if !(x > -9223372036854777856.0 && x < 9223372036854775808.0) { return .Stop(.Trapped(.NoInteger)) }
+                stack[a] = x.to_i64().to_u64()
+            }
+            .I64TruncF32U => {
+                let x = std.f32.from_bits(stack[b].to_u32()).to_f64()
+                if !(x > -1.0 && x < 18446744073709551616.0) { return .Stop(.Trapped(.NoInteger)) }
+                stack[a] = x.to_u64()
+            }
+            .I64TruncF64S => {
+                let x = std.f64.from_bits(stack[b])
+                if !(x > -9223372036854777856.0 && x < 9223372036854775808.0) { return .Stop(.Trapped(.NoInteger)) }
+                stack[a] = x.to_i64().to_u64()
+            }
+            .I64TruncF64U => {
+                let x = std.f64.from_bits(stack[b])
+                if !(x > -1.0 && x < 18446744073709551616.0) { return .Stop(.Trapped(.NoInteger)) }
+                stack[a] = x.to_u64()
+            }
+            .F32ConvertI32S => { stack[a] = stack[b].to_i32().to_f32().to_bits().to_u64() }
+            .F32ConvertI32U => { stack[a] = stack[b].to_u32().to_f32().to_bits().to_u64() }
+            .F32ConvertI64S => { stack[a] = stack[b].to_i64().to_f32().to_bits().to_u64() }
+            .F32ConvertI64U => { stack[a] = stack[b].to_f32().to_bits().to_u64() }
+            .F32DemoteF64 => { stack[a] = std.f64.from_bits(stack[b]).to_f32().to_bits().to_u64() }
+            .F64ConvertI32S => { stack[a] = stack[b].to_i32().to_f64().to_bits() }
+            .F64ConvertI32U => { stack[a] = stack[b].to_u32().to_f64().to_bits() }
+            .F64ConvertI64S => { stack[a] = stack[b].to_i64().to_f64().to_bits() }
+            .F64ConvertI64U => { stack[a] = stack[b].to_f64().to_bits() }
+            .F64PromoteF32 => { stack[a] = std.f32.from_bits(stack[b].to_u32()).to_f64().to_bits() }
+            .I32ReinterpretF32 | .I64ReinterpretF64 | .F32ReinterpretI32 | .F64ReinterpretI64 => { stack[a] = stack[b] }
+            .I32Extend8S => { stack[a] = stack[b].to_i8().to_i32().to_u32().to_u64() }
+            .I32Extend16S => { stack[a] = stack[b].to_i16().to_i32().to_u32().to_u64() }
+            .I64Extend8S => { stack[a] = stack[b].to_i8().to_i64().to_u64() }
+            .I64Extend16S => { stack[a] = stack[b].to_i16().to_i64().to_u64() }
+            .I64Extend32S => { stack[a] = stack[b].to_i32().to_i64().to_u64() }
+            .I32TruncSatF32S => { stack[a] = std.f32.from_bits(stack[b].to_u32()).to_i32().to_u32().to_u64() }
+            .I32TruncSatF32U => { stack[a] = std.f32.from_bits(stack[b].to_u32()).to_u32().to_u64() }
+            .I64TruncSatF32S => { stack[a] = std.f32.from_bits(stack[b].to_u32()).to_i64().to_u64() }
+            .I64TruncSatF32U => { stack[a] = std.f32.from_bits(stack[b].to_u32()).to_u64() }
+            .I32TruncSatF64S => { stack[a] = std.f64.from_bits(stack[b]).to_i32().to_u32().to_u64() }
+            .I32TruncSatF64U => { stack[a] = std.f64.from_bits(stack[b]).to_u32().to_u64() }
+            .I64TruncSatF64S => { stack[a] = std.f64.from_bits(stack[b]).to_i64().to_u64() }
+            .I64TruncSatF64U => { stack[a] = std.f64.from_bits(stack[b]).to_u64() }
+        }
+    }
+}
+
+/// `table.copy`, `table.fill` and `table.init`.
+fn Store.move_items(mut s: Store, op: Op, source: u64, table: u64, to: u64, from: u64, n: u64) -> Option<Trap> {
+    let t = s.instances[s.instance].tables[table]
+    if to + n > s.tables[t].items.len() { return .Some(.Table) }
+    if op == .TableFill {
+        for i in to..to + n { s.tables[t].items[i] = from }
+        return .None
+    }
+    if op == .TableInit {
+        if from + n > s.instances[s.instance].elements[source].len() { return .Some(.Table) }
+        for i in 0..n { s.tables[t].items[to + i] = s.instances[s.instance].elements[source][from + i] }
+        return .None
+    }
+    let f = s.instances[s.instance].tables[source]
+    if from + n > s.tables[f].items.len() { return .Some(.Table) }
+    // They may be the same, and overlap.
+    for i in 0..n {
+        let k = if to <= from { i } else { n - 1 - i }
+        s.tables[t].items[to + k] = s.tables[f].items[from + k]
+    }
+    .None
+}

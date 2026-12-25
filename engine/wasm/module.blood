@@ -1,0 +1,455 @@
+/// WebAssembly: what a module is made of, and how it is read. While a body is read it is checked and turned
+/// into code for the machine in `run.blood`: `build.blood`.
+///
+/// A page has one `Store` with everything it made. Modules, functions, memories and so on are numbers in it.
+/// Has what compilers use today: the first version, and signs, saturating conversions, several results, bulk
+/// memory, references, and sums in start values. Not yet: SIMD, exceptions, threads, garbage-collected types.
+namespace wasm
+
+@derive(Copy, Eq, Hash)
+pub enum Type { I32, I64, F32, F64, Func, Extern }
+
+pub fn Type.is_ref(t: Type) -> bool { t is .Func | .Extern }
+
+@derive(Eq, Hash)
+pub struct Signature { pub params: Vec<Type>, pub results: Vec<Type> }
+
+@derive(Copy, Eq)
+pub struct Limits { pub min: u32, pub max: Option<u32> }
+
+@derive(Copy, Eq)
+pub struct TableType { pub kind: Type, pub limits: Limits }
+
+@derive(Copy, Eq)
+pub struct GlobalType { pub kind: Type, pub changes: bool }
+
+/// Something that modules import and export. In a module the number counts its own ones, in the store all.
+@derive(Copy, Eq)
+pub enum Item { Func(u32), Table(u32), Memory(u32), Global(u32) }
+
+pub struct Import { pub module: str, pub name: str, pub what: Item }
+pub struct Export { pub name: str, pub what: Item }
+
+/// What goes into a table.
+struct Elements { kind: Type, items: Vec<Entry>, place: Place }
+
+/// Nothing, a function, or what a body of `Store.bodies` gives.
+@derive(Copy)
+enum Entry { Null, Func(u32), Value(u32) }
+
+struct Data { bytes: Vec<u8>, place: Place }
+
+/// Where a segment goes at the start, if it does: into which table or memory, and the body that says where there.
+@derive(Copy, Eq)
+enum Place { Nowhere, Declared, At(u32, u32) }
+
+/// All that a module can name, what it imports first.
+pub struct Module {
+    /// As numbers of `Store.signatures`.
+    types: Vec<u32> = []
+    pub imports: Vec<Import> = []
+    pub exports: Vec<Export> = []
+    /// The signature of each function.
+    funcs: Vec<u32> = []
+    pub tables: Vec<TableType> = []
+    pub memories: Vec<Limits> = []
+    pub globals: Vec<GlobalType> = []
+    /// How many functions and globals come from outside.
+    outer_funcs: u64 = 0
+    outer_globals: u64 = 0
+    /// Numbers in `Store.bodies`: of the first of its own functions, and of what gives its own globals their start.
+    first_body: u64 = 0
+    values: Vec<u32> = []
+    start: Option<u32> = .None
+    elements: Vec<Elements> = []
+    data: Vec<Data> = []
+    pub customs: Vec<(str, Vec<u8>)> = []
+    /// How much code and how many bodies there were before it.
+    marks: (u64, u64)
+}
+
+/// The module is wrong at this byte.
+pub struct Bad { pub why: str, pub at: u64 }
+
+/// As in other browsers.
+priv const MAX_TYPES: u64 = 1_000_000
+priv const MAX_ITEMS: u64 = 1_000_000
+priv const MAX_PARAMS: u64 = 1000
+const MAX_LOCALS: u64 = 50_000
+/// Of 64 KB.
+pub const MAX_PAGES: u32 = 65536
+pub const MAX_TABLE: u32 = 10_000_000
+
+// --- Bytes --------------------------------------------------------------------------------------
+
+struct Reader {
+    bytes: Vec<u8>
+    at: u64 = 0
+    /// Where the part ends that is read now.
+    end: u64
+}
+
+fn Reader.bad(r: Reader, why: str) -> Bad { Bad { why: why.clone(), at: r.at } }
+
+@inline
+fn Reader.byte(mut r: Reader) -> u8 fails { Bad } {
+    if r.at >= r.end { fail r.bad("unexpected end") }
+    r.at += 1
+    r.bytes[r.at - 1]
+}
+
+/// A number in groups of seven bits, the low ones first. `bits`: how many it may have.
+fn Reader.leb(mut r: Reader, bits: u32, signed: bool) -> u64 fails { Bad } {
+    let out: u64 = 0
+    let shift: u32 = 0
+    loop {
+        let b = r.byte()?.to_u64()
+        out |= (b & 0x7F) << shift.to_u64()
+        let left = bits - shift
+        shift += 7
+        if left < 7 {
+            // Of the last byte only so many bits count. The others have to go on with the sign, or be 0.
+            if b & 0x80 != 0 { fail r.bad("integer representation too long") }
+            let rest = (b & 0x7F) >> (if signed { left - 1 } else { left }).to_u64()
+            if rest != 0 && !(signed && rest == 0x7F >> (left - 1).to_u64()) { fail r.bad("integer too large") }
+        }
+        if b & 0x80 == 0 {
+            if signed && shift < 64 && b & 0x40 != 0 { out |= std.u64.MAX << shift.to_u64() }
+            return out
+        }
+    }
+}
+
+@inline
+fn Reader.u32(mut r: Reader) -> u32 fails { Bad } {
+    // Nearly all of them are small.
+    if r.at < r.end && r.bytes[r.at] < 0x80 {
+        r.at += 1
+        return r.bytes[r.at - 1].to_u32()
+    }
+    r.leb(32, false)?.to_u32()
+}
+
+/// How many of something follow. Each takes at least a byte, so there can't be more than bytes.
+fn Reader.how_many(mut r: Reader, most: u64) -> u64 fails { Bad } {
+    let n = r.u32()?.to_u64()
+    if n > most { fail r.bad("too many: $n, and no more than $most are possible") }
+    if n > r.end - r.at { fail r.bad("unexpected end") }
+    n
+}
+
+fn Reader.take(mut r: Reader, n: u64) -> Vec<u8> fails { Bad } {
+    if n > r.end - r.at { fail r.bad("unexpected end") }
+    r.at += n
+    r.bytes[r.at - n..r.at].to_vec()
+}
+
+fn Reader.name(mut r: Reader) -> str fails { Bad } {
+    let n = r.u32()?.to_u64()
+    let bytes = r.take(n)?
+    std.text.from_utf8(bytes) catch { _ => fail r.bad("malformed UTF-8 encoding") }
+}
+
+fn Reader.type(mut r: Reader) -> Type fails { Bad } {
+    let b = r.byte()?
+    match b {
+        0x7F => .I32
+        0x7E => .I64
+        0x7D => .F32
+        0x7C => .F64
+        0x70 => .Func
+        0x6F => .Extern
+        0x7B => fail r.bad("SIMD is not supported")
+        // The long way to write the last two.
+        0x63 if r.at < r.end && (r.bytes[r.at] == 0x70 || r.bytes[r.at] == 0x6F) => if r.byte()? == 0x70 { .Func } else { .Extern }
+        0x40 | 0x63 | 0x64 | 0x69 | 0x6A | 0x6B | 0x6C | 0x6D | 0x6E | 0x71 | 0x72 | 0x73 | 0x74 => fail r.bad("typed references are not supported")
+        _ => fail r.bad("malformed value type")
+    }
+}
+
+fn Reader.ref_type(mut r: Reader) -> Type fails { Bad } {
+    let t = r.type()?
+    if !t.is_ref() { fail r.bad("malformed reference type") }
+    t
+}
+
+/// `most`: what a limit may be at the highest.
+fn Reader.limits(mut r: Reader, most: u32, what: str) -> Limits fails { Bad } {
+    let flags = r.byte()?
+    if flags >= 4 && flags < 8 { fail r.bad("64-bit memory is not supported") }
+    if flags == 2 || flags == 3 { fail r.bad("shared memory is not supported") }
+    if flags > 1 { fail r.bad("malformed limits flags") }
+    let min = r.u32()?
+    let max: Option<u32> = if flags == 1 { .Some(r.u32()?) } else { .None }
+    if what == "memory" && (min > most || max is .Some(m) && m > most) { fail r.bad("memory size must be at most 65536 pages (4 GiB)") }
+    if max is .Some(m) && m < min { fail r.bad("size minimum must not be greater than maximum") }
+    if min > most { fail r.bad("the $what is too large") }
+    Limits { min, max }
+}
+
+fn Reader.table_type(mut r: Reader) -> TableType fails { Bad } {
+    let kind = r.ref_type()?
+    TableType { kind, limits: r.limits(std.u32.MAX, "table")? }
+}
+
+fn Reader.global_type(mut r: Reader) -> GlobalType fails { Bad } {
+    let kind = r.type()?
+    let changes = r.byte()?
+    if changes > 1 { fail r.bad("malformed mutability") }
+    GlobalType { kind, changes: changes == 1 }
+}
+
+// --- Modules ------------------------------------------------------------------------------------
+
+/// Reads and checks a module, and answers its number.
+pub fn Store.compile(mut s: Store, move bytes: Vec<u8>) -> u32 fails { Bad } {
+    let marks = (s.code.len(), s.bodies.len())
+    let end = bytes.len()
+    let r = Reader { bytes, end }
+    let made = try s.read_module(mut r)
+    match move made {
+        .Ok(m) => {
+            s.modules.push(move m)
+            (s.modules.len() - 1).to_u32()
+        }
+        .Err(e) => {
+            s.code.truncate(marks.0)
+            s.bodies.truncate(marks.1)
+            fail e
+        }
+    }
+}
+
+fn Store.read_module(mut s: Store, mut r: Reader) -> Module fails { Bad } {
+    let m = Module { marks: (s.code.len(), s.bodies.len()) }
+    if r.end < 4 || r.take(4)? != [0u8, 0x61, 0x73, 0x6D] {
+        r.at = 0
+        fail r.bad("expected magic word 00 61 73 6d")
+    }
+    if r.end < 8 || r.take(4)? != [1u8, 0, 0, 0] {
+        r.at = 4
+        fail r.bad("expected version 01 00 00 00")
+    }
+    let whole = r.end
+    let last: u8 = 0
+    // Which types its own functions have, how many bodies and pieces of data came, and which functions may be named.
+    let own: u64 = 0
+    let bodies: u64 = 0
+    let counted: Option<u64> = .None
+    let named: Set<u32> = Set.new()
+    while r.at < whole {
+        let id = r.byte()?
+        let size = r.u32()?.to_u64()
+        if size > whole - r.at { fail r.bad("length out of bounds") }
+        r.end = r.at + size
+        if id == 0 {
+            let name = r.name()?
+            let rest = r.take(r.end - r.at)?
+            m.customs.push((name, rest))
+            r.end = whole
+            continue
+        }
+        // The count of data comes before the code.
+        let order: u8 = match id { 12 => 10, 10 => 11, 11 => 12, _ => id }
+        if id > 12 { fail r.bad(if id == 13 { "exceptions are not supported" } else { "malformed section id" }) }
+        if order <= last { fail r.bad("unexpected section") }
+        last = order
+        let count = if id == 8 { 0 } else { r.u32()?.to_u64() }
+        if id != 12 && count > r.end - r.at { fail r.bad("unexpected end") }
+        match id {
+            1 => {
+                if count > MAX_TYPES { fail r.bad("too many types") }
+                for _ in 0..count {
+                    if r.byte()? != 0x60 { fail r.bad("this kind of type is not supported") }
+                    let params = r.types()?
+                    let results = r.types()?
+                    m.types.push(s.number_of(params, results))
+                }
+            }
+            2 => for _ in 0..count { r.import(mut m)? }
+            3 => {
+                if m.funcs.len() + count > MAX_ITEMS { fail r.bad("too many functions") }
+                for _ in 0..count { m.funcs.push(r.known_type(m)?) }
+                own = count
+            }
+            4 => for _ in 0..count {
+                m.tables.push(r.table_type()?)
+            }
+            5 => for _ in 0..count { m.memories.push(r.limits(MAX_PAGES, "memory")?) }
+            6 => for _ in 0..count {
+                if m.globals.len() >= MAX_ITEMS { fail r.bad("too many globals") }
+                let g = r.global_type()?
+                m.values.push(s.read_value(mut r, m, g.kind, mut named)?)
+                m.globals.push(g)
+            }
+            7 => {
+                let names: Set<str> = Set.new()
+                for _ in 0..count {
+                    let e = r.export(m)?
+                    if !names.insert(e.name.clone()) { fail r.bad("duplicate export name") }
+                    if e.what is .Func(i) { let _ = named.insert(i) }
+                    m.exports.push(e)
+                }
+            }
+            8 => {
+                let i = r.u32()?
+                if i.to_u64() >= m.funcs.len() { fail r.bad("unknown function $i") }
+                let kind = s.signature(m.funcs[i])
+                if !kind.params.is_empty() || !kind.results.is_empty() { fail r.bad("the start function must have no parameters and no results") }
+                m.start = .Some(i)
+            }
+            9 => for _ in 0..count { m.elements.push(s.read_elements(mut r, m, mut named)?) }
+            10 => {
+                bodies = count
+                if count != own { fail r.bad("function and code section have inconsistent lengths") }
+                m.first_body = s.bodies.len()
+                for i in 0..count {
+                    let n = r.u32()?.to_u64()
+                    if n > r.end - r.at { fail r.bad("unexpected end of section or function") }
+                    let section = r.end
+                    r.end = r.at + n
+                    let _ = s.read_body(mut r, m, m.funcs[m.outer_funcs + i], counted, mut named)?
+                    r.end = section
+                }
+            }
+            11 => {
+                if counted is .Some(n) && n != count { fail r.bad("data count and data section have inconsistent lengths") }
+                for _ in 0..count { m.data.push(s.read_data(mut r, m, mut named)?) }
+            }
+            _ => counted = .Some(count)
+        }
+        if m.memories.len() > 1 { fail r.bad("multiple memories are not supported") }
+        // Instructions have 16 bits for the number of one.
+        if m.tables.len() > 65536 { fail r.bad("too many tables") }
+        if r.at != r.end { fail r.bad("section size mismatch") }
+        r.end = whole
+    }
+    if bodies != own { fail r.bad("function and code section have inconsistent lengths") }
+    if counted is .Some(n) && n != m.data.len() { fail r.bad("data count and data section have inconsistent lengths") }
+    m
+}
+
+fn Reader.types(mut r: Reader) -> Vec<Type> fails { Bad } {
+    let n = r.how_many(MAX_PARAMS)?
+    let out: Vec<Type> = []
+    for _ in 0..n { out.push(r.type()?) }
+    out
+}
+
+/// The signature that a number of a type stands for.
+fn Reader.known_type(mut r: Reader, m: Module) -> u32 fails { Bad } {
+    let i = r.u32()?
+    m.types.get_cloned(i.to_u64()) ?? fail r.bad("unknown type $i")
+}
+
+fn Reader.import(mut r: Reader, mut m: Module) fails { Bad } {
+    let module = r.name()?
+    let name = r.name()?
+    let what: Item = match r.byte()? {
+        0 => {
+            m.funcs.push(r.known_type(m)?)
+            m.outer_funcs += 1
+            .Func((m.funcs.len() - 1).to_u32())
+        }
+        1 => {
+            m.tables.push(r.table_type()?)
+            .Table((m.tables.len() - 1).to_u32())
+        }
+        2 => {
+            m.memories.push(r.limits(MAX_PAGES, "memory")?)
+            .Memory((m.memories.len() - 1).to_u32())
+        }
+        3 => {
+            m.globals.push(r.global_type()?)
+            m.outer_globals += 1
+            .Global((m.globals.len() - 1).to_u32())
+        }
+        4 => fail r.bad("exceptions are not supported")
+        _ => fail r.bad("malformed import kind")
+    }
+    if m.imports.len() >= MAX_ITEMS { fail r.bad("too many imports") }
+    m.imports.push(Import { module, name, what })
+}
+
+fn Reader.export(mut r: Reader, m: Module) -> Export fails { Bad } {
+    let name = r.name()?
+    let kind = r.byte()?
+    let i = r.u32()?
+    let (what, count): (Item, u64) = match kind {
+        0 => (.Func(i), m.funcs.len())
+        1 => (.Table(i), m.tables.len())
+        2 => (.Memory(i), m.memories.len())
+        3 => (.Global(i), m.globals.len())
+        _ => fail r.bad("malformed export kind")
+    }
+    if i.to_u64() >= count { fail r.bad("unknown export $i") }
+    Export { name, what }
+}
+
+/// One of the eight ways to write what goes into a table.
+fn Store.read_elements(mut s: Store, mut r: Reader, m: Module, mut named: Set<u32>) -> Elements fails { Bad } {
+    let flags = r.u32()?
+    if flags > 7 { fail r.bad("malformed elements segment kind") }
+    let place: Place = .Nowhere
+    if flags & 1 == 0 {
+        let table = if flags & 2 != 0 { r.u32()? } else { 0 }
+        if table.to_u64() >= m.tables.len() { fail r.bad("unknown table $table") }
+        place = .At(table, s.read_value(mut r, m, .I32, mut named)?)
+    } else if flags & 2 != 0 {
+        place = .Declared
+    }
+    let kind: Type = .Func
+    if flags & 3 != 0 {
+        if flags & 4 != 0 { kind = r.ref_type()? } else if r.byte()? != 0 { fail r.bad("malformed element kind") }
+    }
+    if place is .At(table, _) && m.tables[table].kind != kind { fail r.bad("type mismatch: the table holds another kind") }
+    let e = Elements { kind, items: [], place }
+    let n = r.how_many(MAX_TABLE.to_u64())?
+    for _ in 0..n {
+        if flags & 4 == 0 {
+            let i = r.u32()?
+            if i.to_u64() >= m.funcs.len() { fail r.bad("unknown function $i") }
+            let _ = named.insert(i)
+            e.items.push(.Func(i))
+            continue
+        }
+        let x = r.short_ref() ?? Entry.Value(s.read_value(mut r, m, kind, mut named)?)
+        if !(x is .Value(_)) && kind != .Func { fail r.bad("type mismatch: the segment holds another kind") }
+        if x is .Func(i) {
+            if i.to_u64() >= m.funcs.len() { fail r.bad("unknown function $i") }
+            let _ = named.insert(i)
+        }
+        e.items.push(x)
+    }
+    e
+}
+
+/// `ref.func i` or `ref.null func`, as nearly all of them are. Reads nothing when it is something else.
+fn Reader.short_ref(mut r: Reader) -> Option<Entry> {
+    let at = r.at
+    let found: Option<Entry> = try {
+        match r.byte()? {
+            0xD2 => {
+                let i = r.u32()?
+                if r.byte()? == 0x0B { .Some(.Func(i)) } else { .None }
+            }
+            0xD0 => if r.byte()? == 0x70 && r.byte()? == 0x0B { .Some(.Null) } else { .None }
+            _ => .None
+        }
+    } catch { Bad { .. } => .None }
+    if found.is_none() { r.at = at }
+    found
+}
+
+fn Store.read_data(mut s: Store, mut r: Reader, m: Module, mut named: Set<u32>) -> Data fails { Bad } {
+    let flags = r.u32()?
+    if flags > 2 { fail r.bad("malformed data segment kind") }
+    let place: Place = .Nowhere
+    if flags != 1 {
+        let memory = if flags == 2 { r.u32()? } else { 0 }
+        if memory.to_u64() >= m.memories.len() { fail r.bad("unknown memory $memory") }
+        place = .At(memory, s.read_value(mut r, m, .I32, mut named)?)
+    }
+    let n = r.u32()?.to_u64()
+    Data { bytes: r.take(n)?, place }
+}

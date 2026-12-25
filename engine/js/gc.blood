@@ -1,31 +1,85 @@
 namespace js
 
-/// Collect after this many bytes at first; later, once the heap doubled. Little enough that programs
-/// which make many short-lived objects find the memory of the last ones still in the processor's cache.
+/// Collect after this many bytes at first; later, after as many as were in use when the collector last looked at everything. Little
+/// enough that programs which make many short-lived objects find the memory of the last ones still in the processor's cache.
 const FIRST_LIMIT: u64 = 8 * 1024 * 1024
 /// And never wait for more than this.
 const LAST_LIMIT: u64 = 1024 * 1024 * 1024
+/// What a shape with a few properties takes.
+const SHAPE_SIZE: u64 = 256
 /// A builtin that calls scripts over and over, when nothing can be collected, has to stop here.
 pub const MAX_DEBT: u64 = 1536 * 1024 * 1024
 
-/// What the collector still has to visit. Tracing only reads the heap and writes here.
+/// A bit for each cell of a kind, by its number.
+pub struct Bits { words: Vec<u64> }
+
+/// For `count` cells, at least one: with `on` in all places, or nowhere but for cell 0, which nobody frees.
+fn Bits.new(count: u64, on: bool) -> Bits {
+    let b = Bits { words: Vec.filled((count + 63) / 64, if on { std.u64.MAX } else { 0 }) }
+    b.words[0] |= 1
+    b
+}
+
+@inline(always)
+@overflow(wrap)
+fn Bits.has(b: Bits, i: u32) -> bool { b.words[(i >> 6).to_u64()] & (1u64 << (i & 63)) != 0 }
+
+/// Answers whether it is new.
+@inline(always)
+@overflow(wrap)
+fn Bits.put(mut b: Bits, i: u32) -> bool {
+    let (at, bit) = ((i >> 6).to_u64(), 1u64 << (i & 63))
+    let old = b.words[at]
+    if old & bit != 0 { return false }
+    b.words[at] = old | bit
+    true
+}
+
+/// There are `count` cells now. All sets for a kind are of one length then.
+@inline(always)
+fn Bits.reach(mut b: Bits, count: u64) { while b.words.len() * 64 < count { b.words.push(0) } }
+
+/// The numbers of those with a bit, in order.
+fn Bits.list(b: Bits) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for w in 0..b.words.len() {
+        let rest = b.words[w]
+        while rest != 0 {
+            out.push((w * 64 + rest.trailing_zeros()).to_u32())
+            rest &= rest - 1
+        }
+    }
+    out
+}
+
+/// What the collector still has to visit, and what it has found to be in use. Tracing only reads the heap and writes here.
 pub struct Marker {
-    objs: Vec<Object>
-    strs: Vec<Str>
-    atoms: Vec<Key>
-    shapes: Vec<u32>
+    objs: Vec<Object> = []
+    strs: Vec<Str> = []
+    atoms: Vec<Key> = []
+    shapes: Vec<u32> = []
+    seen_objs: Bits
+    seen_strs: Bits
+    seen_atoms: Bits
+    seen_shapes: Bits
     /// Weak collections and references in use, and how many of them `drain` has dealt with.
-    weak: Vec<Object>
-    weak_done: u64
+    weak: Vec<Object> = []
+    weak_done: u64 = 0
     /// Values in WeakMaps whose keys nobody was seen to use yet: by the bits of the key, where the
     /// chain starts in `later`.
     waiting: Map<u64, u32>
-    later: Vec<Later>
+    later: Vec<Later> = []
     /// The realms that something in use was made in.
     reached: Vec<bool>
     /// The highest numbers of codes and of names in use.
     code: u32 = 0
     names: u32 = 0
+    /// The bytes of the objects that it visited, of the strings, and of ArrayBuffers.
+    size: u64 = 0
+    text: u64 = 0
+    buffers: u64 = 0
+    /// What `visit_some` read only to have it near.
+    near: u64 = 0
 }
 
 @derive(Copy)
@@ -35,14 +89,9 @@ priv struct Later {
     next: u32
 }
 
+@inline(always)
 pub fn Marker.value(mut m: Marker, v: Value) {
-    if v.is_obj() || v.is_bigint() {
-        m.objs.push(v.as_obj())
-    } else if v.is_str() {
-        m.strs.push(v.as_str())
-    } else if v.is_symbol() {
-        m.atoms.push(v.as_key())
-    }
+    if v.is_obj() || v.is_bigint() { m.object(v.as_obj()) } else if v.is_str() { m.str(v.as_str()) } else if v.is_symbol() { m.key(v.as_key()) }
 }
 
 /// The same for 64 bits that may be a value or anything else.
@@ -53,13 +102,24 @@ pub fn Marker.maybe(mut m: Marker, vm: Vm, bits: u64) {
     if is_one { m.value(v) }
 }
 
-pub fn Marker.object(mut m: Marker, o: Object) { if o.is_some() { m.objs.push(o) } }
+@inline(always)
+pub fn Marker.object(mut m: Marker, o: Object) { if m.seen_objs.put(o.id) { m.objs.push(o) } }
 
-pub fn Marker.str(mut m: Marker, s: Str) { if s != NO_STR { m.strs.push(s) } }
+@inline(always)
+pub fn Marker.str(mut m: Marker, s: Str) { if m.seen_strs.put(s.id) { m.strs.push(s) } }
 
-pub fn Marker.key(mut m: Marker, k: Key) { if k != NO_KEY && !k.is_index() { m.atoms.push(k) } }
+pub fn Marker.key(mut m: Marker, k: Key) { if !k.is_index() && m.seen_atoms.put(k.bits) { m.atoms.push(k) } }
 
 pub fn Marker.values(mut m: Marker, vs: [Value]) { for v in vs { m.value(v) } }
+
+/// Whether it was found to be in use.
+pub fn Marker.has(m: Marker, o: Object) -> bool { m.seen_objs.has(o.id) }
+
+/// The same for whatever a weak collection can have as its key.
+fn Marker.has_value(m: Marker, v: Value) -> bool {
+    if v.is_obj() { return m.seen_objs.has(v.index()) }
+    !v.is_symbol() || m.seen_atoms.has(v.as_key().bits)
+}
 
 /// `key` turned out to be in use, and with it what WeakMaps have for it.
 priv fn Marker.wake(mut m: Marker, key: Value) {
@@ -97,30 +157,18 @@ fn Fresh.go_on(mut f: Fresh, before: [u64; 4], others: bool) {
     for list in mut f.made { if list.cap() > 1 << 20 { list = [] } else { list.clear() } }
 }
 
-/// Which of `count` cells of a kind came after the innermost builtin began to wait.
-priv fn Fresh.came(f: Fresh, kind: u64, count: u64) -> Vec<bool> {
-    let out = Vec.filled(count, false)
-    for id in f.made[kind][f.from[kind]..] { out[id] = true }
+/// The cells of a kind that came after the innermost builtin began to wait.
+priv fn Fresh.came(f: Fresh, kind: u64, count: u64) -> Bits {
+    let out = Bits.new(count, false)
+    for id in f.made[kind][f.from[kind]..] { let _ = out.put(id) }
     out
 }
 
-/// Marks everything that such a builtin may have in its hands.
-priv fn mark_older(vm: Vm, mut m: Marker) {
-    let came = vm.fresh.came(0, vm.objs.len())
-    for i in 1..vm.objs.len() { if !came[i] { m.objs.push(Object { id: i.to_u32() }) } }
-    came = vm.fresh.came(1, vm.strs.len())
-    for i in 1..vm.strs.len() { if !came[i] && !(vm.strs[i].chars is .Free) { m.strs.push(Str { id: i.to_u32() }) } }
-    came = vm.fresh.came(2, vm.atoms.len())
-    for i in 1..vm.atoms.len() { if !came[i] && vm.atoms[i].kind != .Free { m.atoms.push(Key { bits: i.to_u32() }) } }
-    came = vm.fresh.came(3, vm.shapes.len())
-    for i in 1..vm.shapes.len() { if !came[i] { m.shapes.push(i.to_u32()) } }
-}
-
 /// Takes those off the lists that are about to go.
-priv fn forget_fresh(mut vm: Vm) {
+priv fn forget_fresh(mut vm: Vm, m: Marker) {
     for kind in 0..4u64 {
         let from = vm.fresh.from[kind]
-        let kept = [id for id in vm.fresh.made[kind][from..] if match kind { 0 => vm.objs[id].marked, 1 => vm.strs[id].marked, 2 => vm.atoms[id].marked, _ => vm.shapes[id].marked }]
+        let kept = [id for id in vm.fresh.made[kind][from..] if match kind { 0 => m.seen_objs.has(id), 1 => m.seen_strs.has(id), 2 => m.seen_atoms.has(id), _ => m.seen_shapes.has(id) }]
         vm.fresh.made[kind].truncate(from)
         vm.fresh.made[kind].append_copy(kept)
     }
@@ -128,12 +176,27 @@ priv fn forget_fresh(mut vm: Vm) {
 
 /// Frees everything no script, call or part of the page can reach any more. While a builtin waits for a script, only
 /// what came since then: see `Fresh`.
-pub fn collect(mut p: page.Page) {
+pub fn collect(mut p: page.Page) { collect_from(mut p, true) }
+
+/// The same for objects and strings that came since the last collection, of which few are still in use. All others count as in use without
+/// a closer look, until they have become twice as many. That takes a fraction of the time: nobody has to follow what they refer to all
+/// over the memory, only to read them one after the other.
+pub fn collect_new(mut p: page.Page) { collect_from(mut p, p.vm.live > p.vm.live_limit) }
+
+priv fn collect_from(mut p: page.Page, whole: bool) {
     let waits = p.vm.exec.nesting > 0
     let n = p.vm.realms.len()
-    let m = Marker { objs: [], strs: [], atoms: [], shapes: [], weak: [], weak_done: 0, waiting: Map.new(), later: [], reached: Vec.filled(n, false) }
-    mark_roots(p.vm, mut m)
+    let m = Marker {
+        seen_objs: if whole { Bits.new(p.vm.objs.len(), false) } else { std.mem.replace(mut p.vm.kept_objs, Bits { words: [] }) },
+        seen_strs: if whole { Bits.new(p.vm.strs.len(), false) } else { std.mem.replace(mut p.vm.kept_strs, Bits { words: [] }) },
+        seen_atoms: Bits.new(p.vm.atoms.len(), !whole), seen_shapes: Bits.new(p.vm.shapes.len(), !whole),
+        waiting: Map.new(), reached: Vec.filled(n, false),
+    }
+    m.seen_objs.reach(p.vm.objs.len())
+    m.seen_strs.reach(p.vm.strs.len())
     if waits { mark_older(p.vm, mut m) }
+    if waits || !whole { read_seen(p.vm, mut m, whole) }
+    mark_roots(p.vm, mut m)
     // The realms that stay, and the trees outside of their documents that are marked.
     let kept = Vec.filled(n, false)
     let trees: Vec<Set<u32>> = [Set.new() for _ in 0..n]
@@ -141,7 +204,7 @@ pub fn collect(mut p: page.Page) {
     m.reached[home] = true
     let more = true
     while more {
-        drain(mut p.vm, mut m)
+        drain(p.vm, mut m)
         more = false
         for i in 0..n {
             let r = i.to_u8()
@@ -155,14 +218,14 @@ pub fn collect(mut p: page.Page) {
             } else if web.trace_detached(p, mut trees[i], mut m) { more = true }
         }
     }
-    p.vm.forget_dead(m.weak)
-    if waits { forget_fresh(mut p.vm) }
+    p.vm.forget_dead(m)
+    if waits { forget_fresh(mut p.vm, m) }
     for x in p.vm.modules { m.names = std.num.max(m.names, x.names) }
     p.vm.exec.drop_scripts(m.code, m.names)
     // While a builtin waits, everything that is older than its script seems to be in use.
     if !waits { p.vm.exec.code_kept = p.vm.exec.code_size() }
     page.forget_code(mut p)
-    sweep(mut p)
+    sweep(mut p, move m, whole)
     for i in 0..n {
         let r = i.to_u8()
         // Such a builtin may have nodes in its hands too.
@@ -177,6 +240,33 @@ pub fn collect(mut p: page.Page) {
     }
     if p.vm.realm != home { turn(mut p, home) }
     if !waits { p.vm.realms_made = 0 }
+}
+
+/// Everything that a builtin which waits may have in its hands counts as in use.
+priv fn mark_older(vm: Vm, mut m: Marker) {
+    let came = vm.fresh.came(0, vm.objs.len())
+    for w in 0..came.words.len() { m.seen_objs.words[w] |= vm.used_objs.words[w] & ~came.words[w] }
+    came = vm.fresh.came(1, vm.strs.len())
+    for w in 0..came.words.len() { m.seen_strs.words[w] |= vm.used_strs.words[w] & ~came.words[w] }
+    came = vm.fresh.came(2, vm.atoms.len())
+    for w in 0..came.words.len() { m.seen_atoms.words[w] |= ~came.words[w] }
+    came = vm.fresh.came(3, vm.shapes.len())
+    for w in 0..came.words.len() { m.seen_shapes.words[w] |= ~came.words[w] }
+}
+
+/// Visits everything that counts as in use from the start, for what it refers to. What a rope is made of was there before it.
+priv fn read_seen(vm: Vm, mut m: Marker, with_names: bool) {
+    let all = m.seen_objs.list()
+    for k in 0..(all.len() + BATCH - 1) / BATCH { visit_some(vm, all[k * BATCH..std.num.min((k + 1) * BATCH, all.len())], mut m) }
+    if with_names { for i in m.seen_strs.list() { m.key(vm.strs[i].key) } }
+    for i in 1..vm.atoms.len() { if m.seen_atoms.has(i.to_u32()) { m.str(vm.atoms[i].text) } }
+    for i in 1..vm.shapes.len() {
+        if !m.seen_shapes.has(i.to_u32()) { continue }
+        m.object(vm.shapes[i].proto)
+        m.object(vm.shapes[i].names)
+        // One that only one object has can get younger names. Without them all names stay.
+        if with_names { for x in vm.shapes[i].props { m.key(x.key) } }
+    }
 }
 
 priv fn mark_realm(vm: Vm, mut m: Marker) {
@@ -205,35 +295,32 @@ priv fn mark_roots(vm: Vm, mut m: Marker) {
     vm.exec.trace(mut m)
 }
 
-priv fn drain(mut vm: Vm, mut m: Marker) {
+priv fn drain(vm: Vm, mut m: Marker) {
     loop {
-        if m.objs.try_pop() is .Some(o) {
-            if vm.objs[o.id].marked || vm.objs[o.id].kind is .Free { continue }
-            vm.objs[o.id].marked = true
-            m.reached[vm.objs[o.id].realm] = true
-            trace_object(vm, o, mut m)
-            m.wake(o.value())
+        if !m.objs.is_empty() {
+            let some = [o.id for o in m.objs[m.objs.len().saturating_sub(BATCH)..]]
+            m.objs.truncate(m.objs.len() - some.len())
+            visit_some(vm, some, mut m)
+            if !m.waiting.is_empty() { for i in some { m.wake(Object { id: i }.value()) } }
             continue
         }
         if m.shapes.try_pop() is .Some(s) {
-            if vm.shapes[s].marked { continue }
-            vm.shapes[s].marked = true
             m.object(vm.shapes[s].proto)
+            m.object(vm.shapes[s].names)
             for x in vm.shapes[s].props { m.key(x.key) }
             continue
         }
         if m.strs.try_pop() is .Some(s) {
-            if vm.strs[s.id].marked { continue }
-            vm.strs[s.id].marked = true
+            m.text += vm.strs[s.id].chars.size()
             if vm.strs[s.id].chars is .Rope { left, right } {
-                m.strs.push(left)
-                m.strs.push(right)
+                m.str(left)
+                m.str(right)
             }
+            // Or its name would have to forget it, too.
+            m.key(vm.strs[s.id].key)
             continue
         }
         if m.atoms.try_pop() is .Some(k) {
-            if vm.atoms[k.bits].marked { continue }
-            vm.atoms[k.bits].marked = true
             m.str(vm.atoms[k.bits].text)
             m.wake(Value.symbol(k))
             continue
@@ -252,7 +339,7 @@ priv fn drain(mut vm: Vm, mut m: Marker) {
 /// A value in a WeakMap counts only while its key is in use for another reason.
 priv fn trace_weak(vm: Vm, id: u32, mut m: Marker) {
     for e in vm.tables.cells[id].entries {
-        if vm.is_marked(e.key) {
+        if m.has_value(e.key) {
             m.value(e.value)
         } else {
             m.later.push(Later { value: e.value, next: m.waiting.get_cloned(e.key.bits) ?? 0 })
@@ -261,23 +348,34 @@ priv fn trace_weak(vm: Vm, id: u32, mut m: Marker) {
     }
 }
 
-/// `Marker.value`, for the many: what is marked already doesn't have to wait in line.
-@inline(always)
-priv fn trace_value(vm: Vm, v: Value, mut m: Marker) {
-    if v.is_obj() {
-        if !vm.objs[v.index()].marked { m.objs.push(v.as_obj()) }
-    } else if v.is_str() {
-        if !vm.strs[v.index()].marked { m.strs.push(v.as_str()) }
-    } else if !v.is_num() { m.value(v) }
+/// How many objects are looked at together.
+const BATCH: u64 = 16
+
+/// `visit` for a few of them. It asks for the memory of all first, since waiting for one after the other takes longer than the rest.
+priv fn visit_some(vm: Vm, ids: [u32], mut m: Marker) {
+    let near: u64 = 0
+    for i in ids { near ^= vm.objs[i].base.to_u64() }
+    for i in ids {
+        near ^= vm.slots[vm.objs[i].base].bits
+        if !vm.objs[i].items.is_empty() { near ^= vm.objs[i].items[0].bits }
+    }
+    m.near = near
+    for i in ids { visit(vm, Object { id: i }, mut m) }
 }
 
-priv fn trace_object(vm: Vm, o: Object, mut m: Marker) {
+/// Finds what an object refers to. Registers that nobody uses any more can have the number of one that is gone.
+@inline(never)
+priv fn visit(vm: Vm, o: Object, mut m: Marker) {
+    if vm.objs[o.id].kind is .Free { return }
+    m.reached[vm.objs[o.id].realm] = true
     let shape = vm.objs[o.id].shape
-    if !vm.shapes[shape].marked { m.shapes.push(shape) }
+    if m.seen_shapes.put(shape) { m.shapes.push(shape) }
     let base = vm.objs[o.id].base.to_u64()
     // A scope has slots without names, so go by what is reserved.
-    for i in 0..slot_room(vm.objs[o.id].class) { trace_value(vm, vm.slots[base + i], mut m) }
-    for v in vm.objs[o.id].items { trace_value(vm, v, mut m) }
+    let room = slot_room(vm.objs[o.id].class)
+    for i in 0..room { m.value(vm.slots[base + i]) }
+    for v in vm.objs[o.id].items { m.value(v) }
+    m.size += 64 + (room + vm.objs[o.id].items.len()) * 8
     match vm.objs[o.id].kind {
         .Function(f) => {
             m.code = std.num.max(m.code, f.code)
@@ -291,8 +389,15 @@ priv fn trace_object(vm: Vm, o: Object, mut m: Marker) {
         .String(s) => m.str(s)
         .Symbol(k) => m.key(k)
         .BigIntObject(big) => m.object(big)
-        .Map(id) | .Set(id) => vm.tables.cells[id].trace(mut m)
-        .WeakMap(_) | .WeakSet(_) => m.weak.push(o)
+        .Map(id) | .Set(id) => {
+            m.size += vm.tables.cells[id].size()
+            vm.tables.cells[id].trace(mut m)
+        }
+        .WeakMap(id) | .WeakSet(id) => {
+            m.size += vm.tables.cells[id].size()
+            m.weak.push(o)
+        }
+        .Buffer(id) => { m.buffers += vm.buffers.cells[id].bytes.len() }
         .WeakRef { target, turn } => if turn == vm.turn { m.value(target) } else { m.weak.push(o) }
         .Registry(id) => {
             vm.registries.cells[id].trace(mut m)
@@ -324,40 +429,49 @@ priv fn trace_object(vm: Vm, o: Object, mut m: Marker) {
     }
 }
 
-priv fn sweep(mut p: page.Page) {
-    let live: u64 = 0
-    p.vm.buffer_bytes = 0
-    for i in 1..p.vm.objs.len() {
-        if p.vm.objs[i].marked {
-            p.vm.objs[i].marked = false
-            live += 64 + p.vm.objs[i].items.len() * 8 + slot_room(p.vm.objs[i].class) * 8
-            match p.vm.objs[i].kind {
-                .Map(id) | .Set(id) | .WeakMap(id) | .WeakSet(id) => { live += p.vm.tables.cells[id].size() }
-                .Buffer(id) => { p.vm.buffer_bytes += p.vm.buffers.cells[id].bytes.len() }
-                _ => {}
-            }
-        } else if !(p.vm.objs[i].kind is .Free) {
-            free_object(mut p, Object { id: i.to_u32() })
+priv fn sweep(mut p: page.Page, move m: Marker, whole: bool) {
+    for w in 0..p.vm.used_objs.words.len() {
+        let used = p.vm.used_objs.words[w]
+        let dead = used & ~m.seen_objs.words[w]
+        m.seen_objs.words[w] &= used
+        p.vm.used_objs.words[w] = used & ~dead
+        while dead != 0 {
+            free_object(mut p, Object { id: (w * 64 + dead.trailing_zeros()).to_u32() })
+            dead &= dead - 1
         }
     }
-    for s in mut p.vm.index_strs { s = NO_STR }
-    for i in 1..p.vm.strs.len() {
-        if p.vm.strs[i].marked {
-            p.vm.strs[i].marked = false
-            live += p.vm.strs[i].chars.size()
-            // The name it was interned as may be about to go.
-            let k = p.vm.strs[i].key
-            if k != NO_KEY && !p.vm.atoms[k.bits].marked { p.vm.strs[i].key = NO_KEY }
-        } else if !(p.vm.strs[i].chars is .Free) {
+    for w in 0..p.vm.used_strs.words.len() {
+        let used = p.vm.used_strs.words[w]
+        let dead = used & ~m.seen_strs.words[w]
+        m.seen_strs.words[w] &= used
+        p.vm.used_strs.words[w] = used & ~dead
+        while dead != 0 {
+            let i = w * 64 + dead.trailing_zeros()
             p.vm.strs[i].chars = .Free
             p.vm.free_strs.push(i.to_u32())
+            dead &= dead - 1
         }
     }
-    sweep_shapes(mut p.vm)
-    sweep_atoms(mut p.vm)
+    for s in mut p.vm.index_strs { if !m.seen_strs.has(s.id) { s = NO_STR } }
+    p.vm.bare_proto = NO_OBJECT
+    p.vm.silent_proto = NO_OBJECT
+    if whole {
+        sweep_shapes(mut p.vm, m.seen_shapes)
+        sweep_atoms(mut p.vm, m.seen_atoms)
+    }
+    p.vm.kept_objs = std.mem.replace(mut m.seen_objs, Bits { words: [] })
+    p.vm.kept_strs = std.mem.replace(mut m.seen_strs, Bits { words: [] })
+    p.vm.text_bytes = if whole { m.text } else { p.vm.text_bytes + m.text }
+    p.vm.buffer_bytes = m.buffers
     p.vm.debt = 0
-    p.vm.live = live + p.vm.buffer_bytes + p.vm.exec.code_size()
-    p.vm.debt_limit = std.num.clamp(p.vm.live, FIRST_LIMIT, LAST_LIMIT)
+    // Shapes and names go only when everything is looked at, so they have to lead to that.
+    let named = (p.vm.shapes.len() - p.vm.free_shapes.len()) * SHAPE_SIZE + (p.vm.atoms.len() - p.vm.free_atoms.len()) * 32
+    p.vm.live = m.size + p.vm.text_bytes + m.buffers + p.vm.exec.code_size() + named
+    if whole {
+        p.vm.debt_limit = std.num.clamp(p.vm.live, FIRST_LIMIT, LAST_LIMIT)
+        // Tests set it to 0, to look at everything each time.
+        if p.vm.live_limit != 0 { p.vm.live_limit = 2 * p.vm.debt_limit }
+    }
 }
 
 priv fn free_object(mut p: page.Page, o: Object) {
@@ -388,35 +502,30 @@ priv fn free_object(mut p: page.Page, o: Object) {
 }
 
 /// Drops dead shapes. Their numbers will name other shapes, so everything remembered goes too.
-priv fn sweep_shapes(mut vm: Vm) {
+priv fn sweep_shapes(mut vm: Vm, seen: Bits) {
     for s in mut vm.recent_roots { s = 0 }
     let dead = vm.root_shapes.entries()
-    for (proto, s) in dead { if !vm.shapes[s].marked { let _ = vm.root_shapes.remove(proto) } }
+    for (proto, s) in dead { if !seen.has(s) { let _ = vm.root_shapes.remove(proto) } }
     for i in 1..vm.shapes.len() {
-        if !vm.shapes[i].marked { continue }
-        let kept = [x for x in vm.shapes[i].steps if vm.shapes[x.shape].marked]
+        if !seen.has(i.to_u32()) || vm.shapes[i].steps.is_empty() { continue }
+        let kept = [x for x in vm.shapes[i].steps if seen.has(x.shape)]
         vm.shapes[i].steps = move kept
     }
     for i in 1..vm.shapes.len() {
-        if vm.shapes[i].marked {
-            vm.shapes[i].marked = false
-        } else if vm.shapes[i].props.cap() != 0 || vm.shapes[i].proto.is_some() || vm.shapes[i].owned {
-            vm.shapes[i] = Shape { proto: NO_OBJECT, props: [], index: Map.new(), steps: [], owned: false, marked: false }
+        if !seen.has(i.to_u32()) && (vm.shapes[i].props.cap() != 0 || vm.shapes[i].proto.is_some() || vm.shapes[i].owned) {
+            vm.shapes[i] = Shape { proto: NO_OBJECT, props: [], index: Map.new(), steps: [], owned: false }
             vm.free_shapes.push(i.to_u32())
         }
     }
     for i in 0..vm.lookups.len() { vm.lookups[i] = Lookup { shape: 0, key: NO_KEY, slot: NO_SLOT } }
-    vm.bare_proto = NO_OBJECT
     vm.regexp.forget_shapes()
     vm.exec.forget_shapes()
 }
 
-priv fn sweep_atoms(mut vm: Vm) {
+priv fn sweep_atoms(mut vm: Vm, seen: Bits) {
     let dropped = false
     for i in 1..vm.atoms.len() {
-        if vm.atoms[i].marked {
-            vm.atoms[i].marked = false
-        } else if vm.atoms[i].kind != .Free {
+        if !seen.has(i.to_u32()) && vm.atoms[i].kind != .Free {
             vm.atoms[i].kind = .Free
             vm.atoms[i].text = NO_STR
             vm.free_atoms.push(i.to_u32())

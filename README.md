@@ -54,6 +54,21 @@ Every command prints what an agent, or a person at a terminal, wants to know nex
 - The first command starts a browser in the background, and the next ones use it. `--once` leaves nothing running, for scripts and CI. `--session NAME` keeps several apart.
 - `hemo mcp` offers the same over MCP. `hemo help` lists all commands.
 
+### With Selenium or WebdriverIO
+
+Test suites that speak [WebDriver](https://w3c.github.io/webdriver/) run as they are, once `browserName` is `hemo`:
+
+    ./hemo driver                   # http://127.0.0.1:4444
+
+    options = ArgOptions()          # selenium.webdriver.common.options
+    options.set_capability("browserName", "hemo")
+    driver = webdriver.Remote("http://127.0.0.1:4444", options=options)
+
+- Every session is a browser of its own, with its own cookies, so suites can run side by side.
+- `hemo:options` can have `window` (true shows one), `width`, `height`, `scale`, `dark` and `touch`.
+- Pages with bad certificates never open, so a session that wants `acceptInsecureCerts` is refused.
+- Only programs on this computer can connect, and no website can.
+
 ## Plugins
 
 A plugin is a folder in `~/.config/hemo/plugins` with a `plugin.json` that says which pages and requests it is about. `page.js` runs in those pages. `main.js` runs on its own and gets `hemo`: `hemo.command(name, help, f)` adds a command to the command line, to MCP and to the window at once, and `hemo.on('request', f)` can block or redirect requests. `plugin/plugins.blood` has the details.

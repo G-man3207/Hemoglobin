@@ -55,9 +55,14 @@ Every command prints what an agent, or a person at a terminal, wants to know nex
 - `hemo open URL then pdf page.pdf` prints, with what `@media print` and `@page` say.
 - `hemo mcp` offers the same over MCP. `hemo help` lists all commands.
 
-### With Selenium, WebdriverIO or Puppeteer
+### With Playwright, Puppeteer, Selenium or WebdriverIO
 
-Test suites that speak [WebDriver](https://w3c.github.io/webdriver/) run as they are, once `browserName` is `hemo`:
+Existing test suites run as they are. Playwright and Puppeteer start `hemo` themselves, the way they start browsers that speak [WebDriver BiDi](https://w3c.github.io/webdriver-bidi/):
+
+    use: { browserName: 'firefox', channel: 'moz-firefox', launchOptions: { executablePath: './hemo' } }    // playwright.config.js
+    puppeteer.launch({ browser: 'firefox', executablePath: './hemo' })
+
+Suites for [WebDriver](https://w3c.github.io/webdriver/) need a driver, and `hemo` as their `browserName`:
 
     ./hemo driver                   # http://127.0.0.1:4444
 
@@ -65,14 +70,7 @@ Test suites that speak [WebDriver](https://w3c.github.io/webdriver/) run as they
     options.set_capability("browserName", "hemo")
     driver = webdriver.Remote("http://127.0.0.1:4444", options=options)
 
-Puppeteer, and whatever else speaks [WebDriver BiDi](https://w3c.github.io/webdriver-bidi/), connects to the same driver:
-
-    const browser = await puppeteer.connect({ browserWSEndpoint: 'ws://127.0.0.1:4444/session', protocol: 'webDriverBiDi' })
-
-Puppeteer and Playwright can also start it themselves, the way they start browsers for BiDi:
-
-    puppeteer.launch({ browser: 'firefox', executablePath: './hemo' })
-    playwright.firefox.launch({ channel: 'moz-firefox', executablePath: './hemo' })
+The driver takes BiDi, too, at `ws://127.0.0.1:4444/session`.
 
 - Every session is a browser of its own, with its own cookies, so suites can run side by side.
 - `hemo:options` can have `window` (true shows one), `width`, `height`, `scale`, `dark` and `touch`.

@@ -55,7 +55,7 @@ Every command prints what an agent, or a person at a terminal, wants to know nex
 - `hemo open URL then pdf page.pdf` prints, with what `@media print` and `@page` say.
 - `hemo mcp` offers the same over MCP. `hemo help` lists all commands.
 
-### With Selenium or WebdriverIO
+### With Selenium, WebdriverIO or Puppeteer
 
 Test suites that speak [WebDriver](https://w3c.github.io/webdriver/) run as they are, once `browserName` is `hemo`:
 
@@ -65,10 +65,15 @@ Test suites that speak [WebDriver](https://w3c.github.io/webdriver/) run as they
     options.set_capability("browserName", "hemo")
     driver = webdriver.Remote("http://127.0.0.1:4444", options=options)
 
+Puppeteer, and whatever else speaks [WebDriver BiDi](https://w3c.github.io/webdriver-bidi/), connects to the same driver:
+
+    const browser = await puppeteer.connect({ browserWSEndpoint: 'ws://127.0.0.1:4444/session', protocol: 'webDriverBiDi' })
+
 - Every session is a browser of its own, with its own cookies, so suites can run side by side.
 - `hemo:options` can have `window` (true shows one), `width`, `height`, `scale`, `dark` and `touch`.
 - Pages with bad certificates never open, so a session that wants `acceptInsecureCerts` is refused.
 - Only programs on this computer can connect, and no website can.
+- Of BiDi, screencasts and extensions are missing, and a new window is a new tab.
 
 ## Plugins
 
@@ -89,8 +94,8 @@ A plugin is a folder in `~/.config/hemo/plugins` with a `plugin.json` that says 
 
 ## What it lacks
 
-- Web Audio. Films and sound files play, through PulseAudio or PipeWire.
-- WebGL, service workers, and extensions of other browsers.
+- WebGL, and extensions of other browsers.
+- Calls (WebRTC), the camera and the microphone, and films with copy protection.
 - SIMD, threads, exceptions and garbage-collected types in WebAssembly.
 - An audit of its TLS by somebody outside the project: version 1.3 is Blood's own package, and 1.2, for servers that have nothing newer, is `net/older.blood`.
 - HTTP/3; requests go over HTTP/2 and HTTP/1.1.

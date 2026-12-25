@@ -66,6 +66,7 @@ A plugin is a folder in `~/.config/hemo/plugins` with a `plugin.json` that says 
 - **The engine can't reach the system either.** The package `engine` has no capabilities, and the compiler checks that.
 - **No JIT**, so no memory is ever both written by a page and run as code.
 - The interface of the window is itself a page, drawn by the engine.
+- The user agent starts like Chrome's and ends with `Hemoglobin/0.1`: many sites turn away names they don't know, or send them old fonts. Nothing else pretends to be Chrome.
 
 `AGENTS.md` has the map of the code and the rules for changing it.
 

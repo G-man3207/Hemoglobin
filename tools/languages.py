@@ -185,8 +185,9 @@ def main(tag, package, name):
     return next(v for k, v in x.items() if k != 'identity')
 
 parents = supplement('parentLocales')['parentLocales']['parentLocale']
+# Prices in money that ended lately, such as the Bulgarian lev, are still around.
 in_use = {code for region in supplement('currencyData')['currencyData']['region'].values() for entry in region
-          for code, x in entry.items() if '_to' not in x and '_tender' not in x}
+          for code, x in entry.items() if x.get('_to', '9') > '2023' and '_tender' not in x}
 
 def symbols(tag):
     """What currencies are called. Ukrainians write `грн`."""

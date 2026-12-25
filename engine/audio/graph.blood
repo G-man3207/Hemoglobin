@@ -1,0 +1,434 @@
+/// The machine behind Web Audio: nodes that make or change sound, connected with each other. All make 128 frames at a
+/// time, in such an order that what a node hears is there before it.
+namespace audio
+
+pub const QUANTUM: u64 = 128
+pub const MOST_CHANNELS: u32 = 32
+
+pub struct Graph {
+    /// Frames in a second.
+    pub rate: f64
+    /// How many frames were made.
+    pub frame: u64 = 0
+    /// The first two are what is heard and who hears it.
+    pub nodes: Vec<Node> = []
+    free: Vec<u32> = []
+    /// What came out of each node last, by its outputs.
+    pub sounds: Vec<Vec<Block>> = []
+    /// Who is next, or nobody yet if something changed.
+    order: Vec<u32> = []
+    is_sorted: bool = false
+    /// Some node lost its object or its sound: look who can go.
+    is_untidy: bool = false
+    /// How far the frames at work are, in `order`. A script may have to run in between.
+    next: u64 = 0
+    /// Sources that came to their end, and clips that nodes don't use any more.
+    pub ended: Vec<u32> = []
+    pub dropped: Vec<u32> = []
+    /// What was heard, one row for each channel, if somebody wants to have that. They may take it away meanwhile.
+    pub record: Option<Vec<Vec<f32>>> = .None
+    /// The usual waves but the sine, once somebody needs them.
+    waves: [Option<Wave>; 3] = [.None, .None, .None]
+}
+
+@derive(Copy, Eq, js.Builtins)
+pub enum Kind { Heard, Listener, Gain, Constant, Tone, Player, Delay, Filter, Recursive, Shaper, Balance, Place, Reverb, Press, Look, Split, Merge, Script, Film }
+
+@derive(Copy, Eq, js.Builtins)
+pub enum Mode { Max, ClampedMax, Explicit }
+
+/// Where something comes from: an output of a node.
+@derive(Copy, Eq)
+pub struct Link { pub node: u32, pub output: u32 }
+
+/// 128 frames of some channels, one channel after the other. Silence has none.
+pub struct Block { pub channels: u32 = 0, pub data: Vec<f32> = [] }
+
+pub struct Node {
+    pub kind: Kind
+    /// What is connected to each input.
+    pub inputs: Vec<Vec<Link>> = [[]]
+    pub params: Vec<Param> = []
+    /// How connections of several channels become one.
+    pub count: u32 = 2
+    pub mode: Mode = .Max
+    pub speakers: bool = true
+    /// A script has an object for it.
+    pub is_held: bool = true
+    pub is_free: bool = false
+    /// It is part of a circle that a delay makes possible: that hears what was there before.
+    is_looped: bool = false
+    /// It is part of a circle that isn't possible, so nobody hears it.
+    is_mute: bool = false
+    // --- Sources
+    pub start: f64 = std.f64.INFINITY
+    pub stop: f64 = std.f64.INFINITY
+    pub has_ended: bool = false
+    pub wave: Option<Wave> = .None
+    /// `sine`, `square`, `sawtooth`, `triangle`: 0 to 3. Or the wave above.
+    pub shape: u32 = 0
+    /// By its number, wherever the clips are.
+    pub clip: Option<u32> = .None
+    /// Where a player is in its clip, in frames of that, and how much of the time that it may take is left.
+    at: f64 = 0.0
+    pub offset: f64 = 0.0
+    left: f64 = std.f64.INFINITY
+    pub lasts: f64 = std.f64.INFINITY
+    is_running: bool = false
+    was_in_loop: bool = false
+    pub loops: bool = false
+    pub loop_start: f64 = 0.0
+    pub loop_end: f64 = 0.0
+    // --- What some kinds remember: the last frames of each channel, and numbers.
+    memory: Vec<Vec<f32>> = []
+    state: Vec<Vec<f64>> = []
+    place: u64 = 0
+    /// Settings: `web/audio.blood` says which.
+    pub setting: u32 = 0
+    pub numbers: Vec<f64> = []
+    pub more_numbers: Vec<f64> = []
+    pub curve: Vec<f32> = []
+    echo: Option<Echo> = .None
+    press: Option<Press> = .None
+    pub look: Option<Look> = .None
+    /// `Film`: the next bits of its sound.
+    bits: Vec<Bit> = []
+}
+
+/// Sound that scripts gave us. It stays as long as somebody uses it.
+@derive(Default)
+pub struct Clip { pub rate: f64 = 48000.0, pub channels: Vec<Vec<f32>> = [], pub uses: u32 = 1 }
+
+pub fn Graph.new(rate: f64, channels: u32) -> Graph {
+    let g = Graph { rate }
+    let _ = g.add(Node { kind: .Heard, count: channels, mode: .Explicit })
+    let ears = Node { kind: .Listener, inputs: [] }
+    // Where it is, where it looks, and where up is.
+    for v in [0.0f32, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0] { ears.params.push(Param.new(v, -std.f32.MAX, std.f32.MAX, true)) }
+    let _ = g.add(ears)
+    g
+}
+
+pub fn Graph.now(g: Graph) -> f64 { g.frame.to_f64() / g.rate }
+
+pub fn Graph.add(mut g: Graph, move n: Node) -> u32 {
+    let outputs = match n.kind { .Split => n.setting, .Listener => 0, _ => 1 }
+    let sounds: Vec<Block> = [Block {} for _ in 0..outputs]
+    g.is_sorted = false
+    if g.free.try_pop() is .Some(i) {
+        g.nodes[i] = move n
+        g.sounds[i] = move sounds
+        return i
+    }
+    g.nodes.push(n)
+    g.sounds.push(sounds)
+    (g.nodes.len() - 1).to_u32()
+}
+
+// --- Connections --------------------------------------------------------------------------------
+
+pub fn Graph.connect(mut g: Graph, from: Link, node: u32, input: u32, is_param: bool) {
+    let has = if is_param { g.nodes[node].params[input].links.contains(from) } else { g.nodes[node].inputs[input].contains(from) }
+    if has { return }
+    if is_param { g.nodes[node].params[input].links.push(from) } else { g.nodes[node].inputs[input].push(from) }
+    g.is_sorted = false
+}
+
+/// Takes connections of a node away: of one output or all, to one node or all, to one input of that or all. Answers
+/// whether there were any.
+pub fn Graph.disconnect(mut g: Graph, node: u32, output: Option<u32>, to: Option<u32>, input: Option<u32>, params: bool) -> bool {
+    let found = false
+    for i in 0..g.nodes.len() {
+        if to is .Some(t) && t.to_u64() != i { continue }
+        if !params || to.is_none() {
+            for k in 0..g.nodes[i].inputs.len() {
+                if input is .Some(x) && x.to_u64() != k { continue }
+                let before = g.nodes[i].inputs[k].len()
+                g.nodes[i].inputs[k].retain({ l => l.node != node || output is .Some(o) && l.output != o })
+                if g.nodes[i].inputs[k].len() < before { found = true }
+            }
+        }
+        if params || to.is_none() {
+            for k in 0..g.nodes[i].params.len() {
+                if input is .Some(x) && x.to_u64() != k { continue }
+                let before = g.nodes[i].params[k].links.len()
+                g.nodes[i].params[k].links.retain({ l => l.node != node || output is .Some(o) && l.output != o })
+                if g.nodes[i].params[k].links.len() < before { found = true }
+            }
+        }
+    }
+    g.is_sorted = false
+    g.is_untidy = true
+    found
+}
+
+/// The object of a node is gone.
+pub fn Graph.let_go(mut g: Graph, node: u32) {
+    // The graph itself may have gone before it, in the same collection.
+    if node.to_u64() >= g.nodes.len() { return }
+    g.nodes[node].is_held = false
+    g.is_untidy = true
+}
+
+/// Frees nodes that no script can reach and nobody will hear: what makes no sound any more, and what follows only on that.
+priv fn Graph.tidy(mut g: Graph) {
+    g.is_untidy = false
+    loop {
+        let gone = Vec.filled(g.nodes.len(), false)
+        for i in 2..g.nodes.len() {
+            let n: view Node = g.nodes[i]
+            if n.is_free || n.is_held { continue }
+            let is_done = match n.kind {
+                .Constant | .Tone | .Player => n.has_ended || n.start == std.f64.INFINITY
+                .Script | .Film => false
+                // They go on for a while.
+                .Delay | .Reverb | .Filter | .Recursive | .Press => n.inputs[0].is_empty() && g.sounds[i][0].channels == 0
+                _ => n.inputs.all({ x => x.is_empty() })
+            }
+            gone[i] = is_done
+        }
+        if !gone.contains(true) { return }
+        for n in mut g.nodes {
+            for x in mut n.inputs { x.retain({ l => !gone[l.node] }) }
+            for x in mut n.params { x.links.retain({ l => !gone[l.node] }) }
+        }
+        for i in 2..gone.len() {
+            if !gone[i] { continue }
+            if g.nodes[i].clip is .Some(c) { g.dropped.push(c) }
+            g.nodes[i] = Node { kind: .Gain, inputs: [], is_free: true, is_held: false }
+            g.sounds[i] = []
+            g.free.push(i.to_u32())
+        }
+        g.is_sorted = false
+    }
+}
+
+// --- Order --------------------------------------------------------------------------------------
+
+/// Nodes in such an order that each comes after those it hears, as far as that is possible, and those that are left.
+/// `deaf` ones don't have to wait for anybody.
+priv fn Graph.sorted(g: Graph, deaf: [bool]) -> (Vec<u32>, Vec<bool>) {
+    let count = g.nodes.len()
+    let waits = Vec.filled(count, 0u32)
+    let after: Vec<Vec<u32>> = [[] for _ in 0..count]
+    for i in 0..count {
+        for l in g.heard_by(i, deaf) {
+            waits[i] += 1
+            after[l.node].push(i.to_u32())
+        }
+    }
+    let out = [i.to_u32() for i in 0..count if waits[i] == 0]
+    let left = Vec.filled(count, true)
+    let at: u64 = 0
+    while at < out.len() {
+        let i = out[at]
+        left[i] = false
+        for k in after[i] {
+            waits[k] -= 1
+            if waits[k] == 0 { out.push(k) }
+        }
+        at += 1
+    }
+    (out, left)
+}
+
+/// All that a node hears, its parameters included.
+priv fn Graph.heard_by(g: Graph, i: u64, deaf: [bool]) -> Vec<Link> {
+    let out: Vec<Link> = []
+    if !deaf[i] { for x in g.nodes[i].inputs { out.append_copy(x) } }
+    if !(deaf[i] && g.nodes[i].kind != .Delay) { for x in g.nodes[i].params { out.append_copy(x.links) } }
+    out
+}
+
+/// Of the nodes that are left, those that others among them wait for: circles, and what is between them.
+priv fn Graph.circles(g: Graph, move left: Vec<bool>, deaf: [bool]) -> Vec<bool> {
+    loop {
+        let heard = Vec.filled(left.len(), false)
+        for i in 0..left.len() { if left[i] { for l in g.heard_by(i, deaf) { heard[l.node] = true } } }
+        let same = true
+        for i in 0..left.len() {
+            if left[i] && !heard[i] {
+                left[i] = false
+                same = false
+            }
+        }
+        if same { return left }
+    }
+}
+
+priv fn Graph.sort(mut g: Graph) {
+    let deaf = Vec.filled(g.nodes.len(), false)
+    for n in mut g.nodes {
+        n.is_looped = false
+        n.is_mute = false
+    }
+    let (order, left) = g.sorted(deaf)
+    if left.contains(true) {
+        let circles = g.circles(left, deaf)
+        for i in 0..deaf.len() {
+            if circles[i] && g.nodes[i].kind == .Delay {
+                deaf[i] = true
+                g.nodes[i].is_looped = true
+            }
+        }
+        let (next, others) = g.sorted(deaf)
+        order = move next
+        if others.contains(true) {
+            circles = g.circles(others, deaf)
+            for i in 0..deaf.len() {
+                if circles[i] {
+                    deaf[i] = true
+                    g.nodes[i].is_mute = true
+                }
+            }
+            order = g.sorted(deaf).0
+        }
+    }
+    g.order = move order
+    g.is_sorted = true
+}
+
+// --- Sound --------------------------------------------------------------------------------------
+
+/// Makes frames up to `until`, with the clips of all players. Answers with a node whose script has to run first, or with nobody. After that script,
+/// call it again.
+pub fn Graph.run(mut g: Graph, until: u64, clips: [Clip]) -> Option<u32> {
+    while g.frame < until {
+        if g.next == 0 {
+            if g.is_untidy { g.tidy() }
+            if !g.is_sorted { g.sort() }
+        }
+        while g.next < g.order.len() {
+            let i = g.order[g.next]
+            if g.nodes[i].is_waiting() { return .Some(i) }
+            g.play(i, clips)
+            g.next += 1
+        }
+        for i in 0..g.nodes.len() { if g.nodes[i].is_looped { g.fill_delay(i) } }
+        g.next = 0
+        g.frame += QUANTUM
+        if g.record is .Some(_) { g.keep() }
+    }
+    .None
+}
+
+/// What is connected to an input, as one.
+pub fn Graph.input(g: Graph, i: u32, input: u64) -> Block {
+    let n: view Node = g.nodes[i]
+    if input >= n.inputs.len() { return Block {} }
+    mixed(g.sounds, n.inputs[input], n.count, n.mode, n.speakers)
+}
+
+fn mixed(sounds: Vec<Vec<Block>>, links: [Link], count: u32, mode: Mode, speakers: bool) -> Block {
+    let channels: u32 = if mode == .Explicit { count } else { 1 }
+    let is_silent = true
+    for l in links {
+        let from = sounds[l.node][l.output].channels
+        if from != 0 { is_silent = false }
+        if mode != .Explicit { channels = std.num.max(channels, from) }
+    }
+    if mode == .ClampedMax { channels = std.num.min(channels, count) }
+    if is_silent { return Block {} }
+    let out = Block { channels, data: Vec.filled(channels.to_u64() * QUANTUM, 0.0f32) }
+    for l in links { out.add(sounds[l.node][l.output], speakers) }
+    out
+}
+
+/// Adds something that may have another number of channels.
+fn Block.add(mut out: Block, x: Block, speakers: bool) {
+    let (from, to) = (x.channels, out.channels)
+    if from == 0 { return }
+    let half = 0.70710677f32
+    // Which channel goes where, and how loud. The order is left, right, middle, low, left and right behind; or with four: left, right, and those behind.
+    let ways: Vec<(u64, u64, f32)> = if from == to || !speakers { [] } else {
+        match (from, to) {
+            (1, 2) | (1, 4) => [(0, 0, 1.0), (0, 1, 1.0)]
+            (1, 6) => [(0, 2, 1.0)]
+            (4, 6) => [(0, 0, 1.0), (1, 1, 1.0), (2, 4, 1.0), (3, 5, 1.0)]
+            (2, 1) => [(0, 0, 0.5), (1, 0, 0.5)]
+            (4, 1) => [(0, 0, 0.25), (1, 0, 0.25), (2, 0, 0.25), (3, 0, 0.25)]
+            (6, 1) => [(0, 0, half), (1, 0, half), (2, 0, 1.0), (4, 0, 0.5), (5, 0, 0.5)]
+            (4, 2) => [(0, 0, 0.5), (2, 0, 0.5), (1, 1, 0.5), (3, 1, 0.5)]
+            (6, 2) => [(0, 0, 1.0), (2, 0, half), (4, 0, half), (1, 1, 1.0), (2, 1, half), (5, 1, half)]
+            (6, 4) => [(0, 0, 1.0), (2, 0, half), (1, 1, 1.0), (2, 1, half), (4, 2, 1.0), (5, 3, 1.0)]
+            _ => []
+        }
+    }
+    if ways.is_empty() { for c in 0..std.num.min(from, to).to_u64() { ways.push((c, c, 1.0)) } }
+    for (a, b, gain) in ways { for i in 0..QUANTUM { out.data[b * QUANTUM + i] += x.data[a * QUANTUM + i] * gain } }
+}
+
+/// Lets a node make its next frames.
+priv fn Graph.play(mut g: Graph, i: u32, clips: [Clip]) {
+    let (frame, rate) = (g.frame, g.rate)
+    for k in 0..g.nodes[i].params.len() {
+        let input = if g.nodes[i].params[k].links.is_empty() { Block {} } else { mixed(g.sounds, g.nodes[i].params[k].links, 1, .Explicit, true) }
+        g.nodes[i].params[k].run(frame, rate, input.data)
+    }
+    if g.nodes[i].kind == .Listener || g.nodes[i].is_free { return }
+    if g.nodes[i].is_mute {
+        for b in mut g.sounds[i] { b = Block {} }
+        return
+    }
+    let shape = g.nodes[i].shape
+    if g.nodes[i].kind == .Tone && shape > 0 && shape < 4 && g.waves[shape - 1].is_none() { g.waves[shape - 1] = .Some(Wave.usual(shape)) }
+    let node = std.mem.replace(mut g.nodes[i], Node { kind: .Gain })
+    let out = std.mem.replace(mut g.sounds[i], [])
+    match node.kind {
+        .Heard | .Look | .Gain | .Delay | .Filter | .Recursive | .Shaper | .Balance | .Place | .Reverb | .Press | .Script => {
+            let input = if node.is_looped { Block {} } else { mixed(g.sounds, node.inputs[0], node.count, node.mode, node.speakers) }
+            match node.kind {
+                .Heard => { out[0] = move input }
+                .Look => {
+                    node.watch(input)
+                    out[0] = move input
+                }
+                .Gain => { out[0] = node.scale(move input) }
+                .Delay => { out[0] = node.delay(input, rate) }
+                .Filter => { out[0] = node.filter(move input, rate) }
+                .Recursive => { out[0] = node.recur(move input) }
+                .Shaper => { out[0] = node.bend(move input) }
+                .Balance => { out[0] = node.balance(input) }
+                .Place => { out[0] = node.set_in_space(input, g.nodes[1]) }
+                .Reverb => { out[0] = node.resound(input) }
+                .Script => { out[0] = node.recite(input) }
+                _ => { out[0] = node.compress(move input, rate) }
+            }
+        }
+        .Split => {
+            let input = mixed(g.sounds, node.inputs[0], node.count, node.mode, node.speakers)
+            for c in 0..out.len() { out[c] = if c < input.channels.to_u64() { Block { channels: 1, data: input.data[c * QUANTUM..(c + 1) * QUANTUM].to_vec() } } else { Block {} } }
+        }
+        .Merge => {
+            let all = Block { channels: node.inputs.len().to_u32(), data: Vec.filled(node.inputs.len() * QUANTUM, 0.0f32) }
+            let is_silent = true
+            for c in 0..node.inputs.len() {
+                let one = mixed(g.sounds, node.inputs[c], 1, .Explicit, node.speakers)
+                if one.channels == 0 { continue }
+                is_silent = false
+                for k in 0..QUANTUM { all.data[c * QUANTUM + k] = one.data[k] }
+            }
+            out[0] = if is_silent { Block {} } else { move all }
+        }
+        .Constant | .Tone | .Player => {
+            let was_done = node.has_ended
+            out[0] = match node.kind { .Constant => node.hold(frame, rate), .Tone => node.sing(frame, rate, g.waves), _ => node.replay(frame, rate, clips) }
+            if node.has_ended && !was_done {
+                g.ended.push(i)
+                g.is_untidy = true
+            }
+        }
+        .Film => { out[0] = node.show(frame, rate) }
+        _ => {}
+    }
+    g.nodes[i] = move node
+    g.sounds[i] = move out
+}
+
+/// Adds the last frames to the record.
+priv fn Graph.keep(mut g: Graph) {
+    let all = std.mem.replace(mut g.record, .None) ?? return
+    let b: view Block = g.sounds[0][0]
+    for c in 0..all.len() { for i in 0..QUANTUM { all[c].push(if c < b.channels.to_u64() { b.data[c * QUANTUM + i] } else { 0.0 }) } }
+    g.record = .Some(move all)
+}

@@ -1,0 +1,758 @@
+/// SVG filters: what a `<filter>` makes of a picture. Each element in it is a step, and takes what others made.
+// shortcut: light, `feConvolveMatrix` and `feImage` pass on what they get, until a page shows the difference
+namespace paint
+
+/// What happens to a layer before it is put down.
+pub enum Effect {
+    Plain(css.Filter)
+    Steps(Steps)
+}
+
+/// A `<filter>`, read for one element. Places and lengths are in the coordinates of that.
+@derive(Hash)
+pub struct Steps {
+    /// Nothing shows outside.
+    pub within: Rect
+    priv all: Vec<Step>
+}
+
+@derive(Hash)
+priv struct Step {
+    does: Does
+    /// What it works on: 0 is the picture, 1 its shape in black, and from 2 on what the steps made.
+    from: Vec<u32>
+    /// Nothing of what it makes shows outside.
+    part: Rect
+    /// Colours mix as light does, not by their numbers.
+    linear: bool
+}
+
+@derive(Hash)
+priv enum Does {
+    Flood(u32)
+    Offset { x: f32, y: f32 }
+    Blur { x: f32, y: f32 }
+    Matrix(Vec<f32>)
+    /// What becomes of each value of red, green, blue and alpha.
+    Table(Vec<u8>)
+    /// As in `mix_pixel`.
+    Mix(u64)
+    /// `arithmetic`: so much of the product, the one, the other, and 1.
+    Sum([f32; 4])
+    Merge
+    Shadow { x: f32, y: f32, blur_x: f32, blur_y: f32, color: u32 }
+    /// Makes shapes thicker, or thinner.
+    Grow { x: f32, y: f32, less: bool }
+    Noise(Noise)
+    /// Moves every pixel by what two channels of another picture say.
+    Displace { by: f32, x: u32, y: u32 }
+    Tile
+    Pass
+}
+
+/// So many steps are enough for any picture.
+priv const MOST_STEPS: u64 = 100
+
+// --- Reading -------------------------------------------------------------------------------------
+
+/// What lengths and shares in a `<filter>` count from: the box of the element, or the picture it is in.
+@derive(Copy)
+pub struct Units {
+    pub box: Rect
+    pub view: Rect
+}
+
+/// What `filters` ask for on element `n`.
+pub fn effects_of(d: dom.Dom, s: css.Css, n: dom.NodeId, filters: [css.Filter], u: Units) -> Vec<Effect> {
+    let out: Vec<Effect> = []
+    for f in filters {
+        let .Url(link) = f else {
+            out.push(.Plain(f))
+            continue
+        }
+        let at = pointed(d, n, s.strings[link])
+        if at.is_some() && d.is_element(at) && d.tag_name(at) == "filter" { out.push(.Steps(steps_of(d, s, at, u))) }
+    }
+    out
+}
+
+priv fn steps_of(d: dom.Dom, s: css.Css, at: dom.NodeId, u: Units) -> Steps {
+    let shares = d.attr_or_empty(at, "filterUnits") != "userSpaceOnUse"
+    let b = if shares { u.box } else { u.view }
+    let within = place_in(d, at, u, shares, Rect { x: b.x - b.w * 0.1, y: b.y - b.h * 0.1, w: b.w * 1.2, h: b.h * 1.2 })
+    let inner = d.attr_or_empty(at, "primitiveUnits") == "objectBoundingBox"
+    let (kx, ky) = if inner { (u.box.w, u.box.h) } else { (1.0f32, 1.0f32) }
+    let out = Steps { within, all: [] }
+    // What the results are called.
+    let names: Vec<str> = []
+    for n in d.children(at) {
+        if !d.is_element(n) || names.len() == MOST_STEPS { continue }
+        let .Some(does) = read_step(d, s, n, u.view, kx, ky) else { continue }
+        let from: Vec<u32> = match does {
+            .Flood(_) | .Noise(_) => []
+            .Mix(_) | .Sum(_) | .Displace { .. } => [input(d, n, "in", names), input(d, n, "in2", names)]
+            .Merge => [input(d, x, "in", names) for x in d.children(n) if d.is_element(x) && d.tag_name(x) == "feMergeNode"]
+            _ => [input(d, n, "in", names)]
+        }
+        // As far as what it works on reaches, unless it says more.
+        let part: Option<Rect> = .None
+        for i in from { part = joined(part, if i < 2 { within } else { out.all[i - 2].part }) }
+        let part = place_in(d, n, u, inner, if does is .Tile { within } else { part ?? within })
+        names.push(d.attr_or_empty(n, "result"))
+        out.all.push(Step { does: move does, from: move from, part, linear: is_linear(d, n) })
+    }
+    out
+}
+
+/// The place that `x`, `y`, `width` and `height` name, as shares of the box or as lengths. What they don't say comes
+/// from `other`.
+priv fn place_in(d: dom.Dom, n: dom.NodeId, u: Units, shares: bool, other: Rect) -> Rect {
+    let b = if shares { u.box } else { u.view }
+    let (x, y) = (size_in(d, n, "x", shares, b.w), size_in(d, n, "y", shares, b.h))
+    Rect {
+        x: if x is .Some(v) { b.x + v } else { other.x }, y: if y is .Some(v) { b.y + v } else { other.y },
+        w: size_in(d, n, "width", shares, b.w) ?? other.w, h: size_in(d, n, "height", shares, b.h) ?? other.h,
+    }
+}
+
+priv fn size_in(d: dom.Dom, n: dom.NodeId, name: str, shares: bool, whole: f32) -> Option<f32> {
+    let text = d.attr(n, name)?
+    if shares { .Some(length(text, 1.0, 16.0)? * whole) } else { length(text, whole, 16.0) }
+}
+
+/// The number of what a step takes. Without a name, or with one that nothing has, that is what the step before made.
+priv fn input(d: dom.Dom, n: dom.NodeId, name: str, names: Vec<str>) -> u32 {
+    let text = d.attr_or_empty(n, name)
+    if text == "SourceGraphic" { return 0 }
+    if text == "SourceAlpha" { return 1 }
+    let i = names.len()
+    while i > 0 {
+        i -= 1
+        if text != "" && names[i] == text { return i.to_u32() + 2 }
+    }
+    if names.is_empty() { 0 } else { names.len().to_u32() + 1 }
+}
+
+/// Whether `color-interpolation-filters` asks for the colours of light, which is so by itself.
+priv fn is_linear(d: dom.Dom, n: dom.NodeId) -> bool {
+    let at = n
+    while at.is_some() && d.is_element(at) {
+        if own_value(d, at, "color-interpolation-filters") is .Some(text) && text != "inherit" { return text != "sRGB" }
+        at = d.nodes[at.i].parent
+    }
+    true
+}
+
+/// A number of an attribute, or two: the second is like the first if there is only one.
+priv fn pair_of(d: dom.Dom, n: dom.NodeId, name: str, other: f32) -> (f32, f32) {
+    let v = numbers(d.attr_or_empty(n, name))
+    if v.is_empty() { return (other, other) }
+    (v[0], if v.len() > 1 { v[1] } else { v[0] })
+}
+
+priv fn number_of(d: dom.Dom, n: dom.NodeId, name: str, other: f32) -> f32 { pair_of(d, n, name, other).0 }
+
+/// In the order of their numbers in `mix_pixel`.
+priv const MODES: [str; 15] = [
+    "multiply", "screen", "overlay", "darken", "lighten", "color-dodge", "color-burn", "hard-light", "soft-light", "difference", "exclusion", "hue",
+    "saturation", "color", "luminosity",
+]
+
+/// What an element does. Shares of the box are as long as `kx` and `ky` say.
+priv fn read_step(d: dom.Dom, s: css.Css, n: dom.NodeId, view: Rect, kx: f32, ky: f32) -> Option<Does> {
+    .Some(match d.tag_name(n) {
+        "feFlood" => .Flood(flood_of(d, s, n))
+        "feOffset" => .Offset { x: number_of(d, n, "dx", 0.0) * kx, y: number_of(d, n, "dy", 0.0) * ky }
+        "feGaussianBlur" => {
+            let (x, y) = pair_of(d, n, "stdDeviation", 0.0)
+            .Blur { x: x.max(0.0) * kx, y: y.max(0.0) * ky }
+        }
+        "feColorMatrix" => .Matrix(matrix_of(d, n))
+        "feComponentTransfer" => .Table(tables_of(d, n))
+        "feComposite" => match d.attr_or_empty(n, "operator") {
+            "in" => .Mix(1)
+            "out" => .Mix(2)
+            "atop" => .Mix(3)
+            "xor" => .Mix(10)
+            "lighter" => .Mix(8)
+            "arithmetic" => .Sum([number_of(d, n, "k1", 0.0), number_of(d, n, "k2", 0.0), number_of(d, n, "k3", 0.0), number_of(d, n, "k4", 0.0)])
+            _ => .Mix(0)
+        }
+        "feBlend" => {
+            let mode = d.attr_or_empty(n, "mode")
+            .Mix(if MODES[..].find_index({ x => x == mode }) is .Some(i) { i + 11 } else { 0 })
+        }
+        "feMerge" => .Merge
+        "feDropShadow" => {
+            let (x, y) = pair_of(d, n, "stdDeviation", 2.0)
+            .Shadow {
+                x: number_of(d, n, "dx", 2.0) * kx, y: number_of(d, n, "dy", 2.0) * ky, blur_x: x.max(0.0) * kx, blur_y: y.max(0.0) * ky,
+                color: flood_of(d, s, n),
+            }
+        }
+        "feMorphology" => {
+            let (x, y) = pair_of(d, n, "radius", 0.0)
+            .Grow { x: x.max(0.0) * kx, y: y.max(0.0) * ky, less: d.attr_or_empty(n, "operator") != "dilate" }
+        }
+        "feTurbulence" => {
+            let (x, y) = pair_of(d, n, "baseFrequency", 0.0)
+            let waves = std.num.clamp(number_of(d, n, "numOctaves", 1.0).to_i32(), 0, 10).to_u32()
+            let smooth = d.attr_or_empty(n, "type") == "fractalNoise"
+            let out = new_noise(number_of(d, n, "seed", 0.0), x.max(0.0), y.max(0.0), waves, smooth, d.attr_or_empty(n, "stitchTiles") == "stitch")
+            out.corner = (view.x, view.y)
+            .Noise(move out)
+        }
+        "feDisplacementMap" => .Displace { by: number_of(d, n, "scale", 0.0) * kx, x: channel_of(d, n, "xChannelSelector"), y: channel_of(d, n, "yChannelSelector") }
+        "feTile" => .Tile
+        "feConvolveMatrix" | "feDiffuseLighting" | "feSpecularLighting" | "feImage" => .Pass
+        _ => return .None
+    })
+}
+
+/// The colour that `flood-color` and `flood-opacity` make.
+priv fn flood_of(d: dom.Dom, s: css.Css, n: dom.NodeId) -> u32 {
+    let color = color_text(own_value(d, n, "flood-color") ?? "black", s.style(n).color) ?? css.BLACK
+    premultiply(faded(color, length(own_value(d, n, "flood-opacity") ?? "1", 1.0, 16.0) ?? 1.0))
+}
+
+/// The number that `channel` knows it by.
+priv fn channel_of(d: dom.Dom, n: dom.NodeId, name: str) -> u32 { match d.attr_or_empty(n, name) { "R" => 1, "G" => 2, "B" => 3, _ => 0 } }
+
+/// Four rows for red, green, blue and alpha: how much of each of these goes into it, and of 1.
+priv fn matrix_of(d: dom.Dom, n: dom.NodeId) -> Vec<f32> {
+    let v = numbers(d.attr_or_empty(n, "values"))
+    let one = if v.is_empty() { 1.0 } else { v[0] }
+    // As in `recolor`.
+    let (keep, k, turn) = match d.attr_or_empty(n, "type") {
+        "saturate" => (one, 1.0 - one, 0.0f32)
+        "hueRotate" => {
+            let angle = if v.is_empty() { 0.0f32 } else { one * std.f32.PI / 180.0 }
+            (angle.cos(), 1.0 - angle.cos(), angle.sin())
+        }
+        "luminanceToAlpha" => {
+            let out = Vec.filled<f32>(20, 0.0)
+            out[15] = 0.2125
+            out[16] = 0.7154
+            out[17] = 0.0721
+            return out
+        }
+        _ => {
+            if v.len() == 20 { return v }
+            (1.0f32, 0.0f32, 0.0f32)
+        }
+    }
+    let out = Vec.filled<f32>(20, 0.0)
+    for i in 0..9u64 { out[i / 3 * 5 + i % 3] = k * GRAY[i] + turn * TURN[i] + if i % 4 == 0 { keep } else { 0.0 } }
+    out[18] = 1.0
+    out
+}
+
+priv fn tables_of(d: dom.Dom, n: dom.NodeId) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for name in ["feFuncR", "feFuncG", "feFuncB", "feFuncA"] {
+        let f = dom.NONE
+        for x in d.children(n) { if d.is_element(x) && d.tag_name(x) == name { f = x } }
+        let how = if f.is_some() { d.attr_or_empty(f, "type") } else { "" }
+        let v = if how is "table" | "discrete" { numbers(d.attr_or_empty(f, "tableValues")) } else { [] }
+        let last = v.len().to_f32() - 1.0
+        for i in 0..256u32 {
+            let c = i.to_f32() / 255.0
+            let to = match how {
+                "table" if !v.is_empty() => {
+                    let k = (c * last).floor()
+                    let a = v[k.to_u64()]
+                    a + (c * last - k) * (v[std.num.min(k.to_u64() + 1, v.len() - 1)] - a)
+                }
+                "discrete" if !v.is_empty() => v[std.num.min((c * (last + 1.0)).to_u64(), v.len() - 1)]
+                "linear" => number_of(d, f, "slope", 1.0) * c + number_of(d, f, "intercept", 0.0)
+                "gamma" => number_of(d, f, "amplitude", 1.0) * c.pow(number_of(d, f, "exponent", 1.0)) + number_of(d, f, "offset", 0.0)
+                _ => c
+            }
+            out.push((part(to) * 255.0 + 0.5).to_u8())
+        }
+    }
+    out
+}
+
+// --- Doing ---------------------------------------------------------------------------------------
+
+/// A picture, and whether its colours are those of light.
+priv struct Made {
+    b: Bitmap
+    linear: bool
+}
+
+/// What a step with noise made, which takes long, and which is the same every time unless it needs the picture. Pages
+/// lay such things over all they show.
+priv struct Kept {
+    /// Of all the steps, their number for this one, and how the picture lies among the pixels.
+    pub key: (u64, u64)
+    /// The part of it that is there, counted from where the coordinates begin.
+    pub area: Area
+    pub made: Made
+}
+
+/// So many of them stay.
+priv const MOST_KEPT: u64 = 4
+
+/// What there is of `key` in `area`, if that is all of it.
+priv fn recall(kept: Vec<Kept>, key: (u64, u64), area: Area) -> Option<Made> {
+    for x in kept {
+        if x.key != key || x.area.meet(area) != area { continue }
+        return .Some(Made { b: cut(x.made.b, x.area, area), linear: x.made.linear })
+    }
+    .None
+}
+
+priv fn nothing_made() -> Made { Made { b: new_bitmap(0, 0), linear: false } }
+
+/// How far to each side they look for what they show.
+fn Steps.reach(f: Steps, m: Matrix) -> Reach {
+    let all: Vec<Reach> = [NO_REACH, NO_REACH]
+    for x in f.all {
+        let r = NO_REACH
+        for j in x.from {
+            let o = all[j]
+            r = Reach { left: r.left.max(o.left), top: r.top.max(o.top), right: r.right.max(o.right), bottom: r.bottom.max(o.bottom) }
+        }
+        let far = m.bounds(f.within)
+        all.push(match x.does {
+            .Offset { x, y } => further(r, m, x, y, (0.0, 0.0))
+            .Blur { x, y } => further(r, m, 0.0, 0.0, (hypot(m.a * x, m.c * y).min(FAR), hypot(m.b * x, m.d * y).min(FAR)))
+            .Shadow { x, y, blur_x, blur_y, .. } => further(r, m, x, y, (hypot(m.a * blur_x, m.c * blur_y).min(FAR), hypot(m.b * blur_x, m.d * blur_y).min(FAR)))
+            .Grow { x, y, .. } => further(r, m, 0.0, 0.0, (hypot(m.a * x, m.c * y), hypot(m.b * x, m.d * y)))
+            .Displace { by, .. } => further(r, m, 0.0, 0.0, (by.abs() * hypot(m.a, m.c), by.abs() * hypot(m.b, m.d)))
+            .Tile => Reach { left: far.w, top: far.h, right: far.w, bottom: far.h }
+            _ => r
+        })
+    }
+    all.try_pop() ?? NO_REACH
+}
+
+/// What the steps make of `source`, whose pixels `m` leads to.
+fn Steps.apply(f: Steps, move source: Bitmap, m: Matrix, mut kept: Vec<Kept>) -> Bitmap {
+    let (w, h, all, n) = (source.width, source.height, source.area(), f.all.len())
+    if n == 0 { return new_bitmap(w, h) }
+    // Which of them do without the picture, and take long.
+    let alone: Vec<bool> = [false, false]
+    let slow: Vec<bool> = [false, false]
+    for x in f.all {
+        alone.push(x.from.all({ j => alone[j] }))
+        slow.push(x.does is .Noise(_) || x.from.any({ j => slow[j] }))
+    }
+    // The last step that needs each of them, or 0. What is still there from before needs nothing.
+    let last = Vec.filled<u64>(n + 2, 0)
+    let found: Vec<Option<Made>> = [.None for _ in 0..n]
+    let (left, top) = (m.e.floor().max(-1.0e9).min(1.0e9), m.f.floor().max(-1.0e9).min(1.0e9))
+    let here = all.moved((-left).to_i32(), (-top).to_i32())
+    let key = f.hash() ^ [m.a, m.b, m.c, m.d, m.e - left, m.f - top].to_vec().hash()
+    last[n + 1] = n + 1
+    for k in 0..n {
+        let i = n - 1 - k
+        if last[i + 2] == 0 { continue }
+        let ends = alone[i + 2] && slow[i + 2] && (last[i + 2] > n || !alone[last[i + 2] + 1])
+        if ends { found[i] = recall(kept, (key, i), here) }
+        if found[i].is_none() { for j in f.all[i].from { last[j] = std.num.max(last[j], i + 1) } }
+    }
+    let made: Vec<Made> = []
+    let shape = if last[1] > 0 { Bitmap { width: w, height: h, pixels: source.pixels.map { p => p & 0xFF00_0000 }, opaque: false } } else { new_bitmap(0, 0) }
+    made.push(Made { b: move source, linear: false })
+    made.push(Made { b: move shape, linear: false })
+    for i in 0..n {
+        if last[i + 2] == 0 || found[i].is_some() {
+            made.push(std.mem.replace(mut found[i], .None) ?? nothing_made())
+            continue
+        }
+        let x: view Step = f.all[i]
+        let got: Vec<Made> = []
+        for k in 0..x.from.len() {
+            let j = x.from[k]
+            let more = last[j] > i + 1 || x.from.view_of()[k + 1..].any({ o => o == j })
+            let one = if more { made[j].clone() } else { std.mem.replace(mut made[j], nothing_made()) }
+            // These take colours as they are.
+            if !(x.does is .Offset { .. } | .Grow { .. } | .Tile | .Pass) && !(x.does is .Displace { .. } && k == 0) { one.turn(x.linear) }
+            got.push(move one)
+        }
+        let room = if x.does is .Tile { if x.from[0] < 2 { f.within } else { f.all[x.from[0] - 2].part } } else { f.within }
+        let out = x.make(move got, m, w, h, touched(m.bounds(room), all))
+        keep_only(mut out.b, touched(m.bounds(x.part), all))
+        // A small part of the view doesn't take the place of all of it.
+        if alone[i + 2] && slow[i + 2] && (last[i + 2] > n || !alone[last[i + 2] + 1]) {
+            let old = kept.find_index({ x => x.key == (key, i) })
+            if old is .Some(k) && kept[k].made.b.pixels.len() <= out.b.pixels.len() { let _ = try kept.remove(k) }
+            if old is .None && kept.len() == MOST_KEPT { let _ = try kept.remove(0) }
+            if !kept.any({ x => x.key == (key, i) }) { kept.push(Kept { key: (key, i), area: here, made: out.clone() }) }
+        }
+        made.push(move out)
+    }
+    let out = made.try_pop() ?? nothing_made()
+    out.turn(false)
+    out.b
+}
+
+/// Does one step. `room` is what `feTile` repeats.
+priv fn Step.make(x: Step, move got: Vec<Made>, m: Matrix, w: u32, h: u32, room: Area) -> Made {
+    let second = if x.from.len() == 2 { (got.try_pop() ?? nothing_made()).b } else { new_bitmap(0, 0) }
+    let below = got.try_pop() ?? Made { b: new_bitmap(w, h), linear: x.linear }
+    // In the order they came, the first one last.
+    match x.does {
+        .Flood(color) => {
+            fill(mut below.b.pixels.view_of_mut(), color)
+            below.linear = false
+        }
+        .Offset { x, y } => shift(mut below.b, m, x, y)
+        .Blur { x, y } => blur(mut below.b, hypot(m.a * x, m.c * y).min(FAR), hypot(m.b * x, m.d * y).min(FAR))
+        .Matrix(_) | .Table(_) => {
+            let (old, new) = (0u32, x.does.recolor(0))
+            for p in mut below.b.pixels {
+                if p != old {
+                    old = p
+                    new = x.does.recolor(p)
+                }
+                p = new
+            }
+        }
+        .Mix(how) => {
+            let out = second
+            mix_all(mut out, below.b, how)
+            below.b = move out
+        }
+        .Sum(k) => for i in 0..below.b.pixels.len() {
+            let (p, q) = (below.b.pixels[i], second.pixels[i])
+            let v = [0.0f32; 4]
+            for c in 0..4u32 {
+                let (a, b) = (channel(p, c), channel(q, c))
+                v[c] = (k[0] * a * b + k[1] * a + k[2] * b + k[3]).max(0.0).min(if c == 0 { 1.0 } else { v[0] })
+            }
+            below.b.pixels[i] = packed_pixel(v)
+        }
+        .Merge => {
+            // Here `second` is the uppermost of two, and `below` the last of any other number.
+            if x.from.len() == 2 { mix_all(mut below.b, second, 0) } else {
+                while got.try_pop() is .Some(one) {
+                    let out = one.b
+                    mix_all(mut out, below.b, 0)
+                    below.b = move out
+                }
+            }
+        }
+        .Shadow { x: dx, y: dy, blur_x, blur_y, color } => {
+            let tint = if x.linear { lit(color, light_table(true)) } else { color }
+            let out = Bitmap { width: w, height: h, pixels: below.b.pixels.map { p => times(tint, p >> 24) }, opaque: false }
+            blur(mut out, hypot(m.a * blur_x, m.c * blur_y).min(FAR), hypot(m.b * blur_x, m.d * blur_y).min(FAR))
+            shift(mut out, m, dx, dy)
+            mix_all(mut out, below.b, 0)
+            below.b = move out
+        }
+        .Grow { x, y, less } => grow(mut below.b, hypot(m.a * x, m.c * y), hypot(m.b * x, m.d * y), less)
+        .Noise(n) => {
+            n.draw(mut below.b, m, x.part)
+            below.linear = x.linear
+        }
+        .Displace { by, x: across, y: down } => below.b = displaced(below.b, second, m, by, across, down)
+        .Tile => below.b = repeated(below.b, room)
+        .Pass => {}
+    }
+    below
+}
+
+/// Makes everything outside of `area` transparent.
+priv fn keep_only(mut b: Bitmap, area: Area) {
+    if area.width() == b.width.to_u64() && area.height() == b.height.to_u64() { return }
+    let w = b.width.to_u64()
+    for y in 0..b.height.to_i32() {
+        let row = b.pixels.slice_mut(y.to_u64() * w, (y.to_u64() + 1) * w)
+        if area.is_empty() || y < area.y0 || y >= area.y1 { fill(mut row, 0) } else {
+            fill(mut row[..area.x0.to_u64()], 0)
+            fill(mut row[area.x1.to_u64()..], 0)
+        }
+    }
+}
+
+/// Puts `above` on `b`, in the way that has this number in `mix_pixel`.
+priv fn mix_all(mut b: Bitmap, above: Bitmap, how: u64) {
+    if how == 0 { return put_pixels(mut b.pixels.view_of_mut(), above.pixels, 255) }
+    for i in 0..b.pixels.len() {
+        let (d, s) = (b.pixels[i], above.pixels[i])
+        if d != 0 || s != 0 { b.pixels[i] = mix_pixel(d, s, how) }
+    }
+}
+
+/// Moves everything, by whole pixels.
+priv fn shift(mut b: Bitmap, m: Matrix, x: f32, y: f32) {
+    let (right, down) = ((m.a * x + m.c * y).round().to_i32(), (m.b * x + m.d * y).round().to_i32())
+    let all = b.area()
+    b.shift(right, down)
+    keep_only(mut b, all.meet(Area {
+        x0: std.num.clamp(right, 0, all.x1), y0: std.num.clamp(down, 0, all.y1),
+        x1: all.x1 + std.num.clamp(right, -all.x1, 0), y1: all.y1 + std.num.clamp(down, -all.y1, 0),
+    }))
+}
+
+// --- Colours -------------------------------------------------------------------------------------
+
+/// Turns colours into those of light, or back.
+priv fn Made.turn(mut x: Made, linear: bool) {
+    if x.linear == linear { return }
+    x.linear = linear
+    let table = light_table(linear)
+    let (old, new) = (0u32, 0u32)
+    for p in mut x.b.pixels {
+        if p != old {
+            old = p
+            new = lit(p, table)
+        }
+        p = new
+    }
+}
+
+priv fn light_table(linear: bool) -> Vec<u8> {
+    [(255.0 * if linear {
+        let c = i.to_f32() / 255.0
+        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).pow(2.4) }
+    } else {
+        let c = i.to_f32() / 255.0
+        if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.pow(1.0 / 2.4) - 0.055 }
+    } + 0.5).to_u8() for i in 0..256u32]
+}
+
+/// A pixel with other colours but the same alpha.
+priv fn lit(p: u32, table: Vec<u8>) -> u32 {
+    let a = p >> 24
+    if p & 0xFF_FFFF == 0 { return p }
+    let out = a << 24
+    for shift in [0u32, 8, 16] {
+        let c = std.num.min(p >> shift & 255, a)
+        out = out | ((table[(c * 255 + a / 2) / a].to_u32() * a + 127) / 255 << shift)
+    }
+    out
+}
+
+/// What `feColorMatrix` or `feComponentTransfer` makes of a pixel. They work on colours without their alpha.
+priv fn Does.recolor(x: Does, p: u32) -> u32 {
+    let a = channel(p, 0)
+    let from = [0.0f32, 0.0, 0.0, a]
+    if a > 0.0 { for i in 0..3u32 { from[i] = (channel(p, i + 1) / a).min(1.0) } }
+    let to = [0.0f32; 4]
+    match x {
+        .Matrix(v) => for i in 0..4u64 {
+            let sum = v[i * 5 + 4]
+            for k in 0..4u64 { sum += v[i * 5 + k] * from[k] }
+            to[i] = part(sum)
+        }
+        .Table(t) => for i in 0..4u64 { to[i] = t[i * 256 + (from[i] * 255.0 + 0.5).to_u64()].to_f32() / 255.0 }
+        _ => return p
+    }
+    packed_pixel([to[3], to[0] * to[3], to[1] * to[3], to[2] * to[3]])
+}
+
+// --- Shapes --------------------------------------------------------------------------------------
+
+/// Every pixel becomes the most that is within `x` and `y` of it in each channel, or the least.
+priv fn grow(mut b: Bitmap, x: f32, y: f32, less: bool) {
+    let (w, h) = (b.width.to_u64(), b.height.to_u64())
+    let (across, down) = (std.num.min(x.round().to_u64(), w), std.num.min(y.round().to_u64(), h))
+    if w == 0 || h == 0 || across == 0 && down == 0 { return }
+    let wide = padded(w)
+    let p: Vec<u32> = Vec.filled<u32>(wide * h, 0)
+    for j in 0..h {
+        let row = p.slice_mut(j * wide, j * wide + w)
+        let _ = row.copy_from(b.pixels.view_of()[j * w..(j + 1) * w])
+    }
+    p = grown_down(move p, wide, h, down, less)
+    let q = grown_down(turned(p, wide, h), padded(h), wide, across, less)
+    p = turned(q, padded(h), wide)
+    let stride = padded(wide)
+    for j in 0..h {
+        let row = b.pixels.slice_mut(j * w, (j + 1) * w)
+        let _ = row.copy_from(p.view_of()[j * stride..j * stride + w])
+    }
+}
+
+/// The same for rows that are `r` apart at most. Rows of `width` pixels, eight at a time.
+priv fn grown_down(move p: Vec<u32>, width: u64, height: u64, r: u64, less: bool) -> Vec<u32> {
+    if r == 0 { return p }
+    // With `r` empty rows on both sides, every row stands for itself and those after it: for one, two, four...
+    let rows = height + 2 * r
+    let q: Vec<u32> = Vec.filled<u32>(width * rows, 0)
+    let inside = q.slice_mut(r * width, (r + height) * width)
+    let _ = inside.copy_from(p.view_of())
+    let blank: Vec<u32> = Vec.filled<u32>(width, 0)
+    let (size, all) = (1u64, 2 * r + 1)
+    let row: Vec<u32> = Vec.filled<u32>(width, 0)
+    while size * 2 <= all {
+        for y in 0..rows {
+            extreme(mut row, q.view_of()[y * width..(y + 1) * width], if y + size < rows { q.view_of()[(y + size) * width..(y + size + 1) * width] } else { blank.view_of() }, less)
+            let to = q.slice_mut(y * width, (y + 1) * width)
+            let _ = to.copy_from(row.view_of())
+        }
+        size *= 2
+    }
+    for y in 0..height {
+        let to = p.slice_mut(y * width, (y + 1) * width)
+        extreme(mut to, q.view_of()[y * width..(y + 1) * width], q.view_of()[(y + all - size) * width..(y + all - size + 1) * width], less)
+    }
+    p
+}
+
+/// The most of two rows in each channel, or the least.
+priv fn extreme(mut to: [u32], a: [u32], b: [u32], less: bool) {
+    let byte = std.simd.u32x8.splat(255)
+    let x: u64 = 0
+    while x + 8 <= to.len {
+        let (p, q) = (std.simd.u32x8.load_slice(a, x), std.simd.u32x8.load_slice(b, x))
+        let out = std.simd.u32x8.splat(0)
+        for i in 0..4u32 {
+            let (c, d) = ((p >> (i * 8)) & byte, (q >> (i * 8)) & byte)
+            out = out | ((if less { c.min(d) } else { c.max(d) }) << (i * 8))
+        }
+        out.store_slice(mut to, x)
+        x += 8
+    }
+}
+
+/// `b` with every pixel taken from as far away as two channels of `map` say.
+priv fn displaced(b: Bitmap, map: Bitmap, m: Matrix, by: f32, across: u32, down: u32) -> Bitmap {
+    let out = new_bitmap(b.width, b.height)
+    let (w, h) = (b.width.to_i32(), b.height.to_i32())
+    for y in 0..h {
+        for x in 0..w {
+            let at = y.to_u64() * w.to_u64() + x.to_u64()
+            let p = map.pixels[at]
+            let a = channel(p, 0)
+            let v = [0.0f32; 2]
+            for k in 0..2u64 {
+                let c = if k == 0 { across } else { down }
+                v[k] = by * ((if c == 0 { a } else if a > 0.0 { (channel(p, c) / a).min(1.0) } else { 0.0 }) - 0.5)
+            }
+            let i = (x.to_f32() + m.a * v[0] + m.c * v[1] + 0.5).floor().to_i32()
+            let j = (y.to_f32() + m.b * v[0] + m.d * v[1] + 0.5).floor().to_i32()
+            if i >= 0 && j >= 0 && i < w && j < h { out.pixels[at] = b.pixels[j.to_u64() * w.to_u64() + i.to_u64()] }
+        }
+    }
+    out
+}
+
+/// `area` of `b`, over and over.
+priv fn repeated(b: Bitmap, area: Area) -> Bitmap {
+    let out = new_bitmap(b.width, b.height)
+    if area.is_empty() { return out }
+    let (w, across, down) = (b.width.to_u64(), area.width().to_i32(), area.height().to_i32())
+    for y in 0..b.height.to_i32() {
+        let j = area.y0 + ((y - area.y0) % down + down) % down
+        for x in 0..b.width.to_i32() {
+            let i = area.x0 + ((x - area.x0) % across + across) % across
+            out.pixels[y.to_u64() * w + x.to_u64()] = b.pixels[j.to_u64() * w + i.to_u64()]
+        }
+    }
+    out
+}
+
+// --- Noise ---------------------------------------------------------------------------------------
+
+/// `feTurbulence`. The standard says how its numbers come about, so that it looks the same everywhere.
+@derive(Hash)
+priv struct Noise {
+    /// Waves in one pixel.
+    x: f32
+    y: f32
+    /// How many waves lie on each other, each twice as fast and half as high as the one before.
+    waves: u32
+    smooth: bool
+    /// The waves fit into the place of the step, so that copies of it fit together.
+    stitch: bool
+    /// Where they are counted from.
+    corner: (f32, f32)
+    order: Vec<u32>
+    /// For each number, the slope across and then the one down, in red, green, blue and alpha.
+    slopes: Vec<f32>
+}
+
+/// The next random number of a well known kind.
+priv fn next_seed(x: i64) -> i64 { x * 16807 % 2147483647 }
+
+priv fn new_noise(seed: f32, x: f32, y: f32, waves: u32, smooth: bool, stitch: bool) -> Noise {
+    let last = seed.max(-2.0e9).min(2.0e9).to_i64()
+    last = if last <= 0 { -last % 2147483646 + 1 } else { std.num.min(last, 2147483646) }
+    let slopes = Vec.filled<f32>(256 * 8, 0.0)
+    for c in 0..4u64 {
+        for i in 0..256u64 {
+            let v = [0.0f32; 2]
+            for j in 0..2u64 {
+                last = next_seed(last)
+                v[j] = (last % 512 - 256).to_f32() / 256.0
+            }
+            let long = hypot(v[0], v[1])
+            for j in 0..2u64 { slopes[i * 8 + j * 4 + c] = if long > 0.0 { v[j] / long } else { 0.0 } }
+        }
+    }
+    let order = [i for i in 0..256u32]
+    for k in 0..255u64 {
+        last = next_seed(last)
+        order.swap(255 - k, (last % 256).to_u64())
+    }
+    Noise { x, y, waves, smooth, stitch, corner: (0.0, 0.0), order: move order, slopes: move slopes }
+}
+
+/// Fills a picture. `m` leads from the element to its pixels, and `tile` is the place that waves have to fit into.
+priv fn Noise.draw(n: Noise, mut b: Bitmap, m: Matrix, tile: Rect) {
+    let .Some(back) = m.after(Matrix { e: n.corner.0, f: n.corner.1, ..IDENTITY }).inverse() else { return }
+    let (fx, fy) = (n.x, n.y)
+    // How many waves there are until they begin again, and where that is. None if they never do.
+    let (across, down) = ((0i32, 0i32), (0i32, 0i32))
+    if n.stitch && !tile.is_empty() {
+        fx = fitting(fx, tile.w)
+        fy = fitting(fy, tile.h)
+        let (i, j) = ((tile.w * fx + 0.5).to_i32(), (tile.h * fy + 0.5).to_i32())
+        across = (i, ((tile.x - n.corner.0) * fx + i.to_f32()).floor().to_i32())
+        down = (j, ((tile.y - n.corner.1) * fy + j.to_f32()).floor().to_i32())
+    }
+    let w = b.width.to_u64()
+    for i in 0..b.pixels.len() {
+        let (px, py) = back.apply((i % w).to_f32() + 0.5, (i / w).to_f32() + 0.5)
+        // Half a pixel further than one would think, as others do.
+        let (x, y) = ((px + 0.5) * fx, (py + 0.5) * fy)
+        let sum = std.simd.f32x4.splat(0.0)
+        let high = 1.0f32
+        for k in 0..n.waves.to_i32() {
+            let v = n.at(x, y, (across.0 << k, across.1 << k), (down.0 << k, down.1 << k))
+            sum = sum + (if n.smooth { v } else { v.abs() }) * std.simd.f32x4.splat(high)
+            x *= 2.0
+            y *= 2.0
+            high *= 0.5
+        }
+        let v = sum.to_array()
+        for c in 0..4u64 { v[c] = part(if n.smooth { v[c] * 0.5 + 0.5 } else { v[c] }) }
+        b.pixels[i] = packed_pixel([v[3], v[0] * v[3], v[1] * v[3], v[2] * v[3]])
+    }
+}
+
+/// The frequency nearest to `f` with whole waves in `size`.
+priv fn fitting(f: f32, size: f32) -> f32 {
+    let (low, high) = ((size * f).floor() / size, (size * f).ceil() / size)
+    if low > 0.0 && f / low < high / f { low } else { high }
+}
+
+/// One wave at a place, in all four channels.
+@overflow(wrap)
+priv fn Noise.at(n: Noise, x: f32, y: f32, across: (i32, i32), down: (i32, i32)) -> simd<f32, 4> {
+    let (left, top) = (x.floor(), y.floor())
+    let (u, v) = (x - left, y - top)
+    let (i, j) = (left.to_i32(), top.to_i32())
+    let (a, b) = (n.order[around(i, across)], n.order[around(i + 1, across)])
+    let (r, s) = (around(j, down).to_u32(), around(j + 1, down).to_u32())
+    let (su, sv) = (std.simd.f32x4.splat(u * u * (3.0 - 2.0 * u)), std.simd.f32x4.splat(v * v * (3.0 - 2.0 * v)))
+    let (p, q) = (n.slope(a + r, u, v), n.slope(b + r, u - 1.0, v))
+    let (p1, q1) = (n.slope(a + s, u, v - 1.0), n.slope(b + s, u - 1.0, v - 1.0))
+    let (upper, lower) = (p + (q - p) * su, p1 + (q1 - p1) * su)
+    upper + (lower - upper) * sv
+}
+
+/// The number of a corner of the waves, which begin again after so many of them, at the second number.
+@overflow(wrap)
+priv fn around(i: i32, again: (i32, i32)) -> u64 { ((if again.0 > 0 && i >= again.1 { i - again.0 } else { i }) & 255).to_u64() }
+
+priv fn Noise.slope(n: Noise, i: u32, u: f32, v: f32) -> simd<f32, 4> {
+    let k = n.order[i & 255].to_u64() * 8
+    std.simd.f32x4.load_slice(n.slopes, k) * std.simd.f32x4.splat(u) + std.simd.f32x4.load_slice(n.slopes, k + 4) * std.simd.f32x4.splat(v)
+}

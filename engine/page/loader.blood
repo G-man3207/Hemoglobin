@@ -12,6 +12,9 @@ pub struct Loader {
     loads: Vec<Load>
     /// Loads that have ended and wait for their turn.
     arrived: std.VecDeque<Load>
+    /// Looks for what the document will want while a script holds it up. What came of that and nobody wanted yet.
+    scout: html.Scout
+    ahead: Vec<Load>
     /// What `Out.Font` asked for.
     pub fonts: Set<u32>
 
@@ -99,6 +102,7 @@ struct Load {
     holds: bool
 }
 
+@derive(Eq)
 enum What {
     Document
     Script(dom.NodeId)
@@ -111,6 +115,8 @@ enum What {
     Font { id: u32, others: Vec<str> }
     /// `<link rel=preload>`: only its `load` event matters.
     Hint(dom.NodeId)
+    /// Somebody will want exactly this: `Page.look_ahead`.
+    Ahead { purpose: Purpose, mode: RequestMode, credentials: Credentials, integrity: str }
 }
 
 /// The element that it is for alone, if there is one.
@@ -119,7 +125,7 @@ priv fn Load.node(l: Load) -> dom.NodeId { match l.what { .Script(n) | .Sheet(n)
 fn Loader.new() -> Loader {
     Loader {
         parser: html.Parser.new(), decoder: html.Decoder.new(.None), parsing: .Idle, shape: .Html, whole: [], loads: [],
-        arrived: std.VecDeque.new(), fonts: Set.new(), sources: Map.new(), waiting: dom.NONE, late: [], in_order: [],
+        arrived: std.VecDeque.new(), scout: html.Scout.new(), ahead: [], fonts: Set.new(), sources: Map.new(), waiting: dom.NONE, late: [], in_order: [],
         any_order: [], modules: Map.new(), needs: Map.new(), roots: [], map: ImportMap { names: [], scopes: [] },
         links: Map.new(), blocking: [], imports: [], shown: Map.new(), pictures: Map.new(), lazy: [], refresh: .None,
         scroll: .None, title: "", icon: "", stage: .Parsing, patience: 1000, began: 0.0, leaving: .None,
@@ -236,15 +242,30 @@ struct Manner {
 }
 
 /// What the `crossorigin` attribute of an element says.
-fn Page.manner_of(p: Page, n: dom.NodeId) -> Manner {
-    match p.dom.attr_or_empty(n, "crossorigin") {
-        "use-credentials" => Manner { mode: .Cors, credentials: .Include }
-        _ => if p.dom.has_attr(n, "crossorigin") { Manner { mode: .Cors, credentials: .SameOrigin } } else { Manner {} }
-    }
+fn Page.manner_of(p: Page, n: dom.NodeId) -> Manner { manner_in(attr_of(p.dom, n, "crossorigin")) }
+
+priv fn manner_in(crossorigin: Option<str>) -> Manner {
+    if crossorigin is .Some(x) { Manner { mode: .Cors, credentials: if x == "use-credentials" { .Include } else { .SameOrigin } } } else { Manner {} }
 }
+
+fn attr_of(d: dom.Dom, n: dom.NodeId, name: str) -> Option<str> { if d.attr(n, name) is .Some(v) { .Some(v.to_owned()) } else { .None } }
 
 /// Asks for a file. The page itself knows what is behind `data:` and `blob:`.
 fn Page.load(mut p: Page, address: str, purpose: Purpose, move what: What, how: Manner, integrity: str) {
+    if !(what is .Ahead { .. }) {
+        let same: What = .Ahead { purpose, mode: how.mode, credentials: how.credentials, integrity: integrity.clone() }
+        if p.loader.loads.find_index({ l => l.asked == address && l.what == same }) is .Some(i) {
+            p.loader.loads[i].what = move what
+            p.loader.loads[i].holds = how.holds
+            return
+        }
+        if p.loader.ahead.find_index({ l => l.asked == address && l.what == same }) is .Some(i) {
+            let .Some(l) = p.loader.ahead.try_remove(i) else { return }
+            l.what = move what
+            p.loader.arrived.push_back(move l)
+            return
+        }
+    }
     let id = p.take_id()
     let load = Load { id, what: move what, asked: address.clone(), url: address.clone(), head: .None, data: [], problem: .None, holds: how.holds }
     if address.starts_with("data:") || address.starts_with("blob:") {
@@ -271,6 +292,29 @@ fn Page.load(mut p: Page, address: str, purpose: Purpose, move what: What, how: 
         id, url: address.clone(), method: "GET", headers: [], body: [], purpose, mode: how.mode, credentials: how.credentials,
         redirect: .Follow, cache: .Default, referrer: web.own_referrer(p), referrer_policy: "", integrity: integrity.clone(),
     }))
+}
+
+/// While the document waits for a script, asks for the scripts and stylesheets after it. One after the other they would
+/// take as long as all of them together.
+// shortcut: no pictures. They hold nobody up, so they can wait until the document goes on
+fn Page.look_ahead(mut p: Page) {
+    for f in p.loader.scout.look(p.loader.parser) {
+        let how = manner_in(f.attr("crossorigin"))
+        let wanted = if f.is_script {
+            let kind = script_kind(f.attr("type"), f.attr("language"))
+            if kind == .Module { how = Manner { mode: .Cors, credentials: if how.mode == .Cors { how.credentials } else { .SameOrigin } } }
+            kind == .Module || kind == .Classic && f.attr("nomodule").is_none()
+        } else {
+            let (rel, media) = ((f.attr("rel") ?? "").ascii_lower_str().split_whitespace(), f.attr("media") ?? "")
+            rel.contains("stylesheet") && !rel.contains("alternate") && f.attr("disabled").is_none() && (media == "" || p.css.media_matches(media, p.viewport()))
+        }
+        let address = (f.attr(if f.is_script { "src" } else { "href" }) ?? "").trim()
+        if !wanted || address == "" { continue }
+        let u = (web.resolve(p, address) ?? continue).text()
+        if u.starts_with("data:") || u.starts_with("blob:") || p.loader.loads.any({ l => l.asked == u }) || p.loader.ahead.any({ l => l.asked == u }) { continue }
+        let what: What = .Ahead { purpose: if f.is_script { .Script } else { .Style }, mode: how.mode, credentials: how.credentials, integrity: f.attr("integrity") ?? "" }
+        p.load(u, if f.is_script { .Script } else { .Style }, move what, Manner { holds: false, ..how }, f.attr("integrity") ?? "")
+    }
 }
 
 fn Page.load_head(mut p: Page, i: u64, move h: Head) {
@@ -307,6 +351,10 @@ fn Page.load_step(mut p: Page) -> bool {
 }
 
 priv fn Page.arrive(mut p: Page, move l: Load) {
+    if l.what is .Ahead { .. } {
+        if p.loader.stage != .Loaded { p.loader.ahead.push(move l) }
+        return
+    }
     if l.problem is .Some(why) && !(l.what is .Hint(_) | .Document) {
         let text = "Failed to load ${shortest(l.url)}: $why"
         p.out.push(.Console(Message { level: .Error, text: move text, url: p.opening.url.clone(), line: 0, column: 0 }))
@@ -320,6 +368,7 @@ priv fn Page.arrive(mut p: Page, move l: Load) {
         .Picture => p.picture_came(l)
         .Font { id, others } => p.font_came(id, others, l)
         .Hint(n) => p.tell(n, if l.problem.is_none() { "load" } else { "error" })
+        .Ahead { .. } => {}
     }
 }
 
@@ -390,6 +439,7 @@ priv fn Page.more_document(mut p: Page, move data: Vec<u8>) {
             let text = p.loader.decoder.push(data, false)
             p.loader.parser.feed(if p.loader.shape == .Text { escaped(text) } else { text })
             if p.loader.parsing == .Hungry { p.loader.parsing = .Ready }
+            if p.loader.parsing == .Blocked { p.look_ahead() }
         }
         .Xml | .Script => p.loader.whole.append_move(move data)
         .Picture => {}
@@ -426,6 +476,7 @@ priv fn Page.end_document(mut p: Page) {
     }
     p.loader.parser.end()
     if p.loader.parsing == .Hungry { p.loader.parsing = .Ready }
+    if p.loader.parsing == .Blocked { p.look_ahead() }
 }
 
 /// This page is a Worker, and its script is there.
@@ -517,6 +568,7 @@ priv fn Page.next_phase(mut p: Page) -> bool {
                 return false
             }
             p.loader.stage = .Loaded
+            p.loader.ahead = []
             p.ready = .Complete
             web.note_moment(mut p, .Complete)
             let window = p.vm.global.value()

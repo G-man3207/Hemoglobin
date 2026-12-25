@@ -1,0 +1,604 @@
+/// What `<video>` and `<audio>` play. A player takes samples from reels: from one of its own, for a file that it loads, or from those that
+/// a script fills (`MediaSource`). It knows what time it is in the film, unpacks the picture for that, and sends the sound ahead of
+/// time. What elements and events say about it is up to `script/media.blood`, which hears when there is something new.
+namespace page
+
+pub struct Films {
+    pub players: Vec<Player>
+    /// Of players and of SourceBuffers.
+    pub reels: js.Pool<Reel>
+}
+
+pub struct Player {
+    pub node: dom.NodeId
+    /// By their number in `Films.reels`.
+    pub reels: Vec<u32>
+    /// The file, if it loads one. Otherwise its address is empty.
+    pub supply: Supply
+    /// In seconds: 0 as long as nobody knows, and infinite for a stream.
+    pub duration: f64
+    /// Nothing comes any more behind what the reels have.
+    pub is_whole: bool
+
+    // --- The time
+    /// Where it is at `since`, in seconds. The first is that of the film, the second that of the page.
+    time: f64
+    since: f64
+    pub rate: f64
+    /// Whether it may run, and whether it does.
+    pub wants: bool
+    pub moves: bool
+    /// How much is there for what comes: `HTMLMediaElement.readyState`.
+    pub ready: u32
+    /// It was sent to another time, and there is nothing to show yet.
+    pub seeks: bool
+    pub is_over: bool
+    /// Why it can't go on.
+    pub trouble: str
+
+    // --- Pictures
+    /// Those that are unpacked, by the time at which they show.
+    shots: Vec<media.Picture>
+    decoder: Option<media.H264>
+    /// The reel and the track that the decoder is for.
+    setup: (u32, u32)
+    /// When the last sample that went into it had to be unpacked.
+    seen: f64
+    /// The time of the picture that shows, or less than 0 for none.
+    shown: f64
+    /// Something else shows in its place, such as its poster.
+    pub is_covered: bool
+    pub frames: u32
+    pub dropped: u32
+
+    // --- Sound
+    voice: Option<media.Voice>
+    voice_of: (u32, u32)
+    heard: f64
+    pub volume: f32
+
+    /// When the script heard of it last, and what else it should hear.
+    told: f64
+    is_news: bool
+}
+
+/// Where the bytes of a file come from.
+pub struct Supply {
+    url: str
+    how: Manner
+    /// All of the file, or its start if the server gives it only as a whole.
+    own: Vec<u8>
+    is_own: bool
+    /// The request that runs, or 0, and where its next bytes belong.
+    request: u32
+    at: u64
+    /// Of the file, or 0.
+    size: u64
+    /// What the server said when it gave nothing.
+    pub trouble: str
+    pub eager: Eager
+}
+
+priv fn Supply.new(url: str, how: Manner, eager: Eager) -> Supply { Supply { url: url.clone(), how, own: [], is_own: false, request: 0, at: 0, size: 0, trouble: "", eager } }
+
+/// How much of a file is loaded before somebody plays it: `preload`.
+@derive(Copy, Eq, js.Builtins)
+pub enum Eager { Nothing, Start, All }
+
+/// How many bytes one request asks for, how many seconds are kept ahead, and how much a file and all buffers may take.
+const PART: u64 = 1024 * 1024
+const AHEAD: f64 = 30.0
+const MAX_FILE: u64 = 96 * 1024 * 1024
+/// So many pictures are unpacked before their time.
+const MAX_SHOTS: u64 = 4
+/// The sound is sent so many seconds ahead.
+const SOUND_AHEAD: f64 = 0.5
+/// How often a script hears what time it is, in milliseconds.
+const TELL: f64 = 250.0
+/// Enough to go on without a stop, in seconds.
+const ENOUGH: f64 = 3.0
+const NEVER: f64 = -1.0e9
+
+fn Films.new() -> Films { Films { players: [], reels: js.Pool.new() } }
+
+impl std.Default for Reel {
+    fn default() -> Reel { Reel.new() }
+}
+
+priv fn Player.new(node: dom.NodeId) -> Player {
+    Player {
+        node, reels: [], supply: Supply.new("", Manner {}, .Nothing), duration: 0.0, is_whole: false, time: 0.0, since: 0.0, rate: 1.0, wants: false, moves: false, ready: 0, seeks: false,
+        is_over: false, trouble: "", shots: [], decoder: .None, setup: (0, 0), seen: NEVER, shown: NEVER, is_covered: false, frames: 0, dropped: 0, voice: .None,
+        voice_of: (0, 0), heard: NEVER, volume: 1.0, told: 0.0, is_news: false,
+    }
+}
+
+// --- What scripts ask for ------------------------------------------------------------------------
+
+pub fn Films.of(f: Films, n: dom.NodeId) -> Option<u64> { f.players.find_index({ x => x.node == n }) }
+
+/// Plays a file in an element from now on.
+pub fn Page.open_film(mut p: Page, n: dom.NodeId, address: str, eager: Eager) {
+    p.close_film(n)
+    let x = Player.new(n)
+    let s = Supply.new(address, p.manner_of(n), eager)
+    if address.starts_with("data:") || address.starts_with("blob:") {
+        let found: Option<(str, Vec<u8>)> = if address.starts_with("blob:") { web.blob_at(mut p, address) } else {
+            try { .Some(url.data(url.parse(address, .None)?)?) } catch { url.BadUrl { .. } => .None }
+        }
+        if move found is .Some((_, data)) {
+            s.size = data.len()
+            s.own = move data
+            s.is_own = true
+        } else { s.trouble = "There is nothing behind this address" }
+    }
+    x.reels.push(p.films.reels.add(Reel.new()))
+    x.supply = move s
+    p.films.players.push(move x)
+}
+
+/// Plays what a script puts into reels.
+pub fn Page.open_reels(mut p: Page, n: dom.NodeId) {
+    p.close_film(n)
+    p.films.players.push(Player.new(n))
+}
+
+pub fn Page.close_film(mut p: Page, n: dom.NodeId) {
+    let i = p.films.of(n) ?? return
+    let x = p.films.players.try_remove(i) ?? return
+    if x.heard > NEVER { p.out.push(.Silence(n.i)) }
+    if x.supply.request != 0 { p.out.push(.Abort(x.supply.request)) }
+    if x.supply.url != "" { for r in x.reels { p.films.reels.remove(r) } }
+    if x.shown > NEVER && p.images.nodes.remove(n.i).is_some() {
+        p.dom.touch_boxes(n)
+        p.show_again()
+    }
+}
+
+/// The time in the film, in seconds.
+pub fn Player.now(x: Player, now: f64) -> f64 { if x.moves { x.time + (now - x.since).max(0.0) / 1000.0 * x.rate } else { x.time } }
+
+/// Lets it run or stops it.
+pub fn Page.run_film(mut p: Page, i: u64, on: bool, rate: f64) {
+    p.hold_film(i)
+    p.films.players[i].wants = on
+    p.films.players[i].rate = rate
+}
+
+/// Stops the clock, and the sound that nobody has heard yet.
+priv fn Page.hold_film(mut p: Page, i: u64) {
+    let now = p.films.players[i].now(p.now)
+    p.films.players[i].time = now
+    p.films.players[i].since = p.now
+    p.films.players[i].moves = false
+    p.hush(i)
+}
+
+priv fn Page.hush(mut p: Page, i: u64) {
+    if p.films.players[i].heard == NEVER { return }
+    p.films.players[i].heard = NEVER
+    p.out.push(.Silence(p.films.players[i].node.i))
+}
+
+pub fn Page.seek_film(mut p: Page, i: u64, time: f64) {
+    p.hold_film(i)
+    p.films.players[i].time = time
+    p.films.players[i].seeks = true
+    p.films.players[i].is_over = false
+    // The file goes on there, unless all of it that matters is here.
+    if p.films.players[i].supply.url != "" && p.reach_of(i, time) < time { p.jump(i, time) }
+}
+
+/// Reads on at another place of the file.
+priv fn Page.jump(mut p: Page, i: u64, time: f64) {
+    let r = p.films.players[i].reels[0]
+    let f = std.mem.replace(mut p.films.reels.cells[r].file, .None)
+    if move f is .Some(file) {
+        if file.seek(time) { p.films.players[i].is_whole = false }
+        p.films.reels.cells[r].file = .Some(move file)
+    }
+}
+
+/// Changes what a script put into its reels: their numbers, how long the film is, and whether more comes.
+pub fn Page.set_reels(mut p: Page, i: u64, move reels: Vec<u32>, duration: f64, is_whole: bool) {
+    p.films.players[i].reels = move reels
+    p.films.players[i].duration = duration
+    p.films.players[i].is_whole = is_whole
+}
+
+/// The size of its pictures.
+pub fn Page.film_track(p: Page, i: u64) -> Option<(u32, u32)> {
+    let r = p.reel_with(i, true)?
+    let t = p.films.reels.cells[r].track(true)?
+    .Some((t.width, t.height))
+}
+
+/// The times that are here, as starts and ends.
+pub fn Page.film_ranges(p: Page, i: u64) -> Vec<(f64, f64)> {
+    let out: Option<Vec<(f64, f64)>> = .None
+    for r in p.films.players[i].reels {
+        let more = p.films.reels.cells[r].ranges()
+        out = .Some(if out is .Some(before) { common(before, more) } else { more })
+    }
+    out ?? []
+}
+
+/// Whether a part of its file is on its way.
+pub fn Player.is_loading(x: Player) -> bool { x.supply.request != 0 }
+
+// --- Going on -------------------------------------------------------------------------------------
+
+/// Does the next thing for a film. `false` when there is nothing for now.
+fn Page.film_step(mut p: Page) -> bool {
+    for i in 0..p.films.players.len() {
+        if p.load_film(i) { return true }
+        p.time_film(i)
+        if p.films.players[i].trouble == "" && (p.unpack_ahead(i) || p.speak(i)) { return true }
+        if p.tell_film(i) { return true }
+    }
+    false
+}
+
+/// When there is something to do without a message.
+fn Page.film_due(p: Page) -> f64 {
+    let due = std.f64.INFINITY
+    for x in p.films.players {
+        if x.is_news { return p.now }
+        if x.moves { due = due.min(p.now + (if p.screen.picture == .None { 50.0 } else { 8.0 })) }
+    }
+    due
+}
+
+/// The reel that has the pictures or the sound of a film.
+fn Page.reel_with(p: Page, i: u64, is_video: bool) -> Option<u32> {
+    for r in p.films.players[i].reels { if p.films.reels.cells[r].has(is_video) { return .Some(r) } }
+    .None
+}
+
+/// Up to which time a film can go on from `time` without a stop. Less than `time` when that isn't here.
+priv fn Page.reach_of(p: Page, i: u64, time: f64) -> f64 {
+    let x: view Player = p.films.players[i]
+    let end = std.f64.INFINITY
+    for is_video in [true, false] {
+        let r = p.reel_with(i, is_video) ?? continue
+        let s: view Strip = if is_video { p.films.reels.cells[r].pictures } else { p.films.reels.cells[r].sound }
+        let far = s.reach(time, time + AHEAD)
+        if x.is_whole {
+            // One of them may be shorter than the other.
+            let last = if s.samples.is_empty() { 0.0 } else { s.samples[s.samples.len() - 1].decode + s.samples[s.samples.len() - 1].lasts }
+            if far.max(time) >= last - 0.1 { continue }
+        }
+        end = end.min(far)
+    }
+    end
+}
+
+/// Finds out how much there is, and lets the clock run or stops it.
+priv fn Page.time_film(mut p: Page, i: u64) {
+    if p.films.players[i].trouble != "" { return }
+    let is_known = p.reel_with(i, true).is_some() || p.reel_with(i, false).is_some()
+    let now = p.films.players[i].now(p.now)
+    let duration = p.films.players[i].duration
+    let reach = if is_known { p.reach_of(i, now) } else { NEVER }
+    let is_over = is_known && p.films.players[i].is_whole && duration > 0.0 && now >= duration - 0.0005
+    let ready: u32 = if !is_known { 0 } else if is_over { 4 } else if reach < now { 1 } else if reach <= now + 0.04 { 2 } else if reach >= (now + ENOUGH).min(duration) { 4 } else { 3 }
+    let x: view Player = p.films.players[i]
+    let arrives = x.seeks && ready >= 2
+    let moves = x.wants && ready >= 3 && !is_over && !(x.seeks && !arrives)
+    if ready == x.ready && moves == x.moves && !arrives && is_over == x.is_over { return }
+    if x.moves && !moves {
+        p.hold_film(i)
+        if is_over { p.films.players[i].time = duration } else if reach > 0.0 && reach < now { p.films.players[i].time = reach }
+    }
+    if moves && !p.films.players[i].moves { p.films.players[i].since = p.now }
+    p.films.players[i].moves = moves
+    p.films.players[i].ready = ready
+    if arrives { p.films.players[i].seeks = false }
+    p.films.players[i].is_over = is_over
+    p.films.players[i].is_news = true
+}
+
+/// Tells the script what is new, and what time it is.
+priv fn Page.tell_film(mut p: Page, i: u64) -> bool {
+    let x: view Player = p.films.players[i]
+    if !x.is_news && !(x.moves && p.now >= x.told + TELL) { return false }
+    let el = web.wrap(mut p, x.node)
+    p.films.players[i].is_news = false
+    p.films.players[i].told = p.now
+    let f = web.film_hook(mut p)
+    p.later(.Call { f, this: js.UNDEFINED, args: [el] })
+    true
+}
+
+// --- The file ---------------------------------------------------------------------------------------
+
+/// Asks for the next part of a file, or reads it if it is here.
+priv fn Page.load_film(mut p: Page, i: u64) -> bool {
+    let x: view Player = p.films.players[i]
+    let s: view Supply = x.supply
+    if s.url == "" || s.trouble != "" || x.trouble != "" || x.is_whole || s.request != 0 && !s.is_own { return false }
+    if s.eager == .Nothing || s.eager == .Start && x.ready >= 2 { return false }
+    let now = x.now(p.now)
+    if x.ready >= 3 && p.reach_of(i, now) >= now + AHEAD { return false }
+    let r = x.reels[0]
+    let place: Option<u64> = if p.films.reels.cells[r].file is .Some(f) { f.wants() } else { .Some(p.films.reels.cells[r].head.len()) }
+    let at = place ?? s.size
+    if place.is_none() || s.size > 0 && at >= s.size {
+        p.film_read(i)
+        return true
+    }
+    if s.is_own {
+        // The rest of it is still on its way.
+        if at >= s.own.len() { return false }
+        let bytes = s.own.slice(at, std.num.min(at + PART / 4, s.own.len()))
+        p.feed_film(i, at, bytes)
+        return true
+    }
+    p.make_space(i, now)
+    let id = p.take_id()
+    p.films.players[i].supply.request = id
+    p.films.players[i].supply.at = at
+    let (url, how) = (p.films.players[i].supply.url.clone(), p.films.players[i].supply.how)
+    p.out.push(.Fetch(Request {
+        id, url, method: "GET", headers: [("Range", "bytes=$at-${at + PART - 1}")], body: [], purpose: .Media, mode: how.mode, credentials: how.credentials,
+        redirect: .Follow, cache: .Default, referrer: web.own_referrer(p), referrer_policy: "", integrity: "",
+    }))
+    p.films.players[i].is_news = true
+    true
+}
+
+/// Forgets what is over when a file takes much room.
+priv fn Page.make_space(mut p: Page, i: u64, now: f64) {
+    for r in p.films.players[i].reels.clone() {
+        if p.films.reels.cells[r].size() < MAX_FILE { continue }
+        p.films.reels.cells[r].pictures.forget(now - 5.0)
+        p.films.reels.cells[r].sound.forget(now - 5.0)
+    }
+}
+
+/// The file is read up to its end.
+priv fn Page.film_read(mut p: Page, i: u64) {
+    let r = p.films.players[i].reels[0]
+    let end: f64 = 0.0
+    for s in [p.films.reels.cells[r].pictures.reach(p.films.players[i].time, std.f64.INFINITY), p.films.reels.cells[r].sound.reach(p.films.players[i].time, std.f64.INFINITY)] { end = end.max(s) }
+    p.films.players[i].is_whole = true
+    p.films.players[i].is_news = true
+    // What is there counts more than what the file says.
+    if end > 0.0 { p.films.players[i].duration = end } else if p.films.players[i].ready == 0 { p.films.players[i].trouble = "There is nothing in it to play" }
+}
+
+priv fn Page.feed_film(mut p: Page, i: u64, at: u64, bytes: [u8]) {
+    let r = p.films.players[i].reels[0]
+    let result = try p.films.reels.cells[r].feed(at, bytes, p.films.players[i].supply.size)
+    if result is .Err(why) {
+        p.films.players[i].trouble = "It can't be read: ${why.why}"
+        p.films.players[i].is_news = true
+    }
+    let known = p.films.reels.cells[r].duration()
+    if known > 0.0 && !p.films.players[i].is_whole && known != p.films.players[i].duration {
+        p.films.players[i].duration = known
+        p.films.players[i].is_news = true
+    }
+}
+
+priv fn Films.loading(f: Films, id: u32) -> Option<u64> { f.players.find_index({ x => id != 0 && x.supply.request == id }) }
+
+/// The answer to a request for a part. Answers whether it was one.
+fn Page.film_head(mut p: Page, h: Head) -> bool {
+    let i = p.films.loading(h.id) ?? return false
+    if h.status >= 400 {
+        p.films.players[i].supply.trouble = "The server answered ${h.status}"
+        p.films.players[i].is_news = true
+    } else if h.part is .Some((at, size)) {
+        p.films.players[i].supply.at = at
+        p.films.players[i].supply.size = size
+    } else {
+        // It gives only all of it, from the start.
+        p.films.players[i].supply.is_own = true
+        p.films.players[i].supply.own = []
+    }
+    true
+}
+
+fn Page.film_body(mut p: Page, id: u32, data: [u8], done: bool) -> bool {
+    let i = p.films.loading(id) ?? return false
+    if done { p.films.players[i].supply.request = 0 }
+    let at = p.films.players[i].supply.at
+    if p.films.players[i].supply.is_own {
+        p.films.players[i].supply.own.push_bytes(data)
+        if done { p.films.players[i].supply.size = p.films.players[i].supply.own.len() }
+        if p.films.players[i].supply.own.len() > MAX_FILE {
+            if !done { p.out.push(.Abort(id)) }
+            p.films.players[i].supply.request = 0
+            p.films.players[i].supply.trouble = "It is too large for a server that gives no parts"
+        }
+    } else if p.films.players[i].supply.trouble == "" && !data.is_empty() {
+        p.films.players[i].supply.at += data.len()
+        p.feed_film(i, at, data)
+    }
+    if done || p.films.players[i].supply.trouble != "" { p.films.players[i].is_news = true }
+    true
+}
+
+fn Page.film_failed(mut p: Page, id: u32, why: str) -> bool {
+    let i = p.films.loading(id) ?? return false
+    p.films.players[i].supply.request = 0
+    p.films.players[i].supply.trouble = why.clone()
+    p.films.players[i].is_news = true
+    true
+}
+
+// --- Pictures ---------------------------------------------------------------------------------------
+
+/// Whether somebody sees the pictures of a film.
+priv fn Page.is_watched(p: Page, i: u64) -> bool { !p.hidden && p.screen.picture != .None && p.dom.is_tag(p.films.players[i].node, .Video) && p.dom.is_connected(p.films.players[i].node) }
+
+/// Unpacks one of the next pictures, unless there are enough.
+priv fn Page.unpack_ahead(mut p: Page, i: u64) -> bool {
+    if !p.is_watched(i) { return false }
+    let x: view Player = p.films.players[i]
+    let now = x.now(p.now)
+    // Of those that are over only the last one counts.
+    let kept = x.shots.find_index({ s => s.time > now }) ?? x.shots.len()
+    if x.shots.len() - kept >= (if x.moves { MAX_SHOTS } else { 1 }) { return false }
+    p.unpack(i, now, if x.moves { 0.25 } else { 0.0 })
+}
+
+/// Unpacks the next sample for the picture at `now`, or for what comes up to `ahead` seconds later. `false` when that is done.
+priv fn Page.unpack(mut p: Page, i: u64, now: f64, ahead: f64) -> bool {
+    let r = p.reel_with(i, true) ?? return false
+    let strip: view Strip = p.films.reels.cells[r].pictures
+    let start = strip.start_for(now) ?? return false
+    let end = std.num.max(strip.place(now + ahead + 0.0005), start + 1)
+    let next = strip.place(p.films.players[i].seen + 0.0005)
+    let begins = next < start || next > end || p.films.players[i].seen == NEVER
+    if begins { next = start }
+    if next >= end { return false }
+    let s = strip.samples[next].clone()
+    if s.decode > now + ahead + 0.0005 && next > start { return false }
+    let x = std.mem.replace(mut p.films.players[i], Player.new(dom.NONE))
+    if x.decoder.is_none() || x.setup != (r, s.track) {
+        x.decoder = (try media.H264.new(p.films.reels.cells[r].tracks[s.track].setup)).ok()
+        x.setup = (r, s.track)
+        begins = false
+    }
+    let decoder = std.mem.replace(mut x.decoder, .None)
+    if move decoder is .Some(d) {
+        if begins {
+            d.reset()
+            x.shots.clear()
+        }
+        // One that is broken is left out.
+        if (try d.push(s.data, s.time)) is .Ok(.Some(picture)) {
+            let at = x.shots.find_index({ o => o.time > picture.time }) ?? x.shots.len()
+            x.shots.insert(at, picture.clone()) ?? ()
+        } else { x.dropped += 1 }
+        x.decoder = .Some(move d)
+    } else { x.trouble = "Its pictures can't be unpacked" }
+    x.seen = s.decode
+    // Those before the last one that is due are over.
+    let last = x.shots.find_index({ o => o.time > now + 0.002 }) ?? x.shots.len()
+    while last > 1 {
+        let _ = x.shots.try_remove(0)
+        last -= 1
+    }
+    p.films.players[i] = move x
+    true
+}
+
+/// The place of the picture that is due, if it isn't the one that shows.
+priv fn Player.due_shot(x: Player, now: f64) -> Option<u64> {
+    let found: Option<u64> = .None
+    for k in 0..x.shots.len() { if x.shots[k].time <= now + 0.002 || k == 0 && x.shown == NEVER { found = .Some(k) } }
+    if found is .Some(k) && x.shots[k].time != x.shown { found } else { .None }
+}
+
+/// Whether another picture of a film is due.
+fn Page.has_new_shot(p: Page) -> bool {
+    for x in p.films.players { if !x.is_covered && x.due_shot(x.now(p.now)).is_some() { return true } }
+    false
+}
+
+/// Puts the pictures that are due into the page. With `all` those that aren't unpacked yet too. Answers which elements look different.
+pub fn Page.show_films(mut p: Page, all: bool) -> Vec<dom.NodeId> {
+    let out: Vec<dom.NodeId> = []
+    for i in 0..p.films.players.len() {
+        if p.films.players[i].is_covered { continue }
+        let n = p.films.players[i].node
+        let picture = p.film_picture(i, all) ?? continue
+        let same = if p.images.nodes.get_view(n.i) is .Some(b) { b.width == picture.width && b.height == picture.height } else { false }
+        p.images.nodes.insert(n.i, move picture)
+        if same { out.push(n) } else {
+            p.dom.touch_boxes(n)
+            p.show_again()
+        }
+    }
+    out
+}
+
+/// The picture of a film at this moment, if another one shows. With `all` it is unpacked first if it has to be.
+priv fn Page.film_picture(mut p: Page, i: u64, all: bool) -> Option<paint.Bitmap> {
+    let now = p.films.players[i].now(p.now)
+    if all { while p.unpack(i, now, 0.0) {} }
+    let k = p.films.players[i].due_shot(now)?
+    p.films.players[i].shown = p.films.players[i].shots[k].time
+    p.films.players[i].frames += 1
+    .Some(bitmap_of(p.films.players[i].shots[k]))
+}
+
+priv fn bitmap_of(x: media.Picture) -> paint.Bitmap { paint.Bitmap { width: x.width, height: x.height, pixels: x.pixels(), opaque: true } }
+
+/// What a film shows at this moment, for a script that draws it.
+pub fn Page.film_still(mut p: Page, n: dom.NodeId) -> Option<paint.Bitmap> {
+    let i = p.films.of(n)?
+    let now = p.films.players[i].now(p.now)
+    while p.unpack(i, now, 0.0) {}
+    let last = p.films.players[i].shots.find_index({ s => s.time > now + 0.002 }) ?? p.films.players[i].shots.len()
+    let k = if last > 0 { last - 1 } else { 0 }
+    if k < p.films.players[i].shots.len() { .Some(bitmap_of(p.films.players[i].shots[k])) } else { .None }
+}
+
+// --- Sound ------------------------------------------------------------------------------------------
+
+/// Sends the next bit of sound ahead of its time.
+priv fn Page.speak(mut p: Page, i: u64) -> bool {
+    // Nobody hears a page without a window.
+    if p.screen.picture == .None || !p.films.players[i].moves { return false }
+    let r = p.reel_with(i, false) ?? return false
+    let now = p.films.players[i].now(p.now)
+    let rate = p.films.players[i].rate
+    let strip: view Strip = p.films.reels.cells[r].sound
+    let heard = p.films.players[i].heard
+    let next = if heard == NEVER { strip.start_for(now) ?? return false } else { strip.place(heard + 0.0005) }
+    if next >= strip.samples.len() || strip.samples[next].time > now + SOUND_AHEAD * rate { return false }
+    let x = std.mem.replace(mut p.films.players[i], Player.new(dom.NONE))
+    let first = p.films.reels.cells[r].sound.samples[next].time
+    let (pcm, count): (Vec<f32>, u32) = ([], 0)
+    // About a tenth of a second at a time.
+    while next < p.films.reels.cells[r].sound.samples.len() && p.films.reels.cells[r].sound.samples[next].time < first + 0.1 {
+        let s: view media.Sample = p.films.reels.cells[r].sound.samples[next]
+        if x.voice.is_none() || x.voice_of != (r, s.track) {
+            x.voice = (try media.Voice.new(p.films.reels.cells[r].tracks[s.track])).ok()
+            x.voice_of = (r, s.track)
+        }
+        let voice = std.mem.replace(mut x.voice, .None) ?? break
+        if heard == NEVER && pcm.is_empty() { voice.reset() }
+        if (try voice.push(s.data)) is .Ok(more) {
+            let channels = voice.channels()
+            if count == 0 { count = channels }
+            if channels == count { pcm.append_copy(more) }
+        }
+        x.heard = s.decode
+        x.voice = .Some(move voice)
+        next += 1
+    }
+    let track_rate = p.films.reels.cells[r].tracks[x.voice_of.1].rate
+    let node = x.node
+    let volume = x.volume
+    p.films.players[i] = move x
+    if count == 0 || track_rate == 0 { return true }
+    // What was before the start isn't for anybody.
+    let late = (now.max(0.0) - first).max(0.0)
+    let skip = std.num.min((late * track_rate.to_f64()).to_u64(), pcm.len() / count.to_u64())
+    let samples = stereo(pcm, count.to_u64(), skip, volume)
+    let at = p.now + (first + skip.to_f64() / track_rate.to_f64() - now) / rate * 1000.0
+    p.out.push(.Sound { id: node.i, rate: (track_rate.to_f64() * rate).to_u32(), at, samples })
+    true
+}
+
+/// Sound for the left and the right ear, as numbers of 16 bits, from any number of channels: left, right, middle, low, behind.
+priv fn stereo(pcm: Vec<f32>, channels: u64, skip: u64, volume: f32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity((pcm.len() / channels - skip) * 4)
+    for k in skip..pcm.len() / channels {
+        let at = k * channels
+        let (left, right) = (pcm[at], if channels > 1 { pcm[at + 1] } else { pcm[at] })
+        if channels > 2 {
+            let middle = pcm[at + 2] * 0.7
+            let (a, b) = if channels > 5 { (pcm[at + 4], pcm[at + 5]) } else if channels > 4 { (pcm[at + 3], pcm[at + 4]) } else { (0.0f32, 0.0f32) }
+            left += middle + a * 0.7
+            right += middle + b * 0.7
+        }
+        for x in [left, right] { out.push_u16_le(std.num.clamp<f32>(x * volume * 32767.0, -32768.0, 32767.0).to_i32().to_i16().to_u16()) }
+    }
+    out
+}

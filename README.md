@@ -2,7 +2,7 @@
 
 A web browser written from scratch in [Blood](https://blood-lang.org), for Linux. The command is `hemo`.
 
-Nothing in it comes from another browser: the HTML and CSS engines, layout, fonts, painting, JavaScript, the network code and the window are our own. It builds to one program of about 11 MB that needs nothing but the C library.
+Nothing in it comes from another browser: the HTML and CSS engines, layout, fonts, painting, JavaScript, WebAssembly, the video decoders, the network code and the window are our own. It builds to one program of about 11 MB that needs nothing but the C library.
 
 It is made for people and for agents. People get a small, quiet window. Agents get any page as short text, and act on it with commands that say what they changed.
 
@@ -61,7 +61,7 @@ A plugin is a folder in `~/.config/hemo/plugins` with a `plugin.json` that says 
 
 <img src="docs/assets/processes.svg" alt="Pages, frames and workers each run in a sealed process and only exchange messages with the browser process, which alone reaches the network, files and the window.">
 
-- **One process per document.** A page runs in a process that can't open files, connect to anything or start programs: after it starts, the kernel refuses all of that. It only exchanges messages with the browser process, and `engine/page/protocol.blood` is all it can say. Frames and Workers get processes of their own.
+- **One process per document.** A page runs in a process that can't open files, connect to anything or start programs: after it starts, the kernel refuses all of that. It only exchanges messages with the browser process, and `engine/page/protocol.blood` is all it can say. Workers and frames of other websites get processes of their own; frames of the same website share one, as their scripts reach into each other.
 - **The browser process trusts no page.** Cookies, origins, CORS and storage are enforced there, by what it knows itself.
 - **The engine can't reach the system either.** The package `engine` has no capabilities, and the compiler checks that.
 - **No JIT**, so no memory is ever both written by a page and run as code.
@@ -72,7 +72,8 @@ A plugin is a folder in `~/.config/hemo/plugins` with a `plugin.json` that says 
 
 ## What it lacks
 
-- Video and audio, WebGL, service workers, and extensions of other browsers.
+- Sound: films in H.264 and VP9 play without it for now.
+- WebGL, service workers, and extensions of other browsers.
 - SIMD, threads, exceptions and garbage-collected types in WebAssembly.
 - An audit of its TLS by somebody outside the project: version 1.3 is Blood's own package, and 1.2, for servers that have nothing newer, is `net/older.blood`.
-- HTTP/2 and HTTP/3; requests go over HTTP/1.1.
+- HTTP/3; requests go over HTTP/2 and HTTP/1.1.

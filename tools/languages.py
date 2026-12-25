@@ -3,8 +3,8 @@
 
     tools/languages.py DIR > engine/js/languages.blood
 
-DIR holds the unpacked cldr-VERSION-json-full.zip from https://github.com/unicode-org/cldr-json/releases;
-Chrome 159 has the data of 48.1. `language.blood` reads the table and says what is in it.
+DIR holds the unpacked cldr-VERSION-json-full.zip from https://github.com/unicode-org/cldr-json/releases.
+Chrome 159 has the data of 48.1.0. `language.blood` reads the table and says what is in it.
 """
 import collections, itertools, json, os, re, sys
 
@@ -83,11 +83,11 @@ def patterns(words, shapes, calendar, clocks):
         for kind in ('date', 'time'):
             pattern = calendar[kind + 'Formats'][style]
             words[f'{kind}{i}'] = quoted(pattern)
-            # The styles can be chosen for single fields too, the first of each kind.
+            # The styles can be chosen for single fields too, the first of those that show the same ones.
             key = skeleton(pattern)
-            kind = key and re.sub(r'(.)\1+', r'\1', re.sub('MMM+', 'N', key))
-            if kind and kind not in seen and not set(kind) & set('Bv'): shapes[key] = quoted(pattern)
-            seen.add(kind)
+            shown = key and re.sub(r'(.)\1+', r'\1', re.sub('MMM+', 'N', key))
+            if shown and shown not in seen and not set(shown) & set('Bv'): shapes[key] = quoted(pattern)
+            seen.add(shown)
         words[f'at{i}'] = plain(clocks['dateTimeFormats-atTime']['standard'][style]).replace('{0}', '0').replace('{1}', '1')
     for key, pattern in formats['availableFormats'].items():
         # Calendars with eras of their own have `yyyy` where others have `y`.
@@ -98,11 +98,12 @@ def patterns(words, shapes, calendar, clocks):
     shapes['G'] = 'G'
     # Scripts ask for `EEE` and never for `E`, so how wide that is in the pattern doesn't matter.
     for key, pattern in shapes.items():
-        shapes[key] = re.sub(r"'[^']*'|G+|E+|c+", lambda m: m[0] if m[0][0] == "'" or 'EE' in key and m[0][0] != 'G' else m[0][0], pattern)
+        keep = "'" if 'EE' not in key else "'Ec"
+        shapes[key] = re.sub(r"'[^']*'|G+|E+|c+", lambda m: m[0] if m[0][0] in keep else m[0][0], pattern)
     # Between two days, between longer parts, between a date with a time and another, and between two times.
     ends = formats['intervalFormats']
-    for i, pattern in enumerate((ends['d']['d'], ends['yMMMd']['y'], ends['intervalFormatFallback'].replace('{0}', 'd').replace('{1}', 'd'), ends['Hm']['H'])):
-        words[f'dash{i}'] = dash(pattern)
+    whole = re.sub('{.}', 'd', ends['intervalFormatFallback'])
+    for i, pattern in enumerate((ends['d']['d'], ends['yMMMd']['y'], whole, ends['Hm']['H'])): words[f'dash{i}'] = dash(pattern)
     words['join'] = plain(clocks['dateTimeFormats']['medium']).replace('{0}', '0').replace('{1}', '1')
     # Nothing where the pattern for the same fields says it already.
     for i, key in enumerate(('yMMMMEEEEd', 'yMMMMd', 'yMMMd')):
@@ -111,7 +112,7 @@ def patterns(words, shapes, calendar, clocks):
     long = quoted(calendar['timeFormats']['long'])
     letters = {letter for letter, _ in split(long)}
     if 'B' not in letters: shapes['hmsv' if letters & set('hK') else 'Hmsv'] = long.replace('z', 'v')
-    for field, item in zip('GyMEdhmsv', ('Era', 'Year', 'Month', 'Day-Of-Week', 'Day', 'Hour', 'Minute', 'Second', 'Timezone')):
+    for field, item in zip('GyMEdhmsv', 'Era Year Month Day-Of-Week Day Hour Minute Second Timezone'.split()):
         words['+' + field] = re.sub(r'[{}]', '', formats['appendItems'][item])
 
 def dash(pattern):
@@ -130,17 +131,18 @@ def relative(words, fields):
     def put(key, i, list, others): words[f'{key}{i}'] = ';'.join('' if x == y else x for x, y in zip(list, others))
     for i, width in enumerate(('', '-short', '-narrow')):
         units = [fields[u + width] for u in UNITS]
-        near = [','.join(u.get(f'relative-type-{n}', '') for n in ((-1, 0, 1, -2, 2) if 'relative-type-2' in u else (-1, 0, 1))) for u in units]
+        near = [','.join(u.get(f'relative-type-{n}', '') for n in (-1, 0, 1, -2, 2)) for u in units]
         shown = {'near': [x.strip(',') for x in near]}
         put('near', i, shown['near'], last['near'])
         for key, time in (('in', 'future'), ('ago', 'past')):
-            forms = [{k.split('-')[-1]: v.replace('{0}', '0') for k, v in u[f'relativeTime-type-{time}'].items()} for u in units]
+            forms = [{k.split('-')[-1]: v.replace('{0}', '0') for k, v in u['relativeTime-type-' + time].items()} for u in units]
             every, choices = [v for f in forms for v in f.values()], []
             before = os.path.commonprefix(every)
             behind = os.path.commonprefix([v[len(before):][::-1] for v in every])[::-1]
             # Whole words are more often the same for both times.
             for end in behind, re.sub('^[^ ]*', '', behind):
-                cut = [f'{before}*{end}'] + [','.join(shortest({k: v[len(before):len(v) - len(end)] for k, v in f.items()})) for f in forms]
+                inner = lambda f: {k: v[len(before):len(v) - len(end)] for k, v in f.items()}
+                cut = [f'{before}*{end}'] + [','.join(shortest(inner(f))) for f in forms]
                 put(key, i, cut, last[key] if key == 'in' else [last[key][0]] + shown['in'][1:])
                 choices.append((len(words[f'{key}{i}']), words[f'{key}{i}'], cut))
             _, words[f'{key}{i}'], shown[key] = min(choices)
@@ -156,8 +158,8 @@ def lists(words, tag):
 
 def can_be(language, kind, digits):
     """Whether some number with so many digits before the point is of this kind."""
-    text = samples[language].get(f'pluralRule-count-{kind}', '')
-    return any(len(n) == digits for n in re.findall(r'(\d+)(?:\.\d+)?(?:[,~]|$)', text.partition('@')[2].replace('…', '').replace(' ', ',')))
+    examples = samples[language].get(f'pluralRule-count-{kind}', '').partition('@')[2]
+    return kind == 'other' or any(len(n) == digits for n in re.findall(r'(?<![\d.])\d+', examples))
 
 def compact(formats, language):
     """From which power of ten on a name is used, what it counts in if that is another one, and its forms, with `0` for the
@@ -167,12 +169,15 @@ def compact(formats, language):
         forms = {k.split('-count-')[1]: v.replace("'", '') for k, v in formats.items() if k.startswith(str(10 ** power) + '-')}
         zeros = re.search('0+', forms['other'])[0]
         forms = {k: re.sub('0+', '0', v) for k, v in forms.items()}
-        if forms['other'] == '0': forms, zeros = None, ''
-        seen = lambda forms: forms and {k: forms.get(k, forms['other']) for k in PLURALS if k == 'other' or can_be(language, k, len(zeros)) or k in forms and k == '1' and len(zeros) == 1}
-        if last and forms and last[0] == power - len(zeros) and seen(last[1]) == seen(forms) or not forms and not last: continue
-        last = forms and (power - len(zeros), forms)
-        at = str(power) if len(zeros) == 1 else f'{power}/{power - len(zeros) + 1}'
-        out.append(at + '=' + ','.join(shortest(forms)) if forms else f'{power}/0=0')
+        if forms['other'] == '0':
+            assert not last
+            continue
+        # The same name as for the last power, in all forms that a number of this size can have.
+        usable = lambda forms: {k: forms.get(k, forms['other']) for k in PLURALS if k != '1' and can_be(language, k, len(zeros))}
+        unit = power - len(zeros) + 1
+        if last and last[0] == unit and usable(last[1]) == usable(forms) and '1' not in forms: continue
+        last = unit, forms
+        out.append((str(power) if unit == power else f'{power}/{unit}') + '=' + ','.join(shortest(forms)))
     return ';'.join(out)
 
 def main(tag, package, name):
@@ -180,7 +185,13 @@ def main(tag, package, name):
     return next(v for k, v in x.items() if k != 'identity')
 
 parents = supplement('parentLocales')['parentLocales']['parentLocale']
-in_use = {c for r in supplement('currencyData')['currencyData']['region'].values() for x in r for c, v in x.items() if '_to' not in v and '_tender' not in v}
+in_use = {code for region in supplement('currencyData')['currencyData']['region'].values() for entry in region
+          for code, x in entry.items() if '_to' not in x and '_tender' not in x}
+
+def symbols(tag):
+    """What currencies are called. Ukrainians write `грн`."""
+    entries = main(tag, 'numbers', 'currencies')['currencies']
+    return {c: x.get('symbol-alt-variant' if c == 'UAH' else 'symbol', x.get('symbol', c)) for c, x in entries.items() if c in in_use}
 
 def numbers(words, tag):
     """Under `number` the signs, and under `amount` what a percentage and money below zero look like, also for accountants.
@@ -197,21 +208,19 @@ def numbers(words, tag):
         end = '' if system == 'latn' else '-' + system
         s, money = x[f'symbols-numberSystem-{system}'], x[f'currencyFormats-numberSystem-{system}']
         shape = x[f'decimalFormats-numberSystem-{system}']['standard']
-        signs = ';'.join([s['decimal'], s['group'], x['minimumGroupingDigits'] + 'i' * ('##,##0' in shape), s['minusSign'], s['plusSign'],
-                          s['percentSign'], s['nan'], s['exponential'], s['approximatelySign'], x[f'miscPatterns-numberSystem-{system}']['range'][3:-3],
-                          s.get('currencyDecimal', s['decimal']), s.get('currencyGroup', s['group'])])
+        signs = ';'.join([
+            s['decimal'], s['group'], x['minimumGroupingDigits'] + 'i' * ('##,##0' in shape), s['minusSign'], s['plusSign'], s['percentSign'],
+            s['nan'], s['exponential'], s['approximatelySign'], x[f'miscPatterns-numberSystem-{system}']['range'][3:-3],
+            s.get('currencyDecimal', s['decimal']), s.get('currencyGroup', s['group'])])
         amount = ';'.join(below(p) for p in (x[f'percentFormats-numberSystem-{system}']['standard'], money['standard'], money['accounting']))
         if system in ('latn', own) or signs != words['number']: words['number' + end] = signs
         if system in ('latn', own) or amount != words['amount']: words['amount' + end] = amount
     for i, width in enumerate(('long', 'short')):
         words[f'compact{i}'] = compact(x[f'decimalFormats-numberSystem-{own}'][width]['decimalFormat'], tag.split('-')[0])
     # Symbols that differ from those of the parent, or after `*` those that aren't the code itself.
-    # Ukrainians write `грн`.
-    symbols = lambda tag: {c: x.get('symbol-alt-variant' if c == 'UAH' else 'symbol', x.get('symbol', c)) for c, x in main(tag, 'numbers', 'currencies')['currencies'].items() if c in in_use}
     money, above = symbols(tag), symbols(parents.get(tag, tag.rpartition('-')[0]).replace('und', '') or 'en')
-    words['money'] = min((['*'] + [f'{c}={s}' for c, s in money.items() if s != c], [f'{c}={s}' for c, s in money.items() if s != above[c]]),
-                         key=lambda x: len(','.join(x)))
-    words['money'] = ','.join(words['money'])
+    lists = ['*'] + [f'{c}={s}' for c, s in money.items() if s != c], [f'{c}={s}' for c, s in money.items() if s != above[c]]
+    words['money'] = min((','.join(x) for x in lists), key=len)
 
 def read(tag, own_calendar):
     language, words, shapes = tag.split('-')[0], {}, {}
@@ -228,7 +237,8 @@ def read(tag, own_calendar):
     return shapes, words
 
 # --- Leaving out what is already there -------------------------------------------------------------
-tags = [t for t in load('cldr-core/availableLocales.json')['availableLocales']['full'] if t.split('-')[0] in LANGUAGES and t not in LEFT_OUT]
+known = load('cldr-core/availableLocales.json')['availableLocales']['full']
+tags = [t for t in known if t.split('-')[0] in LANGUAGES and t not in LEFT_OUT]
 def usual(tag): return tag.replace('sr-Cyrl', 'sr').replace('zh-Hans', 'zh')
 def parent(tag): return usual(parents.get(tag, tag.rpartition('-')[0]).replace('und', ''))
 def line(tag): return [parent(tag)] + (line(parent(tag)) if parent(tag) else [])
@@ -237,8 +247,7 @@ def next_key(key):
     """Where the reader goes on when nothing is written under `key`."""
     if key[0] in 'Lc' and set(key) == {key[0]}: return key.replace('L', 'M').replace('c', 'E')
     if key[0] in 'MEGB' and set(key) == {key[0]}: return key[0] * {'M': 3, 'E': 3}.get(key[0], 1) if len(key) > 3 else None
-    if key[-1].isdigit() and key[:-1] not in ('date', 'time', 'compact'):
-        return key[:-1] + str(int(key[-1]) - 1) if key[-1] > '0' else None
+    if key[-1] in '123' and key[:-1] not in ('date', 'time'): return key[:-1] + str(int(key[-1]) - 1)
 
 def look(chain, key):
     while key:
@@ -247,6 +256,7 @@ def look(chain, key):
         key = next_key(key)
 
 def pruned(words, chain):
+    """What a row has to say itself. Money isn't looked up in a single row."""
     row, steps = {}, lambda k: 0 if k is None else 1 + steps(next_key(k))
     for key in sorted(words, key=steps):
         if (words[key] if key == 'money' else look([row] + chain, key) != words[key]): row[key] = words[key]
@@ -261,10 +271,11 @@ def also(key, want):
     return {f for f, after in (('G', 'y'), ('v', 'hH')) if f in want and f not in key and set(after) & set(key)}
 
 def closest(shapes, want):
-    """The key with the most of the fields, then the closest widths."""
+    """The key with the most of the fields, then the closest widths. As `pattern_distance` has it."""
     def cost(key):
         more, had = also(key, want), widths(key)
-        return (len(want) - len(had) - len(more), sum(abs(rank(f, n) - rank(f, want[f])) for f, n in had.items()) + 50 * len(more), FIELDS.index(key[0]), -len(key))
+        far = sum(abs(rank(f, n) - rank(f, want[f])) for f, n in had.items()) + 50 * len(more)
+        return len(want) - len(had) - len(more), far, FIELDS.index(key[0]), -len(key)
     return min((k for k in shapes if set(k) <= set(want)), key=cost, default=None)
 
 def fitted(shapes, want):
@@ -274,8 +285,9 @@ def fitted(shapes, want):
     had, out = widths(key), ''
     for letter, run in split(shapes[key]):
         field = letter.replace('L', 'M').replace('c', 'E')
-        if letter and field in 'GyMEd' and field in had and want[field] != had[field] and is_name(field, len(run)) == is_name(field, want[field]) == is_name(field, had[field]):
-            run = letter * want[field]
+        if letter and field in 'GyMEd' and field in had and want[field] != had[field]:
+            # A number never becomes a name, nor a name a number.
+            if is_name(field, len(run)) == is_name(field, want[field]) == is_name(field, had[field]): run = letter * want[field]
         out += run if letter or not re.search('[a-zA-Z]', run) else f"'{run}'"
     return out + ''.join(' ' + f for f in sorted(also(key, want)))
 
@@ -290,11 +302,11 @@ full = {usual(t): read(t, True) for t in tags}
 for t in CALENDARS: full[t + '-gregory'] = read(t, False)
 tops = [t for t in full if not parent(t)]
 def common(part):
-    """What most languages say, for those things that all of them say."""
+    """What most languages say, for those things that all of them say and that nothing else can stand for."""
     root = {}
     for key in full['sv'][part]:
-        if part and (next_key(key) or key == 'money') or not all(key in full[t][part] for t in tops): continue
-        if not part and set(key) & set('Gv') and key != 'Gy': continue
+        if next_key(key) or key == 'money' if part else set(key) & set('Gv') and key != 'Gy': continue
+        if not all(key in full[t][part] for t in tops): continue
         value, n = collections.Counter(full[t][part][key] for t in tops).most_common(1)[0]
         if n > 2: root[key] = value
     return root
@@ -321,9 +333,9 @@ def literal(entries):
     text = re.sub('[\xa0\u061c\u2000-\u200f\u2028-\u202f\u2060-\u206f]', lambda m: '\\u{%X}' % ord(m[0]), text)
     return '"' + text.replace('$', '$$') + '"'
 
-version = supplement('plurals')['version']['_cldrVersion']
+version = load('cldr-core/package.json')['version']
 order = list(rows)
-print(f'''/// Unicode CLDR {version}, made by tools/languages.py: don't edit. `language.blood` says how to read it.
+print(f'''/// CLDR {version} from Unicode, made by tools/languages.py: don't edit. `language.blood` says how to read it.
 namespace js
 
 priv const LANGUAGES: [(str, u64, str, str); {len(rows)}] = [''')

@@ -40,6 +40,14 @@ const C_ERROR: u8 = 20
 /// `Object(1)`, `Object("a")` and so on, around the value that follows.
 const C_BOXED: u8 = 21
 const C_BLOB: u8 = 22
+/// An object of a class of ours: its place in `OURS`, then what makes another one.
+const C_OURS: u8 = 23
+/// An ImageBitmap: width, height, whether it is opaque, and its pixels.
+const C_BITMAP: u8 = 24
+
+/// Classes of built-in scripts whose objects can be copied: the part, the class, and the functions of the part
+/// that take one to pieces and make one of them.
+priv const OURS: [(str, str, str, str); 2] = [("canvas", "ImageData", "imageParts", "imageOf"), ("blob", "FileList", "filesOf", "makeFileList")]
 
 /// Work that is left to do while packing.
 priv enum Packing {
@@ -62,6 +70,7 @@ pub fn pack(mut p: page.Page, v: js.Value, transfer: [js.Value]) -> Packed fails
             if p.vm.buffers.cells[id].kept { fail dom_error(mut p, "DataCloneError", "The ArrayBuffer of a WebAssembly.Memory can't be transferred.") }
             continue
         }
+        if p.vm.objs[x.obj_or_none().id].kind is .Host { class: BITMAP, .. } { continue }
         given.insert(x.index(), out.objects.len().to_u32())
         out.objects.push(x)
     }
@@ -108,6 +117,7 @@ pub fn pack(mut p: page.Page, v: js.Value, transfer: [js.Value]) -> Packed fails
     }
     for x in transfer {
         detach(mut p, x)
+        close_bitmap(mut p, x.obj_or_none())
     }
     out
 }
@@ -178,7 +188,14 @@ priv fn pack_object(
     let whole = o.value()
     match p.vm.objs[o.id].kind {
         .Plain | .Arguments(_) => {
-            if is_ours(p, o) { fail not_cloneable(mut p, whole) }
+            if is_ours(p, o) {
+                let i = our_class(mut p, o) ?? fail not_cloneable(mut p, whole)
+                out.bytes.push(C_OURS)
+                out.bytes.push(i.to_u8())
+                let take = part_value(mut p, OURS[i].0, OURS[i].2)
+                work.push(.Value(js.call(mut p, take, js.UNDEFINED, [whole])?))
+                return
+            }
             out.bytes.push(C_OBJECT)
             work.push(.Props { o, keys: clone_keys(mut p, o)?, at: 0 })
         }
@@ -246,8 +263,29 @@ priv fn pack_object(
             out.bytes.push_bytes(bytes)
             work.push(.Values { all: [items[1], items.get_cloned(2) ?? js.UNDEFINED, items.get_cloned(3) ?? js.UNDEFINED], at: 0 })
         }
+        .Host { class: BITMAP, id } => {
+            let b: view paint.Bitmap = p.web.api.drawing.bitmaps.cells[id]
+            if b.width == 0 { fail dom_error(mut p, "DataCloneError", "An ImageBitmap is detached and could not be cloned.") }
+            out.bytes.push(C_BITMAP)
+            out.bytes.push_u32_le(b.width)
+            out.bytes.push_u32_le(b.height)
+            out.bytes.push(if b.opaque { 1 } else { 0 })
+            for c in b.pixels { out.bytes.push_u32_le(c) }
+        }
         _ => { fail not_cloneable(mut p, whole) }
     }
+}
+
+/// The place in `OURS` of the class of an object. There is no such object before its part ran.
+priv fn our_class(mut p: page.Page, o: js.Object) -> Option<u64> {
+    for i in 0..OURS.len() {
+        if !p.web.api.parts[find_part(OURS[i].0) ?? 0].is_obj() { continue }
+        let proto = part_proto(mut p, OURS[i].0, OURS[i].1)
+        let at = p.vm.proto_of(o)
+        while at.is_some() && at != proto { at = p.vm.proto_of(at) }
+        if at.is_some() { return .Some(i) }
+    }
+    .None
 }
 
 priv fn pack_boxed(v: js.Value, mut out: Vec<u8>, mut work: Vec<Packing>) {
@@ -304,7 +342,7 @@ priv struct Open {
 }
 
 @derive(Copy, Eq)
-priv enum Opening { Props, Items, Map, Set, View, Error, Boxed, Blob }
+priv enum Opening { Props, Items, Map, Set, View, Error, Boxed, Blob, Ours }
 
 /// The value that `pack` made these bytes from. Bytes that it didn't make give `None`: some come from
 /// other processes.
@@ -318,8 +356,10 @@ pub fn unpack(mut p: page.Page, packed: Packed) -> Option<js.Value> {
         loop {
             if open.is_empty() { return .Some(v) }
             let top = open.len() - 1
+            let was = open[top].o
             if deliver(mut p, mut r, mut open[top], v)? { break }
             v = open[top].o.value()
+            if v != was.value() && made.find_index({ o => o == was }) is .Some(i) { made[i] = v.as_obj() }
             open.truncate(top)
         }
     }
@@ -359,7 +399,7 @@ priv fn unpack_one(
             let (o, what, left) = unpack_object(mut p, mut r, tag)?
             made.push(o)
             if left == 0 { return .Some(.Some(o.value())) }
-            let next = Open { o, what, left, key: js.NO_KEY, held: js.UNDEFINED }
+            let next = Open { o, what, left, key: js.NO_KEY, held: if what == .Ours { js.Value.int(r.u8()?.to_u64()) } else { js.UNDEFINED } }
             if what == .Props && !next_key(mut p, mut r, mut next)? { return .Some(.Some(o.value())) }
             open.push(next)
             return .Some(.None)
@@ -429,6 +469,15 @@ priv fn unpack_object(mut p: page.Page, mut r: std.bytes.Reader, tag: u8) -> Opt
             p.vm.objs[o.id].items = [new_bytes(mut p, move bytes)]
             (o, .Blob, 3)
         }
+        C_OURS => (p.vm.new_object(), .Ours, 1)
+        C_BITMAP => {
+            let (width, height, opaque) = (r.u32_le()?, r.u32_le()?, r.u8()? != 0)
+            if width.to_u64() * height.to_u64() > MAX_BOARD { return .None }
+            let bytes = r.take(width.to_u64() * height.to_u64() * 4)?
+            let pixels = [std.bytes.load_u32_le(bytes, i * 4) for i in 0..bytes.len() / 4]
+            let proto = part_proto(mut p, "canvas", "ImageBitmap")
+            (new_bitmap(mut p, proto, paint.Bitmap { width, height, pixels: move pixels, opaque }).as_obj(), .Props, 0)
+        }
         _ => { return .None }
     })
 }
@@ -472,7 +521,7 @@ priv fn deliver(mut p: page.Page, mut r: std.bytes.Reader, mut x: Open, v: js.Va
         .View => { if !fit_view(mut p, o, v) { return .None } }
         .Error => {
             let k = if x.left == 2 { js.Name.Message.key() } else if x.left == 1 { js.Name.Stack.key() } else { js.Name.Cause.key() }
-            if !v.is_undefined() { p.vm.define(o, k, v, js.HIDDEN) }
+            if !v.is_undefined() { p.vm.define(o, k, v, js.HIDDEN) } else if x.left == 2 { let _ = try js.delete(mut p, o, k) }
         }
         .Boxed => {
             let made = try js.to_object(mut p, v)
@@ -490,6 +539,15 @@ priv fn deliver(mut p: page.Page, mut r: std.bytes.Reader, mut x: Open, v: js.Va
                 let proto = part_proto(mut p, "blob", if is_file { "File" } else { "Blob" })
                 p.vm.replace_proto(o, proto)
             }
+        }
+        .Ours => {
+            let i = x.held.as_num().to_u64()
+            if i >= OURS.len() { return .None }
+            let make = part_value(mut p, OURS[i].0, OURS[i].3)
+            let made = try js.call(mut p, make, js.UNDEFINED, [v])
+            let .Ok(whole) = made else { return .None }
+            if !whole.is_obj() { return .None }
+            x.o = whole.as_obj()
         }
     }
     .Some(x.left > 0)

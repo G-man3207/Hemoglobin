@@ -64,6 +64,7 @@ Every command prints what an agent, or a person at a terminal, wants to know nex
 
 - `e13` is a reference. Commands also take a CSS selector, `"text=Add"`, or a point of a screenshot such as `120,300`.
 - Actions go the way of a real mouse and keyboard. What a person couldn't click, because it is hidden, disabled or covered, is refused with the reason.
+- `--size 390x844@3 --touch` makes it a phone: pages are as wide as their `<meta name=viewport>` asks for, clicks are taps, and `drag` swipes. `resize` changes that later.
 - Answers end with what went wrong meanwhile: errors in the console, failed requests, dialogs, crashes. The exit status is 1 when a step failed.
 - The first command starts a browser in the background, and the next ones use it. `--once` leaves nothing running, for scripts and CI. `--session NAME` keeps several apart.
 - `hemo open URL then pdf page.pdf` prints, with what `@media print` and `@page` say.

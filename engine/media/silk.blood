@@ -1,0 +1,531 @@
+namespace media
+
+// The half of Opus for speech (RFC 6716, section 4.2): pulses go through a filter that repeats them at the pitch of the
+// voice, and then through one that shapes them like the mouth does.
+
+/// What frames of speech leave behind for the next ones.
+struct Silk {
+    /// The middle, or the only one, and the side.
+    priv channels: Vec<Talker>
+    /// How many there were in the last frame.
+    priv count: u64
+    /// How the side follows from the middle.
+    priv weights: [f32; 2]
+    /// The last two samples of both.
+    priv middle: [f32; 2]
+    priv side: [f32; 2]
+    /// The side was left out of the last frame.
+    priv no_side: bool
+}
+
+/// One channel.
+priv struct Talker {
+    /// Samples in a millisecond: 8, 12 or 16, or 0 before the first frame.
+    speed: u64
+    /// The last 20 milliseconds, as they were heard, and the last 16 samples before they were cut to size.
+    heard: Vec<f32>
+    made: [f32; 16]
+    /// The last gain, in steps.
+    gain: i32
+    /// The frequencies that the filter was made from.
+    shape: [i32; 16]
+    /// Nothing comes before.
+    is_new: bool
+    /// The last pitch that was read, and whether there was one.
+    lag: i32
+    has_lag: bool
+    faster: Faster
+}
+
+/// Makes 48,000 samples a second: twice as many through a chain of filters, and then those that lie between them.
+priv struct Faster {
+    /// Samples that have to wait, so that all speeds come out equally late.
+    late: Vec<f32>
+    chain: [f32; 6]
+    /// The last 8 of the double speed.
+    rest: [f32; 8]
+}
+
+/// Whether a frame counts from the one before it.
+@derive(Copy, Eq)
+priv enum Link { Alone, AloneInside, After }
+
+/// What is written in a frame.
+priv struct Spoken {
+    /// 0 for silence, 1 without a pitch, 2 with one.
+    kind: u64
+    offset: u64
+    gains: [i32; 4]
+    /// The line of the codebook, and how far the frequencies are from it.
+    line: u64
+    rest: [i32; 16]
+    blend: i32
+    lag: i32
+    contour: u64
+    filters: [u64; 4]
+    scale: f32
+    seed: u32
+    pulses: [i32; 328]
+}
+
+fn Silk.new() -> Silk { Silk { channels: [Talker.new(), Talker.new()], count: 0, weights: [0.0; 2], middle: [0.0; 2], side: [0.0; 2], no_side: false } }
+
+priv fn Talker.new() -> Talker {
+    Talker {
+        speed: 0, heard: Vec.filled(320, 0.0), made: [0.0; 16], gain: 10, shape: [0; 16], is_new: true, lag: 100, has_lag: false,
+        faster: Faster { late: [], chain: [0.0; 6], rest: [0.0; 8] },
+    }
+}
+
+/// Unpacks what one frame of Opus has of speech, `quarters` times 5 milliseconds of `count` channels, and adds it to the
+/// two channels in `out` at 48,000 samples a second.
+fn Silk.push(mut s: Silk, mut r: Range, count: u64, speed: u64, quarters: u64, mut out: [Vec<f32>; 2]) {
+    if count > s.count { s.channels[1] = Talker.new() }
+    let joined = count == 1 && s.count == 2 && s.channels[0].speed == speed
+    for c in 0..count {
+        if s.channels[c].speed == speed { continue }
+        s.channels[c] = Talker.new()
+        s.channels[c].speed = speed
+        s.channels[c].faster.late = Vec.filled(if speed == 8 { 0 } else if speed == 12 { 4 } else { 7 }, 0.0)
+    }
+    if count == 2 && s.count < 2 {
+        s.weights = [0.0; 2]
+        s.side = [0.0; 2]
+        s.channels[1].faster = s.channels[0].faster.clone()
+    }
+    s.count = count
+
+    let frames = std.num.max(quarters / 4, 1)
+    let parts = std.num.min(quarters, 4)
+    let (voiced, again, any) = ([[false; 3]; 2], [[false; 3]; 2], [false; 2])
+    for c in 0..count {
+        for f in 0..frames { voiced[c][f] = r.bit(1) }
+        any[c] = r.bit(1)
+    }
+    for c in 0..count {
+        if !any[c] { continue }
+        let which = if frames == 1 { 1 } else { r.symbol(REPEATED[frames - 2]) + 1 }
+        for f in 0..frames { again[c][f] = which >> f & 1 != 0 }
+    }
+    // Frames that already came, in case that they got lost.
+    for f in 0..frames {
+        for c in 0..count {
+            if !again[c][f] { continue }
+            if count == 2 && c == 0 {
+                let _ = r.stereo_weights()
+                if !again[1][f] { let _ = r.symbol(ONLY_MIDDLE) }
+            }
+            let _ = s.channels[c].read(mut r, true, if f > 0 && again[c][f - 1] { .After } else { .Alone }, parts)
+        }
+    }
+
+    for f in 0..frames {
+        let (weights, no_side) = (s.weights, false)
+        if count == 2 {
+            weights = r.stereo_weights()
+            if !voiced[1][f] { no_side = r.symbol(ONLY_MIDDLE) == 1 }
+            if !no_side && s.no_side {
+                // The side starts afresh, but its sound goes on.
+                let t = Talker.new()
+                t.speed = speed
+                t.faster = s.channels[1].faster.clone()
+                s.channels[1] = move t
+            }
+        }
+        let middle: Vec<f32> = [s.middle[0], s.middle[1]]
+        s.channels[0].speak(mut r, voiced[0][f], if f > 0 { .After } else { .Alone }, parts, mut middle)
+        let n = middle.len() - 2
+        s.middle = [middle[n], middle[n + 1]]
+        if count == 1 {
+            s.no_side = false
+            let sound = middle.slice(1, n + 1)
+            let right = if joined && f == 0 { s.channels[1].faster.push(speed, sound) } else { [] }
+            let left = s.channels[0].faster.push(speed, sound)
+            for i in 0..left.len() {
+                out[0].push(left[i])
+                out[1].push(if right.is_empty() { left[i] } else { right[i] })
+            }
+            continue
+        }
+        let side: Vec<f32> = [s.side[0], s.side[1]]
+        if no_side { for _ in 0..n { side.push(0.0) } } else {
+            s.channels[1].speak(mut r, voiced[1][f], if f == 0 { .Alone } else if s.no_side { .AloneInside } else { .After }, parts, mut side)
+        }
+        s.side = [side[n], side[n + 1]]
+        s.no_side = no_side
+
+        // The side is what is left of it after it was guessed from the middle. How to guess changes over 8 milliseconds.
+        let (left, right): (Vec<f32>, Vec<f32>) = ([], [])
+        let slow = 8 * speed
+        for i in 0..n {
+            let way = std.num.min(i + 1, slow).to_f32() / slow.to_f32()
+            let w0 = s.weights[0] + (weights[0] - s.weights[0]) * way
+            let w1 = s.weights[1] + (weights[1] - s.weights[1]) * way
+            let low = (middle[i] + 2.0 * middle[i + 1] + middle[i + 2]) * 0.25
+            let x = side[i + 1] + w0 * low + w1 * middle[i + 1]
+            left.push((middle[i + 1] + x).clamp(-1.0, 1.0))
+            right.push((middle[i + 1] - x).clamp(-1.0, 1.0))
+        }
+        s.weights = weights
+        out[0].append_copy(s.channels[0].faster.push(speed, left))
+        out[1].append_copy(s.channels[1].faster.push(speed, right))
+    }
+}
+
+/// How the side follows from the middle: from what is low in it, and from all of it.
+priv fn Range.stereo_weights(mut r: Range) -> [f32; 2] {
+    let n = r.symbol(STEREO_FIRST)
+    let v = [0i32; 2]
+    for i in 0..2u64 {
+        let k = r.symbol(STEREO_SECOND) + 3 * (if i == 0 { n / 5 } else { n % 5 })
+        let step = r.symbol(STEREO_THIRD).to_i32()
+        v[i] = STEREO_WEIGHTS[k] + ((STEREO_WEIGHTS[k + 1] - STEREO_WEIGHTS[k]) * 6554 >> 16) * (2 * step + 1)
+    }
+    [(v[0] - v[1]).to_f32() / 8192.0, v[1].to_f32() / 8192.0]
+}
+
+/// Reads what is written in a frame of 2 or 4 `parts`.
+priv fn Talker.read(mut t: Talker, mut r: Range, active: bool, link: Link, parts: u64) -> Spoken {
+    let is_wide = t.speed == 16
+    let order: u64 = if is_wide { 16 } else { 10 }
+    let kind = if active { r.symbol(FRAME_KINDS) + 2 } else { r.symbol(QUIET_KINDS) }
+    let s = Spoken {
+        kind: kind / 2, offset: kind % 2, gains: [0; 4], line: 0, rest: [0; 16], blend: 4, lag: 0, contour: 0, filters: [0; 4], scale: 0.9500122, seed: 0, pulses: [0; 328],
+    }
+    let has_pitch = s.kind == 2
+    s.gains[0] = (if link == .After { r.symbol(GAIN_STEPS) } else { r.symbol(GAIN_HIGH[s.kind]) * 8 + r.symbol(EIGHTHS) }).to_i32()
+    for k in 1..parts { s.gains[k] = r.symbol(GAIN_STEPS).to_i32() }
+
+    s.line = r.symbol(SHAPE_FIRST[(if is_wide { 2u64 } else { 0 }) + if has_pitch { 1 } else { 0 }])
+    for k in 0..order {
+        let list = if is_wide { WIDE_LISTS[s.line][k] } else { NARROW_LISTS[s.line][k] }
+        let x = r.symbol(SHAPE_REST[list]).to_i32() - 4
+        s.rest[k] = if x == 4 { 4 + r.symbol(SHAPE_MORE).to_i32() } else if x == -4 { -4 - r.symbol(SHAPE_MORE).to_i32() } else { x }
+    }
+    if parts == 4 { s.blend = r.symbol(SHAPE_BLEND).to_i32() }
+
+    if has_pitch {
+        let step = if link == .After && t.has_lag { r.symbol(LAG_STEPS).to_i32() } else { 0 }
+        if step > 0 { t.lag += step - 9 } else {
+            let high = r.symbol(LAG_HIGH) * t.speed / 2
+            t.lag = (high + r.symbol(LAG_LOW[t.speed / 4 - 2]) + t.speed * 2).to_i32()
+        }
+        s.lag = t.lag
+        s.contour = r.symbol(CONTOURS[(if t.speed == 8 { 0u64 } else { 2 }) + if parts == 4 { 1 } else { 0 }])
+        let list = r.symbol(PERIODICITY)
+        for k in 0..parts { s.filters[k] = (8u64 << list) - 8 + r.symbol(TAP_LISTS[list]) }
+        if link == .Alone { s.scale = [0.9500122f32, 0.75, 0.5][r.symbol(PITCH_SCALE)] }
+    }
+    t.has_lag = has_pitch
+    s.seed = r.symbol(QUARTERS).to_u32()
+
+    // How many pulses each 16 samples have, then where they are, then their lower bits, and then their signs.
+    let blocks = (t.speed * 5 * parts + 15) / 16
+    let level = r.symbol(RATE_LEVELS[if has_pitch { 1u64 } else { 0 }])
+    let (counts, extra) = ([0u64; 20], [0u64; 20])
+    for b in 0..blocks {
+        counts[b] = r.symbol(PULSE_COUNTS[level])
+        while counts[b] == 17 {
+            extra[b] += 1
+            counts[b] = r.symbol(PULSE_COUNTS[if extra[b] == 10 { 10u64 } else { 9 }])
+        }
+    }
+    for b in 0..blocks { r.share(mut s.pulses, b * 16, 16, counts[b]) }
+    for b in 0..blocks {
+        if extra[b] == 0 { continue }
+        for i in b * 16..b * 16 + 16 { for _ in 0..extra[b] { s.pulses[i] = s.pulses[i] * 2 + r.symbol(LOW_BITS).to_i32() } }
+    }
+    for b in 0..blocks {
+        let minus = SIGNS[kind * 7 + std.num.min(counts[b], 6)]
+        for i in b * 16..b * 16 + 16 { if s.pulses[i] > 0 && r.symbol([minus, (256 - minus.to_u32()).to_u8()]) == 0 { s.pulses[i] = -s.pulses[i] } }
+    }
+    s
+}
+
+/// Reads where `count` pulses among `size` samples are: how many are in the first half, and so on.
+priv fn Range.share(mut r: Range, mut out: [i32; 328], from: u64, size: u64, count: u64) {
+    if count == 0 { return }
+    if size == 1 {
+        out[from] = count.to_i32()
+        return
+    }
+    let half = size / 2
+    let first = r.symbol(SPLITS[(if size == 16 { 0u64 } else if size == 8 { 16 } else if size == 4 { 32 } else { 48 }) + count - 1])
+    r.share(mut out, from, half, first)
+    r.share(mut out, from + half, half, count - first)
+}
+
+/// Unpacks a frame of 2 or 4 `parts`, and adds its samples to `out`.
+priv fn Talker.speak(mut t: Talker, mut r: Range, active: bool, link: Link, parts: u64, mut out: Vec<f32>) {
+    let s = t.read(mut r, active, link, parts)
+    let is_wide = t.speed == 16
+    let order: u64 = if is_wide { 16 } else { 10 }
+    let n = 5 * t.speed
+
+    let gains = [0.0f32; 4]
+    for k in 0..parts {
+        let x = s.gains[k]
+        t.gain = std.num.clamp(if k == 0 && link != .After { std.num.max(x, t.gain - 16) } else { std.num.max(2 * x - 16, t.gain + x - 4) }, 0, 63)
+        gains[k] = gain_of(t.gain)
+    }
+
+    let shape = shape_of(s.line, s.rest, is_wide)
+    let later = filter_of(shape, order)
+    let first = later
+    let blend = if t.is_new { 4 } else { s.blend }
+    if blend < 4 {
+        let between = shape
+        for k in 0..order { between[k] = t.shape[k] + (blend * (shape[k] - t.shape[k]) >> 2) }
+        first = filter_of(between, order)
+    }
+    t.shape = shape
+    t.is_new = false
+
+    // The last 20 milliseconds come first in each of these.
+    let start: u64 = 320
+    let heard = t.heard.clone()
+    let made: Vec<f32> = Vec.filled(start, 0.0)
+    for k in 0..16u64 { made[start - 16 + k] = t.made[k] }
+    let fed: Vec<f32> = Vec.filled(start, 0.0)
+    let seed = s.seed
+    for k in 0..parts {
+        let a = if k < 2 { first } else { later }
+        let gain = gains[k]
+        let from = start + k * n
+        let lag: u64 = 0
+        if s.kind == 2 {
+            let bend = if t.speed == 8 {
+                if parts == 4 { CONTOUR_NARROW[s.contour][k] } else { CONTOUR_NARROW_SHORT[s.contour][k] }
+            } else if parts == 4 { CONTOUR[s.contour][k] } else { CONTOUR_SHORT[s.contour][k] }
+            let speed = t.speed.to_i32()
+            lag = std.num.clamp(s.lag + bend, 2 * speed, 18 * speed).to_u64()
+            // What fed the filter before, as if it had been the one of now.
+            let is_second = k >= 2 && blend < 4
+            let own = if is_second { from - (k - 2) * n } else { start }
+            let scale = if is_second { 1.0 } else { s.scale }
+            for i in from - lag - 2..from {
+                let source: view Vec<f32> = if i < own { heard } else { made }
+                let x = source[i]
+                for j in 0..order { x -= source[i - j - 1] * a[j] }
+                fed[i] = if i < own { x.clamp(-1.0, 1.0) * scale / gain } else { x / gain }
+            }
+        }
+        let taps = TAPS[s.filters[k]]
+        for i in from..from + n {
+            let pulse = s.pulses[i - start]
+            let e = (pulse << 8) - sign_of(pulse) * 20 + EXCITE[s.kind * 2 + s.offset]
+            seed = seed.wrapping_mul(196_314_165).wrapping_add(907_633_515)
+            if seed >> 31 != 0 { e = -e }
+            seed = seed.wrapping_add(pulse.to_u32())
+            let x = e.to_f32() / 8_388_608.0
+            if lag > 0 { for j in 0..5u64 { x += fed[i + 2 - lag - j] * taps[j] / 128.0 } }
+            fed.push(x)
+            let y = x * gain
+            for j in 0..order { y += made[i - j - 1] * a[j] }
+            made.push(y)
+            heard.push(y.clamp(-1.0, 1.0))
+        }
+    }
+    let end = start + parts * n
+    out.append_copy(heard.slice(start, end))
+    t.heard = heard.slice(end - start, end)
+    for k in 0..16u64 { t.made[k] = made[end - 16 + k] }
+}
+
+priv fn sign_of(x: i32) -> i32 { if x > 0 { 1 } else if x < 0 { -1 } else { 0 } }
+
+/// A gain of 0 to 63 steps as a factor.
+priv fn gain_of(step: i32) -> f32 {
+    let x = (0x1D_1C71 * step.to_i64() >> 16) + 2090
+    let (i, f) = (x >> 7, x & 127)
+    ((1i64 << i) + ((-174 * f * (128 - f) >> 16) + f) * ((1i64 << i) >> 7)).to_f32() / 65536.0
+}
+
+/// The frequencies of a filter, in 32,768ths of half the sample rate: a line of the codebook, and what was read on top.
+priv fn shape_of(line: u64, read: [i32; 16], is_wide: bool) -> [i32; 16] {
+    let order: u64 = if is_wide { 16 } else { 10 }
+    let v = [0i32; 16]
+    let book = [0i32; 18]
+    book[order + 1] = 256
+    for k in 0..order { book[k + 1] = (if is_wide { WIDE_BOOK[line][k] } else { NARROW_BOOK[line][k] }).to_i32() }
+    let second = if is_wide { WIDE_WEIGHTS[line] } else { NARROW_WEIGHTS[line] }
+    let after = 0i32
+    let k = order
+    while k > 0 {
+        k -= 1
+        let weights = SHAPE_WEIGHTS[(if is_wide { 2u64 } else { 0 }) + (second >> k.to_u16() & 1).to_u64()]
+        let x = read[k]
+        after = (if k + 1 < order { after * weights[k] >> 8 } else { 0 }) + (((x << 10) - sign_of(x) * 102) * (if is_wide { 9830 } else { 11796 }) >> 16)
+        // The closer the frequencies around, the finer the steps.
+        let square = (1024 / (book[k + 1] - book[k]) + 1024 / (book[k + 2] - book[k + 1])) << 16
+        let i = 31 - square.to_u32().leading_zeros().to_i32()
+        let f = square >> (i + 1 - 8) & 127
+        let y = (if (i + 1) & 1 != 0 { 32768 } else { 46214 }) >> ((31 - i) >> 1)
+        let weight = y + (213 * f * y >> 16)
+        v[k] = std.num.clamp((book[k + 1] << 7) + (after << 14) / weight, 0, 32767)
+    }
+
+    // They have to go up, and keep their distance.
+    let gap = [0i32; 17]
+    for k in 0..=order { gap[k] = if is_wide { WIDE_GAPS[k] } else { NARROW_GAPS[k] } }
+    for _ in 0..20 {
+        let (worst, at) = (std.i32.MAX, 0u64)
+        for k in 0..=order {
+            let room = (if k < order { v[k] } else { 32768 }) - (if k > 0 { v[k - 1] } else { 0 }) - gap[k]
+            if room < worst {
+                worst = room
+                at = k
+            }
+        }
+        if worst >= 0 { return v }
+        if at == 0 { v[0] = gap[0] } else if at == order { v[order - 1] = 32768 - gap[order] } else {
+            let (low, high) = (gap[at] >> 1, 32768 - (gap[at] >> 1))
+            for k in 0..at { low += gap[k] }
+            for k in at + 1..=order { high -= gap[k] }
+            let middle = std.num.clamp(v[at - 1] + v[at] + 1 >> 1, low, high)
+            v[at - 1] = middle - (gap[at] >> 1)
+            v[at] = v[at - 1] + gap[at]
+        }
+    }
+    let all = [v[k] for k in 0..order]
+    all.sort()
+    for k in 0..order { v[k] = std.num.min(std.num.max(all[k], (if k > 0 { v[k - 1] } else { 0 }) + gap[k]), 32767) }
+    let k = order
+    while k > 0 {
+        k -= 1
+        v[k] = std.num.min(v[k], (if k + 1 < order { v[k + 1] } else { 32768 }) - gap[k + 1])
+    }
+    v
+}
+
+/// The filter that belongs to frequencies: how much of each of the last samples is in the next one.
+priv fn filter_of(shape: [i32; 16], order: u64) -> [f32; 16] {
+    let cosines = [0i64; 16]
+    for k in 0..order {
+        let (i, f) = ((shape[k] >> 8).to_u64(), shape[k] & 255)
+        cosines[if order == 16 { WIDE_ORDER[k] } else { NARROW_ORDER[k] }] = (COSINES[i] * 256 + (COSINES[i + 1] - COSINES[i]) * f + 4 >> 3).to_i64()
+    }
+    // Two polynomials, each made from half of the pairs of roots.
+    let half = order / 2
+    let (p, q) = ([0i64; 10], [0i64; 10])
+    p[0] = 65536
+    q[0] = 65536
+    p[1] = -cosines[0]
+    q[1] = -cosines[1]
+    for k in 1..half {
+        for (sums, c) in [(0u64, cosines[2 * k]), (1, cosines[2 * k + 1])] {
+            let old = if sums == 0 { p } else { q }
+            let new = old
+            // They are the same backwards, so half of each is enough.
+            old[k + 1] = old[k - 1]
+            for j in 0..=k + 1 { new[j] = old[j] + (if j >= 2 { old[j - 2] } else { 0 }) - (if j >= 1 { c * old[j - 1] + 32768 >> 16 } else { 0 }) }
+            if sums == 0 { p = new } else { q = new }
+        }
+    }
+    let a = [0i64; 16]
+    for k in 0..half {
+        let (sum, difference) = (p[k + 1] + p[k], q[k + 1] - q[k])
+        a[k] = -difference - sum
+        a[order - k - 1] = difference - sum
+    }
+
+    // Numbers that are too large, and then filters that would never come to rest, are made milder step by step.
+    for round in 0..10u64 {
+        let (most, at) = (0i64, 0u64)
+        for k in 0..order {
+            if a[k].abs() > most {
+                most = a[k].abs()
+                at = k
+            }
+        }
+        most = std.num.min((most + 16) >> 5, 163_838)
+        if most <= 32767 { break }
+        soften(mut a, order, 65470 - ((most - 32767) << 14) / (most * (at.to_i64() + 1) >> 2))
+        if round == 9 { for k in 0..order { a[k] = std.num.clamp((a[k] + 16) >> 5, -32768, 32767) << 5 } }
+    }
+    for round in 0..16i64 {
+        if is_stable(a, order) { break }
+        soften(mut a, order, 65536 - (2i64 << round))
+    }
+    let out = [0.0f32; 16]
+    for k in 0..order { out[k] = ((a[k] + 16) >> 5).to_f32() / 4096.0 }
+    out
+}
+
+priv fn soften(mut a: [i64; 16], order: u64, by: i64) {
+    let factor = by
+    for k in 0..order {
+        a[k] = a[k] * factor >> 16
+        factor = by * factor + 32768 >> 16
+    }
+}
+
+/// Whether a filter comes to rest after a pulse, as the standard finds it out.
+priv fn is_stable(filter: [i64; 16], order: u64) -> bool {
+    let a = [0i64; 16]
+    let sum: i64 = 0
+    for k in 0..order {
+        a[k] = (filter[k] + 16) >> 5
+        sum += a[k]
+        a[k] = a[k] << 12
+    }
+    if sum > 4096 { return false }
+    let gain: i64 = 1 << 30
+    let k = order
+    while k > 0 {
+        k -= 1
+        if a[k].abs() > 16_773_022 { return false }
+        let back = -(a[k] << 7)
+        let rest = (1i64 << 30) - (back * back >> 32)
+        gain = (gain * rest >> 32) << 2
+        if gain < 107_374 { return false }
+        if k == 0 { break }
+        let bits = 64 - rest.to_u64().leading_zeros().to_i64()
+        let low = bits - 16
+        let inverse = ((1i64 << 29) - 1) / (rest >> (low + 1))
+        let error = (1i64 << 29) - ((rest << (15 - low)) * inverse >> 16)
+        let factor = (inverse << 16) + (error * inverse >> 13)
+        let old = a
+        for n in 0..k {
+            let x = std.num.clamp(old[n] - (old[k - n - 1] * back + (1 << 30) >> 31), std.i32.MIN.to_i64(), std.i32.MAX.to_i64())
+            a[n] = x * factor + (1i64 << (bits - 1)) >> bits
+            if a[n].abs() > std.i32.MAX.to_i64() { return false }
+        }
+    }
+    true
+}
+
+/// Takes samples of a speed and answers those of 48,000 a second.
+priv fn Faster.push(mut f: Faster, speed: u64, sound: Vec<f32>) -> Vec<f32> {
+    let n = sound.len()
+    let all = f.late.clone()
+    all.append_copy(sound)
+    f.late = all.slice(n, all.len())
+    let double: Vec<f32> = Vec.with_capacity(2 * n + 8)
+    for x in f.rest { double.push(x) }
+    for i in 0..n {
+        for odd in 0..2u64 {
+            // Three filters in a row that only delay, but some frequencies more than others.
+            let x = all[i]
+            for k in 0..3u64 {
+                let old = f.chain[odd * 3 + k]
+                let y = (x - old) * DELAYS[odd][k]
+                f.chain[odd * 3 + k] = x + y
+                x = old + y
+            }
+            double.push(x)
+        }
+    }
+    for k in 0..8u64 { f.rest[k] = double[2 * n + k] }
+    let out: Vec<f32> = Vec.with_capacity(n * 48 / speed)
+    for i in 0..n * 48 / speed {
+        let (at, place) = (i * speed / 24, i * speed % 24 / 2)
+        let x = 0.0f32
+        for k in 0..4u64 { x += double[at + k] * BETWEEN[place][k] + double[at + 7 - k] * BETWEEN[11 - place][k] }
+        out.push((x / 32768.0).clamp(-1.0, 1.0))
+    }
+    out
+}
+
+/// How much those three filters give back, for even and for odd samples.
+priv const DELAYS: [[f32; 3]; 2] = [[0.0266418457, 0.228668213, 0.596359253], [0.104583740, 0.393203735, 0.847503662]]

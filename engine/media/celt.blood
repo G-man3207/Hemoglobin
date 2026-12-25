@@ -1,0 +1,1090 @@
+namespace media
+
+// The half of Opus for music (RFC 6716, section 4.3): how loud each of 21 bands is, and then in which direction its
+// frequencies point. How many bits a band gets follows from the size of the frame, so all of that is exact.
+
+struct Celt {
+    /// The last samples of both channels, which the filter for the pitch repeats, and what goes over into the next frame.
+    priv past: [Vec<f32>; 2]
+    priv rest: [Vec<f32>; 2]
+    /// How loud the bands are, and how loud they were in the last two frames.
+    priv loud: [[f32; 21]; 2]
+    priv before: [[f32; 21]; 2]
+    priv earlier: [[f32; 21]; 2]
+    priv pitch: Pitch
+    priv old_pitch: Pitch
+    /// The last sample of each channel, of which most is in the next one.
+    priv low: [f32; 2]
+    priv seed: u32
+    priv window: Vec<f32>
+    /// In how many ways pulses can lie: `WAYS` numbers of samples for each number of pulses up to 14, and the other way round.
+    priv ways: Vec<u32>
+    /// What pulses cost, by the size of the band: how many choices there are, and then each in eighths of a bit, less one.
+    priv costs: Vec<u8>
+    priv turns: Vec<Spin>
+    /// The frequencies of both channels, 960 each, the bands that others copy from, and one of those that is worked on.
+    priv x: Vec<f32>
+    priv copies: Vec<f32>
+    priv fold: Vec<f32>
+}
+
+/// What the filter for the pitch adds.
+@derive(Copy)
+priv struct Pitch { period: u64, gain: f32, kind: u64 }
+
+/// What all bands of a frame share.
+priv struct Plan {
+    /// Eighths of a bit that are left.
+    left: i32
+    spread: u64
+    /// From this band on both channels are the same but for how loud they are.
+    joined: u64
+    /// Two to this many short blocks make the frame.
+    shift: i32
+}
+
+priv const NO_PITCH: Pitch = Pitch { period: 15, gain: 0.0, kind: 0 }
+priv const QUIET: f32 = -28.0
+priv const WAYS: u64 = 180
+/// The most samples of a band, and the most choices for how many pulses it has.
+priv const WIDEST: u64 = 176
+priv const CHOICES: u64 = 41
+
+fn Celt.new() -> Celt {
+    // U(n, k) of the standard: the ways that k pulses lie in n samples are U(n, k) + U(n, k + 1).
+    let ways: Vec<u32> = Vec.filled(15 * WAYS, 0)
+    for n in 1..15u64 {
+        ways[n * WAYS + 1] = 1
+        if n == 1 { for k in 1..WAYS { ways[WAYS + k] = 1 } } else {
+            for k in 2..WAYS { ways[n * WAYS + k] = ways[(n - 1) * WAYS + k].wrapping_add(ways[n * WAYS + k - 1]).wrapping_add(ways[(n - 1) * WAYS + k - 1]) }
+        }
+    }
+    let c = Celt {
+        past: [Vec.filled(1026, 0.0), Vec.filled(1026, 0.0)], rest: [Vec.filled(120, 0.0), Vec.filled(120, 0.0)], loud: [[0.0; 21]; 2], before: [[QUIET; 21]; 2],
+        earlier: [[QUIET; 21]; 2], pitch: NO_PITCH, old_pitch: NO_PITCH, low: [0.0; 2], seed: 0,
+        window: [((std.f64.PI / 2.0) * ((i.to_f64() + 0.5) / 240.0 * std.f64.PI).sin().pow(2.0)).sin().to_f32() for i in 0..120u64], ways, costs: Vec.filled((WIDEST + 1) * CHOICES, 0),
+        turns: [Spin.new(60 << i) for i in 0..4u64], x: Vec.filled(1920, 0.0), copies: Vec.filled(1600, 0.0), fold: Vec.filled(WIDEST, 0.0),
+    }
+    for n in 2..=WIDEST {
+        let q: u64 = 1
+        while q < CHOICES && fits(n, pulses_of(q)) {
+            c.costs[n * CHOICES + q] = (bits_for(c.ways_for(n, pulses_of(q))) - 1).to_u8()
+            c.costs[n * CHOICES] = q.to_u8()
+            q += 1
+        }
+    }
+    c
+}
+
+fn Celt.reset(mut c: Celt) {
+    for i in 0..2u64 {
+        c.past[i] = Vec.filled(1026, 0.0)
+        c.rest[i] = Vec.filled(120, 0.0)
+    }
+    c.loud = [[0.0; 21]; 2]
+    c.before = [[QUIET; 21]; 2]
+    c.earlier = [[QUIET; 21]; 2]
+    c.pitch = NO_PITCH
+    c.old_pitch = NO_PITCH
+    c.low = [0.0; 2]
+    c.seed = 0
+}
+
+/// Goes from `a` to `b` in 120 steps, the way that frames go over into each other.
+fn Celt.blend(c: Celt, a: f32, b: f32, i: u64) -> f32 { a + (b - a) * c.window[i] * c.window[i] }
+
+/// The number of pulses for a choice: all up to 8, and then fewer and fewer of them.
+priv fn pulses_of(q: u64) -> u64 { if q < 8 { q } else { 8 + (q & 7) << ((q >> 3) - 1) } }
+
+/// Whether the ways that `k` pulses lie in `n` samples are fewer than 2 to the 32nd. Real numbers are good enough to tell.
+priv fn fits(n: u64, k: u64) -> bool {
+    // With pulses at `i` places there are 2^i signs, and ways to pick the places and to share the pulses.
+    let sum = 0.0f64
+    for i in 1..=std.num.min(n, k) {
+        let ways = 1.0f64
+        for j in 0..i { ways = ways * 2.0 * (n - j).to_f64() / (j + 1).to_f64() }
+        for j in 0..i - 1 { ways = ways * (k - 1 - j).to_f64() / (j + 1).to_f64() }
+        sum += ways
+    }
+    sum < 4_294_967_296.0
+}
+
+/// In how many ways `k` pulses lie in `n` samples.
+priv fn Celt.ways_for(c: Celt, n: u64, k: u64) -> u32 { c.way(n, k) + c.way(n, k + 1) }
+
+@inline
+priv fn Celt.way(c: Celt, n: u64, k: u64) -> u32 { c.ways[std.num.min(n, k) * WAYS + std.num.max(n, k)] }
+
+/// The bits for one of `count` choices, in eighths and rounded up.
+priv fn bits_for(count: u32) -> u32 {
+    let bits = 32 - count.leading_zeros()
+    if count & (count - 1) == 0 { return (bits - 1) * 8 }
+    let x = if bits > 16 { ((count - 1) >> (bits - 16)) + 1 } else { count << (16 - bits) }
+    let out = (bits - 1) * 8
+    for k in 0..4u32 {
+        let b = x >> 16
+        out += b << (3 - k)
+        x = (x + b) >> b
+        x = x * x + 0x7FFF >> 15
+    }
+    if x > 0x8000 { out + 1 } else { out }
+}
+
+/// Unpacks a frame of `120 << shift` samples from the bands `first` to `end` of `count` channels, and adds its samples to both
+/// channels in `out`.
+fn Celt.push(mut c: Celt, mut r: Range, count: u64, first: u64, end: u64, shift: u64, mut out: [Vec<f32>; 2]) {
+    let n: u64 = 120 << shift
+    let bits = r.size * 8
+    if count == 1 { for b in 0..21 { c.loud[0][b] = c.loud[0][b].max(c.loud[1][b]) } }
+    let is_silent = r.size < 2 || r.used() >= bits || r.used() == 1 && r.bit(15)
+    // As if everything had been read.
+    if is_silent && r.used() < bits { r.total += bits - r.used() }
+
+    let pitch = NO_PITCH
+    if first == 0 && r.used() + 16 <= bits && r.bit(1) {
+        let octave = r.uniform(6)
+        pitch.period = ((16 << octave) + r.plain_bits(4 + octave) - 1).to_u64()
+        pitch.gain = (r.plain_bits(3) + 1).to_f32() * 0.09375
+        if r.used() + 2 <= bits { pitch.kind = r.choose([2, 1, 1], 2) }
+    }
+    let is_short = shift > 0 && r.used() + 3 <= bits && r.bit(3)
+    let is_alone = r.used() + 3 <= bits && r.bit(3)
+    c.read_loudness(mut r, count, first, end, shift, is_alone)
+
+    // How much finer bands see time or frequency.
+    let changes = [0i32; 21]
+    {
+        let has_choice = shift > 0 && r.used() + (if is_short { 3 } else { 5 }) <= bits
+        let most = if has_choice { bits - 1 } else { bits }
+        let (rare, now, any) = (if is_short { 2u32 } else { 4 }, 0u64, 0u64)
+        let picks = [0u64; 21]
+        for b in first..end {
+            if r.used() + rare.to_u64() <= most {
+                if r.bit(rare) { now = 1 - now }
+                any = any | now
+            }
+            picks[b] = now
+            rare = if is_short { 4 } else { 5 }
+        }
+        let line = FINER[shift * 2 + if is_short { 1 } else { 0 }]
+        let second: u64 = if has_choice && line[any] != line[2 + any] && r.bit(1) { 2 } else { 0 }
+        for b in first..end { changes[b] = line[second + picks[b]] }
+    }
+    let spread: u64 = if r.used() + 4 <= bits { r.choose([7, 2, 21, 2], 5) } else { 2 }
+
+    // How many bits each band gets at most, and which ones get more than usual.
+    let caps = [0i32; 21]
+    let boosts = [0i32; 21]
+    for b in 0..21u64 { caps[b] = (CAPS[2 * shift + count - 1][b].to_i32() + 64) * (count * width_of(b, shift)).to_i32() >> 2 }
+    let total = (bits * 8).to_i32()
+    let rare: u32 = 6
+    for b in first..end {
+        let width = (count * width_of(b, shift)).to_i32()
+        let step = std.num.min(width * 8, std.num.max(48, width))
+        let now = rare
+        while r.eighths() + (now * 8).to_i32() < total && boosts[b] < caps[b] {
+            if !r.bit(now) { break }
+            boosts[b] += step
+            total -= step
+            now = 1
+        }
+        if boosts[b] > 0 { rare = std.num.max(2, rare - 1) }
+    }
+    let tilt = if r.eighths() + 48 <= total { r.choose(TILTS, 7).to_i32() } else { 5 }
+
+    let room = (bits * 8).to_i32() - r.eighths() - 1
+    let can_fill = is_short && shift >= 2 && room >= (shift.to_i32() + 2) * 8
+    if can_fill { room -= 8 }
+    let a = share_bits(mut r, count, first, end, shift, boosts, caps, tilt, room)
+    c.read_finer(mut r, count, first, end, a.fine)
+
+    for i in 0..1920u64 { c.x[i] = 0.0 }
+    let plan = Plan { left: 0, spread, joined: a.joined, shift: shift.to_i32() }
+    let masks = c.read_bands(mut r, count, first, end, if is_short { 1 << shift } else { 1 }, changes, a, (bits * 8).to_i32() - (if can_fill { 8 } else { 0 }), mut plan)
+    let fills = can_fill && r.plain_bits(1) == 1
+    // What bits are left make bands finer that need it most.
+    let left = bits.to_i64() - r.used().to_i64()
+    for turn in 0..2u64 {
+        for b in first..end {
+            if left < count.to_i64() { break }
+            if a.fine[b] >= 8 || a.is_last[b] != (turn == 1) { continue }
+            for k in 0..count {
+                c.loud[k][b] += (r.plain_bits(1).to_f32() - 0.5) * half_to(a.fine[b] + 1)
+                left -= 1
+            }
+        }
+    }
+    if fills { c.fill_gaps(masks, count, first, end, shift, a.bits) }
+
+    if is_silent { for k in 0..count { c.loud[k] = [QUIET; 21] } }
+    for k in 0..count {
+        for b in first..end {
+            let by = if is_silent { 0.0 } else { (c.loud[k][b] + MEANS[b]).min(32.0).exp2() / 32768.0 }
+            for i in BARKS[b].to_u64() << shift..BARKS[b + 1].to_u64() << shift { c.x[k * 960 + i] *= by }
+        }
+    }
+    if count == 1 { for i in 0..n { c.x[960 + i] = c.x[i] } }
+
+    for k in 0..2u64 {
+        let all = c.sound(k, shift, is_short)
+        // The first 120 samples go over from the filter of the frame before the last to that of the last, and the next 120
+        // to the new one.
+        c.repeat(mut all, 1026, 120, c.old_pitch, c.pitch)
+        if shift > 0 { c.repeat(mut all, 1146, n - 120, c.pitch, pitch) }
+        for i in 1026..1026 + n {
+            c.low[k] = all[i] + c.low[k] * 0.85000610
+            out[k].push(c.low[k])
+        }
+        c.past[k] = all.slice(n, n + 1026)
+    }
+    c.old_pitch = if shift > 0 { pitch } else { c.pitch }
+    c.pitch = pitch
+
+    if count == 1 { c.loud[1] = c.loud[0] }
+    for k in 0..2u64 {
+        for b in 0..21u64 {
+            if is_short { c.before[k][b] = c.before[k][b].min(c.loud[k][b]) } else {
+                c.earlier[k][b] = c.before[k][b]
+                c.before[k][b] = c.loud[k][b]
+            }
+            if b < first || b >= end {
+                c.loud[k][b] = 0.0
+                c.before[k][b] = QUIET
+                c.earlier[k][b] = QUIET
+            }
+        }
+    }
+    c.seed = r.range
+}
+
+/// Changes of the resolution, by size, whether blocks are short, and what was picked.
+priv const FINER: [[i32; 4]; 8] = [[0, -1, 0, -1], [0, -1, 0, -1], [0, -1, 0, -2], [1, 0, 1, -1], [0, -2, 0, -3], [2, 0, 1, -1], [0, -2, 0, -3], [3, 0, 1, -1]]
+
+priv fn width_of(b: u64, shift: u64) -> u64 { (BARKS[b + 1] - BARKS[b]).to_u64() << shift }
+
+/// Reads how loud bands are in steps of 6 dB: by how much they differ from what one would expect.
+priv fn Celt.read_loudness(mut c: Celt, mut r: Range, count: u64, first: u64, end: u64, shift: u64, is_alone: bool) {
+    let (from_last, from_below) = if is_alone { (0.0f32, 4915.0f32) } else { ([29440.0f32, 26112.0, 21248.0, 16384.0][shift], [30147.0f32, 22282.0, 12124.0, 6554.0][shift]) }
+    let odds = LOUDNESS[2 * shift + if is_alone { 1 } else { 0 }]
+    let sum = [0.0f32; 2]
+    let bits = (r.size * 8).to_i64()
+    for b in first..end {
+        for k in 0..count {
+            let left = bits - r.used().to_i64()
+            let x: i32 = if left >= 15 { r.laplace(odds[2 * b].to_u32() << 7, odds[2 * b + 1].to_u32() << 6) } else if left >= 2 {
+                [0i32, -1, 1][r.choose([2, 1, 1], 2)]
+            } else if left >= 1 { if r.bit(1) { -1 } else { 0 } } else { -1 }
+            let q = x.to_f32()
+            c.loud[k][b] = c.loud[k][b].max(-9.0) * from_last / 32768.0 + sum[k] + q
+            sum[k] += q - q * from_below / 32768.0
+        }
+    }
+}
+
+/// A number that is likely 0, `zero` times in 32,768, and less and less likely the further it is from there.
+priv fn Range.laplace(mut r: Range, zero: u32, decay: u32) -> i32 {
+    let at = r.find(32768)
+    if at < zero {
+        r.take(0, zero, 32768)
+        return 0
+    }
+    let (from, size, x) = (zero, ((32768 - 32 - zero) * (16384 - decay) >> 15) + 1, 1i32)
+    while size > 1 && at >= from + 2 * size {
+        from += 2 * size
+        size = ((2 * size - 2) * decay >> 15) + 1
+        x += 1
+    }
+    if size <= 1 {
+        let more = (at - from) >> 1
+        x += more.to_i32()
+        from += 2 * more
+    }
+    if at < from + size { x = -x } else { from += size }
+    r.take(from, std.num.min(from + size, 32768), 32768)
+    x
+}
+
+/// Half of a half and so on, `n` times.
+priv fn half_to(n: i32) -> f32 { 1.0 / (1u32 << n.to_u32()).to_f32() }
+
+/// Reads the finer steps of how loud bands are.
+priv fn Celt.read_finer(mut c: Celt, mut r: Range, count: u64, first: u64, end: u64, fine: [i32; 21]) {
+    for b in first..end {
+        if fine[b] <= 0 { continue }
+        for k in 0..count { c.loud[k][b] += (r.plain_bits(fine[b].to_u32()).to_f32() + 0.5) * half_to(fine[b]) - 0.5 }
+    }
+}
+
+/// How the bits of a frame are shared.
+@derive(Copy)
+priv struct Shares {
+    /// For the directions, in eighths of a bit, and for how loud each channel is, in bits.
+    bits: [i32; 21]
+    fine: [i32; 21]
+    /// Bands that only get another bit when others have one.
+    is_last: [bool; 21]
+    /// The bands from here on get nothing.
+    coded: u64
+    /// Bits that nobody could use yet.
+    over: i32
+    joined: u64
+    /// Each channel for itself.
+    is_dual: bool
+}
+
+/// Shares the bits, `total` eighths of one, between the bands: as much of a list for some quality as fits (section 4.3.3).
+priv fn share_bits(
+    mut r: Range, count: u64, first: u64, end: u64, shift: u64, boosts: [i32; 21], caps: [i32; 21], tilt: i32, total: i32,
+) -> Shares {
+    let out = Shares { bits: [0; 21], fine: [0; 21], is_last: [false; 21], coded: end, over: 0, joined: 0, is_dual: false }
+    let channels = count.to_i32()
+    let left = std.num.max(total, 0)
+    // A bit for where the bands without anything start, some for where both channels become one, and one for whether they
+    // are for themselves until there.
+    let skip = if left >= 8 { 8 } else { 0 }
+    left -= skip
+    let (join, dual) = (0i32, 0i32)
+    if count == 2 {
+        join = LOG_COUNT[end - first]
+        if join > left { join = 0 } else {
+            left -= join
+            dual = if left >= 8 { 8 } else { 0 }
+            left -= dual
+        }
+    }
+    let (least, tilts) = ([0i32; 21], [0i32; 21])
+    for b in first..end {
+        let width = width_of(b, 0).to_i32()
+        least[b] = std.num.max(channels * 8, 3 * width << shift.to_i32() << 3 >> 4)
+        tilts[b] = channels * width * (tilt - 5 - shift.to_i32()) * (end - b - 1).to_i32() * (1i32 << (shift.to_i32() + 3)) >> 6
+        if width << shift.to_i32() == 1 { tilts[b] -= channels * 8 }
+    }
+
+    // The best quality of the list that isn't too much, and then how far to go to the next one, in 64ths.
+    let (low, high) = (1u64, 10u64)
+    while low <= high {
+        let middle = (low + high) / 2
+        let some = [0i32; 21]
+        for b in first..end {
+            let x = listed(middle, b, shift, channels)
+            some[b] = (if x > 0 { std.num.max(0, x + tilts[b]) } else { 0 }) + boosts[b]
+        }
+        if sum_of(some, first, end, least, caps, channels) > left { high = middle - 1 } else { low = middle + 1 }
+    }
+    let quality = low - 1
+    let (from, more) = ([0i32; 21], [0i32; 21])
+    let last_boost = first
+    for b in first..end {
+        let x = listed(quality, b, shift, channels)
+        let y = if quality + 1 > 10 { caps[b] } else { listed(quality + 1, b, shift, channels) }
+        if x > 0 { x = std.num.max(0, x + tilts[b]) }
+        if y > 0 { y = std.num.max(0, y + tilts[b]) }
+        if quality > 0 { x += boosts[b] }
+        y += boosts[b]
+        if boosts[b] > 0 { last_boost = b }
+        from[b] = x
+        more[b] = std.num.max(0, y - x)
+    }
+    let (at, to) = (0i32, 64i32)
+    for _ in 0..6 {
+        let middle = (at + to) / 2
+        let some = [0i32; 21]
+        for b in first..end { some[b] = from[b] + (middle * more[b] >> 6) }
+        if sum_of(some, first, end, least, caps, channels) > left { to = middle } else { at = middle }
+    }
+    let (sum, is_done) = (0i32, false)
+    let b = end
+    while b > first {
+        b -= 1
+        let x = from[b] + (at * more[b] >> 6)
+        if x < least[b] && !is_done { x = if x >= channels * 8 { channels * 8 } else { 0 } } else { is_done = true }
+        out.bits[b] = std.num.min(x, caps[b])
+        sum += out.bits[b]
+    }
+
+    // Bands at the end can go without, and leave their bits to the others.
+    loop {
+        let b = out.coded - 1
+        if b <= last_boost {
+            // Nobody has to say that there are no more.
+            left += skip
+            break
+        }
+        let all = (BARKS[out.coded] - BARKS[first]).to_i32()
+        let before = (BARKS[b] - BARKS[first]).to_i32()
+        let each = (left - sum) / all
+        let rest = std.num.max(left - sum - each * all - before, 0)
+        let has = out.bits[b] + each * (all - before) + rest
+        if has >= std.num.max(least[b], channels * 8 + 8) {
+            if r.bit(1) { break }
+            sum += 8
+            has -= 8
+        }
+        sum -= out.bits[b] + join
+        if join > 0 { join = LOG_COUNT[b - first] }
+        sum += join
+        out.bits[b] = if has >= channels * 8 { channels * 8 } else { 0 }
+        sum += out.bits[b]
+        out.coded -= 1
+    }
+    if join > 0 { out.joined = first + r.uniform((out.coded + 1 - first).to_u32()).to_u64() }
+    if out.joined <= first {
+        left += dual
+        dual = 0
+    }
+    out.is_dual = dual > 0 && r.bit(1)
+
+    // What is left goes to all of them.
+    let all = (BARKS[out.coded] - BARKS[first]).to_i32()
+    let each = (left - sum) / all
+    let rest = left - sum - each * all
+    for b in first..out.coded {
+        let width = width_of(b, 0).to_i32()
+        let some = std.num.min(rest, width)
+        out.bits[b] += each * width + some
+        rest -= some
+    }
+    // Some of the bits of a band tell how loud it is.
+    let over: i32 = 0
+    for b in first..out.coded {
+        let width = width_of(b, shift).to_i32()
+        out.bits[b] += over
+        let extra: i32 = 0
+        if width > 1 {
+            extra = std.num.max(out.bits[b] - caps[b], 0)
+            out.bits[b] -= extra
+            let parts = channels * width + if count == 2 && width > 2 && !out.is_dual && b < out.joined { 1 } else { 0 }
+            let log = parts * (LOG_WIDTH[b] + shift.to_i32() * 8)
+            let move_by = (log >> 1) - parts * 21
+            if width == 2 { move_by += parts * 8 >> 2 }
+            if out.bits[b] + move_by < parts * 2 * 8 { move_by += log >> 2 } else if out.bits[b] + move_by < parts * 3 * 8 { move_by += log >> 3 }
+            let x = std.num.max(0, (out.bits[b] + move_by + parts * 4) / (parts * 8))
+            if channels * x > out.bits[b] >> 3 { x = out.bits[b] / channels >> 3 }
+            x = std.num.min(x, 8)
+            out.is_last[b] = x * parts * 8 >= out.bits[b] + move_by
+            out.bits[b] -= channels * x << 3
+            out.fine[b] = x
+        } else {
+            extra = std.num.max(0, out.bits[b] - channels * 8)
+            out.bits[b] -= extra
+            out.is_last[b] = true
+        }
+        if extra > 0 {
+            let x = std.num.min(extra >> (channels + 2), 8 - out.fine[b])
+            out.fine[b] += x
+            let used = x * channels << 3
+            out.is_last[b] = used >= extra - over
+            extra -= used
+        }
+        over = extra
+    }
+    out.over = over
+    for b in out.coded..end {
+        out.fine[b] = out.bits[b] / channels >> 3
+        out.bits[b] = 0
+        out.is_last[b] = out.fine[b] < 1
+    }
+    out
+}
+
+/// What a band gets for a quality, before anything else counts.
+priv fn listed(quality: u64, b: u64, shift: u64, channels: i32) -> i32 { channels * width_of(b, shift).to_i32() * ALLOCATION[quality][b].to_i32() >> 2 }
+
+/// How much bands take together. Those at the end that would get less than makes sense only get one bit for each channel.
+priv fn sum_of(some: [i32; 21], first: u64, end: u64, least: [i32; 21], caps: [i32; 21], channels: i32) -> i32 {
+    let (sum, is_done) = (0i32, false)
+    let b = end
+    while b > first {
+        b -= 1
+        if some[b] >= least[b] || is_done {
+            is_done = true
+            sum += std.num.min(some[b], caps[b])
+        } else if some[b] >= channels * 8 { sum += channels * 8 }
+    }
+    sum
+}
+
+// --- Bands --------------------------------------------------------------------------------------
+
+/// Reads the directions of all bands into `x`. Answers for each channel and band which of its short blocks have anything.
+priv fn Celt.read_bands(
+    mut c: Celt, mut r: Range, count: u64, first: u64, end: u64, blocks: u64, changes: [i32; 21], a: Shares, total: i32, mut plan: Plan,
+) -> [[u32; 21]; 2] {
+    let masks = [[0u32; 21]; 2]
+    let shift = plan.shift.to_u64()
+    let (over, is_dual) = (a.over, a.is_dual)
+    // Where bands without bits copy from.
+    let (source, can_copy) = (0u64, true)
+    let start = BARKS[first].to_u64() << shift
+    for b in first..end {
+        let at = BARKS[b].to_u64() << shift
+        let n = width_of(b, shift)
+        let used = r.eighths()
+        if b != first { over -= used }
+        plan.left = total - used - 1
+        let bits = if b < a.coded {
+            std.num.max(0, std.num.min(16383, std.num.min(plan.left + 1, a.bits[b] + over / std.num.min(3, (a.coded - b).to_i32()))))
+        } else { 0 }
+        if (at >= start + n || b == first + 1) && (can_copy || source == 0) { source = b }
+        if b == first + 1 {
+            // The second band can be wider than the first, which then counts more than once.
+            let wide = width_of(first, shift)
+            if n > wide { for k in 0..count { for i in 0..n - wide { c.copies[k * 800 + start + wide + i] = c.copies[k * 800 + start + 2 * wide - n + i] } } }
+        }
+        let low: Option<u64> = .None
+        let (mask, other) = ((1u32 << blocks.to_u32()) - 1, (1u32 << blocks.to_u32()) - 1)
+        if source != 0 && (plan.spread != 3 || blocks > 1 || changes[b] < 0) {
+            let from = std.num.max(start + n, BARKS[source].to_u64() << shift) - n
+            low = .Some(from)
+            mask = 0
+            other = 0
+            let k = source - 1
+            while BARKS[k].to_u64() << shift > from { k -= 1 }
+            loop {
+                mask = mask | masks[0][k]
+                other = other | masks[count - 1][k]
+                k += 1
+                if k >= b || BARKS[k].to_u64() << shift >= from + n { break }
+            }
+        }
+        if is_dual && b == a.joined {
+            is_dual = false
+            for i in start..at { c.copies[i] = (c.copies[i] + c.copies[800 + i]) * 0.5 }
+        }
+        if is_dual {
+            let second = if low is .Some(from) { Option<u64>.Some(800 + from) } else { Option<u64>.None }
+            mask = c.read_band(mut r, mut plan, b, at, n, bits / 2, blocks, changes[b], low, .Some(at), 1.0, mask)
+            other = c.read_band(mut r, mut plan, b, 960 + at, n, bits / 2, blocks, changes[b], second, .Some(800 + at), 1.0, other)
+        } else {
+            mask = if count == 2 { c.read_pair(mut r, mut plan, b, at, n, bits, blocks, changes[b], low, mask | other) } else {
+                c.read_band(mut r, mut plan, b, at, n, bits, blocks, changes[b], low, .Some(at), 1.0, mask | other)
+            }
+            other = mask
+        }
+        masks[0][b] = mask
+        masks[count - 1][b] = other
+        over += a.bits[b] + used
+        can_copy = bits > (n * 8).to_i32()
+    }
+    masks
+}
+
+/// How a band is split: into the middle and the side of two channels, or into its halves.
+@derive(Copy)
+priv struct Split {
+    /// How loud both are.
+    first: f32
+    second: f32
+    /// 0 for only the first, 16384 for only the second.
+    angle: i32
+    /// By how much the first gets more bits.
+    more: i32
+    is_turned: bool
+    /// What all of that took.
+    used: i32
+}
+
+/// Reads the angle between two parts of `n` samples.
+priv fn read_split(mut r: Range, plan: Plan, band: u64, n: u64, bits: i32, shift: i32, blocks: u64, is_pair: bool) -> Split {
+    let most = LOG_WIDTH[band] + shift * 8
+    let parts = 2 * n.to_i32() - (if is_pair && n == 2 { 2 } else { 1 })
+    let by = (most >> 1) - (if is_pair && n == 2 { 16 } else { 4 })
+    let q = std.num.min(64, std.num.min(bits - most - 32, (bits + parts * by) / parts))
+    let steps: i32 = if q < 4 || is_pair && band >= plan.joined { 1 } else {
+        ([16384i32, 17866, 19483, 21247, 23170, 25267, 27554, 30048][(q & 7).to_u64()] >> (14 - (q >> 3))) + 1 >> 1 << 1
+    }
+    let used = r.eighths()
+    let s = Split { first: 1.0, second: 0.0, angle: 0, more: -16384, is_turned: false, used: 0 }
+    if steps != 1 {
+        let half = steps / 2
+        let x: i32 = 0
+        if is_pair && n > 2 {
+            // Three times as likely up to the middle.
+            let all = 3 * (half + 1) + half
+            let at = r.find(all.to_u32()).to_i32()
+            x = if at < (half + 1) * 3 { at / 3 } else { half + 1 + at - (half + 1) * 3 }
+            let from = if x <= half { 3 * x } else { x - 1 - half + (half + 1) * 3 }
+            r.take(from.to_u32(), (from + if x <= half { 3 } else { 1 }).to_u32(), all.to_u32())
+        } else if blocks > 1 || is_pair { x = r.uniform((steps + 1).to_u32()).to_i32() } else {
+            // More likely the closer it is to the middle.
+            let all = (half + 1) * (half + 1)
+            let at = r.find(all.to_u32()).to_i32()
+            let (from, size) = (0i32, 0i32)
+            if at < half * (half + 1) >> 1 {
+                x = (root(8 * at + 1) - 1) >> 1
+                size = x + 1
+                from = x * (x + 1) >> 1
+            } else {
+                x = (2 * (steps + 1) - root(8 * (all - at - 1) + 1)) >> 1
+                size = steps + 1 - x
+                from = all - ((steps + 1 - x) * (steps + 2 - x) >> 1)
+            }
+            r.take(from.to_u32(), (from + size).to_u32(), all.to_u32())
+        }
+        s.angle = x * 16384 / steps
+    } else if is_pair && bits > 16 && plan.left > 16 { s.is_turned = r.bit(2) }
+    s.used = r.eighths() - used
+    if s.angle == 16384 {
+        s.first = 0.0
+        s.second = 32767.0 / 32768.0
+        s.more = 16384
+    } else if s.angle != 0 {
+        let (a, b) = (cosine(s.angle), cosine(16384 - s.angle))
+        s.first = a.to_f32() / 32768.0
+        s.second = b.to_f32() / 32768.0
+        s.more = times((n.to_i32() - 1) << 7, log_ratio(b, a))
+    } else { s.first = 32767.0 / 32768.0 }
+    s
+}
+
+/// The largest number whose square isn't more.
+priv fn root(x: i32) -> i32 { x.to_f64().sqrt().floor().to_i32() }
+
+/// These three are the same everywhere, since bits depend on them.
+priv fn times(a: i32, b: i32) -> i32 { 16384 + a * b >> 15 }
+
+priv fn cosine(x: i32) -> i32 {
+    let y = 4096 + x * x >> 13
+    32768 - y + times(y, -7651 + times(y, 8277 + times(-626, y)))
+}
+
+priv fn log_ratio(a: i32, b: i32) -> i32 {
+    let (i, k) = (32 - a.to_u32().leading_zeros().to_i32(), 32 - b.to_u32().leading_zeros().to_i32())
+    let (x, y) = (a << (15 - i), b << (15 - k))
+    (i - k) * 2048 + times(x, times(x, -2597) + 7932) - times(y, times(y, -2597) + 7932)
+}
+
+/// Reads a band of both channels, of which the second one is 960 further in `x`.
+priv fn Celt.read_pair(
+    mut c: Celt, mut r: Range, mut plan: Plan, band: u64, at: u64, n: u64, bits: i32, blocks: u64, change: i32, low: Option<u64>, fill: u32,
+) -> u32 {
+    let side = 960 + at
+    if n == 1 {
+        for k in [at, side] { c.x[k] = c.read_sign(mut r, mut plan) }
+        c.copies[at] = c.x[at]
+        return 1
+    }
+    let s = read_split(mut r, plan, band, n, bits, plan.shift, blocks, true)
+    let left = bits - s.used
+    let mask: u32 = 0
+    if n == 2 {
+        // The side is at a right angle to the middle, so its sign says it all.
+        let cost = if s.angle != 0 && s.angle != 16384 { 8 } else { 0 }
+        let is_swapped = s.angle > 8192
+        plan.left -= s.used + cost
+        let sign = if cost > 0 && r.plain_bits(1) == 1 { -1.0f32 } else { 1.0 }
+        let (a, b) = if is_swapped { (side, at) } else { (at, side) }
+        mask = c.read_band(mut r, mut plan, band, a, 2, left - cost, blocks, change, low, .Some(at), 1.0, fill)
+        c.x[b] = -sign * c.x[a + 1]
+        c.x[b + 1] = sign * c.x[a]
+        for i in 0..2u64 {
+            let (m, d) = (c.x[at + i] * s.first, c.x[side + i] * s.second)
+            c.x[at + i] = m - d
+            c.x[side + i] = m + d
+        }
+    } else {
+        let keep = if s.angle == 0 { fill & (1u32 << blocks.to_u32()) - 1 } else if s.angle == 16384 { fill & ((1u32 << blocks.to_u32()) - 1) << blocks.to_u32() } else { fill }
+        let first = std.num.max(0, std.num.min(left, (left - s.more) / 2))
+        let second = left - first
+        plan.left -= s.used
+        let before = plan.left
+        // The middle keeps its length for now, since others may copy it.
+        if first >= second {
+            mask = c.read_band(mut r, mut plan, band, at, n, first, blocks, change, low, .Some(at), 1.0, keep)
+            let unused = first - (before - plan.left)
+            if unused > 24 && s.angle != 0 { second += unused - 24 }
+            mask = mask | c.read_band(mut r, mut plan, band, side, n, second, blocks, change, .None, .None, s.second, keep >> blocks.to_u32())
+        } else {
+            mask = c.read_band(mut r, mut plan, band, side, n, second, blocks, change, .None, .None, s.second, keep >> blocks.to_u32())
+            let unused = second - (before - plan.left)
+            if unused > 24 && s.angle != 16384 { first += unused - 24 }
+            mask = mask | c.read_band(mut r, mut plan, band, at, n, first, blocks, change, low, .Some(at), 1.0, keep)
+        }
+        // From middle and side to left and right, each with a length of one.
+        let (product, square) = (0.0f32, 0.0f32)
+        for i in 0..n {
+            product += c.x[at + i] * c.x[side + i]
+            square += c.x[side + i] * c.x[side + i]
+        }
+        product *= s.first
+        let (l, m) = (s.first * s.first + square - 2.0 * product, s.first * s.first + square + 2.0 * product)
+        if l < 0.0006 || m < 0.0006 { for i in 0..n { c.x[side + i] = c.x[at + i] } } else {
+            let (a, b) = (1.0 / l.sqrt(), 1.0 / m.sqrt())
+            for i in 0..n {
+                let (y, z) = (c.x[at + i] * s.first, c.x[side + i])
+                c.x[at + i] = (y - z) * a
+                c.x[side + i] = (y + z) * b
+            }
+        }
+    }
+    if s.is_turned { for i in 0..n { c.x[side + i] = -c.x[side + i] } }
+    mask
+}
+
+priv fn Celt.read_sign(c: Celt, mut r: Range, mut plan: Plan) -> f32 {
+    let _ = c
+    if plan.left < 8 { return 1.0 }
+    plan.left -= 8
+    if r.plain_bits(1) == 1 { -1.0 } else { 1.0 }
+}
+
+/// Reads a band of one channel into `x[at..]`. It can copy from `low`, and leaves something to copy at `keep`.
+priv fn Celt.read_band(
+    mut c: Celt, mut r: Range, mut plan: Plan, band: u64, at: u64, n: u64, bits: i32, blocks: u64, change: i32, low: Option<u64>, keep: Option<u64>, gain: f32, fills: u32,
+) -> u32 {
+    let fill = fills
+    if n == 1 {
+        c.x[at] = c.read_sign(mut r, mut plan)
+        if keep is .Some(to) { c.copies[to] = c.x[at] }
+        return 1
+    }
+    let is_long = blocks == 1
+    let (now, wide) = (blocks, n / blocks)
+    if low is .Some(from) { for i in 0..n { c.fold[i] = c.copies[from + i] } }
+    // More of the frequency: blocks are put together.
+    let joins = std.num.max(change, 0).to_u64()
+    for k in 0..joins {
+        if low.is_some() { rotate_pairs(mut c.fold, 0, n >> k, 1 << k) }
+        let pairs: [u32; 16] = [0, 1, 1, 1, 2, 3, 3, 3, 2, 3, 3, 3, 2, 3, 3, 3]
+        fill = pairs[fill & 15] | pairs[fill >> 4 & 15] << 2
+    }
+    now = now >> joins
+    wide = wide << joins
+    // More of the time: blocks are cut in two.
+    let (cuts, left) = (0u64, change)
+    while wide & 1 == 0 && left < 0 {
+        if low.is_some() { rotate_pairs(mut c.fold, 0, wide, now) }
+        fill = fill | fill << now.to_u32()
+        now *= 2
+        wide /= 2
+        cuts += 1
+        left += 1
+    }
+    if now > 1 && low.is_some() { sort_blocks(mut c.fold, 0, wide >> joins, now << joins, is_long, false) }
+
+    let mask = c.read_part(mut r, mut plan, band, at, n, bits, now, plan.shift, if low.is_some() { .Some(0) } else { .None }, gain, fill)
+
+    // And all of that back.
+    if now > 1 { sort_blocks(mut c.x, at, wide >> joins, now << joins, is_long, true) }
+    for _ in 0..cuts {
+        now /= 2
+        wide *= 2
+        mask = mask | mask >> now.to_u32()
+        rotate_pairs(mut c.x, at, wide, now)
+    }
+    for k in 0..joins {
+        let both: u32 = 0
+        for i in 0..4u32 { if mask >> i & 1 != 0 { both = both | 3u32 << (2 * i) } }
+        mask = both
+        rotate_pairs(mut c.x, at, n >> k, 1 << k)
+    }
+    now = now << joins
+    if keep is .Some(to) {
+        let size = n.to_f32().sqrt()
+        for i in 0..n { c.copies[to + i] = c.x[at + i] * size }
+    }
+    mask & (1u32 << now.to_u32()) - 1
+}
+
+/// Sums and differences of neighbours, for each of `step` blocks.
+priv fn rotate_pairs(mut v: Vec<f32>, at: u64, n: u64, step: u64) {
+    for i in 0..step {
+        for j in 0..n / 2 {
+            let (p, q) = (at + step * 2 * j + i, at + step * (2 * j + 1) + i)
+            let (a, b) = (v[p] * 0.70710678, v[q] * 0.70710678)
+            v[p] = a + b
+            v[q] = a - b
+        }
+    }
+}
+
+/// From samples of all blocks in turns to one block after the other, or back.
+priv fn sort_blocks(mut v: Vec<f32>, at: u64, n: u64, blocks: u64, is_long: bool, is_back: bool) {
+    let order: [u8] = match blocks {
+        _ if !is_long => [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        2 => [1, 0]
+        4 => [3, 0, 2, 1]
+        8 => [7, 0, 4, 3, 6, 1, 5, 2]
+        _ => [15, 0, 8, 7, 12, 3, 11, 4, 14, 1, 9, 6, 13, 2, 10, 5]
+    }
+    let old = v.slice(at, at + n * blocks)
+    for i in 0..blocks {
+        for j in 0..n {
+            let (p, q) = (j * blocks + i, order[i].to_u64() * n + j)
+            if is_back { v[at + p] = old[q] } else { v[at + q] = old[p] }
+        }
+    }
+}
+
+/// Reads `n` samples: as pulses, or in halves when there are more bits than pulses can use. Without any bits it copies from
+/// `low` in `fold`, or makes noise.
+priv fn Celt.read_part(
+    mut c: Celt, mut r: Range, mut plan: Plan, band: u64, at: u64, n: u64, bits: i32, blocks: u64, shift: i32, low: Option<u64>, gain: f32, fill: u32,
+) -> u32 {
+    let choices = n * CHOICES
+    let count = c.costs[choices].to_u64()
+    if shift != -1 && n > 2 && bits > c.costs[choices + count].to_i32() + 12 {
+        let half = n / 2
+        let fill = if blocks == 1 { fill & 1 | fill << 1 } else { fill }
+        let now = (blocks + 1) / 2
+        let s = read_split(mut r, plan, band, half, bits, shift - 1, blocks, false)
+        let left = bits - s.used
+        let all = (1u32 << now.to_u32()) - 1
+        let keep = if s.angle == 0 { fill & all } else if s.angle == 16384 { fill & all << now.to_u32() } else { fill }
+        let more = s.more
+        // Short blocks that are quiet get more bits than they would otherwise deserve.
+        if blocks > 1 && s.angle & 0x3FFF != 0 {
+            more = if s.angle > 8192 { more - (more >> (5 - shift)) } else { std.num.min(0, more + (half.to_i32() << 3 >> (6 - shift))) }
+        }
+        let first = std.num.max(0, std.num.min(left, (left - more) / 2))
+        let second = left - first
+        plan.left -= s.used
+        let before = plan.left
+        let next: Option<u64> = if low is .Some(from) { .Some(from + half) } else { .None }
+        let up = (blocks / 2).to_u32()
+        let mask: u32 = 0
+        if first >= second {
+            mask = c.read_part(mut r, mut plan, band, at, half, first, now, shift - 1, low, gain * s.first, keep)
+            let unused = first - (before - plan.left)
+            if unused > 24 && s.angle != 0 { second += unused - 24 }
+            mask = mask | c.read_part(mut r, mut plan, band, at + half, half, second, now, shift - 1, next, gain * s.second, keep >> now.to_u32()) << up
+        } else {
+            mask = c.read_part(mut r, mut plan, band, at + half, half, second, now, shift - 1, next, gain * s.second, keep >> now.to_u32()) << up
+            let unused = second - (before - plan.left)
+            if unused > 24 && s.angle != 16384 { first += unused - 24 }
+            mask = mask | c.read_part(mut r, mut plan, band, at, half, first, now, shift - 1, low, gain * s.first, keep)
+        }
+        return mask
+    }
+
+    // The number of pulses that costs closest to what there is, but never more than is left.
+    let (few, many) = (0u64, count)
+    let want = bits - 1
+    for _ in 0..6 {
+        let middle = (few + many + 1) / 2
+        if c.costs[choices + middle].to_i32() >= want { many = middle } else { few = middle }
+    }
+    let q = if want - (if few == 0 { -1 } else { c.costs[choices + few].to_i32() }) <= c.costs[choices + many].to_i32() - want { few } else { many }
+    while q > 0 && plan.left < c.costs[choices + q].to_i32() + 1 { q -= 1 }
+    if q > 0 {
+        plan.left -= c.costs[choices + q].to_i32() + 1
+        return c.read_pulses(mut r, at, n, pulses_of(q), blocks, plan.spread, gain)
+    }
+    let all = (1u32 << blocks.to_u32()) - 1
+    let some = fill & all
+    if some == 0 {
+        for i in 0..n { c.x[at + i] = 0.0 }
+        return 0
+    }
+    for i in 0..n {
+        c.seed = c.seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223)
+        c.x[at + i] = if low is .Some(from) { c.fold[from + i] + (if c.seed & 0x8000 != 0 { 1.0 / 256.0 } else { -1.0 / 256.0 }) } else { (c.seed.to_i32() >> 20).to_f32() }
+    }
+    c.make_length(at, n, gain)
+    if low.is_some() { some } else { all }
+}
+
+/// Gives samples together a length.
+priv fn Celt.make_length(mut c: Celt, at: u64, n: u64, length: f32) {
+    let sum: f32 = 1e-15
+    for i in at..at + n { sum += c.x[i] * c.x[i] }
+    let by = length / sum.sqrt()
+    for i in at..at + n { c.x[i] *= by }
+}
+
+/// Reads where `k` pulses lie in `n` samples, which is one number, and answers which blocks have some.
+priv fn Celt.read_pulses(mut c: Celt, mut r: Range, at: u64, n: u64, k: u64, blocks: u64, spread: u64, gain: f32) -> u32 {
+    let left = r.uniform(c.ways_for(n, k))
+    let count = k
+    let mask: u32 = 0
+    for j in 0..n {
+        let rest = n - j
+        let edge = c.way(rest, count + 1)
+        let is_minus = left >= edge
+        if is_minus { left -= edge }
+        let had = count
+        while c.way(rest, count) > left { count -= 1 }
+        left -= c.way(rest, count)
+        let pulses = had - count
+        c.x[at + j] = if is_minus { -pulses.to_f32() } else { pulses.to_f32() }
+        if pulses > 0 { mask = mask | 1u32 << (j / (n / blocks)).to_u32() }
+    }
+    c.make_length(at, n, gain)
+
+    // Few pulses would sound like single tones, so they are spread out.
+    if 2 * k < n && spread > 0 {
+        let share = n.to_f32() / (n + [15u64, 10, 5][spread - 1] * k).to_f32()
+        let angle = 0.5 * share * share * std.f32.PI / 2.0
+        let (cos, sin) = (angle.cos(), angle.sin())
+        let size = n / blocks
+        let step: u64 = 0
+        if n >= 8 * blocks {
+            step = 1
+            while (step * step + step) * blocks + blocks / 4 < n { step += 1 }
+        }
+        for b in 0..blocks {
+            if step > 0 { c.rotate(at + b * size, size, step, sin, cos) }
+            c.rotate(at + b * size, size, 1, cos, sin)
+        }
+    }
+    if blocks == 1 { 1 } else { mask }
+}
+
+/// Turns pairs of samples that are `step` apart, forward and then back.
+priv fn Celt.rotate(mut c: Celt, at: u64, n: u64, step: u64, cos: f32, sin: f32) {
+    for i in 0..n - step { c.rotate_two(at + i, at + i + step, cos, sin) }
+    if n < 2 * step + 1 { return }
+    let i = n - 2 * step
+    while i > 0 {
+        i -= 1
+        c.rotate_two(at + i, at + i + step, cos, sin)
+    }
+}
+
+@inline
+priv fn Celt.rotate_two(mut c: Celt, p: u64, q: u64, cos: f32, sin: f32) {
+    let (a, b) = (c.x[p], c.x[q])
+    c.x[q] = cos * b + sin * a
+    c.x[p] = cos * a - sin * b
+}
+
+/// Puts noise into short blocks that came out empty, no louder than the last frames were.
+priv fn Celt.fill_gaps(mut c: Celt, masks: [[u32; 21]; 2], count: u64, first: u64, end: u64, shift: u64, bits: [i32; 21]) {
+    for b in first..end {
+        let (width, at) = (width_of(b, 0), BARKS[b].to_u64() << shift)
+        let depth = (1 + bits[b]) / (width << shift).to_i32()
+        let most = 0.5 * (-0.125 * depth.to_f32()).exp2()
+        for k in 0..count {
+            let (last, older) = (c.before[k][b], c.earlier[k][b])
+            if count == 1 {
+                last = last.max(c.before[1][b])
+                older = older.max(c.earlier[1][b])
+            }
+            let fall = (c.loud[k][b] - last.min(older)).max(0.0)
+            let size = (2.0 * (-fall).exp2() * (if shift == 3 { 1.41421356 } else { 1.0 })).min(most) / (width << shift).to_f32().sqrt()
+            let is_changed = false
+            for i in 0..1u64 << shift {
+                if masks[k][b] >> i.to_u32() & 1 != 0 { continue }
+                for j in 0..width {
+                    c.seed = c.seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223)
+                    c.x[k * 960 + at + (j << shift) + i] = if c.seed & 0x8000 != 0 { size } else { -size }
+                }
+                is_changed = true
+            }
+            if is_changed { c.make_length(k * 960 + at, width << shift, 1.0) }
+        }
+    }
+}
+
+// --- Sound --------------------------------------------------------------------------------------
+
+/// The samples of channel `k`, behind the last 1026.
+priv fn Celt.sound(mut c: Celt, k: u64, shift: u64, is_short: bool) -> Vec<f32> {
+    let n: u64 = 120 << shift
+    let (count, size): (u64, u64) = if is_short { (1 << shift, 120) } else { (1, n) }
+    let turn = if is_short { 0 } else { shift }
+    let sum: Vec<f32> = Vec.filled(n + 120, 0.0)
+    for b in 0..count {
+        let v = c.turns[turn].back(c.x, k * 960 + b, count)
+        let at = b * size
+        // Only 120 samples at both ends go over into others, and there the half outside is a mirror of the one inside.
+        for i in 0..60u64 {
+            sum[at + i] -= v[59 - i] * c.window[i]
+            sum[at + 60 + i] += v[i] * c.window[60 + i]
+            sum[at + size + i] += v[size - 60 + i] * c.window[119 - i]
+            sum[at + size + 60 + i] += v[size - 1 - i] * c.window[59 - i]
+        }
+        for i in 60..size - 60 { sum[at + 60 + i] += v[i] }
+    }
+    for i in 0..120u64 {
+        sum[i] += c.rest[k][i]
+        c.rest[k][i] = sum[n + i]
+    }
+    let all = c.past[k].clone()
+    all.append_copy(sum.slice(0, n))
+    all
+}
+
+/// Adds what came one period before, from the filter `a` to `b` in the first 120 samples.
+priv fn Celt.repeat(c: Celt, mut v: Vec<f32>, at: u64, n: u64, a: Pitch, b: Pitch) {
+    if a.gain == 0.0 && b.gain == 0.0 { return }
+    let shapes: [[f32; 3]; 3] = [[0.3066406250, 0.2170410156, 0.1296386719], [0.4638671875, 0.2680664062, 0.0], [0.7998046875, 0.1000976562, 0.0]]
+    let (p, q) = (shapes[a.kind], shapes[b.kind])
+    for i in 0..n {
+        let t = at + i
+        let x = b.gain * (q[0] * v[t - b.period] + q[1] * (v[t - b.period - 1] + v[t - b.period + 1]) + q[2] * (v[t - b.period - 2] + v[t - b.period + 2]))
+        if i < 120 {
+            let y = a.gain * (p[0] * v[t - a.period] + p[1] * (v[t - a.period - 1] + v[t - a.period + 1]) + p[2] * (v[t - a.period - 2] + v[t - a.period + 2]))
+            x = c.blend(y, x, i)
+        }
+        v[t] += x
+    }
+}
+
+/// From frequencies to samples, `2 * size` of each.
+priv struct Spin {
+    size: u64
+    /// The points of a circle, and those that are an eighth of a step further, with four times as many steps.
+    cos: Vec<f32>
+    sin: Vec<f32>
+    turn_cos: Vec<f32>
+    turn_sin: Vec<f32>
+}
+
+priv fn Spin.new(size: u64) -> Spin {
+    let step = 2.0 * std.f64.PI / size.to_f64()
+    Spin {
+        size, cos: [(step * i.to_f64()).cos().to_f32() for i in 0..size], sin: [(step * i.to_f64()).sin().to_f32() for i in 0..size],
+        turn_cos: [(step / 4.0 * (i.to_f64() + 0.125)).cos().to_f32() for i in 0..size], turn_sin: [(step / 4.0 * (i.to_f64() + 0.125)).sin().to_f32() for i in 0..size],
+    }
+}
+
+/// The middle half of what `2 * size` frequencies give, which are every `step`-th of `x` from `at` on.
+priv fn Spin.back(s: Spin, x: Vec<f32>, at: u64, step: u64) -> Vec<f32> {
+    let n = s.size
+    let (re, im) = (Vec.filled<f32>(n, 0.0), Vec.filled<f32>(n, 0.0))
+    for i in 0..n {
+        let (a, b) = (x[at + 2 * i * step], x[at + (2 * n - 1 - 2 * i) * step])
+        re[i] = b * s.turn_cos[i] - a * s.turn_sin[i]
+        im[i] = b * s.turn_sin[i] + a * s.turn_cos[i]
+    }
+    let (u, v) = (Vec.filled<f32>(n, 0.0), Vec.filled<f32>(n, 0.0))
+    s.spin(re, im, 0, 1, n, mut u, mut v, 0)
+    let out: Vec<f32> = Vec.filled(2 * n, 0.0)
+    for i in 0..n {
+        out[2 * i] = u[i] * s.turn_cos[i] - v[i] * s.turn_sin[i]
+        out[2 * n - 1 - 2 * i] = -(u[i] * s.turn_sin[i] + v[i] * s.turn_cos[i])
+    }
+    out
+}
+
+/// A Fourier transform of `n` numbers, `step` apart, into `u` and `v` from `to` on. `n` has no factors but 2, 3 and 5.
+priv fn Spin.spin(s: Spin, re: Vec<f32>, im: Vec<f32>, at: u64, step: u64, n: u64, mut u: Vec<f32>, mut v: Vec<f32>, to: u64) {
+    if n == 1 {
+        u[to] = re[at]
+        v[to] = im[at]
+        return
+    }
+    let p: u64 = if n % 4 == 0 { 4 } else if n % 2 == 0 { 2 } else if n % 3 == 0 { 3 } else { 5 }
+    let m = n / p
+    for q in 0..p { s.spin(re, im, at + q * step, step * p, m, mut u, mut v, to + q * m) }
+    let (a, b) = ([0.0f32; 5], [0.0f32; 5])
+    for k in 0..m {
+        for q in 0..p {
+            let i = q * k * step % s.size
+            let (x, y) = (u[to + q * m + k], v[to + q * m + k])
+            a[q] = x * s.cos[i] - y * s.sin[i]
+            b[q] = x * s.sin[i] + y * s.cos[i]
+        }
+        for w in 0..p {
+            let (x, y) = (a[0], b[0])
+            for q in 1..p {
+                let i = q * w * (s.size / p) % s.size
+                x += a[q] * s.cos[i] - b[q] * s.sin[i]
+                y += a[q] * s.sin[i] + b[q] * s.cos[i]
+            }
+            u[to + w * m + k] = x
+            v[to + w * m + k] = y
+        }
+    }
+}

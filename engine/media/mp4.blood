@@ -1,0 +1,552 @@
+namespace media
+
+// MP4, as ISO 14496-12 has it: boxes in boxes. A file has one `moov` box that lists every sample, or a short one
+// and then fragments, each a `moof` with its own list. The samples themselves are in `mdat` boxes.
+
+/// A file that comes in pieces.
+pub struct Mp4 {
+    pub tracks: Vec<Track>
+    /// In seconds, or 0 if the file doesn't say.
+    pub duration: f64
+    /// The bytes that are still of use, and where in the file the first of them is.
+    priv held: Vec<u8>
+    priv start: u64
+    /// Where the next box at the top of the file is.
+    priv box: u64
+    /// By track.
+    priv more: Vec<More>
+    /// The samples that are known, in the order of the file, and which of them comes next.
+    priv pieces: Vec<Piece>
+    priv next: u64
+    /// The first piece of each track that still counts after `seek`.
+    priv from: Vec<u64>
+    /// Fragments follow, so samples are forgotten once they were handed out.
+    priv is_stream: bool
+}
+
+/// What else there is to know about a track.
+priv struct More {
+    scale: f64
+    /// What has to be taken off every time, in units of the track.
+    shift: i64
+    /// What `trex` says about the samples of fragments: how long they last, their size and their flags.
+    lasts: u32
+    size: u32
+    flags: u32
+    /// When the next fragment starts, if it doesn't say.
+    decode: i64
+}
+
+/// Where a sample is, with its times in units of the track.
+@derive(Copy)
+priv struct Piece {
+    at: u64
+    size: u32
+    track: u32
+    decode: i64
+    time: i64
+    lasts: u32
+    is_key: bool
+}
+
+/// More samples than this are more than a day of them.
+priv const MAX_PIECES: u64 = 8_000_000
+/// The largest box that lists samples, and the largest sample.
+priv const MAX_BOX: u64 = 200_000_000
+priv const MAX_SAMPLE: u64 = 50_000_000
+
+pub fn Mp4.new() -> Mp4 {
+    Mp4 { tracks: [], duration: 0.0, held: [], start: 0, box: 0, more: [], pieces: [], next: 0, from: [], is_stream: false }
+}
+
+/// Where in the file it goes on, or `None` when nothing that comes matters any more.
+pub fn Mp4.wants(m: Mp4) -> Option<u64> {
+    let end = m.start + m.held.len()
+    let box = std.num.max(end, m.box)
+    if m.next < m.pieces.len() {
+        let at = m.pieces[m.next].at
+        return .Some(if at >= m.start && at <= end { end } else if m.is_stream { std.num.min(at, box) } else { at })
+    }
+    if !m.tracks.is_empty() && !m.is_stream { return .None }
+    .Some(box)
+}
+
+/// Takes bytes from the place `at` in the file, and answers the samples that are complete with them. What comes
+/// should be what `wants` asked for, but may as well be everything in between.
+pub fn Mp4.feed(mut m: Mp4, at: u64, bytes: [u8]) -> Vec<Sample> fails { Broken } {
+    let end = m.start + m.held.len()
+    if at > end || at < m.start || m.held.is_empty() {
+        m.held = bytes.to_vec()
+        m.start = at
+    } else if at + bytes.len() > end {
+        m.held.push_bytes(bytes[end - at..])
+    }
+    let out: Vec<Sample> = []
+    loop {
+        m.take_samples(mut out)
+        if !m.read_box()? { break }
+    }
+    m.forget()
+    out
+}
+
+/// Goes back or on to the last key frame up to a time. Answers `false` for a stream, which can't.
+pub fn Mp4.seek(mut m: Mp4, time: f64) -> bool {
+    if m.is_stream { return false }
+    m.from = Vec.filled<u64>(m.tracks.len(), m.pieces.len())
+    let first = m.pieces.len()
+    for t in 0..m.tracks.len() {
+        let best: Option<u64> = .None
+        for i in 0..m.pieces.len() {
+            let p = m.pieces[i]
+            if p.track != t || !p.is_key { continue }
+            if best.is_some() && p.time.to_f64() / m.more[t].scale > time { continue }
+            best = .Some(i)
+        }
+        if best is .Some(i) {
+            m.from[t] = i
+            first = std.num.min(first, i)
+        }
+    }
+    m.next = first
+    m.forget()
+    true
+}
+
+/// Hands out samples as long as their bytes are there.
+priv fn Mp4.take_samples(mut m: Mp4, mut out: Vec<Sample>) {
+    let end = m.start + m.held.len()
+    while m.next < m.pieces.len() {
+        let p = m.pieces[m.next]
+        let counts = m.from.is_empty() || m.next >= m.from[p.track]
+        if counts {
+            if p.at < m.start || p.at + p.size.to_u64() > end { return }
+            let (scale, shift) = (m.more[p.track].scale, m.more[p.track].shift)
+            let i = p.at - m.start
+            out.push(Sample {
+                track: p.track, time: (p.time - shift).to_f64() / scale, decode: (p.decode - shift).to_f64() / scale, lasts: p.lasts.to_f64() / scale,
+                is_key: p.is_key, data: m.held.slice(i, i + p.size.to_u64()),
+            })
+        }
+        m.next += 1
+    }
+    if m.is_stream {
+        m.pieces.clear()
+        m.next = 0
+    }
+}
+
+/// Lets go of bytes that nobody needs any more.
+priv fn Mp4.forget(mut m: Mp4) {
+    let end = m.start + m.held.len()
+    let first = if m.next < m.pieces.len() { m.pieces[m.next].at } else { std.u64.MAX }
+    if m.box < end { first = std.num.min(first, m.box) }
+    if first <= m.start { if first < m.start { m.held = [] } ; return }
+    let gone = std.num.min(first, end) - m.start
+    m.held = m.held.slice(gone, m.held.len())
+    m.start += gone
+}
+
+/// Reads the next box at the top of the file. Answers `false` when it isn't there yet.
+priv fn Mp4.read_box(mut m: Mp4) -> bool fails { Broken } {
+    if m.box < m.start || m.box + 8 > m.start + m.held.len() { return false }
+    let i = m.box - m.start
+    let left = m.held.len() - i
+    let kind = std.bytes.load_u32_be(m.held, i + 4)
+    let (size, head) = (std.bytes.load_u32_be(m.held, i).to_u64(), 8u64)
+    if size == 1 {
+        if left < 16 { return false }
+        size = std.bytes.load_u64_be(m.held, i + 8)
+        head = 16
+    }
+    // The last one may go on to the end of the file.
+    if size == 0 { size = std.u64.MAX - m.box }
+    if size < head || size > std.u64.MAX - m.box { fail Broken { why: "a box of ${size} bytes" } }
+    if kind == MOOV || kind == MOOF {
+        if size > MAX_BOX { fail Broken { why: "a list of samples that is too long" } }
+        if left < size { return false }
+        let b = m.held.slice(i + head, i + size)
+        if kind == MOOV { m.read_movie(b)? } else { m.read_fragment(b, m.box, head)? }
+    }
+    m.box += size
+    true
+}
+
+priv const MOOV: u32 = 0x6D6F_6F76
+priv const MOOF: u32 = 0x6D6F_6F66
+
+/// The boxes in a box: their names, and where their content is.
+priv fn boxes(b: [u8]) -> Vec<(str, u64, u64)> fails { Broken } {
+    let out: Vec<(str, u64, u64)> = []
+    let i: u64 = 0
+    while i + 8 <= b.len() {
+        let size = std.bytes.load_u32_be(b, i).to_u64()
+        let from = i + 8
+        if size == 1 && i + 16 <= b.len() {
+            size = std.bytes.load_u64_be(b, i + 8)
+            from = i + 16
+        }
+        if size == 0 { size = b.len() - i }
+        if size < from - i || size > b.len() - i { fail Broken { why: "a box that is larger than the one around it" } }
+        out.push((std.text.from_utf8_lossy(b[i + 4..i + 8].to_vec()), from, i + size))
+        i += size
+    }
+    out
+}
+
+/// The content of the first box with a name, or nothing.
+priv fn inside(b: [u8], name: str) -> [u8] from { b } fails { Broken } {
+    for (n, from, to) in boxes(b)? { if n == name { return b[from..to] } }
+    b[0..0]
+}
+
+/// A number of `n` bytes, the highest first.
+priv fn be(b: [u8], at: u64, n: u64) -> u64 fails { Broken } {
+    if at > b.len() || n > b.len() - at { fail Broken { why: "a box that ends too early" } }
+    let x: u64 = 0
+    for i in at..at + n { x = x << 8 | b[i].to_u64() }
+    x
+}
+
+/// The same with a sign, for four bytes.
+priv fn be_signed(b: [u8], at: u64) -> i64 fails { Broken } {
+    let x = be(b, at, 4)?.to_i64()
+    if x >= 1 << 31 { x - (1 << 32) } else { x }
+}
+
+// --- moov ---------------------------------------------------------------------------------------
+
+priv fn Mp4.read_movie(mut m: Mp4, b: [u8]) fails { Broken } {
+    m.tracks = []
+    m.more = []
+    m.pieces = []
+    m.next = 0
+    m.from = []
+    let head = inside(b, "mvhd")?
+    let long = !head.is_empty() && head[0] == 1
+    let scale = be(head, if long { 20 } else { 12 }, 4)?.to_f64()
+    let units = if long { be(head, 24, 8)? } else { be(head, 16, 4)? }
+    if scale > 0.0 && units != 0xFFFF_FFFF && units != std.u64.MAX { m.duration = units.to_f64() / scale }
+    for (name, from, to) in boxes(b)? { if name == "trak" { m.read_track(b[from..to], scale)? } }
+    let extra = inside(b, "mvex")?
+    m.is_stream = !extra.is_empty()
+    for (name, from, to) in boxes(extra)? {
+        if name != "trex" { continue }
+        let x = extra[from..to]
+        let id = be(x, 4, 4)?.to_u32()
+        let .Some(t) = m.tracks.find_index({ t => t.id == id }) else { continue }
+        m.more[t].lasts = be(x, 12, 4)?.to_u32()
+        m.more[t].size = be(x, 16, 4)?.to_u32()
+        m.more[t].flags = be(x, 20, 4)?.to_u32()
+    }
+    m.pieces.sort_by { x, y => x.at.cmp(y.at) }
+}
+
+priv fn Mp4.read_track(mut m: Mp4, b: [u8], movie_scale: f64) fails { Broken } {
+    let media = inside(b, "mdia")?
+    let head = inside(media, "mdhd")?
+    let long = !head.is_empty() && head[0] == 1
+    let scale = be(head, if long { 20 } else { 12 }, 4)?.to_f64()
+    if scale == 0.0 { fail Broken { why: "a track without a clock" } }
+    let units = if long { be(head, 24, 8)? } else { be(head, 16, 4)? }
+    let letters = be(head, if long { 32 } else { 20 }, 2)?
+    let handler = inside(media, "hdlr")?
+    let kind = std.text.from_utf8_lossy(handler[std.num.min(8, handler.len())..std.num.min(12, handler.len())].to_vec())
+    let top = inside(b, "tkhd")?
+    let table = inside(inside(media, "minf")?, "stbl")?
+    let t = Track {
+        id: be(top, if !top.is_empty() && top[0] == 1 { 20 } else { 12 }, 4)?.to_u32(), codec: .Other, name: "", is_video: kind == "vide", width: 0, height: 0,
+        rate: 0, channels: 0, setup: [], duration: if units == 0xFFFF_FFFF || units == std.u64.MAX { 0.0 } else { units.to_f64() / scale }, language: "",
+    }
+    if letters >> 15 == 0 && letters != 0 { for i in 0..3 { t.language.push(std.text.from_scalar((letters >> (10 - i * 5) & 31).to_u32() + 0x60)) } }
+    if kind is "vide" | "soun" { read_entry(inside(table, "stsd")?, mut t)? }
+    let shift = edit_shift(inside(inside(b, "edts")?, "elst")?, scale, movie_scale)?
+    let track = m.tracks.len().to_u32()
+    m.tracks.push(move t)
+    m.more.push(More { scale, shift, lasts: 0, size: 0, flags: 0, decode: 0 })
+    // Text and hints are nobody's business here.
+    if kind is "vide" | "soun" { m.read_table(table, track)? }
+}
+
+/// How much earlier everything is than the samples say, in units of the track. Only the usual lists count: some
+/// time without anything, and then the track from some point on.
+priv fn edit_shift(b: [u8], scale: f64, movie_scale: f64) -> i64 fails { Broken } {
+    if b.len() < 8 { return 0 }
+    let long = b[0] == 1
+    let size: u64 = if long { 20 } else { 12 }
+    let wait = 0.0
+    for i in 0..std.num.min(be(b, 4, 4)?, 2) {
+        let at = 8 + i * size
+        let units = if long { be(b, at, 8)? } else { be(b, at, 4)? }
+        let time = if long { be(b, at + 8, 8)?.to_i64() } else { be_signed(b, at + 4)? }
+        if time >= 0 { return time - (wait * scale).to_i64() }
+        if movie_scale > 0.0 { wait += units.to_f64() / movie_scale }
+    }
+    0
+}
+
+/// What a track is made of: the first entry of `stsd`.
+priv fn read_entry(b: [u8], mut t: Track) fails { Broken } {
+    let all = b[std.num.min(8, b.len())..]
+    let entries = boxes(all)?
+    if entries.is_empty() { return }
+    let (name, from, to) = entries[0]
+    let e = all[from..to]
+    if t.is_video {
+        t.width = be(e, 24, 2)?.to_u32()
+        t.height = be(e, 26, 2)?.to_u32()
+        let rest = e[std.num.min(78, e.len())..]
+        match name {
+            "avc1" | "avc3" => {
+                let setup = inside(rest, "avcC")?
+                if setup.len() < 7 { fail Broken { why: "H.264 without its parameters" } }
+                t.codec = .H264
+                t.name = "$name.${hex(setup[1])}${hex(setup[2])}${hex(setup[3])}"
+                t.setup = setup.to_vec()
+            }
+            "vp09" => {
+                let setup = inside(rest, "vpcC")?
+                t.codec = .Vp9
+                t.name = if setup.len() < 7 { "vp09.00.10.08" } else { "vp09.${two(setup[4])}.${two(setup[5])}.${two(setup[6] >> 4)}" }
+                t.setup = setup.to_vec()
+            }
+            _ => { t.name = name.clone() }
+        }
+        return
+    }
+    t.channels = be(e, 16, 2)?.to_u32()
+    t.rate = be(e, 24, 2)?.to_u32()
+    // QuickTime's own versions have more in front of the boxes.
+    let version = be(e, 8, 2)?
+    let rest = e[std.num.min(if version == 1 { 44 } else if version == 2 { 64 } else { 28 }, e.len())..]
+    match name {
+        "mp4a" => {
+            let own = inside(rest, "esds")?
+            if own.is_empty() { own = inside(inside(rest, "wave")?, "esds")? }
+            read_descriptors(own[std.num.min(4, own.len())..], mut t, 0)?
+        }
+        "Opus" => {
+            t.codec = .Opus
+            t.name = "opus"
+            t.rate = 48000
+            t.setup = inside(rest, "dOps")?.to_vec()
+        }
+        ".mp3" => {
+            t.codec = .Mp3
+            t.name = "mp3"
+        }
+        _ => { t.name = name.clone() }
+    }
+}
+
+/// Reads the descriptors of ISO 14496-1 that say what an `mp4a` track is.
+priv fn read_descriptors(b: [u8], mut t: Track, depth: u32) fails { Broken } {
+    let i: u64 = 0
+    while i + 2 <= b.len() && depth < 4 {
+        let tag = b[i]
+        i += 1
+        // The size has seven bits in each of up to four bytes.
+        let size: u64 = 0
+        for _ in 0..4 {
+            let x = be(b, i, 1)?
+            i += 1
+            size = size << 7 | x & 0x7F
+            if x & 0x80 == 0 { break }
+        }
+        let c = b[i..std.num.min(i + size, b.len())]
+        match tag {
+            3 => {
+                let flags = be(c, 2, 1)?
+                let skip: u64 = 3
+                if flags & 0x80 != 0 { skip += 2 }
+                if flags & 0x40 != 0 { skip += 1 + be(c, skip, 1)? }
+                if flags & 0x20 != 0 { skip += 2 }
+                read_descriptors(c[std.num.min(skip, c.len())..], mut t, depth + 1)?
+            }
+            4 => {
+                match be(c, 0, 1)? {
+                    0x40 | 0x66 | 0x67 | 0x68 => { t.codec = .Aac; t.name = "mp4a.40.2" }
+                    0x69 | 0x6B => { t.codec = .Mp3; t.name = "mp4a.69" }
+                    x => { t.name = "mp4a.${hex(x.to_u8())}" }
+                }
+                read_descriptors(c[std.num.min(13, c.len())..], mut t, depth + 1)?
+            }
+            5 => {
+                t.setup = c.to_vec()
+                if t.codec == .Aac && !c.is_empty() { t.name = "mp4a.40.${aac_type(c)}" }
+            }
+            _ => {}
+        }
+        i += size
+    }
+}
+
+/// The kind of AAC that a setup starts with.
+priv fn aac_type(b: [u8]) -> u64 {
+    let x = b[0].to_u64() >> 3
+    if x == 31 && b.len() > 1 { 32 + ((b[0].to_u64() & 7) << 3 | b[1].to_u64() >> 5) } else { x }
+}
+
+priv fn hex(x: u8) -> str {
+    let digits = "0123456789ABCDEF"
+    "${digits[(x >> 4).to_u64()..(x >> 4).to_u64() + 1]}${digits[(x & 15).to_u64()..(x & 15).to_u64() + 1]}"
+}
+
+priv fn two(x: u8) -> str { if x < 10 { "0$x" } else { "$x" } }
+
+/// Adds the samples that the tables of a track list.
+priv fn Mp4.read_table(mut m: Mp4, b: [u8], track: u32) fails { Broken } {
+    let sizes = inside(b, "stsz")?
+    if sizes.is_empty() { return }
+    let same = be(sizes, 4, 4)?
+    let count = be(sizes, 8, 4)?
+    if count == 0 { return }
+    if same == 0 && count * 4 > sizes.len() - 12 || count > MAX_PIECES { fail Broken { why: "more samples than there is room for" } }
+
+    let wide = inside(b, "co64")?
+    let places = if wide.is_empty() { inside(b, "stco")? } else { wide }
+    let step: u64 = if wide.is_empty() { 4 } else { 8 }
+    let chunks = be(places, 4, 4)?
+    let runs = inside(b, "stsc")?
+    let run_count = be(runs, 4, 4)?
+    let times = inside(b, "stts")?
+    let offsets = inside(b, "ctts")?
+    let keys = inside(b, "stss")?
+    let is_sound = !m.tracks[track].is_video
+    if m.pieces.len() + count > MAX_PIECES { fail Broken { why: "too many samples" } }
+
+    let (run, per_chunk) = (0u64, 0u64)
+    let (time_run, time_left, lasts) = (0u64, 0u64, 0u32)
+    let (offset_run, offset_left, offset) = (0u64, 0u64, 0i64)
+    let key: u64 = 0
+    let decode: i64 = 0
+    let i: u64 = 0
+    for chunk in 0..chunks {
+        if run < run_count && be(runs, 8 + run * 12, 4)? == chunk + 1 {
+            per_chunk = be(runs, 12 + run * 12, 4)?
+            run += 1
+        }
+        let at = be(places, 8 + chunk * step, step)?
+        let n: u64 = 0
+        while n < per_chunk && i < count {
+            let size = if same != 0 { same } else { be(sizes, 12 + i * 4, 4)? }
+            if size > MAX_SAMPLE || at > std.u64.MAX / 2 { fail Broken { why: "a sample of $size bytes" } }
+            while time_left == 0 && time_run < be(times, 4, 4)? {
+                time_left = be(times, 8 + time_run * 8, 4)?
+                lasts = be(times, 12 + time_run * 8, 4)?.to_u32()
+                time_run += 1
+            }
+            while offset_left == 0 && !offsets.is_empty() && offset_run < be(offsets, 4, 4)? {
+                offset_left = be(offsets, 8 + offset_run * 8, 4)?
+                offset = be_signed(offsets, 12 + offset_run * 8)?
+                offset_run += 1
+            }
+            let is_key = is_sound || keys.is_empty()
+            if !is_key && key < be(keys, 4, 4)? && be(keys, 8 + key * 4, 4)? == i + 1 {
+                is_key = true
+                key += 1
+            }
+            m.pieces.push(Piece { at, size: size.to_u32(), track, decode, time: decode + (if offset_left > 0 { offset } else { 0 }), lasts, is_key })
+            decode += lasts.to_i64()
+            if time_left > 0 { time_left -= 1 }
+            if offset_left > 0 { offset_left -= 1 }
+            at += size
+            i += 1
+            n += 1
+        }
+    }
+}
+
+// --- moof ---------------------------------------------------------------------------------------
+
+/// Reads a fragment, whose box is at `at` in the file and starts with `head` bytes.
+priv fn Mp4.read_fragment(mut m: Mp4, b: [u8], at: u64, head: u64) fails { Broken } {
+    m.is_stream = true
+    let first = m.pieces.len()
+    // Without another word, the data of a track follows that of the one before.
+    let data = at
+    for (name, from, to) in boxes(b)? {
+        if name != "traf" { continue }
+        let part = b[from..to]
+        let h = inside(part, "tfhd")?
+        let flags = be(h, 0, 4)? & 0xFF_FFFF
+        let id = be(h, 4, 4)?.to_u32()
+        let .Some(t) = m.tracks.find_index({ t => t.id == id }) else { continue }
+        let (lasts, size, usual) = (m.more[t].lasts, m.more[t].size, m.more[t].flags)
+        let i: u64 = 8
+        if flags & 1 != 0 {
+            data = be(h, i, 8)?
+            i += 8
+        } else if flags & 0x20000 != 0 {
+            data = at
+        }
+        if flags & 2 != 0 { i += 4 }
+        if flags & 8 != 0 {
+            lasts = be(h, i, 4)?.to_u32()
+            i += 4
+        }
+        if flags & 0x10 != 0 {
+            size = be(h, i, 4)?.to_u32()
+            i += 4
+        }
+        if flags & 0x20 != 0 { usual = be(h, i, 4)?.to_u32() }
+        let base = data
+        let when = inside(part, "tfdt")?
+        if !when.is_empty() { m.more[t].decode = std.num.min(if when[0] == 1 { be(when, 4, 8)? } else { be(when, 4, 4)? }, 1 << 60).to_i64() }
+        for (inner, start, stop) in boxes(part)? {
+            if inner != "trun" { continue }
+            data = m.read_run(part[start..stop], t.to_u32(), base, data, lasts, size, usual)?
+        }
+    }
+    let _ = head
+    let some = m.pieces.slice(first, m.pieces.len())
+    some.sort_by { x, y => x.at.cmp(y.at) }
+    m.pieces.truncate(first)
+    for p in some { m.pieces.push(p) }
+}
+
+/// Reads one `trun` and answers where its data ends.
+priv fn Mp4.read_run(mut m: Mp4, b: [u8], track: u32, base: u64, after: u64, lasts: u32, size: u32, usual: u32) -> u64 fails { Broken } {
+    let flags = be(b, 0, 4)? & 0xFF_FFFF
+    let signed = b[0] == 1
+    let count = be(b, 4, 4)?
+    let i: u64 = 8
+    let at = after
+    if flags & 1 != 0 {
+        let by = be_signed(b, i)?
+        if by < 0 && by.abs().to_u64() > base || base > std.u64.MAX / 2 { fail Broken { why: "a sample before the file" } }
+        at = (base.to_i64() + by).to_u64()
+        i += 4
+    }
+    let first: Option<u32> = .None
+    if flags & 4 != 0 {
+        first = .Some(be(b, i, 4)?.to_u32())
+        i += 4
+    }
+    if m.pieces.len() + count > MAX_PIECES { fail Broken { why: "too many samples" } }
+    for n in 0..count {
+        let (own_lasts, own_size, own_flags, offset) = (lasts, size, if n == 0 { first ?? usual } else { usual }, 0i64)
+        if flags & 0x100 != 0 {
+            own_lasts = be(b, i, 4)?.to_u32()
+            i += 4
+        }
+        if flags & 0x200 != 0 {
+            own_size = be(b, i, 4)?.to_u32()
+            i += 4
+        }
+        if flags & 0x400 != 0 {
+            own_flags = be(b, i, 4)?.to_u32()
+            i += 4
+        }
+        if flags & 0x800 != 0 {
+            offset = if signed { be_signed(b, i)? } else { be(b, i, 4)?.to_i64() }
+            i += 4
+        }
+        if own_size.to_u64() > MAX_SAMPLE || at > std.u64.MAX / 2 { fail Broken { why: "a sample of $own_size bytes" } }
+        let decode = m.more[track].decode
+        m.pieces.push(Piece { at, size: own_size, track, decode, time: decode + offset, lasts: own_lasts, is_key: own_flags & 0x10000 == 0 })
+        m.more[track].decode = decode + own_lasts.to_i64()
+        at += own_size.to_u64()
+    }
+    at
+}

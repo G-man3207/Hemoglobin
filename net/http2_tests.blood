@@ -71,3 +71,131 @@ test "a server that keeps refusing is left alone, and one that wants the old way
         }
     }
 }
+
+/// A trunk without a server, with streams of its own.
+priv fn bare_traffic(n: u32) -> Traffic {
+    let t = Traffic { conn: Conn { line: .Closed, to: "https://a.example:443", space: .Local } }
+    t.greet()
+    for _ in 0..n {
+        t.lanes.push_linear(Lane { job: 0, head: [http.H2Field.new(":method", "GET")], body: [], stream: std.sync.Shared.new_mutex(Stream {}) })
+        t.open(t.lanes.len_linear() - 1)
+    }
+    t.tx.clear()
+    t
+}
+
+/// What a server says: frames of a kind, with flags, for a stream.
+priv fn say_frames(all: [(u8, u8, u32, Vec<u8>)]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for (kind, flags, id, data) in all {
+        out.push_u24_be(data.len().to_u32())
+        out.push_bytes([kind, flags])
+        out.push_u32_be(id)
+        out.push_bytes(data)
+    }
+    out.view_of().to_vec()
+}
+
+priv fn packed(fields: [(str, str)]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    http.hpack_encode_stateless([http.H2Field.new(name, value) for (name, value) in fields], mut out)
+    out.view_of().to_vec()
+}
+
+/// How a trunk takes that, `step` bytes at a time: what the first stream has then, and why the trunk ends.
+priv fn heard(net: Net, said: [u8], step: u64, streams: u32) -> str needs { Outside } {
+    let t = bare_traffic(streams)
+    let shared = t.lanes[0].stream.share()
+    let trouble = ""
+    let at: u64 = 0
+    while at < said.len() && trouble == "" {
+        let to = std.num.min(at + step, said.len())
+        t.conn.rx.push_bytes(said[at..to])
+        at = to
+        if (try t.take_frames(net, 1)) is .Err(.Failed(why)) { trouble = " $why" }
+        t.look_around(net)
+    }
+    let out = std.sync.Shared.with_mutex(shared, { mut s =>
+        let head = if s.answer is .Some(a) { "${a.status} ${std.text.join([("${x.0}=${x.1}") for x in a.headers], " ")}" } else { "" }
+        "$head|${latin(s.rx.view_of())}|${s.end}"
+    })
+    shared.release_mutex()
+    let Traffic { conn, lanes, .. } = move t
+    for l in move lanes { l.release() }
+    conn.close()
+    "$out$trouble".replace("StreamEnd.", "").replace("H2Code.", "")
+}
+
+test "what servers send that the rules don't allow, but browsers take" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert online { net, mut _l, _site, _seen =>
+            let odd = packed([(":status", "204"), ("content-length", "0"), ("connection", "keep-alive"), ("X-Mixed", " value "), ("bad name", "x"), ("cut", "a\r\nset-cookie: b")])
+            for step in [1u64, 7, 10_000] {
+                assert heard(net, say_frames([(4, 0, 0, []), (1, 5, 1, odd.clone())]), step, 1) == "204 content-length=0 connection=keep-alive x-mixed=value||Done"
+                // Headers in parts, news before the answer, filled frames, frames of a kind nobody knows, more after the body.
+                let (head, end) = (packed([(":status", "200"), ("a", "b")]), packed([("grpc-status", "0")]))
+                assert heard(net, say_frames([
+                    (1, 4, 1, packed([(":status", "103"), ("link", "x")])), (1, 0x28, 1, [2, 0, 0, 0, 0, 9, head[0], 0, 0]), (9, 0, 1, []), (9, 4, 1, head[1..].to_vec()),
+                    (77, 0xFF, 9, [1]), (0, 8, 1, [3, 'h', 'e', 0, 0, 0]), (6, 0, 0, [1, 2, 3, 4, 5, 6, 7, 8]), (0, 0, 1, ['y']), (1, 5, 1, end), (0, 1, 1, []),
+                ]), step, 1) == "200 a=b|hey|Done"
+            }
+        }
+    }
+}
+
+test "what no server may do ends the trunk" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert online { net, mut _l, _site, _seen =>
+            let head = packed([(":status", "200")])
+            let broken = "||Open"
+            for (frames, why) in [
+                // A frame for a stream that never was, or for none, and one that is too long, or too short.
+                (say_frames([(0, 0, 3, [1])]), "Protocol"), (say_frames([(1, 4, 0, head.clone())]), "Protocol"), (say_frames([(0, 0, 2, [])]), "Protocol"),
+                (say_frames([(0, 0, 1, Vec.filled(16_385, 0u8))]), "FrameSize"), (say_frames([(8, 0, 0, [1])]), "FrameSize"), (say_frames([(7, 0, 0, [1])]), "FrameSize"),
+                // Something between the parts of headers, parts of none, too much of them, or none that make sense.
+                (say_frames([(1, 0, 1, head.clone()), (6, 0, 0, Vec.filled(8, 0u8))]), "Protocol"), (say_frames([(9, 4, 1, head.clone())]), "Protocol"),
+                (say_frames([(1, 0, 1, [])]), ""), (say_frames([(1, 4, 1, [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF])]), "Compression"),
+                // More filling than there is, a promise, and room without an end.
+                (say_frames([(0, 8, 1, [5, 0])]), "Protocol"), (say_frames([(5, 4, 1, [0, 0, 0, 2])]), "Protocol"), (say_frames([(8, 0, 0, [0x7F, 0xFF, 0xFF, 0xFF])]), "FlowControl"),
+                (say_frames([(4, 0, 0, [0, 4, 0xFF, 0xFF, 0xFF, 0xFF])]), "FlowControl"), (say_frames([(4, 0, 0, [0, 5, 0, 0, 0, 1])]), "Protocol"),
+            ] {
+                let got = heard(net, frames, 10_000_000, 1)
+                assert got == if why == "" { broken } else { "$broken The server breaks the rules of HTTP/2 ($why)" }
+            }
+            // Only its own stream suffers from a body before the headers, from too much of it, and from a status that is none.
+            for (frames, why) in [
+                (say_frames([(0, 0, 1, [1])]), "Protocol"), (say_frames([(1, 5, 1, packed([(":status", "7")]))]), "Protocol"), (say_frames([(1, 5, 1, packed([("a", "b")]))]), "Protocol"),
+                (say_frames([(8, 0, 1, [0x7F, 0xFF, 0xFF, 0xFF])]), "FlowControl"),
+            ] { assert heard(net, frames, 10_000_000, 1) == "||Broken { 0: The server breaks the rules of HTTP/2 ($why) }" }
+            let flood: Vec<(u8, u8, u32, Vec<u8>)> = [(1, 4, 1, head.clone())]
+            for _ in 0..65u64 { flood.push((0, 0, 1, Vec.filled(16_384, 'x'))) }
+            assert heard(net, say_frames(flood), 10_000_000, 1).ends_with("Broken { 0: The server breaks the rules of HTTP/2 (FlowControl) }")
+            // Whoever only asks isn't answered forever.
+            let pings: Vec<(u8, u8, u32, Vec<u8>)> = []
+            for _ in 0..130_000u64 { pings.push((6, 0, 0, Vec.filled(8, 0u8))) }
+            assert heard(net, say_frames(pings), 10_000_000, 1).ends_with("(EnhanceYourCalm)")
+            let long: Vec<(u8, u8, u32, Vec<u8>)> = [(1, 0, 1, head.clone())]
+            for _ in 0..17u64 { long.push((9, 0, 1, Vec.filled(16_384, 0u8))) }
+            assert heard(net, say_frames(long), 10_000_000, 1).ends_with("(EnhanceYourCalm)")
+        }
+    }
+}
+
+test "no bytes from a server stop the browser" (seed: u64) {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert online { net, mut _l, _site, _seen =>
+            let r = std.rand.seeded(seed)
+            let head = packed([(":status", "200"), ("a", "b")])
+            for _ in 0..40u64 {
+                let frames: Vec<(u8, u8, u32, Vec<u8>)> = []
+                for _ in 0..r.below(12) {
+                    let data = if r.below(3) == 0 { head.clone() } else { [(r.below(256)).to_u8() for _ in 0..r.below(20)] }
+                    frames.push((r.below(11).to_u8(), r.below(256).to_u8(), r.below(6).to_u32(), data))
+                }
+                let bytes = say_frames(frames)
+                if r.below(2) == 0 && !bytes.is_empty() { bytes[r.below(bytes.len())] = r.below(256).to_u8() }
+                let _ = heard(net, bytes, 1 + r.below(50), 3)
+            }
+        }
+    }
+}

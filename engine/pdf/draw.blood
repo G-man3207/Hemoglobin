@@ -1,0 +1,910 @@
+/// Draws a sheet: runs its program on a canvas, a little at a time, and notes what the text on it says and where.
+namespace pdf
+
+/// An open file, and what drawing it made of its parts so far.
+pub struct Document {
+    pub file: File
+    fonts: Vec<(Object, Letters)>
+    /// The first four are the ones without a parameter.
+    spaces: Vec<(Object, Space)>
+    /// Pictures by the number of their object and how often their sides were halved, and how many pixels all of them may still have.
+    pictures: Vec<(u32, u64, Picture)>
+    room: u64
+    /// Optional parts that don't show, by the number of their object.
+    hidden: Set<u32>
+    /// Places with names, once somebody asked for one.
+    goals: Option<Map<Vec<u8>, Object>>
+    /// Some of its text has to do with other fonts, so it looks different when more of those are there.
+    pub lacks_fonts: bool
+}
+
+/// A sheet while it is drawn.
+pub struct Drawing {
+    pub canvas: paint.Canvas
+    pub runs: Vec<Run>
+    look: Look
+    saved: Vec<Look>
+    programs: Vec<Program>
+    /// What comes on top once the sheet itself is done: programs, and how they lie on it.
+    after: Vec<(Object, paint.Matrix)>
+    path: paint.Path
+    pen: (f32, f32)
+    /// The path becomes a clip as soon as it was used.
+    clips: Option<paint.FillRule>
+    /// Where the next sign goes, and where its line began.
+    text: paint.Matrix
+    line: paint.Matrix
+    /// Signs that become a clip.
+    shapes: paint.Path
+    /// For each part with a mark that is open, whether it hides what is in it.
+    marks: Vec<bool>
+    /// What the text in the innermost part says, if the file knows better than its signs.
+    says: Option<str>
+    /// How much work is left for this time: a unit takes about a microsecond. And how much there was for the whole sheet.
+    left: i64
+    done: i64
+    /// Something waits for programs to end, so they already have more time than there is.
+    is_awaited: bool
+}
+
+/// A program that runs.
+struct Program {
+    code: Vec<u8>
+    at: u64
+    resources: Object
+    /// Its own space, which patterns lie in.
+    base: paint.Matrix
+    /// How much was saved before it.
+    saved: u64
+    /// The number of the stream that it is from. The sheet itself can have several.
+    stream: Option<u32> = .None
+    /// The last of what was saved was for its sake. And how the layer that it draws on is mixed, if it has one.
+    is_form: bool = false
+    mix: Option<u64> = .None
+}
+
+/// How things are drawn from here on.
+struct Look {
+    fill: Ink
+    stroke: Ink
+    fill_alpha: f32
+    stroke_alpha: f32
+    /// As in `paint.mix_pixel`.
+    mix: u64
+    width: f32
+    cap: paint.Cap
+    join: paint.Join
+    limit: f32
+    dashes: Vec<f32>
+    dash_offset: f32
+    /// In `Document.fonts`.
+    font: Option<u64>
+    size: f32
+    /// More room after each sign, after each space, and how much wider text is than usual.
+    spacing: f32
+    word_spacing: f32
+    stretch: f32
+    leading: f32
+    rise: f32
+    mode: u32
+    /// From the units of the program to points on the sheet, from its top left corner on.
+    place: paint.Matrix
+    /// Where masks began that hold until this look is gone: the place then.
+    masks: Vec<paint.Matrix>
+    /// The program only has a shape, and its colours don't count.
+    is_shape: bool
+}
+
+struct Ink {
+    /// In `Document.spaces`.
+    space: u64
+    color: u32
+    pattern: Object
+}
+
+/// Some text on one line: where it begins, in points from the top left of the sheet, how long and how large it is, and which way it goes.
+pub struct Run {
+    pub text: str
+    pub x: f32
+    pub y: f32
+    pub width: f32
+    pub size: f32
+    pub way: (f32, f32)
+    /// What its font is like: 1 for serifs, 2 for signs of one width, 4 if it is bold and 8 if it is italic.
+    pub look: u32
+    /// Where it goes on after a wide gap: from which byte on, and how far from its start.
+    pub stops: Vec<(u64, f32)> = []
+}
+
+/// Programs in each other, and looks that wait for each other.
+priv const MAX_PROGRAMS: u64 = 24
+priv const MAX_SAVED: u64 = 1000
+/// Tiles of a pattern: more than this come from one that is drawn aside, and there is no end of those either.
+priv const MAX_DRAWN: f32 = 16.0
+priv const MAX_TILES: f32 = 40_000.0
+/// Pixels that pictures of a file may keep.
+priv const MAX_KEPT: u64 = 1 << 25
+/// How much work may be done at once for a program that something waits for, and for a sheet in all. Some never end.
+priv const MAX_AWAITED: i64 = 1_000_000
+priv const MAX_DONE: i64 = 100_000_000
+
+pub fn Document.open(move data: Vec<u8>) -> Document fails { BadFile } {
+    let doc = Document {
+        file: File.open(move data)?, fonts: [], spaces: [(.Name("DeviceGray"), .Gray), (.Name("DeviceRGB"), .Rgb), (.Name("DeviceCMYK"), .Cmyk), (.Name("Pattern"), .Pattern(.None))],
+        pictures: [], room: MAX_KEPT, hidden: Set.new(), goals: .None, lacks_fonts: false,
+    }
+    doc.find_hidden()
+    doc
+}
+
+/// Layers that the file wants to be off.
+priv fn Document.find_hidden(mut doc: Document) {
+    let parts = doc.file.get(doc.file.told("Root"), "OCProperties")
+    let usual = doc.file.get(parts, "D")
+    if doc.file.get(usual, "BaseState").name() == "OFF" {
+        for x in doc.file.get(parts, "OCGs").list() { if x is .Ref(id) { let _ = doc.hidden.insert(id) } }
+        for x in doc.file.get(usual, "ON").list() { if x is .Ref(id) { let _ = doc.hidden.remove(id) } }
+    }
+    for x in doc.file.get(usual, "OFF").list() { if x is .Ref(id) { let _ = doc.hidden.insert(id) } }
+}
+
+/// `[/And part [/Not part]]`. `left`: how many more of those it may have.
+priv fn Document.holds(mut doc: Document, o: Object, mut left: u32) -> bool {
+    let .List(all) = doc.file.real(o) else { return !(o is .Ref(id) && doc.hidden.contains(id)) }
+    if left == 0 { return true }
+    left -= 1
+    let how = nth(all, 0).name()
+    for i in 1..std.num.max(all.len(), 1) {
+        let is_on = doc.holds(all[i], mut left)
+        if how == "Not" { return !is_on }
+        if is_on == (how == "Or") { return is_on }
+    }
+    how != "Or"
+}
+
+/// Whether something that belongs to such a part shows.
+fn Document.shows(mut doc: Document, part: Object) -> bool {
+    if part is .Ref(id) && doc.hidden.contains(id) { return false }
+    let own = doc.file.find(part, "VE")
+    if !own.is_null() {
+        let left: u32 = 100
+        return doc.holds(own, mut left)
+    }
+    let some = doc.file.find(part, "OCGs")
+    let all: Vec<Object> = match some { .Ref(_) => [some.clone()], .List(x) => x.clone(), _ => return true }
+    let on: u64 = 0
+    for x in all { if !(x is .Ref(id) && doc.hidden.contains(id)) { on += 1 } }
+    match doc.file.get(part, "P").name() { "AllOn" => on == all.len(), "AnyOff" => on < all.len(), "AllOff" => on == 0, _ => on > 0 || all.is_empty() }
+}
+
+priv fn black() -> Ink { Ink { space: 0, color: 0, pattern: .Null } }
+
+priv fn Look.new(place: paint.Matrix) -> Look {
+    Look {
+        fill: black(), stroke: black(), fill_alpha: 1.0, stroke_alpha: 1.0, mix: 0, width: 1.0, cap: .Butt, join: .Miter, limit: 10.0, dashes: [], dash_offset: 0.0,
+        font: .None, size: 0.0, spacing: 0.0, word_spacing: 0.0, stretch: 1.0, leading: 0.0, rise: 0.0, mode: 0, place, masks: [], is_shape: false,
+    }
+}
+
+/// Begins to draw a sheet with `scale` pixels to a point.
+pub fn Document.draw(mut doc: Document, sheet: u64, move canvas: paint.Canvas, scale: f32) -> Drawing {
+    let (place, object, resources) = (doc.file.sheets[sheet].place(), doc.file.sheets[sheet].object.clone(), doc.file.sheets[sheet].resources.clone())
+    let d = Drawing {
+        canvas, runs: [], look: Look.new(place), saved: [], programs: [], after: [], path: paint.Path.new(), pen: (0.0, 0.0), clips: .None, text: paint.IDENTITY,
+        line: paint.IDENTITY, shapes: paint.Path.new(), marks: [], says: .None, left: 0, done: 0, is_awaited: false,
+    }
+    d.canvas.transform(paint.Matrix { a: scale, b: 0.0, c: 0.0, d: scale, e: 0.0, f: 0.0 })
+    d.canvas.transform(place)
+    let code: Vec<u8> = []
+    let all = doc.file.get(object, "Contents")
+    let parts: Vec<Object> = match all { .List(x) => x.clone(), _ => [all.clone()] }
+    for part in parts {
+        if code.len() > MAX_BYTES { break }
+        code.push_bytes(doc.file.content(doc.file.real(part)).data)
+        code.push('\n')
+    }
+    d.programs.push(Program { code, at: 0, resources, base: place, saved: 0 })
+    d.after = doc.notes_on(object)
+    d.after.reverse()
+    d
+}
+
+/// Goes on for a while. Answers whether there is more to do.
+pub fn Drawing.work(mut d: Drawing, mut doc: Document, mut fonts: font.Fonts, much: i64) -> bool {
+    d.left = much
+    d.run_down(mut doc, mut fonts, 0)
+    d.done += much - d.left
+    if d.done > MAX_DONE {
+        d.after.clear()
+        while !d.programs.is_empty() { d.end_program() }
+    }
+    if !d.programs.is_empty() { return true }
+    let .Some((form, m)) = d.after.try_pop() else {
+        // Until now nothing was behind it, which matters to some ways of mixing.
+        d.canvas.lay_on(css.WHITE)
+        return false
+    }
+    d.draw_form(mut doc, form, .Null, m)
+    true
+}
+
+/// Runs programs until only so many are left, or the time is up.
+priv fn Drawing.run_down(mut d: Drawing, mut doc: Document, mut fonts: font.Fonts, least: u64) {
+    while d.programs.len() > least && d.left > 0 {
+        let top = d.programs.len() - 1
+        let args: Vec<Object> = []
+        let word: Option<str> = .None
+        let at = d.programs[top].at
+        while read_object(d.programs[top].code, mut at, 0) is .Some(x) {
+            if x is .Word(w) {
+                word = .Some(w.clone())
+                break
+            }
+            if args.len() < 1000 { args.push(x) }
+        }
+        d.programs[top].at = at
+        if word is .Some(w) { d.obey(mut doc, mut fonts, w, args) } else { d.end_program() }
+        d.left -= 1 + std.mem.replace(mut doc.file.unpacked, 0).to_i64() / 200
+    }
+    // One that takes too long inside of another one is given up.
+    while least > 0 && d.programs.len() > least { d.end_program() }
+}
+
+priv fn Drawing.end_program(mut d: Drawing) {
+    let .Some(p) = d.programs.try_pop() else { return }
+    // A path that it never used is gone.
+    d.path.clear()
+    d.clips = .None
+    while d.saved.len() > p.saved { d.restore() }
+    if p.mix is .Some(how) { d.canvas.pop_mixed(how) }
+    if p.is_form { d.restore() }
+}
+
+/// Runs programs at once until only `least` are left. All that are inside of each other share the time for that.
+priv fn Drawing.run_now(mut d: Drawing, mut doc: Document, mut fonts: font.Fonts, least: u64) {
+    let more: i64 = if d.is_awaited { 0 } else { MAX_AWAITED }
+    let was = std.mem.replace(mut d.is_awaited, true)
+    d.left += more
+    d.run_down(mut doc, mut fonts, least)
+    d.left -= more
+    d.is_awaited = was
+}
+
+/// Whether a program can begin: it isn't in itself, nor in too many others.
+priv fn Drawing.has_room(d: Drawing, stream: u32) -> bool { d.programs.len() < MAX_PROGRAMS && !d.programs.any({ p => p.stream == .Some(stream) }) }
+
+/// Runs a program at once, in the look that there is.
+priv fn Drawing.run(mut d: Drawing, mut doc: Document, mut fonts: font.Fonts, o: Object, resources: Object) {
+    let .Stream(_, stream) = o else { return }
+    if !d.has_room(stream) { return }
+    let n = d.programs.len()
+    d.programs.push(Program { code: doc.file.content(o).data, at: 0, resources: resources.clone(), base: d.look.place, saved: d.saved.len(), stream: .Some(stream) })
+    let (text, line, marks) = (d.text, d.line, d.marks.len())
+    d.run_now(mut doc, mut fonts, n)
+    d.text = text
+    d.line = line
+    d.marks.truncate(marks)
+}
+
+fn Drawing.save(mut d: Drawing) {
+    d.saved.push(d.look.clone())
+    d.look.masks = []
+    d.canvas.save()
+}
+
+fn Drawing.restore(mut d: Drawing) {
+    let .Some(look) = d.saved.try_pop() else { return }
+    for _ in 0..d.look.masks.len() { d.canvas.restore() }
+    d.look = look
+    d.canvas.restore()
+}
+
+fn Drawing.move_by(mut d: Drawing, m: paint.Matrix) {
+    d.look.place = d.look.place.after(m)
+    d.canvas.transform(m)
+}
+
+fn matrix_of(v: Vec<f64>) -> paint.Matrix {
+    if v.len() < 6 { return paint.IDENTITY }
+    paint.Matrix { a: v[0].to_f32(), b: v[1].to_f32(), c: v[2].to_f32(), d: v[3].to_f32(), e: v[4].to_f32(), f: v[5].to_f32() }
+}
+
+/// Four numbers as a rectangle.
+fn rect_of(v: Vec<f64>) -> Option<paint.Rect> {
+    let c = four(v)?
+    .Some(paint.Rect { x: c[0].to_f32(), y: c[1].to_f32(), w: (c[2] - c[0]).to_f32(), h: (c[3] - c[1]).to_f32() })
+}
+
+/// Nothing that is marked as hidden is around.
+fn Drawing.is_seen(d: Drawing) -> bool { !d.marks.contains(true) }
+
+/// Does what one word of a program says.
+priv fn Drawing.obey(mut d: Drawing, mut doc: Document, mut fonts: font.Fonts, word: str, args: Vec<Object>) {
+    let v = [x.number() ?? 0.0 for x in args]
+    let resources = d.programs[d.programs.len() - 1].resources.clone()
+    match word {
+        // --- Looks
+        "q" => { if d.saved.len() < MAX_SAVED { d.save() } }
+        "Q" => { if d.saved.len() > d.programs[d.programs.len() - 1].saved { d.restore() } }
+        "cm" => d.move_by(matrix_of(v))
+        "w" => d.look.width = num(v, 0).max(0.0)
+        "J" => d.look.cap = cap_of(num(v, 0))
+        "j" => d.look.join = join_of(num(v, 0))
+        "M" => d.look.limit = num(v, 0)
+        "d" => { if args.len() >= 2 { d.set_dashes([x.number() ?? 0.0 for x in args[0].list()], num(v, 1)) } }
+        "gs" => {
+            let look = doc.file.get(doc.file.find(resources, "ExtGState"), named(args))
+            d.take_look(mut doc, mut fonts, look)
+        }
+        // --- Paths
+        "m" => d.move_to(num(v, 0), num(v, 1))
+        "l" => d.line_to(num(v, 0), num(v, 1))
+        "c" => d.curve_to(num(v, 0), num(v, 1), num(v, 2), num(v, 3), num(v, 4), num(v, 5))
+        "v" => d.curve_to(d.pen.0, d.pen.1, num(v, 0), num(v, 1), num(v, 2), num(v, 3))
+        "y" => d.curve_to(num(v, 0), num(v, 1), num(v, 2), num(v, 3), num(v, 2), num(v, 3))
+        "h" => d.path.close()
+        "re" => {
+            let (x, y, w, h) = (num(v, 0), num(v, 1), num(v, 2), num(v, 3))
+            d.move_to(x, y)
+            d.line_to(x + w, y)
+            d.line_to(x + w, y + h)
+            d.line_to(x, y + h)
+            d.path.close()
+        }
+        "S" => d.use_path(mut doc, mut fonts, .None, true)
+        "s" => {
+            d.path.close()
+            d.use_path(mut doc, mut fonts, .None, true)
+        }
+        "f" | "F" => d.use_path(mut doc, mut fonts, .Some(.NonZero), false)
+        "f*" => d.use_path(mut doc, mut fonts, .Some(.EvenOdd), false)
+        "B" => d.use_path(mut doc, mut fonts, .Some(.NonZero), true)
+        "B*" => d.use_path(mut doc, mut fonts, .Some(.EvenOdd), true)
+        "b" | "b*" => {
+            d.path.close()
+            d.use_path(mut doc, mut fonts, .Some(if word == "b" { .NonZero } else { .EvenOdd }), true)
+        }
+        "n" => d.use_path(mut doc, mut fonts, .None, false)
+        "W" => d.clips = .Some(.NonZero)
+        "W*" => d.clips = .Some(.EvenOdd)
+        // --- Colours
+        "g" | "G" => d.set_color(doc, 0, v, .Null, word == "G")
+        "rg" | "RG" => d.set_color(doc, 1, v, .Null, word == "RG")
+        "k" | "K" => d.set_color(doc, 2, v, .Null, word == "K")
+        "cs" | "CS" => {
+            let space = doc.space(.Name(named(args)), resources)
+            d.set_color(doc, space, doc.spaces[space].1.first(), .Null, word == "CS")
+        }
+        "sc" | "SC" | "scn" | "SCN" => {
+            let is_line = word is "SC" | "SCN"
+            let last = named(args)
+            let pattern: Object = if last == "" { .Null } else { doc.file.find(doc.file.find(resources, "Pattern"), last) }
+            let space = if is_line { d.look.stroke.space } else { d.look.fill.space }
+            if last != "" { v.truncate(v.len() - 1) }
+            d.set_color(doc, space, v, pattern, is_line)
+        }
+        "sh" => {
+            let shade = doc.file.get(doc.file.find(resources, "Shading"), named(args))
+            if !d.is_seen() { return }
+            let mixes = d.begin_mix(d.canvas.clip_bounds())
+            d.fill_shade(mut doc, shade, resources, .None, .NonZero)
+            d.end_mix(mixes)
+        }
+        // --- Text
+        "BT" => {
+            d.text = paint.IDENTITY
+            d.line = paint.IDENTITY
+        }
+        "ET" => {
+            if !d.shapes.commands.is_empty() { d.canvas.clip_path(d.shapes, .NonZero) }
+            d.shapes.clear()
+        }
+        "Tc" => d.look.spacing = num(v, 0)
+        "Tw" => d.look.word_spacing = num(v, 0)
+        "Tz" => d.look.stretch = num(v, 0) / 100.0
+        "TL" => d.look.leading = num(v, 0)
+        "Ts" => d.look.rise = num(v, 0)
+        "Tr" => d.look.mode = num(v, 0).max(0.0).to_u32()
+        "Tf" => {
+            d.look.size = num(v, 1)
+            let name = if args.is_empty() { "" } else { args[0].name() }
+            d.look.font = doc.font(mut fonts, doc.file.find(doc.file.find(resources, "Font"), name))
+        }
+        "Td" => d.next_line(num(v, 0), num(v, 1))
+        "TD" => {
+            d.look.leading = -num(v, 1)
+            d.next_line(num(v, 0), num(v, 1))
+        }
+        "Tm" => {
+            d.text = matrix_of(v)
+            d.line = d.text
+        }
+        "T*" => d.next_line(0.0, -d.look.leading)
+        "Tj" => { if !args.is_empty() { d.show(mut doc, mut fonts, args[0].bytes()) } }
+        "'" | "\"" => {
+            if word == "\"" {
+                d.look.word_spacing = num(v, 0)
+                d.look.spacing = num(v, 1)
+            }
+            d.next_line(0.0, -d.look.leading)
+            if !args.is_empty() { d.show(mut doc, mut fonts, args[args.len() - 1].bytes()) }
+        }
+        "TJ" => {
+            for x in if args.is_empty() { [] } else { args[0].list() } {
+                if x is .Number(by) {
+                    let far = -by.to_f32() / 1000.0 * d.look.size
+                    let is_down = d.look.font is .Some(k) && doc.fonts[k].1.down
+                    d.text = d.text.after(paint.Matrix { e: if is_down { 0.0 } else { far * d.look.stretch }, f: if is_down { far } else { 0.0 }, ..paint.IDENTITY })
+                } else { d.show(mut doc, mut fonts, x.bytes()) }
+            }
+        }
+        "d1" => d.look.is_shape = true
+        // --- Pictures and programs in this one
+        "Do" => {
+            let o = doc.file.find(doc.file.find(resources, "XObject"), named(args))
+            let part = doc.file.find(o, "OC")
+            if d.is_seen() && (part.is_null() || doc.shows(part)) {
+                if doc.file.get(o, "Subtype").name() == "Form" { d.draw_form(mut doc, o, resources, paint.IDENTITY) } else { d.draw_picture(mut doc, mut fonts, o, resources) }
+            }
+        }
+        "BI" => d.draw_inline(mut doc, mut fonts, resources)
+        // --- Marks
+        "BMC" => d.marks.push(false)
+        "BDC" => {
+            let what = if args.len() < 2 { Object.Null } else if args[1] is .Name(name) { doc.file.find(doc.file.find(resources, "Properties"), name) } else { args[1].clone() }
+            let hides = args.len() > 0 && args[0].name() == "OC" && !doc.shows(what)
+            if d.marks.len() < MAX_SAVED { d.marks.push(hides) }
+            let text = doc.file.get(what, "ActualText")
+            if text is .Text(x) { d.says = .Some(words_of(x)) }
+        }
+        "EMC" => {
+            let _ = d.marks.try_pop()
+            d.says = .None
+        }
+        _ => {}
+    }
+}
+
+@inline
+priv fn num(v: Vec<f64>, i: u64) -> f32 { if i < v.len() { v[i].to_f32() } else { 0.0 } }
+
+/// The last of some arguments, if it is a name.
+priv fn named(args: Vec<Object>) -> str { if args.is_empty() { "" } else { args[args.len() - 1].name() } }
+
+priv fn cap_of(x: f32) -> paint.Cap { if x == 1.0 { .Round } else if x == 2.0 { .Square } else { .Butt } }
+
+priv fn join_of(x: f32) -> paint.Join { if x == 1.0 { .Round } else if x == 2.0 { .Bevel } else { .Miter } }
+
+priv fn Drawing.set_dashes(mut d: Drawing, v: Vec<f64>, offset: f32) {
+    d.look.dashes = if v.any({ x => x > 0.0 }) && !v.any({ x => x < 0.0 }) { [x.to_f32() for x in v] } else { [] }
+    d.look.dash_offset = offset
+}
+
+/// From the units of a sheet to points from its top left corner, down and to the right.
+fn Sheet.place(s: Sheet) -> paint.Matrix {
+    let k = s.unit.to_f32()
+    let (x0, y0, x1, y1) = (s.view[0].to_f32() * k, s.view[1].to_f32() * k, s.view[2].to_f32() * k, s.view[3].to_f32() * k)
+    match s.turns {
+        1 => paint.Matrix { a: 0.0, b: k, c: k, d: 0.0, e: -y0, f: -x0 }
+        2 => paint.Matrix { a: -k, b: 0.0, c: 0.0, d: k, e: x1, f: -y0 }
+        3 => paint.Matrix { a: 0.0, b: -k, c: -k, d: 0.0, e: y1, f: x1 }
+        _ => paint.Matrix { a: k, b: 0.0, c: 0.0, d: -k, e: -x0, f: y1 }
+    }
+}
+
+// --- Paths --------------------------------------------------------------------------------------
+
+priv fn Drawing.move_to(mut d: Drawing, x: f32, y: f32) {
+    d.pen = (x, y)
+    d.path.move_to(x, y)
+}
+
+priv fn Drawing.line_to(mut d: Drawing, x: f32, y: f32) {
+    if d.path.commands.is_empty() { return d.move_to(x, y) }
+    d.pen = (x, y)
+    d.path.line_to(x, y)
+}
+
+priv fn Drawing.curve_to(mut d: Drawing, ax: f32, ay: f32, bx: f32, by: f32, x: f32, y: f32) {
+    if d.path.commands.is_empty() { d.move_to(ax, ay) }
+    d.pen = (x, y)
+    d.path.cubic_to(ax, ay, bx, by, x, y)
+}
+
+/// Fills the path, draws along it, and makes it a clip, if that is wanted. Then there is a new one.
+priv fn Drawing.use_path(mut d: Drawing, mut doc: Document, mut fonts: font.Fonts, fill: Option<paint.FillRule>, line: bool) {
+    let path = std.mem.replace(mut d.path, paint.Path.new())
+    d.left -= path.commands.len().to_i64() / 4
+    if (fill.is_some() || line) && d.is_seen() && !path.commands.is_empty() {
+        let r = path.bounds()
+        let mixes = d.begin_mix(r.grow(if line { d.look.width * 2.0 } else { 0.0 }))
+        if fill is .Some(rule) {
+            let shape = if d.canvas.aligned(path, 0.0) is .Some((sharp, _)) { sharp } else { path.clone() }
+            d.fill(mut doc, mut fonts, shape, rule, d.look.fill.pattern.clone())
+        }
+        if line {
+            let (shape, width) = d.canvas.aligned(path, d.look.width.max(d.canvas.pixel())) ?? (path.clone(), d.look.width)
+            d.stroke(mut doc, mut fonts, shape, width)
+        }
+        d.end_mix(mixes)
+    }
+    if d.clips is .Some(rule) && !path.commands.is_empty() { d.canvas.clip_path(path, rule) }
+    d.clips = .None
+}
+
+/// Counts the work for all pixels in a place.
+priv fn Drawing.count_pixels(mut d: Drawing, r: paint.Rect) {
+    let (seen, pixel) = (d.canvas.clip_bounds().intersect(r), d.canvas.pixel())
+    d.left -= (seen.w * seen.h / (pixel * pixel * 1024.0)).max(0.0).min(1.0e6).to_i64()
+}
+
+/// Whether what comes next is drawn on a layer because it mixes with what is there. `r`: all that it covers.
+fn Drawing.begin_mix(mut d: Drawing, r: paint.Rect) -> bool {
+    d.count_pixels(r)
+    if d.look.mix == 0 { return false }
+    d.canvas.save()
+    d.canvas.clip_rect(r)
+    d.canvas.push_layer(1.0, [])
+    true
+}
+
+fn Drawing.end_mix(mut d: Drawing, mixes: bool) {
+    if !mixes { return }
+    d.canvas.pop_mixed(d.look.mix)
+    d.canvas.restore()
+}
+
+priv fn Drawing.brush(d: Drawing, is_line: bool) -> paint.Brush {
+    let (ink, alpha) = if is_line { (d.look.stroke.color, d.look.stroke_alpha) } else { (d.look.fill.color, d.look.fill_alpha) }
+    .Color(css.Color { rgba: ink << 8 | (alpha.max(0.0).min(1.0) * 255.0 + 0.5).to_u32() })
+}
+
+/// Draws along a path with the colour or the pattern that is on for lines.
+priv fn Drawing.stroke(mut d: Drawing, mut doc: Document, mut fonts: font.Fonts, path: paint.Path, width: f32) {
+    // The thinnest pen is a pixel wide. Those that should be thinner are paler instead.
+    let part = if d.look.width > 0.0 { (d.look.width / d.canvas.pixel()).min(1.0).max(0.25) } else { 1.0 }
+    if d.look.stroke.pattern.is_null() {
+        let was = std.mem.replace(mut d.look.stroke_alpha, d.look.stroke_alpha * part)
+        d.canvas.stroke_path(path, d.pen_of(width), d.brush(true))
+        d.look.stroke_alpha = was
+        return
+    }
+    d.canvas.save()
+    d.canvas.push_layer(1.0, [])
+    d.canvas.stroke_path(path, d.pen_of(width), .Color(css.BLACK))
+    d.canvas.pop_mask(false)
+    let all = paint.Path.new()
+    all.add_rect(d.canvas.clip_bounds())
+    let (fill, alpha) = (std.mem.replace(mut d.look.fill, d.look.stroke.clone()), std.mem.replace(mut d.look.fill_alpha, d.look.stroke_alpha * part))
+    d.fill(mut doc, mut fonts, all, .NonZero, d.look.stroke.pattern.clone())
+    d.look.fill = fill
+    d.look.fill_alpha = alpha
+    d.canvas.restore()
+}
+
+/// The pen for lines of this width: at least a pixel.
+priv fn Drawing.pen_of(d: Drawing, width: f32) -> paint.Stroke {
+    paint.Stroke { width: width.max(d.canvas.pixel()), cap: d.look.cap, join: d.look.join, miter_limit: d.look.limit, dashes: d.look.dashes.clone(), dash_offset: d.look.dash_offset }
+}
+
+/// Fills a shape with the colour that is on, or with a pattern.
+fn Drawing.fill(mut d: Drawing, mut doc: Document, mut fonts: font.Fonts, path: paint.Path, rule: paint.FillRule, pattern: Object) {
+    if pattern.is_null() { return d.canvas.fill_path(path, rule, d.brush(false)) }
+    let p = doc.file.real(pattern)
+    let base = d.programs[d.programs.len() - 1].base
+    let own = base.after(matrix_of(doc.file.numbers(p.raw("Matrix"))))
+    // From the space of the pattern to that of the path.
+    let .Some(back) = d.look.place.inverse() else { return }
+    let to = back.after(own)
+    let .Some(from) = to.inverse() else { return }
+    let resources = d.programs[d.programs.len() - 1].resources.clone()
+    if doc.file.number(p, "PatternType", 1.0) == 2.0 {
+        let shade = doc.file.get(p, "Shading")
+        let shape = paint.Path.new()
+        shape.add_path(path, from)
+        d.canvas.save()
+        d.canvas.transform(to)
+        d.fill_shade(mut doc, shade, resources, .Some(shape), rule)
+        d.canvas.restore()
+        return
+    }
+    d.save()
+    d.canvas.clip_path(path, rule)
+    d.move_by(to)
+    d.tile(mut doc, mut fonts, p, resources)
+    d.restore()
+}
+
+/// A box moved to whole pixels, if it lies straight, so that others can lie beside it without a gap.
+fn Drawing.on_pixels(d: Drawing, r: paint.Rect) -> paint.Rect {
+    let shape = paint.Path.new()
+    shape.add_rect(r)
+    let .Some((x, _)) = d.canvas.aligned(shape, 0.0) else { return r }
+    paint.Rect { x: x.points[0], y: x.points[1], w: x.points[4] - x.points[0], h: x.points[5] - x.points[1] }
+}
+
+/// Covers the clip with tiles.
+priv fn Drawing.tile(mut d: Drawing, mut doc: Document, mut fonts: font.Fonts, p: Object, around: Object) {
+    let .Some(box) = rect_of(doc.file.numbers(p.raw("BBox"))) else { return }
+    let (step_x, step_y) = (doc.file.number(p, "XStep", 0.0).to_f32().abs(), doc.file.number(p, "YStep", 0.0).to_f32().abs())
+    if !(step_x > 0.0) { step_x = box.w }
+    if !(step_y > 0.0) { step_y = box.h }
+    let seen = d.canvas.clip_bounds()
+    if box.is_empty() || seen.is_empty() { return }
+    let (x0, x1) = (((seen.x - box.x - box.w) / step_x).ceil(), ((seen.x + seen.w - box.x) / step_x).floor())
+    let (y0, y1) = (((seen.y - box.y - box.h) / step_y).ceil(), ((seen.y + seen.h - box.y) / step_y).floor())
+    let count = (x1 - x0 + 1.0).max(0.0) * (y1 - y0 + 1.0).max(0.0)
+    if !(count > 0.0 && count <= MAX_TILES) { return }
+    let own = p.raw("Resources")
+    let resources = if own.is_null() { around.clone() } else { own }
+    let look = Look { fill: d.look.fill.clone(), stroke: Ink { pattern: .Null, ..d.look.fill.clone() }, ..Look.new(d.look.place) }
+    look.fill.pattern = .Null
+    if doc.file.number(p, "PaintType", 1.0) == 2.0 { look.is_shape = true } else {
+        look.fill = black()
+        look.stroke = black()
+    }
+    let aside: Option<paint.Bitmap> = .None
+    if count > MAX_DRAWN {
+        // As many pixels as it will have on the sheet, or a little more.
+        let k = 1.0 / d.canvas.pixel()
+        let (w, h) = ((box.w * k).ceil().max(1.0).min(4096.0), (box.h * k).ceil().max(1.0).min(4096.0))
+        let canvas = paint.Canvas.new(w.to_u32(), h.to_u32())
+        canvas.transform(paint.Matrix { a: w / box.w, b: 0.0, c: 0.0, d: -h / box.h, e: -box.x * w / box.w, f: (box.y + box.h) * h / box.h })
+        std.mem.swap(mut canvas, mut d.canvas)
+        d.save()
+        d.look = look.clone()
+        d.run(mut doc, mut fonts, p, resources)
+        d.restore()
+        std.mem.swap(mut canvas, mut d.canvas)
+        aside = .Some(canvas.bitmap)
+    }
+    let alpha = d.look.fill_alpha
+    // Tiles don't show each other through.
+    if alpha < 1.0 { d.canvas.push_layer(alpha, []) }
+    for row in y0.to_i64()..y1.to_i64() + 1 {
+        for column in x0.to_i64()..x1.to_i64() + 1 {
+            let (dx, dy) = (column.to_f32() * step_x, row.to_f32() * step_y)
+            let place = d.on_pixels(paint.Rect { x: box.x + dx, y: box.y + dy, ..box })
+            if aside is .Some(b) {
+                d.canvas.save()
+                // Rows of pixels go down.
+                d.canvas.transform(paint.Matrix { a: 1.0, b: 0.0, c: 0.0, d: -1.0, e: place.x, f: place.y + place.h })
+                d.canvas.draw_bitmap(b, b.area().rect(), paint.Rect { x: 0.0, y: 0.0, w: place.w, h: place.h }, 1.0, false)
+                d.canvas.restore()
+                continue
+            }
+            d.save()
+            d.canvas.clip_rect(place)
+            d.look = look.clone()
+            d.move_by(paint.Matrix { e: dx, f: dy, ..paint.IDENTITY })
+            d.run(mut doc, mut fonts, p, resources)
+            d.restore()
+        }
+    }
+    if alpha < 1.0 { d.canvas.pop_layer() }
+}
+
+// --- Colours and looks --------------------------------------------------------------------------
+
+/// The number of a space in `spaces`.
+fn Document.space(mut doc: Document, o: Object, resources: Object) -> u64 {
+    // A name means what the resources say it does, unless it is one of the usual ones.
+    let raw = if o is .Name(name) && !(name is "DeviceGray" | "DeviceRGB" | "DeviceCMYK" | "Pattern" | "G" | "RGB" | "CMYK") { doc.file.find(doc.file.find(resources, "ColorSpace"), name) } else { o.clone() }
+    if raw.is_null() { return 0 }
+    if doc.spaces.find_index({ s => s.0 == raw }) is .Some(i) { return i }
+    let space = doc.file.space(raw, resources, 0)
+    doc.spaces.push((raw, space))
+    doc.spaces.len() - 1
+}
+
+priv fn Drawing.set_color(mut d: Drawing, doc: Document, space: u64, v: Vec<f64>, pattern: Object, is_line: bool) {
+    if d.look.is_shape { return }
+    let ink = Ink { space, color: doc.spaces[space].1.rgb(v), pattern: pattern.clone() }
+    if is_line { d.look.stroke = ink } else { d.look.fill = ink }
+}
+
+/// The names of the ways to mix, from 11 on as in `paint.mix_pixel`.
+priv const MIXES: [str; 15] = [
+    "Multiply", "Screen", "Overlay", "Darken", "Lighten", "ColorDodge", "ColorBurn", "HardLight", "SoftLight", "Difference", "Exclusion", "Hue",
+    "Saturation", "Color", "Luminosity",
+]
+
+/// Takes over what a dictionary says about looks.
+priv fn Drawing.take_look(mut d: Drawing, mut doc: Document, mut fonts: font.Fonts, o: Object) {
+    let .Dict(entries) = o else { return }
+    for (key, raw) in entries.clone() {
+        let x = doc.file.real(raw)
+        let n = (x.number() ?? 0.0).to_f32()
+        match key {
+            "LW" => d.look.width = n
+            "LC" => d.look.cap = cap_of(n)
+            "LJ" => d.look.join = join_of(n)
+            "ML" => d.look.limit = n
+            "D" => {
+                let all = x.list()
+                d.set_dashes(doc.file.numbers(nth(all, 0)), (doc.file.real(nth(all, 1)).number() ?? 0.0).to_f32())
+            }
+            "Font" => {
+                let all = x.list()
+                d.look.font = doc.font(mut fonts, nth(all, 0))
+                d.look.size = (doc.file.real(nth(all, 1)).number() ?? 0.0).to_f32()
+            }
+            "CA" => d.look.stroke_alpha = n
+            "ca" => d.look.fill_alpha = n
+            "BM" => {
+                let names: Vec<str> = match x { .Name(name) => [name.clone()], .List(all) => [y.name() for y in all], _ => [] }
+                d.look.mix = 0
+                for name in names { if d.look.mix == 0 && MIXES.find_index({ m => m == name }) is .Some(i) { d.look.mix = i + 11 } }
+            }
+            "SMask" => {
+                // shortcut: a clip from after the mask goes with it, which only matters if somebody takes the mask off by itself
+                while d.look.masks.try_pop() is .Some(was) {
+                    d.canvas.restore()
+                    if was.inverse() is .Some(back) { d.canvas.transform(back.after(d.look.place)) }
+                }
+                if x is .Dict(_) { d.mask(mut doc, mut fonts, x) }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// From here on only as much shows as a group lets through.
+priv fn Drawing.mask(mut d: Drawing, mut doc: Document, mut fonts: font.Fonts, o: Object) {
+    let form = doc.file.find(o, "G")
+    let is_bright = doc.file.get(o, "S").name() != "Alpha"
+    d.count_pixels(d.canvas.clip_bounds())
+    d.canvas.save()
+    d.canvas.push_layer(1.0, [])
+    let under = doc.file.numbers(o.raw("BC"))
+    if is_bright && !under.is_empty() {
+        let group = doc.file.get(form, "Group")
+        let space = doc.space(doc.file.find(group, "CS"), .Null)
+        let r = d.canvas.clip_bounds()
+        d.canvas.fill_rect(r, .Color(css.Color { rgba: doc.spaces[space].1.rgb(under) << 8 | 255 }))
+    }
+    let look = std.mem.replace(mut d.look, Look.new(d.look.place))
+    d.save()
+    let n = d.programs.len()
+    d.draw_form(mut doc, form, .Null, paint.IDENTITY)
+    d.run_now(mut doc, mut fonts, n)
+    d.restore()
+    d.look = look
+    d.canvas.pop_mask(is_bright)
+    d.look.masks.push(d.look.place)
+}
+
+/// Draws a program that has a place and a box of its own, once it is its turn. `first`: where that place is.
+fn Drawing.draw_form(mut d: Drawing, mut doc: Document, o: Object, around: Object, first: paint.Matrix) {
+    let x = doc.file.real(o)
+    let .Stream(_, stream) = x else { return }
+    if !d.has_room(stream) { return }
+    let group = doc.file.get(x, "Group")
+    let own = x.raw("Resources")
+    d.save()
+    // Drawn as one, it is faded and mixed as one.
+    let is_aside = doc.file.get(group, "S").name() == "Transparency" && (d.look.mix != 0 || d.look.fill_alpha < 1.0)
+    let saved = d.saved.len()
+    d.move_by(first.after(matrix_of(doc.file.numbers(x.raw("Matrix")))))
+    if rect_of(doc.file.numbers(x.raw("BBox"))) is .Some(r) { d.canvas.clip_rect(r) }
+    let mix: Option<u64> = .None
+    if is_aside {
+        mix = .Some(d.look.mix)
+        d.count_pixels(d.canvas.clip_bounds())
+        d.canvas.push_layer(d.look.fill_alpha, [])
+        d.look.mix = 0
+        d.look.fill_alpha = 1.0
+        d.look.stroke_alpha = 1.0
+    }
+    d.programs.push(Program { code: doc.file.content(x).data, at: 0, resources: if own.is_null() { around.clone() } else { own }, base: d.look.place, saved, stream: .Some(stream), is_form: true, mix })
+}
+
+// --- Text ---------------------------------------------------------------------------------------
+
+/// The number of a font in `fonts`.
+priv fn Document.font(mut doc: Document, mut fonts: font.Fonts, o: Object) -> Option<u64> {
+    if o.is_null() { return .None }
+    if doc.fonts.find_index({ x => x.0 == o }) is .Some(i) { return .Some(i) }
+    let l = doc.file.letters(mut fonts, o)
+    if l.face is .None && l.drawn is .None { doc.lacks_fonts = true }
+    doc.fonts.push((o.clone(), l))
+    .Some(doc.fonts.len() - 1)
+}
+
+priv fn Drawing.next_line(mut d: Drawing, x: f32, y: f32) {
+    d.line = d.line.after(paint.Matrix { e: x, f: y, ..paint.IDENTITY })
+    d.text = d.line
+}
+
+/// Shows some text and moves on by as much as it is wide.
+priv fn Drawing.show(mut d: Drawing, mut doc: Document, mut fonts: font.Fonts, text: Vec<u8>) {
+    let .Some(k) = d.look.font else { return }
+    let size = d.look.size
+    if size == 0.0 || text.is_empty() { return }
+    d.left -= text.len().to_i64()
+    let start = d.text
+    // From ems, with y down as glyphs have it, to where the text begins.
+    let em = d.text.after(paint.Matrix { a: size * d.look.stretch, b: 0.0, c: 0.0, d: -size, e: 0.0, f: d.look.rise })
+    let seen = d.is_seen()
+    let (words, at, far) = ("", 0u64, 0.0f32)
+    let glyphs: Vec<font.Glyph> = []
+    let is_down = doc.fonts[k].1.down
+    while at < text.len() {
+        let (code, used) = doc.fonts[k].1.next(text, at)
+        at += used
+        let x = doc.fonts[k].1.get(fonts, code)
+        words.push(x.text)
+        let width = x.width
+        if doc.fonts[k].1.drawn is .Some(_) {
+            if seen && d.look.mode != 3 && doc.fonts[k].1.program(code) is .Some((o, own, m)) {
+                let form = doc.file.real(o)
+                if own.is_null() { own = d.programs[d.programs.len() - 1].resources.clone() }
+                d.save()
+                d.move_by(d.text.after(paint.Matrix { a: size * d.look.stretch, b: 0.0, c: 0.0, d: size, e: far * size * d.look.stretch, f: d.look.rise }).after(m))
+                d.look.stroke = d.look.fill.clone()
+                d.run(mut doc, mut fonts, form, own)
+                d.restore()
+            }
+        } else if doc.fonts[k].1.face is .Some(face) {
+            let (gx, gy): (f32, f32) = if is_down { (-width * 0.5, 0.88 - far) } else { (far, 0.0) }
+            glyphs.push(font.Glyph { face, id: x.glyph, at: 0, advance: 0.0, x: gx, y: gy })
+        } else {
+            let (others, natural) = doc.fonts[k].1.other(mut fonts, code, x.text)
+            if width < 0.0 { width = natural }
+            // One that is too wide for its place gets narrower.
+            let squeeze = if natural > width * 1.02 && width > 0.0 { width / natural } else { 1.0 }
+            let place = em.after(paint.Matrix { a: squeeze, b: 0.0, c: 0.0, d: 1.0, e: if is_down { -natural * 0.5 } else { far }, f: if is_down { 0.88 - far } else { 0.0 } })
+            if seen { d.put_glyphs(mut doc, mut fonts, others, place) }
+        }
+        if width < 0.0 { width = 0.5 }
+        let more = d.look.spacing + (if used == 1 && code == ' ' { d.look.word_spacing } else { 0.0 })
+        far += if is_down { -1.0 + more / size } else { width + more / size }
+    }
+    if seen { d.put_glyphs(mut doc, mut fonts, glyphs, em) }
+    let gone = far * size
+    d.text = d.text.after(paint.Matrix { e: if is_down { 0.0 } else { gone * d.look.stretch }, f: if is_down { gone } else { 0.0 }, ..paint.IDENTITY })
+    if d.says is .Some(own) {
+        words = own.clone()
+        d.says = .Some("")
+    }
+    if words != "" && seen { d.note(words, start, gone * d.look.stretch, is_down, doc.fonts[k].1.look) }
+}
+
+/// Notes what some text says.
+priv fn Drawing.note(mut d: Drawing, words: str, start: paint.Matrix, long: f32, is_down: bool, look: u32) {
+    let m = d.look.place.after(start)
+    let across = (m.a * m.a + m.b * m.b).sqrt()
+    let high = (m.c * m.c + m.d * m.d).sqrt()
+    if !(across > 0.0 && high > 0.0) || d.runs.len() >= MAX_RUNS { return }
+    let way = if is_down { (0.0f32, 1.0f32) } else if long < 0.0 { (-m.a / across, -m.b / across) } else { (m.a / across, m.b / across) }
+    d.runs.push(Run { text: words.clone(), x: m.e, y: m.f, width: if is_down { long.abs() * high } else { long.abs() * across }, size: d.look.size.abs() * high, way, look })
+}
+
+/// Draws glyphs in ems. `place` leads from there to the units of the program.
+priv fn Drawing.put_glyphs(mut d: Drawing, mut doc: Document, mut fonts: font.Fonts, glyphs: Vec<font.Glyph>, place: paint.Matrix) {
+    let mode = d.look.mode
+    if glyphs.is_empty() || mode == 3 { return }
+    let is_plain = mode is 0 | 4 && d.look.fill.pattern.is_null()
+    let shape = paint.Path.new()
+    if !is_plain || mode >= 4 {
+        let pen = 0.0f32
+        for g in glyphs {
+            shape.add_path(fonts.outline(g.face, g.id, 1.0), place.after(paint.Matrix { e: pen + g.x, f: g.y, ..paint.IDENTITY }))
+            pen += g.advance
+        }
+    }
+    let r = place.bounds(paint.Rect { x: -1.0, y: -2.0, w: glyphs.len().to_f32() * 2.0 + 2.0, h: 4.0 })
+    let mixes = d.begin_mix(r)
+    if is_plain {
+        let .Color(color) = d.brush(false) else { return }
+        d.canvas.save()
+        d.canvas.transform(place)
+        d.canvas.draw_glyphs(mut fonts, glyphs, 1.0, 0.0, 0.0, color)
+        d.canvas.restore()
+    } else {
+        if mode is 0 | 2 | 4 | 6 { d.fill(mut doc, mut fonts, shape, .NonZero, d.look.fill.pattern.clone()) }
+        if mode is 1 | 2 | 5 | 6 { d.stroke(mut doc, mut fonts, shape, d.look.width) }
+    }
+    d.end_mix(mixes)
+    if mode >= 4 && mode < 8 { d.shapes.add_path(shape, paint.IDENTITY) }
+}

@@ -1,5 +1,7 @@
-/// HTTP/2: many requests share one connection, a trunk. `http.H2Conn` knows the protocol. A thread of its own moves
-/// the bytes of a trunk. Each request is a stream, which that thread and the one of the request's job both hold.
+/// HTTP/2 (RFC 9113) as a client speaks it: many requests share one connection, a trunk. A thread of its own moves the
+/// bytes of a trunk. Each request is a stream, which that thread and the one of the request's job both hold.
+///
+/// Servers aren't all as strict as the RFC. What does no harm is let through, as in other browsers.
 namespace hemo.net
 
 /// A connection that takes more requests.
@@ -22,10 +24,17 @@ struct Lane {
     id: u32 = 0
     /// Who waits for the answer.
     job: u64
-    head: Vec<(str, Vec<u8>)>
+    head: Vec<http.H2Field>
     body: Vec<u8>
     sent: u64 = 0
     stream: std.sync.Shared<std.sync.Mutex<Stream>>
+    /// How many bytes of a body may still go out, and come in.
+    out: i64 = 0
+    room: i64 = WINDOW
+    /// So many of those that came were taken, which the server doesn't know yet.
+    owed: i64 = 0
+    /// The start of the answer has come.
+    begun: bool = false
 }
 
 /// What has come back for a request.
@@ -50,8 +59,10 @@ enum StreamEnd {
 }
 
 /// More than this waits at the server until the job has taken what is here.
-const WINDOW: u32 = 1024 * 1024
-/// The job tells the trunk after so much that there is room again.
+const WINDOW: i64 = 1024 * 1024
+/// The same for all streams of a trunk together.
+const WHOLE_WINDOW: i64 = 16 * WINDOW
+/// The server hears after so much that there is room again. No more than this waits here to go out.
 const ROOM: u64 = 256 * 1024
 /// How long a trunk stays without requests, and how many there may be: each is a thread.
 const TRUNK_TIME: u64 = 60 * SECOND
@@ -101,13 +112,13 @@ fn Net.lay_trunk(n: Net, move c: Conn, host: str) needs { Outside } {
 
 /// Puts a request on the trunk.
 fn Net.send_on(n: Net, job: u64, stream: std.sync.Shared<std.sync.Mutex<Stream>>, trunk: u64, q: Quest, headers: [(str, str)]) {
-    let head: Vec<(str, Vec<u8>)> = [
-        (":method", std.bytes.of_str(q.method)), (":scheme", std.bytes.of_str(q.to.scheme)),
-        (":authority", std.bytes.of_str(q.to.authority())), (":path", std.bytes.of_str(target_of(q.to))),
+    let head: Vec<http.H2Field> = [
+        http.H2Field.new(":method", q.method), http.H2Field.new(":scheme", q.to.scheme),
+        http.H2Field.new(":authority", q.to.authority()), http.H2Field.new(":path", target_of(q.to)),
     ]
     for i in 0..headers.len() {
         let name = std.text.lower(headers[i].0)
-        if name != "connection" { head.push((move name, header_bytes(headers[i].0, headers[i].1))) }
+        if name != "connection" { head.push(http.H2Field.new(name, header_bytes(headers[i].0, headers[i].1))) }
     }
     let lane = Lane { job, head: move head, body: q.body.clone(), stream: stream.share() }
     let left: Option<Lane> = std.sync.Shared.with_mutex(n.state, { mut s =>
@@ -171,11 +182,41 @@ fn Net.hang_up(n: Net, move c: Conn) needs { Outside } {
 /// All that its thread knows of a trunk.
 struct Traffic {
     conn: Conn
-    talk: http.H2Conn
+    hpack: http.Hpack = http.Hpack.new()
     /// What still has to go out.
-    tx: std.bytes.Bytes
-    lanes: Vec<Lane>
+    tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    lanes: Vec<Lane> = Vec.new_linear()
+    /// The number of the next stream.
+    next: u32 = 1
+    /// How many bytes of bodies may still go out and come in, on all streams together.
+    out: i64 = 65_535
+    room: i64 = WHOLE_WINDOW
+    /// What the server wants: so many streams at a time, so much of a body before it asks for more, frames of this size.
+    most: u64 = 100
+    ahead: i64 = 65_535
+    frame: u64 = MAX_FRAME
+    /// Headers of which only a part has come.
+    block: Option<Block> = .None
+    /// The server takes no more requests.
+    leaves: bool = false
 }
+
+struct Block {
+    id: u32
+    data: Vec<u8>
+    /// Nothing comes after them.
+    last: bool
+}
+
+/// The size of frames until somebody allows more, which we don't.
+priv const MAX_FRAME: u64 = 16_384
+
+// Flags of frames. `ACK` is for settings and pings.
+priv const END: u8 = 1
+priv const ACK: u8 = 1
+priv const WHOLE: u8 = 4
+priv const PADDED: u8 = 8
+priv const RANKED: u8 = 32
 
 /// Looks after a trunk until its connection ends, or nobody has used it for a while.
 fn Net.carry(n: Net, mut h: Hand) needs { Outside } {
@@ -183,15 +224,8 @@ fn Net.carry(n: Net, mut h: Hand) needs { Outside } {
         if s.trunk(h.key) is .Some(i) { std.mem.replace(mut s.trunks[i].conn, .None) } else { Option<Conn>.None }
     })
     let .Some(conn) = move found else { return }
-    let key: [u8; 16] = [0; 16]
-    let random = std.sys.Random.bytes(16) ?? []
-    for i in 0..random.len() { key[i] = random[i] }
-    let tx = std.bytes.Bytes.new()
-    let config = http.H2Config {
-        mode: .Streaming, max_streams: 100, max_send_body: ROOM, max_send_buffered: 100 * ROOM, max_header_list: MAX_HEAD, max_header_fields: 1000,
-        initial_stream_window: WINDOW, connection_window: 16 * WINDOW,
-    }
-    let t = Traffic { conn: move conn, talk: http.H2Conn.open_with_key(.Client, config, std.crypto.SipKey.from_bytes(key), mut tx), tx: move tx, lanes: Vec.new_linear() }
+    let t = Traffic { conn: move conn }
+    t.greet()
     let why = match try t.run(n, mut h) {
         .Err(.Failed(text)) => text.clone()
         _ => "The connection is closed"
@@ -224,7 +258,7 @@ fn Trunk.close(move t: Trunk) needs { Outside } {
     if move conn is .Some(c) { c.close() }
 }
 
-priv fn Lane.release(move l: Lane) {
+fn Lane.release(move l: Lane) {
     let Lane { stream, .. } = move l
     stream.release_mutex()
 }
@@ -246,27 +280,16 @@ priv fn Traffic.run(mut t: Traffic, n: Net, mut h: Hand) needs { Outside } fails
         t.look_around(n)
 
         let got = t.conn.collect(n)?
-        let rx = std.mem.replace(mut t.conn.rx, std.bytes.Bytes.new())
-        let at: u64 = 0
-        loop {
-            match try t.talk.receive_stream(rx.view_of(), mut at, mut t.tx) {
-                .Ok(.Some(e)) => t.hear(n, h.key, move e)
-                .Ok(.None) => break
-                .Err(e) => {
-                    if e.stream == 0 {
-                        // It hears why, if it still listens.
-                        let _ = try t.flush()
-                        fail .Failed("The server breaks the rules of HTTP/2 (${e.code})")
-                    }
-                    t.end(n, e.stream, .Broken("The server breaks the rules of HTTP/2 (${e.code})"))
-                }
-            }
+        if (try t.take_frames(n, h.key)) is .Err(why) {
+            // The server hears why, if it still listens.
+            let _ = try t.flush()
+            fail why.clone()
         }
         let clear = t.flush()?
         if got is .End { fail .Failed("The server closed the connection") }
         if got is .Bytes || clear && t.can_send() { continue }
         let idle = t.lanes.len_linear() == 0
-        if !idle { until = std.sys.Clock.now() + TRUNK_TIME } else if t.talk.draining() { return }
+        if !idle { until = std.sys.Clock.now() + TRUNK_TIME } else if t.leaves { return }
         let want = std.sys.Interest.of(.Readable)
         let late = t.conn.wait(n, mut h, if clear { want } else { want.with(.Writable) }, if idle { until } else { FOREVER })? is .Late
         if late { return }
@@ -282,51 +305,36 @@ priv fn Traffic.flush(mut t: Traffic) -> bool needs { Outside } fails { Error } 
     }
 }
 
-/// Whether a request still has a body that could go out now.
-priv fn Traffic.can_send(t: Traffic) -> bool {
-    t.lanes.view_linear().any({ l => l.id != 0 && l.sent < l.body.len() && t.talk.queued_out(l.id) == 0 })
-}
-
-/// Opens new streams, goes on with long bodies, and passes on what the jobs did meanwhile.
-priv fn Traffic.look_around(mut t: Traffic, n: Net) {
+/// Opens new streams, goes on with bodies, and passes on what the jobs did meanwhile.
+fn Traffic.look_around(mut t: Traffic, n: Net) {
     let i: u64 = 0
     while i < t.lanes.len_linear() {
         let (taken, dropped) = std.sync.Shared.with_mutex(t.lanes[i].stream, { mut s => (std.mem.replace(mut s.taken, 0), s.end is .Dropped) })
-        let end: StreamEnd = if dropped { .Dropped } else { t.move_lane(i, taken) }
-        if end is .Open { i += 1 } else { t.end_at(n, i, end) }
-    }
-}
-
-/// Answers `Open` while the lane goes on.
-priv fn Traffic.move_lane(mut t: Traffic, i: u64, taken: u64) -> StreamEnd {
-    let size = t.lanes[i].body.len()
-    if t.lanes[i].id == 0 {
-        let head = [http.H2Field.new(name, value) for (name, value) in t.lanes[i].head]
-        match try t.talk.open_stream(move head, size == 0, mut t.tx) {
-            .Ok(id) => t.lanes[i].id = id
-            .Err(e) => {
-                if t.talk.draining() { return .Refused("The connection is closed") }
-                // Others have to end first.
-                return if e.code is .RefusedStream { .Open } else { .Broken("This request can't be sent (${e.code})") }
-            }
+        t.lanes[i].owed += taken.to_i64()
+        if dropped { t.end_at(n, i, .Dropped); continue }
+        if t.lanes[i].id == 0 {
+            if t.leaves { t.end_at(n, i, .Refused("The connection is closed")); continue }
+            // Others have to end first.
+            if t.streams() < t.most { t.open(i) }
         }
+        if t.lanes[i].id != 0 {
+            t.make_room(i)
+            t.send_body(i)
+        }
+        i += 1
     }
-    let id = t.lanes[i].id
-    if taken > 0 { t.talk.release_stream_capacity(id, taken, mut t.tx) ?? () }
-    let from = t.lanes[i].sent
-    if from < size && t.tx.is_empty() && t.talk.queued_out(id) == 0 {
-        let to = std.num.min(size, from + ROOM)
-        t.lanes[i].sent = to
-        if (try t.talk.send_data(id, t.lanes[i].body[from..to], to == size, mut t.tx)) is .Err(e) { return .Broken("The server doesn't take the request (${e.code})") }
-    }
-    .Open
 }
 
-priv fn Traffic.lane(t: Traffic, id: u32) -> Option<u64> { t.lanes.view_linear().find_index({ l => l.id == id }) }
+priv fn Traffic.streams(t: Traffic) -> u64 {
+    let count: u64 = 0
+    for l in t.lanes.view_linear() { if l.id != 0 { count += 1 } }
+    count
+}
 
 /// The lane is over. What the server still wants to send, or to hear, is no use.
 priv fn Traffic.end_at(mut t: Traffic, n: Net, i: u64, end: StreamEnd) {
-    if t.lanes[i].id != 0 { t.talk.cancel(t.lanes[i].id, mut t.tx) }
+    let id = t.lanes[i].id
+    if id != 0 && (end is .Dropped || end is .Done && t.lanes[i].sent < t.lanes[i].body.len()) { t.put_number(.RstStream, id, http.H2Code.to_u32(.Cancel)) }
     t.lanes.items.swap(i, t.lanes.len_linear() - 1)
     let last = (try t.lanes.pop_linear()).ok()
     if move last is .Some(l) {
@@ -335,39 +343,266 @@ priv fn Traffic.end_at(mut t: Traffic, n: Net, i: u64, end: StreamEnd) {
     }
 }
 
-priv fn Traffic.end(mut t: Traffic, n: Net, id: u32, end: StreamEnd) { if t.lane(id) is .Some(i) { t.end_at(n, i, end) } }
+/// Changes what the job of a lane sees. `last`: nothing more comes.
+priv fn Traffic.pass(mut t: Traffic, n: Net, i: u64, last: bool, change: (mut Stream) -> ()) {
+    std.sync.Shared.with_mutex(t.lanes[i].stream, { mut s => change(mut s) })
+    if last { t.end_at(n, i, .Done) } else { n.wake(t.lanes[i].job) }
+}
 
-/// Hands on what the server sent.
-priv fn Traffic.hear(mut t: Traffic, n: Net, key: u64, move e: http.H2StreamEvent) needs { Outside } {
-    match move e {
-        .Headers { stream, headers, end_stream } => {
-            let a = Answer { status: 0, reason: "", headers: [], keeps: false }
-            for f in headers {
-                let value = latin(f.value)
-                if f.named(":status") { a.status = (std.num.parse_u64(value) ?? 0).to_u16() } else { a.headers.push((latin(f.name), move value)) }
+// --- What goes out -------------------------------------------------------------------------------
+
+priv fn Traffic.put(mut t: Traffic, kind: http.H2FrameKind, flags: u8, id: u32, data: [u8]) {
+    t.tx.push_u24_be(data.len().to_u32())
+    t.tx.push_byte(kind.to_u8())
+    t.tx.push_byte(flags)
+    t.tx.push_u32_be(id)
+    t.tx.push_bytes(data)
+}
+
+/// A frame with only a number in it.
+priv fn Traffic.put_number(mut t: Traffic, kind: http.H2FrameKind, id: u32, x: u32) {
+    let data: Vec<u8> = []
+    data.push_u32_be(x)
+    t.put(kind, 0, id, data)
+}
+
+/// What a client says first.
+fn Traffic.greet(mut t: Traffic) {
+    t.tx.push_str(http.H2_PREFACE)
+    let wishes: Vec<u8> = []
+    // Nothing that nobody asked for, so much of a body at a time, and so many headers.
+    for (what, x) in [(2u8, 0u64), (4, WINDOW.to_u64()), (6, MAX_HEAD)] {
+        wishes.push_bytes([0, what])
+        wishes.push_u32_be(x.to_u32())
+    }
+    t.put(.Settings, 0, 0, wishes)
+    t.put_number(.WindowUpdate, 0, (WHOLE_WINDOW - 65_535).to_u32())
+}
+
+/// Sends the head of a request.
+fn Traffic.open(mut t: Traffic, i: u64) {
+    let id = t.next
+    t.next += 2
+    let block = std.bytes.Bytes.new()
+    // Our headers never refer to those of earlier requests, and the server hears that once.
+    if id == 1 { block.push_byte(0x20) }
+    http.hpack_encode_stateless(t.lanes[i].head, mut block)
+    let end = if t.lanes[i].body.is_empty() { END } else { 0 }
+    let at: u64 = 0
+    while at < block.len() {
+        let to = std.num.min(at + t.frame, block.len())
+        t.put(if at == 0 { .Headers } else { .Continuation }, (if at == 0 { end } else { 0 }) | (if to == block.len() { WHOLE } else { 0 }), id, block.view_range(at, to))
+        at = to
+    }
+    t.lanes[i].id = id
+    t.lanes[i].out = t.ahead
+}
+
+/// Tells the server that there is room for more of an answer.
+priv fn Traffic.make_room(mut t: Traffic, i: u64) {
+    let owed = t.lanes[i].owed
+    if owed < ROOM.to_i64() { return }
+    t.put_number(.WindowUpdate, t.lanes[i].id, owed.to_u32())
+    t.lanes[i].room += owed
+    t.lanes[i].owed = 0
+}
+
+/// How much of the body of a lane may go out now.
+priv fn Traffic.may_send(t: Traffic, i: u64) -> u64 {
+    let l = t.lanes[i]
+    if l.id == 0 { 0 } else { std.num.max(std.num.min((l.body.len() - l.sent).to_i64(), std.num.min(l.out, t.out)), 0).to_u64() }
+}
+
+priv fn Traffic.can_send(t: Traffic) -> bool {
+    for i in 0..t.lanes.len_linear() { if t.may_send(i) > 0 { return true } }
+    false
+}
+
+priv fn Traffic.send_body(mut t: Traffic, i: u64) {
+    while t.tx.len() < ROOM {
+        let size = std.num.min(t.may_send(i), t.frame)
+        if size == 0 { return }
+        let from = t.lanes[i].sent
+        let data = t.lanes[i].body.slice(from, from + size)
+        t.put(.Data, if from + size == t.lanes[i].body.len() { END } else { 0 }, t.lanes[i].id, data)
+        t.lanes[i].sent += size
+        t.lanes[i].out -= size.to_i64()
+        t.out -= size.to_i64()
+    }
+}
+
+// --- What comes in -------------------------------------------------------------------------------
+
+/// What the server did can't be put right, for all streams.
+priv fn Traffic.break_off(mut t: Traffic, code: http.H2Code) -> Error {
+    let data: Vec<u8> = [0, 0, 0, 0]
+    data.push_u32_be(code.to_u32())
+    t.put(.GoAway, 0, 0, data)
+    .Failed("The server breaks the rules of HTTP/2 ($code)")
+}
+
+/// The same for one stream.
+priv fn Traffic.break_lane(mut t: Traffic, n: Net, i: u64, code: http.H2Code) {
+    t.put_number(.RstStream, t.lanes[i].id, code.to_u32())
+    t.end_at(n, i, .Broken("The server breaks the rules of HTTP/2 ($code)"))
+}
+
+/// The lane with a number. `None` for one that is over. Fails for one that never was.
+priv fn Traffic.lane(mut t: Traffic, id: u32) -> Option<u64> fails { Error } {
+    if id == 0 || id >= t.next || id % 2 == 0 { fail t.break_off(.Protocol) }
+    t.lanes.view_linear().find_index({ l => l.id == id })
+}
+
+/// Deals with what has come, up to the last whole frame.
+fn Traffic.take_frames(mut t: Traffic, n: Net, key: u64) needs { Outside } fails { Error } {
+    let rx = std.mem.replace(mut t.conn.rx, std.bytes.Bytes.new())
+    let at: u64 = 0
+    while rx.len() - at >= 9 {
+        let size = std.bytes.load_u24_be(rx.view_of(), at).to_u64()
+        if size > MAX_FRAME { fail t.break_off(.FrameSize) }
+        if rx.len() - at < 9 + size { break }
+        let (kind, flags, id) = (rx.view_of()[at + 3], rx.view_of()[at + 4], std.bytes.load_u32_be(rx.view_of(), at + 5) & 0x7FFF_FFFF)
+        t.take_frame(n, key, kind, flags, id, rx.view_range(at + 9, at + 9 + size))?
+        // Whoever only asks and doesn't listen gets no more answers.
+        if t.tx.len() > 8 * ROOM { fail t.break_off(.EnhanceYourCalm) }
+        at += 9 + size
+    }
+    rx.consume(at)
+    t.conn.rx = move rx
+}
+
+priv fn Traffic.take_frame(mut t: Traffic, n: Net, key: u64, kind: u8, flags: u8, id: u32, data: [u8]) needs { Outside } fails { Error } {
+    let known = http.H2FrameKind.from_u8(kind)
+    // Nothing comes between the parts of headers.
+    let open = if t.block is .Some(b) { b.id } else { 0 }
+    if (open != 0) != (known is .Some(.Continuation)) || open != 0 && id != open { fail t.break_off(.Protocol) }
+    let what = known ?? return
+    let whole = match what {
+        .Settings => data.len() % 6 == 0
+        .RstStream | .WindowUpdate => data.len() == 4
+        .Ping => data.len() == 8
+        .GoAway => data.len() >= 8
+        _ => true
+    }
+    if !whole { fail t.break_off(.FrameSize) }
+    match what {
+        .Data => t.take_data(n, flags, id, data)?
+        .Headers => {
+            let (from, to) = content(flags, data) ?? fail t.break_off(.Protocol)
+            if flags & RANKED != 0 { from += 5 }
+            if from > to { fail t.break_off(.Protocol) }
+            t.block = .Some(Block { id, data: data[from..to].to_vec(), last: flags & END != 0 })
+            if flags & WHOLE != 0 { t.take_headers(n)? }
+        }
+        .Continuation => {
+            let before = std.mem.replace(mut t.block, .None)
+            if move before is .Some(b) {
+                b.data.push_bytes(data)
+                if b.data.len() > MAX_HEAD { fail t.break_off(.EnhanceYourCalm) }
+                t.block = .Some(move b)
             }
-            t.pass(n, stream, end_stream, { mut s => s.answer = .Some(a.clone()) })
+            if flags & WHOLE != 0 { t.take_headers(n)? }
         }
-        .Data { stream, bytes, end_stream } => t.pass(n, stream, end_stream, { mut s => s.rx.push_bytes(bytes) })
-        .Trailers { stream, .. } => t.pass(n, stream, true, { mut s => () })
-        .Informational { .. } => {}
-        .Reset { stream, code } => {
+        .Settings => if flags & ACK == 0 { t.take_settings(data)? }
+        .Ping => if flags & ACK == 0 { t.put(.Ping, ACK, 0, data) }
+        .WindowUpdate => {
+            let more = (std.bytes.load_u32_be(data, 0) & 0x7FFF_FFFF).to_i64()
+            if id == 0 {
+                t.out += more
+                if t.out > MAX_WINDOW { fail t.break_off(.FlowControl) }
+            } else if t.lane(id)? is .Some(i) {
+                t.lanes[i].out += more
+                if t.lanes[i].out > MAX_WINDOW { t.break_lane(n, i, .FlowControl) }
+            }
+        }
+        .RstStream => if t.lane(id)? is .Some(i) {
+            let code = std.bytes.load_u32_be(data, 0)
             // Some want the old way for some things, such as certificates of the client.
-            if code == 13 && t.lane(stream).is_some() { std.sync.Shared.with_mutex(n.state, { mut s => let _ = s.single.insert(t.conn.to.clone()) }) }
-            t.end(n, stream, if code == 7 || code == 13 { .Refused("The server refuses the request") } else { .Broken("The server broke off (code $code)") })
+            if code == 13 { std.sync.Shared.with_mutex(n.state, { mut s => let _ = s.single.insert(t.conn.to.clone()) }) }
+            t.end_at(n, i, if code == 7 || code == 13 { .Refused("The server refuses the request") } else { .Broken("The server broke off (code $code)") })
         }
-        .GoAway { last, .. } => {
+        .GoAway => {
+            let last = std.bytes.load_u32_be(data, 0) & 0x7FFF_FFFF
+            t.leaves = true
             n.lift_trunk(key)
             let i: u64 = 0
             while i < t.lanes.len_linear() {
                 if t.lanes[i].id > last { t.end_at(n, i, .Refused("The connection is closed")) } else { i += 1 }
             }
         }
+        // We said that we don't want any.
+        .PushPromise => fail t.break_off(.Protocol)
+        .Priority => {}
     }
 }
 
-priv fn Traffic.pass(mut t: Traffic, n: Net, id: u32, last: bool, change: (mut Stream) -> ()) {
-    let i = t.lane(id) ?? return
-    std.sync.Shared.with_mutex(t.lanes[i].stream, { mut s => change(mut s) })
-    if last { t.end_at(n, i, .Done) } else { n.wake(t.lanes[i].job) }
+/// The most that either side may allow the other.
+priv const MAX_WINDOW: i64 = 0x7FFF_FFFF
+
+priv fn Traffic.take_settings(mut t: Traffic, data: [u8]) fails { Error } {
+    for k in 0..data.len() / 6 {
+        let x = std.bytes.load_u32_be(data, k * 6 + 2).to_i64()
+        match std.bytes.load_u16_be(data, k * 6) {
+            3 => { t.most = x.to_u64() }
+            4 => {
+                if x > MAX_WINDOW { fail t.break_off(.FlowControl) }
+                for i in 0..t.lanes.len_linear() { t.lanes[i].out += x - t.ahead }
+                t.ahead = x
+            }
+            5 => {
+                if x < MAX_FRAME.to_i64() || x >= 1 << 24 { fail t.break_off(.Protocol) }
+                t.frame = x.to_u64()
+            }
+            _ => {}
+        }
+    }
+    t.put(.Settings, ACK, 0, [])
+}
+
+/// Where the content of a frame is, between what only makes it longer.
+priv fn content(flags: u8, data: [u8]) -> Option<(u64, u64)> {
+    if flags & PADDED == 0 { return .Some((0, data.len())) }
+    if data.is_empty() || data[0].to_u64() >= data.len() { return .None }
+    .Some((1, data.len() - data[0].to_u64()))
+}
+
+/// A part of a body.
+priv fn Traffic.take_data(mut t: Traffic, n: Net, flags: u8, id: u32, data: [u8]) fails { Error } {
+    let (from, to) = content(flags, data) ?? fail t.break_off(.Protocol)
+    let size = data.len().to_i64()
+    t.room -= size
+    if t.room < 0 { fail t.break_off(.FlowControl) }
+    // Each stream waits for its job. All together wait for nobody.
+    if t.room < WHOLE_WINDOW / 2 {
+        t.put_number(.WindowUpdate, 0, (WHOLE_WINDOW - t.room).to_u32())
+        t.room = WHOLE_WINDOW
+    }
+    let i = t.lane(id)? ?? return
+    t.lanes[i].room -= size
+    t.lanes[i].owed += size - (to - from).to_i64()
+    if t.lanes[i].room < 0 { return t.break_lane(n, i, .FlowControl) }
+    if !t.lanes[i].begun { return t.break_lane(n, i, .Protocol) }
+    t.pass(n, i, flags & END != 0, { mut s => s.rx.push_bytes(data[from..to]) })
+}
+
+/// The start of an answer, or what comes after its body, which nobody wants.
+priv fn Traffic.take_headers(mut t: Traffic, n: Net) fails { Error } {
+    let .Some(b) = std.mem.replace(mut t.block, .None) else { return }
+    // Even when nobody waits for them any more, later ones may refer to them.
+    let found = try t.hpack.decode_limits(b.data, 1000, MAX_HEAD)
+    if found is .Err(why) && !(why is .ListTooLarge) { fail t.break_off(.Compression) }
+    let i = t.lane(b.id)? ?? return
+    let .Ok(fields) = found else { return t.break_lane(n, i, .EnhanceYourCalm) }
+    if t.lanes[i].begun { return if b.last { t.pass(n, i, true, { mut s => () }) } }
+    let a = Answer { status: 0, reason: "", headers: [], keeps: false }
+    for f in fields {
+        let (name, value) = (std.text.lower(latin(f.name)), latin(f.value))
+        if name == ":status" { a.status = std.num.min(std.num.parse_u64(value) ?? 0, 999).to_u16() }
+        else if url.is_token(name) && !f.value.any({ c => c == 0 || c == '\r' || c == '\n' }) { a.headers.push((move name, value.trim())) }
+    }
+    // `1xx` only announces the answer.
+    if a.status >= 100 && a.status < 200 && !b.last { return }
+    if a.status < 200 { return t.break_lane(n, i, .Protocol) }
+    t.lanes[i].begun = true
+    t.pass(n, i, b.last, { mut s => s.answer = .Some(a.clone()) })
 }

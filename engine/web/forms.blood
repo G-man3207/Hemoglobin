@@ -22,12 +22,13 @@ pub enum FormHelper {
     LabelTarget
     /// `(element, clicked)`: whether the click was on something inside that has a use of its own.
     IsBusyInside
-    /// `(url, { replace, newTab, method, type, body, noReferrer })`: goes there. Answers with a function
-    /// to call when the address is a script.
+    /// `(url, { replace, newTab, method, type, body, noReferrer })`: goes there.
     Follow
     /// `(control)`: whether it is disabled, so that nobody can click it. Something inside of it can be clicked
     /// by scripts.
     IsOff
+    /// `()`: `refill`
+    Refill
     // Forms.
     FormOf
     IsForm
@@ -82,6 +83,10 @@ priv fn form_help(mut p: page.Page, f: FormHelper, a: js.Args) -> js.Value fails
             follow(mut p, to, p.vm.arg(a, 1).obj_or_none())?
         }
         .IsOff => js.Value.bool(n.is_some() && p.dom.is_disabled(n))
+        .Refill => {
+            refill(mut p)
+            js.UNDEFINED
+        }
         .FormOf => wrap(mut p, p.dom.form_of(n))
         .IsForm => js.Value.bool(p.dom.is_tag(n, .Form))
         .FarEntries => {
@@ -328,7 +333,7 @@ priv fn is_known_by(d: dom.Dom, n: dom.NodeId, target: str) -> bool {
     if has_word(rel, "noopener") || has_word(rel, "noreferrer") { false } else { target.ascii_lower_str() != "_blank" || has_word(rel, "opener") }
 }
 
-/// Goes where a link or a form leads. For `javascript:` it answers with a function instead.
+/// Goes where a link or a form leads.
 priv fn follow(mut p: page.Page, to: str, how: js.Object) -> js.Value fails { js.Throw } {
     let method = part_of_record(mut p, how, "method")
     let is_form = !method.is_undefined() || part_of_record(mut p, how, "isForm") == js.TRUE
@@ -338,16 +343,12 @@ priv fn follow(mut p: page.Page, to: str, how: js.Object) -> js.Value fails { js
     }
     let ask = page.PolicyAsk { directive: "form-action", address: u.text() }
     if is_form && !p.allows(ask) { return js.UNDEFINED }
-    if u.scheme == "javascript" {
-        let source = std.text.from_utf8_lossy(url.percent_decode(u.text()[11..]))
-        if !p.allows(page.PolicyAsk { directive: "script-src-elem", text: "javascript:$source" }) { return js.UNDEFINED }
-        return js.compile_script(mut p, source, page_address(p), 1)?
-    }
+    let is_script = u.scheme == "javascript"
     let name = part_of_record(mut p, how, "download")
     let form = part_of_record(mut p, how, "entries")
     let (source, by_user) = (part_of_record(mut p, how, "source"), part_of_record(mut p, how, "trusted") == js.TRUE)
     p.web.api.cause = Cause { source: if source.is_undefined() { js.NULL } else { source }, by_user, form: if form.is_undefined() { js.NULL } else { form } }
-    if name.is_str() {
+    if name.is_str() && !is_script {
         save(mut p, u, p.vm.text(name.as_str()))
         return js.UNDEFINED
     }
@@ -362,7 +363,14 @@ priv fn follow(mut p: page.Page, to: str, how: js.Object) -> js.Value fails { js
     let said = part_of_record(mut p, how, "policy")
     let policy = if said.is_str() { page.REFERRER_POLICIES[page.referrer_policy_in(p.vm.text(said.as_str()))].clone() } else { "" }
     let referrer = if silent { "" } else { own_referrer(p) }
-    if !goal.new_tab && goal.window == 0 && goal.target == "" && method.is_undefined() {
+    let stays = !goal.new_tab && goal.window == 0 && goal.target == ""
+    // shortcut: a script for a new tab runs here, as an empty tab would help nobody; `open_window` shows how it could run there
+    if is_script && (stays || goal.new_tab) {
+        window_gone(mut p, goal.window)
+        run_address(mut p, u, p.vm.realm, false)
+        return js.UNDEFINED
+    }
+    if stays && method.is_undefined() {
         let _ = go_there(mut p, u, replace, referrer, policy)
         return js.UNDEFINED
     }
@@ -415,7 +423,7 @@ pub fn fragment_target(d: dom.Dom, fragment: str) -> dom.NodeId {
     n
 }
 
-/// Scrolls there, and makes it `:target`.
+/// Scrolls there, makes it `:target`, and lets it have the focus.
 pub fn scroll_to_fragment(mut p: page.Page, fragment: str) {
     let name = std.text.from_utf8_lossy(url.percent_decode(fragment))
     let n = fragment_target(p.dom, fragment)
@@ -423,9 +431,13 @@ pub fn scroll_to_fragment(mut p: page.Page, fragment: str) {
     state_changed(mut p, old, n)
     if n.is_some() {
         reveal_around(mut p, n)
+        scroll_into_view(mut p, n, "start", "nearest")
+        // If it can't have it, nobody does, and Tab goes on from here.
+        let to = if can_focus(p, n) { wrap(mut p, n) } else { js.NULL }
+        let f = part_value(mut p, "focus", "moveFocus")
+        if (try js.call(mut p, f, js.UNDEFINED, [to])) is .Err(e) { report_soon(mut p, e.value) }
         p.dom.start = n
         p.dom.start_gone = false
-        scroll_into_view(mut p, n, "start", "nearest")
     } else if name == "" || name.ascii_lower_str() == "top" {
         let page = page_scroller(p.dom)
         if page.is_some() { scroll_to(mut p, page, 0.0, 0.0) }
@@ -609,6 +621,77 @@ priv fn entry_texts(mut p: page.Page, list: js.Value) -> Vec<(str, str)> {
 
 /// Text with `\r\n` for every line end.
 priv fn web_lines(text: str) -> str { text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n") }
+
+/// What fields hold that isn't from the page, for the user who comes back to it: each with its kind, its name and how many of
+/// those came before it. What the page doesn't want to be kept is left out, and so are passwords.
+// shortcut: fields in frames and shadow trees aren't among them, look into those once somebody misses one
+pub fn typed_fields(d: dom.Dom) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let size: u64 = 0
+    for (n, key) in named_fields(d) {
+        let c: view dom.Control = d.controls[d.nodes[n.i].control]
+        let value = if d.is_tag(n, .Select) {
+            let options = d.options(n)
+            if !c.value_set && !options.any({ o => d.controls[d.nodes[o.i].control].checked_set }) { continue }
+            std.text.join([d.value(o) for o in options if d.is_selected(o)], "\n")
+        } else if is_box(d, n) {
+            if !c.checked_set { continue }
+            if c.checked { "on" } else { "" }
+        } else {
+            if !c.value_set { continue }
+            d.typed_value(n)
+        }
+        size += key.len() + value.len()
+        if size > MOST_TYPED { break }
+        out.push((key.clone(), move value))
+    }
+    out
+}
+
+/// As many bytes as the browser keeps of the fields of a page.
+pub const MOST_TYPED: u64 = 1_000_000
+
+/// Gives the fields what they held before, but for those that the user changed since.
+priv fn refill(mut p: page.Page) {
+    let kept: Map<str, str> = Map.new()
+    for (key, value) in move std.mem.take(mut p.opening.typed) { kept.insert(key, value) }
+    for (n, key) in named_fields(p.dom) {
+        let .Some(value) = kept.get_cloned(key) else { continue }
+        if p.dom.controls[p.dom.nodes[n.i].control].typed { continue }
+        if p.dom.is_tag(n, .Select) {
+            let wanted = value.split("\n")
+            p.dom.clear_selected(n)
+            for o in p.dom.options(n) { if wanted.contains(p.dom.value(o)) { p.dom.set_selected(o, true) } }
+        } else if is_box(p.dom, n) { p.dom.set_checked(n, value == "on") } else { p.dom.set_value(n, value, false) }
+    }
+}
+
+/// The function that does it.
+pub fn refiller(mut p: page.Page) -> js.Value { p.vm.new_native("", 0, .Web(.Form(.Refill))).value() }
+
+priv fn is_box(d: dom.Dom, n: dom.NodeId) -> bool { d.is_tag(n, .Input) && d.input_type(n) is .Checkbox | .Radio }
+
+/// The fields of the document that may be kept.
+priv fn named_fields(d: dom.Dom) -> Vec<(dom.NodeId, str)> {
+    let out: Vec<(dom.NodeId, str)> = []
+    let count: Map<str, u32> = Map.new()
+    let n = d.following(dom.DOCUMENT, dom.DOCUMENT)
+    while n.is_some() {
+        let kind = match d.nodes[n.i].tag {
+            .Select | .Textarea => d.tag_name(n)
+            .Input => dom.InputType.name(dom.InputType.index(d.input_type(n)))
+            _ => ""
+        }
+        if kind != "" && !(kind is "password" | "hidden" | "file" | "submit" | "image" | "reset" | "button") {
+            let key = "$kind ${d.attr_or_empty(n, "name")}"
+            let before = count.get_cloned(key) ?? 0
+            count.insert(key.clone(), before + 1)
+            if ![n, d.form_of(n)].any({ x => x.is_some() && d.attr_or_empty(x, "autocomplete").trim().ascii_lower_str() == "off" }) { out.push((n, "$key $before")) }
+        }
+        n = d.following(n, dom.DOCUMENT)
+    }
+    out
+}
 
 /// Brings a control back to what the page said.
 priv fn reset_control(mut p: page.Page, n: dom.NodeId) {

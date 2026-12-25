@@ -1,0 +1,237 @@
+namespace media
+
+/// Bits, the highest of each byte first. Beyond the end there are only zeros.
+struct Bits {
+    /// With some zeros at the end, so that eight bytes can always be read at once.
+    priv data: Vec<u8>
+    /// Both in bits.
+    at: u64
+    end: u64
+}
+
+/// How many bytes `Bits` and `Cabac` want behind the last one.
+priv const TAIL: u64 = 16
+
+fn Bits.new(move data: Vec<u8>) -> Bits {
+    let end = data.len() * 8
+    for _ in 0..TAIL { data.push(0) }
+    Bits { data: move data, at: 0, end }
+}
+
+/// The next `n` bits, up to 32, without going on.
+@inline
+@overflow(wrap)
+fn Bits.peek(b: Bits, n: u64) -> u32 {
+    let i = b.at >> 3
+    if n == 0 || i + 8 > b.data.len() { return 0 }
+    (std.bytes.load_u64_be(b.data, i) << (b.at & 7) >> (64 - n)).to_u32()
+}
+
+@inline
+@overflow(wrap)
+fn Bits.take(mut b: Bits, n: u64) -> u32 {
+    let x = b.peek(n)
+    b.at += n
+    x
+}
+
+@inline
+fn Bits.flag(mut b: Bits) -> bool { b.take(1) != 0 }
+
+/// A number that takes more bits the larger it is: `ue(v)`.
+fn Bits.number(mut b: Bits) -> u32 {
+    let zeros = b.peek(32).leading_zeros().to_u64()
+    if zeros > 31 {
+        b.at = std.num.max(b.at, b.end) + 1
+        return 0
+    }
+    b.at += zeros
+    b.take(zeros + 1) - 1
+}
+
+/// The same with a sign: `se(v)`.
+fn Bits.signed(mut b: Bits) -> i32 {
+    let x = b.number().to_i64()
+    (if x & 1 != 0 { (x + 1) / 2 } else { -(x / 2) }).to_i32()
+}
+
+fn Bits.is_over(b: Bits) -> bool { b.at > b.end }
+
+/// Moves on to the start of a byte.
+fn Bits.align(mut b: Bits) { b.at = (b.at + 7) & ~7 }
+
+/// Whether something comes before the last 1, which ends a unit of H.264.
+fn Bits.has_more(b: Bits) -> bool {
+    let i = b.end / 8
+    while i > b.at / 8 {
+        i -= 1
+        if b.data[i] != 0 { return b.at < i * 8 + 7 - b.data[i].trailing_zeros().to_u64() }
+    }
+    false
+}
+
+/// The content of a unit of H.264: without the bytes that keep it from looking like the start of another one.
+priv fn unescaped(unit: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(unit.len() + TAIL)
+    let from: u64 = 0
+    let i: u64 = 2
+    while i < unit.len() {
+        if unit[i] == 3 && unit[i - 1] == 0 && unit[i - 2] == 0 {
+            out.push_bytes(unit[from..i])
+            from = i + 1
+            i += 3
+        } else if unit[i] > 3 {
+            i += 3
+        } else {
+            i += 1
+        }
+    }
+    out.push_bytes(unit[from..])
+    out
+}
+
+/// The arithmetic decoder of H.264, clause 9.3.
+struct Cabac {
+    priv data: Vec<u8>
+    /// The next byte to read.
+    priv next: u64
+    priv end: u64
+    /// `codIRange`, and `codIOffset` with `spare` more bits below it.
+    priv range: u32
+    priv value: u64
+    priv spare: u32
+    /// For each context twice the state, and 1 if the more probable symbol is a 1.
+    priv state: [u8; 460]
+}
+
+fn Cabac.new() -> Cabac { Cabac { data: [], next: 0, end: 0, range: 510, value: 0, spare: 0, state: [0; 460] } }
+
+/// Starts at the byte `at` of `data`.
+fn Cabac.start(mut c: Cabac, move data: Vec<u8>, at: u64) {
+    c.end = data.len()
+    for _ in 0..TAIL { data.push(0) }
+    c.data = move data
+    c.resume(at)
+}
+
+/// Starts again after bytes that weren't coded.
+fn Cabac.resume(mut c: Cabac, at: u64) {
+    c.next = at
+    c.range = 510
+    c.value = c.word().to_u64()
+    c.spare = 23
+}
+
+/// Where the next byte is that no bit was taken from.
+fn Cabac.place(c: Cabac) -> u64 { c.next - (c.spare / 8).to_u64() }
+
+/// It has read far beyond the end, so what it gives means nothing.
+fn Cabac.is_over(c: Cabac) -> bool { c.next > c.end + 12 }
+
+@inline
+@overflow(wrap)
+priv fn Cabac.word(mut c: Cabac) -> u32 {
+    let x = if c.next + 4 <= c.data.len() { std.bytes.load_u32_be(c.data, c.next) } else { 0 }
+    c.next += 4
+    x
+}
+
+@inline
+@overflow(wrap)
+priv fn Cabac.fill(mut c: Cabac) {
+    if c.spare >= 16 { return }
+    c.value = c.value << 32 | c.word().to_u64()
+    c.spare += 32
+}
+
+/// Sets the contexts for a slice: `table` is 0 for I slices, and 1 more than `cabac_init_idc` for others.
+fn Cabac.set_contexts(mut c: Cabac, table: u64, qp: i32) {
+    let q = std.num.clamp(qp, 0, 51)
+    for i in 0..460 {
+        let k = (table * 460 + i) * 2
+        let s = std.num.clamp((CONTEXTS[k].to_i32() * q >> 4) + CONTEXTS[k + 1].to_i32(), 1, 126)
+        c.state[i] = (if s <= 63 { (63 - s) * 2 } else { (s - 64) * 2 + 1 }).to_u8()
+    }
+}
+
+/// The next bit in a context.
+@overflow(wrap)
+fn Cabac.bit(mut c: Cabac, context: u64) -> u32 {
+    c.fill()
+    let s = c.state[context].to_u32()
+    let less = LESS_PROBABLE[((s >> 1) * 4 + (c.range >> 6 & 3)).to_u64()].to_u32()
+    let range = c.range - less
+    let edge = range.to_u64() << c.spare
+    if c.value < edge {
+        if s < 124 { c.state[context] = (s + 2).to_u8() }
+        if range < 256 {
+            c.range = range << 1
+            c.spare -= 1
+        } else {
+            c.range = range
+        }
+        return s & 1
+    }
+    c.value -= edge
+    let by = less.leading_zeros() - 23
+    c.range = less << by
+    c.spare -= by
+    c.state[context] = if s < 2 { (s ^ 1).to_u8() } else { AFTER_LESS[(s >> 1).to_u64()] << 1 | (s & 1).to_u8() }
+    s & 1 ^ 1
+}
+
+/// The next bit, as likely a 0 as a 1.
+@inline
+@overflow(wrap)
+fn Cabac.even(mut c: Cabac) -> u32 {
+    c.fill()
+    c.spare -= 1
+    let edge = c.range.to_u64() << c.spare
+    if c.value < edge { return 0 }
+    c.value -= edge
+    1
+}
+
+/// Whether the slice is over, or samples follow as they are.
+@overflow(wrap)
+fn Cabac.ends(mut c: Cabac) -> bool {
+    c.fill()
+    let range = c.range - 2
+    if c.value >= range.to_u64() << c.spare { return true }
+    if range < 256 {
+        c.range = range << 1
+        c.spare -= 1
+    } else {
+        c.range = range
+    }
+    false
+}
+
+// --- Codes --------------------------------------------------------------------------------------
+
+/// Where each code of the books starts, as a number of 19 bits. `codes` has them in their order, with their lengths from
+/// the bit `length` on, and `books` says where each book starts.
+priv fn code_starts(codes: [u16], books: [u16], length: u16) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for book in 0..books.len - 1 {
+        let at: u32 = 0
+        for i in books[book].to_u64()..books[book + 1].to_u64() {
+            out.push(at)
+            at += 1 << (19 - (codes[i] >> length).to_u32())
+        }
+    }
+    out
+}
+
+/// Finds the code between `from` and `to` that the next 19 bits start with.
+@inline
+@overflow(wrap)
+priv fn code_at(starts: Vec<u32>, from: u64, to: u64, next: u32) -> u64 {
+    // The last one that doesn't start after them.
+    let (low, high) = (from, to)
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if starts[middle] <= next { low = middle } else { high = middle }
+    }
+    low
+}

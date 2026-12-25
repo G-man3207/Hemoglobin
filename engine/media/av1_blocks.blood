@@ -1,0 +1,597 @@
+namespace media
+
+// What the blocks of an AV1 picture say: clauses 5.11 and 8.3. Sizes are powers of 2, so a block of 16 by 8 samples is (4, 3).
+
+/// A block, with what others want to know of it.
+@derive(Copy)
+struct Av1Block {
+    wide: u8
+    high: u8
+    /// `YMode` and `UVMode`
+    mode: u8
+    colour_mode: u8
+    segment: u8
+    skip: bool
+    /// It is a copy of another one: `use_intrabc`. And how far away that is, down and to the right, in samples.
+    is_copy: bool
+    away: (i32, i32)
+    /// How much the strength of the filter changes: `DeltaLFs`.
+    delta_lf: [i8; 4]
+    /// `PaletteSizeY` and `PaletteSizeUV`, and which one of `Av1.palettes` it is.
+    inks: [u8; 2]
+    palette: u32
+}
+
+priv const NOBODY1: Av1Block = Av1Block { wide: 2, high: 2, mode: 0, colour_mode: 0, segment: 0, skip: false, is_copy: false, away: (0, 0), delta_lf: [0; 4], inks: [0; 2], palette: 0 }
+
+/// The colours of a block with only a few: of brightness, and of both others.
+@derive(Copy)
+struct Palette { inks: [[i16; 8]; 3] }
+
+/// More about the block that is read.
+@derive(Copy)
+struct Now {
+    b: Av1Block
+    row: u64
+    col: u64
+    /// `HasChroma`
+    has_colour: bool
+    /// `AvailU` and `AvailL`, for brightness and for colours.
+    has_above: [bool; 2]
+    has_left: [bool; 2]
+    /// `AngleDeltaY` and `AngleDeltaUV`
+    angles: [i32; 2]
+    /// `CflAlphaU` and `CflAlphaV`
+    alphas: [i32; 2]
+    /// 0 for none, or one more than `filter_intra_mode`.
+    filter: u8
+    /// `TxSize`
+    cut: (u64, u64)
+    /// How coarse the first coefficient is by plane, and the others.
+    steps: [(i32, i32); 3]
+    palette: Palette
+    /// `MaxLumaW` and `MaxLumaH`
+    most: (u64, u64)
+}
+
+priv const NOWHERE: Now = Now {
+    b: NOBODY1, row: 0, col: 0, has_colour: false, has_above: [false; 2], has_left: [false; 2], angles: [0; 2], alphas: [0; 2], filter: 0, cut: (2, 2), steps: [(0, 0); 3],
+    palette: Palette { inks: [[0; 8]; 3] }, most: (0, 0),
+}
+
+/// Room to work, so that nobody has to ask for it again and again.
+struct Room {
+    /// Which colour of the palette each sample has: `ColorMapY` and `ColorMapUV`, 64 in a row.
+    inks: [Vec<u8>; 2]
+    /// How large coefficients are, up to 15, with some zeros to the right and below.
+    levels: Vec<u8>
+    /// The coefficients of a transform as they count, in rows of its width or of 32, and how many rows there are with some.
+    numbers: Vec<i32>
+    filled: u64
+    /// `PlaneTxType`
+    kind: u8
+    /// `TxTypes`: the kinds of the transforms of a block, by blocks of 4x4 with 32 in a row.
+    kinds: Vec<u8>
+    /// The order of coefficients: by `order_of`.
+    orders: Vec<Vec<Step1>>
+    /// `Quantizer_Matrix`, by strength and plane: for squares of 32, and for 16 by 32.
+    matrices: Vec<u8>
+    /// The transform while it works, and brightness for colours that follow it.
+    work: Vec<i32>
+    light: Vec<i32>
+}
+
+fn Room.new() -> Room {
+    Room { inks: [Vec.filled(64 * 64, 0), Vec.filled(64 * 64, 0)], levels: Vec.filled(37 * 37, 0), numbers: Vec.filled(1024, 0), filled: 0, kind: 0, kinds: Vec.filled(1024, 0), orders: Vec.filled<Vec<Step1>>(3 * 25, []), matrices: [], work: Vec.filled(64 * 64 + 64, 0), light: Vec.filled(32 * 32, 0) }
+}
+
+/// Reads a tile: `decode_tile`.
+fn Av1.read_tile(mut v: Av1) fails { Broken } {
+    for p in 0..v.q.planes { for i in 0..v.above[p].len() { v.above[p][i] = 0 } }
+    v.steps = v.h.steps
+    v.delta_lf = [0; 4]
+    v.last_repair = [NO_REPAIR; 3]
+    let size: u64 = if v.q.has_big_blocks { 7 } else { 6 }
+    let step = 1u64 << (size - 2)
+    let row = v.top
+    while row < v.bottom {
+        v.beside = [[0; 32]; 3]
+        let col = v.left
+        while col < v.right {
+            v.reads_deltas = v.h.has_delta_q
+            v.open_square(row, col, step)
+            v.read_repairs(row, col, step)
+            v.partition(row, col, size)?
+            col += step
+        }
+        row += step
+    }
+}
+
+/// `clear_block_decoded_flags`: which samples there are around a square of `size` blocks of 4x4.
+@overflow(wrap)
+fn Av1.open_square(mut v: Av1, row: u64, col: u64, size: u64) {
+    for p in 0..v.q.planes {
+        let (sx, sy) = v.halves(p)
+        let (across, down) = ((v.right - col) >> sx, (v.bottom - row) >> sy)
+        // The first bit is for the column on the left.
+        v.ready[p][0] = (2u64 << std.num.min(across, (size >> sx) + 1)) - 1
+        for y in 0..(size >> sy) + 1 { v.ready[p][y + 1] = if y < down && y < size >> sy { 1 } else { 0 } }
+    }
+}
+
+/// Whether a plane has only half as many samples, across and down: 1 for yes.
+@inline
+fn Av1.halves(v: Av1, p: u64) -> (u64, u64) { if p == 0 { (0, 0) } else { (v.q.sub_x, v.q.sub_y) } }
+
+@inline
+fn Av1.block_at(v: Av1, row: u64, col: u64) -> Av1Block { v.blocks[v.grid[row * v.cols + col]] }
+
+/// Reads how a square is cut into blocks, and these: `decode_partition`.
+fn Av1.partition(mut v: Av1, row: u64, col: u64, size: u64) fails { Broken } {
+    if row >= v.rows || col >= v.cols { return }
+    if size == 2 { return v.block(row, col, 2, 2)? }
+    let half = 1u64 << (size - 3)
+    let (has_rows, has_cols) = (row + half < v.rows, col + half < v.cols)
+    let context: u64 = 0
+    if row > v.top && v.block_at(row - 1, col).wide.to_u64() < size { context += 1 }
+    if col > v.left && v.block_at(row, col - 1).high.to_u64() < size { context += 2 }
+    let (first, n): (u64, u64) = match size { 3 => (AT_PARTITION_8, 4), 4 => (AT_PARTITION_16, 10), 5 => (AT_PARTITION_32, 10), 6 => (AT_PARTITION_64, 10), _ => (AT_PARTITION_128, 8) }
+    let at = first + context * n
+    let how: u64 = if has_rows && has_cols { v.s.read(at, n) } else if has_cols {
+        // What cuts it only one way counts for cutting it both ways, where the lower half is outside.
+        if v.s.bit(v.chance_of(at, n, [2, 3, 4, 6, 7, 9])) == 1 { 3 } else { 1 }
+    } else if has_rows { if v.s.bit(v.chance_of(at, n, [1, 3, 4, 5, 6, 8])) == 1 { 3 } else { 2 } } else { 3 }
+    let (less, quarter) = (size - 1, half >> 1)
+    match how {
+        0 => v.block(row, col, size, size)?
+        1 => {
+            v.block(row, col, size, less)?
+            if has_rows { v.block(row + half, col, size, less)? }
+        }
+        2 => {
+            v.block(row, col, less, size)?
+            if has_cols { v.block(row, col + half, less, size)? }
+        }
+        3 => for i in 0..4u64 { v.partition(row + i / 2 * half, col + i % 2 * half, less)? }
+        4 => {
+            v.block(row, col, less, less)?
+            v.block(row, col + half, less, less)?
+            v.block(row + half, col, size, less)?
+        }
+        5 => {
+            v.block(row, col, size, less)?
+            v.block(row + half, col, less, less)?
+            v.block(row + half, col + half, less, less)?
+        }
+        6 => {
+            v.block(row, col, less, less)?
+            v.block(row + half, col, less, less)?
+            v.block(row, col + half, less, size)?
+        }
+        7 => {
+            v.block(row, col, less, size)?
+            v.block(row, col + half, less, less)?
+            v.block(row + half, col + half, less, less)?
+        }
+        8 => for i in 0..4u64 { if row + i * quarter < v.rows { v.block(row + i * quarter, col, size, size - 2)? } }
+        _ => for i in 0..4u64 { if col + i * quarter < v.cols { v.block(row, col + i * quarter, size - 2, size)? } }
+    }
+}
+
+/// How likely it is that one of some values comes.
+@overflow(wrap)
+fn Av1.chance_of(v: Av1, at: u64, n: u64, values: [u64; 6]) -> u32 {
+    let sum: u32 = 0
+    for i in values {
+        if i >= n { continue }
+        sum += (if i == 0 { 32768u32 } else { v.s.chances[at + i - 1].to_u32() }) - if i + 1 == n { 0 } else { v.s.chances[at + i].to_u32() }
+    }
+    sum
+}
+
+/// The number that the specification has for a size, for tables: `MiSize`.
+priv fn size_number(wide: u64, high: u64) -> u64 {
+    if wide == high { return (wide - 2) * 3 }
+    if high == wide + 1 { return (wide - 2) * 3 + 1 }
+    if wide == high + 1 { return (high - 2) * 3 + 2 }
+    if high > wide { 16 + (wide - 2) * 2 } else { 17 + (high - 2) * 2 }
+}
+
+/// Reads a block and makes its samples: `decode_block`.
+fn Av1.block(mut v: Av1, row: u64, col: u64, wide: u64, high: u64) fails { Broken } {
+    let q = v.q
+    let (across, down) = (1u64 << (wide - 2), 1u64 << (high - 2))
+    let has_colour = q.planes > 1 && !(down == 1 && q.sub_y == 1 && row & 1 == 0) && !(across == 1 && q.sub_x == 1 && col & 1 == 0)
+    // Colours with half as many samples only across would be too narrow.
+    if q.planes > 1 && q.sub_x != q.sub_y && high > wide { fail Broken { why: "a block that is too narrow" } }
+    let n = Now {
+        b: Av1Block { wide: wide.to_u8(), high: high.to_u8(), ..NOBODY1 }, row, col, has_colour,
+        has_above: [row > v.top, has_colour && row > v.top + if q.sub_y == 1 && down == 1 { 1 } else { 0 }],
+        has_left: [col > v.left, has_colour && col > v.left + if q.sub_x == 1 && across == 1 { 1 } else { 0 }], ..NOWHERE
+    }
+    v.now = n
+    v.read_info()?
+    if v.now.b.inks[0] > 0 { v.read_inks(0) }
+    if v.now.b.inks[1] > 0 { v.read_inks(1) }
+    let number = v.blocks.len().to_u32()
+    v.blocks.push(v.now.b)
+    let (right, below) = (std.num.min(col + across, v.cols), std.num.min(row + down, v.rows))
+    for y in row..below { for x in col..right { v.grid[y * v.cols + x] = number } }
+    v.read_cut()
+    if v.now.b.skip { v.forget_levels(across, down) }
+    if v.now.b.is_copy { v.copy_block() }
+    v.fill_block()?
+}
+
+/// `reset_block_context`: there are no coefficients around here.
+fn Av1.forget_levels(mut v: Av1, across: u64, down: u64) {
+    let n = v.now
+    for p in 0..(if n.has_colour { 3u64 } else { 1 }) {
+        let (sx, sy) = v.halves(p)
+        for i in n.col >> sx..n.col + across + sx >> sx { v.above[p][i] = 0 }
+        for i in n.row >> sy..n.row + down + sy >> sy { v.beside[p][i & 31] = 0 }
+    }
+}
+
+/// `intra_frame_mode_info`
+fn Av1.read_info(mut v: Av1) fails { Broken } {
+    let (h, q) = (v.h, v.q)
+    let (row, col, wide, high) = (v.now.row, v.now.col, v.now.b.wide.to_u64(), v.now.b.high.to_u64())
+    let (up, left) = (v.now.has_above[0], v.now.has_left[0])
+    let above = if up { v.block_at(row - 1, col) } else { NOBODY1 }
+    let beside = if left { v.block_at(row, col - 1) } else { NOBODY1 }
+    if h.segment_first { v.read_segment(above, beside)? }
+    let segment = v.now.b.segment.to_u64()
+    let skips: u64 = (if above.skip { 1 } else { 0 }) + if beside.skip { 1 } else { 0 }
+    v.now.b.skip = h.segment_first && h.features[segment] & 64 != 0 || v.s.flag(AT_SKIP + skips * 2)
+    if !h.segment_first { v.read_segment(above, beside)? }
+    let is_lossless = h.lossless[v.now.b.segment.to_u64()]
+    v.read_cdef()
+    let is_square = wide == high && wide == if q.has_big_blocks { 7 } else { 6 }
+    if v.reads_deltas && !(is_square && v.now.b.skip) { v.read_deltas() }
+    v.reads_deltas = false
+    for i in 0..4 { v.now.b.delta_lf[i] = v.delta_lf[i].to_i8() }
+    v.find_steps()
+    if h.has_copies {
+        v.now.b.is_copy = v.s.flag(AT_COPIES)
+        if v.now.b.is_copy { return v.read_move()? }
+    }
+    let kinds: [u64; 13] = [0, 1, 2, 3, 4, 4, 4, 4, 3, 0, 1, 2, 0]
+    let mode = v.s.read(AT_MODE + (kinds[above.mode] * 5 + kinds[beside.mode]) * 13, 13)
+    v.now.b.mode = mode.to_u8()
+    // Smaller ones have only the angles themselves.
+    let is_large = wide + high >= 6
+    if is_large && is_direction(mode) { v.now.angles[0] = v.s.read(AT_ANGLE + (mode - 1) * 7, 7).to_i32() - 3 }
+    if v.now.has_colour {
+        let follows = if is_lossless { wide - q.sub_x <= 2 && high - q.sub_y <= 2 } else { std.num.max(wide, high) <= 5 }
+        let colour = if follows { v.s.read(AT_COLOUR_MODE_CFL + mode * 14, 14) } else { v.s.read(AT_COLOUR_MODE + mode * 13, 13) }
+        v.now.b.colour_mode = colour.to_u8()
+        if colour == 13 {
+            let signs = v.s.read(AT_CFL_SIGNS, 8) + 1
+            let both = [signs / 3, signs % 3]
+            for i in 0..2u64 {
+                if both[i] == 0 { continue }
+                let x = v.s.read(AT_CFL_ALPHA + ((both[i] - 1) * 3 + both[1 - i]) * 16, 16).to_i32() + 1
+                v.now.alphas[i] = if both[i] == 1 { -x } else { x }
+            }
+        }
+        if is_large && is_direction(colour) { v.now.angles[1] = v.s.read(AT_ANGLE + (colour - 1) * 7, 7).to_i32() - 3 }
+    }
+    if is_large && wide <= 6 && high <= 6 && h.has_screen_tools { v.read_palettes(above, beside) }
+    if q.has_filter_intra && mode == 0 && v.now.b.inks[0] == 0 && wide <= 5 && high <= 5 && v.s.flag(AT_FILTERED + size_number(wide, high) * 2) {
+        v.now.filter = v.s.read(AT_FILTER_KIND, 5).to_u8() + 1
+    }
+}
+
+/// `is_directional_mode`
+@inline
+fn is_direction(mode: u64) -> bool { mode >= 1 && mode <= 8 }
+
+/// `intra_segment_id`
+fn Av1.read_segment(mut v: Av1, above: Av1Block, beside: Av1Block) fails { Broken } {
+    if !v.h.has_segments { return }
+    let n = v.now
+    let (up, left) = (n.has_above[0], n.has_left[0])
+    let (a, l) = (above.segment.to_u32(), beside.segment.to_u32())
+    let corner: Option<u32> = if up && left { .Some(v.block_at(n.row - 1, n.col - 1).segment.to_u32()) } else { .None }
+    let guess = if !up { l } else if !left { a } else if corner == .Some(a) { a } else { l }
+    if n.b.skip {
+        v.now.b.segment = guess.to_u8()
+        return
+    }
+    let context: u64 = match corner { .Some(c) => if c == a && c == l { 2 } else if c == a || c == l || a == l { 1 } else { 0 }, .None => 0 }
+    let x = v.s.read(AT_SEGMENT + context * 8, 8).to_u32()
+    // `neg_deinterleave`: small numbers are close to the guess.
+    let most = v.h.last_segment + 1
+    let near = std.num.min(guess, most.saturating_sub(guess + 1))
+    let segment = if guess == 0 { x } else if guess + 1 >= most { most.saturating_sub(x + 1) } else if x <= 2 * near { if x & 1 == 1 { guess + (x + 1) / 2 } else { guess - x / 2 } } else if 2 * guess < most { x } else { most.saturating_sub(x + 1) }
+    if segment >= most { fail Broken { why: "a segment that isn't there" } }
+    v.now.b.segment = segment.to_u8()
+}
+
+/// `read_cdef`: which filter there is for a square of 64 samples.
+fn Av1.read_cdef(mut v: Av1) {
+    let (h, n) = (v.h, v.now)
+    if n.b.skip || h.is_lossless || !v.q.has_cdef || h.has_copies { return }
+    let across = (v.cols + 31) / 32 * 2
+    let (y, x) = (n.row / 16, n.col / 16)
+    if v.cdef_kinds[y * across + x] != 255 { return }
+    let kind = v.s.number(h.cdef_bits).to_u8()
+    for k in y..y + if n.b.high == 7 { 2 } else { 1 } { for i in x..x + if n.b.wide == 7 { 2 } else { 1 } { v.cdef_kinds[k * across + i] = kind } }
+}
+
+/// `read_delta_qindex` and `read_delta_lf`
+fn Av1.read_deltas(mut v: Av1) {
+    let h = v.h
+    let x = v.read_delta(AT_DELTA_Q)
+    if x != 0 { v.steps = std.num.clamp(v.steps + (x << h.delta_q_bits.to_i32()), 1, 255) }
+    if !h.has_delta_lf { return }
+    for i in 0..(if !h.delta_lf_many { 1u64 } else if v.q.planes > 1 { 4u64 } else { 2u64 }) {
+        let x = v.read_delta(AT_DELTA_LF + if h.delta_lf_many { 4 + i * 4 } else { 0 })
+        v.delta_lf[i] = std.num.clamp(v.delta_lf[i] + (x << h.delta_lf_bits.to_i32()), -63, 63)
+    }
+}
+
+fn Av1.read_delta(mut v: Av1, at: u64) -> i32 {
+    let x = v.s.read(at, 4).to_i32()
+    if x == 3 {
+        let bits = v.s.number(3).to_u64() + 1
+        x = v.s.number(bits).to_i32() + (1i32 << bits.to_i32()) + 1
+    }
+    if x != 0 && v.s.number(1) == 1 { -x } else { x }
+}
+
+/// How coarse coefficients are here: `get_dc_quant` and `get_ac_quant`.
+fn Av1.find_steps(mut v: Av1) {
+    let h = v.h
+    let steps = h.steps_of(v.now.b.segment.to_u64(), if h.has_delta_q { v.steps } else { h.steps })
+    for p in 0..v.q.planes {
+        let (a, b) = (std.num.clamp(steps + h.dc_changes[p], 0, 255).to_u64(), std.num.clamp(steps + h.ac_changes[p], 0, 255).to_u64())
+        let both: (i16, i16) = match v.q.depth { 8 => (DC_STEPS[a], AC_STEPS[b]), 10 => (DC_STEPS_DEEP[0][a], AC_STEPS_DEEP[0][b]), _ => (DC_STEPS_DEEP[1][a], AC_STEPS_DEEP[1][b]) }
+        v.now.steps[p] = (both.0.to_i32(), both.1.to_i32())
+    }
+}
+
+/// `read_block_tx_size`: into which transforms a block is cut.
+fn Av1.read_cut(mut v: Av1) {
+    let n = v.now
+    let (wide, high) = (n.b.wide.to_u64(), n.b.high.to_u64())
+    let (across, down) = (1u64 << (wide - 2), 1u64 << (high - 2))
+    let cut = (std.num.min(wide, 6), std.num.min(high, 6))
+    if v.h.lossless[n.b.segment.to_u64()] { cut = (2, 2) } else if v.h.selects && wide + high > 4 {
+        if n.b.is_copy && !n.b.skip {
+            let row = n.row
+            while row < n.row + down {
+                let col = n.col
+                while col < n.col + across {
+                    v.read_cuts(row, col, cut, 0)
+                    col += 1 << (cut.0 - 2)
+                }
+                row += 1 << (cut.1 - 2)
+            }
+            return
+        }
+        if !n.b.is_copy {
+            let context: u64 = 0
+            // Copies count as if they weren't cut.
+            if n.has_above[0] {
+                let b = v.block_at(n.row - 1, n.col)
+                if (if b.is_copy { b.wide } else { v.above_cut[n.col] }).to_u64() >= cut.0 { context += 1 }
+            }
+            if n.has_left[0] {
+                let b = v.block_at(n.row, n.col - 1)
+                if (if b.is_copy { b.high } else { v.beside_cut[n.row & 31] }).to_u64() >= cut.1 { context += 1 }
+            }
+            let depth = std.num.max(cut.0, cut.1) - 2
+            let times = match depth { 1 => v.s.read(AT_DEPTH_8 + context * 2, 2), 2 => v.s.read(AT_DEPTH_16 + context * 3, 3), 3 => v.s.read(AT_DEPTH_32 + context * 3, 3), _ => v.s.read(AT_DEPTH_64 + context * 3, 3) }
+            for _ in 0..times { cut = cut_once(cut) }
+        }
+    }
+    v.now.cut = cut
+    v.note_cut(n.row, n.col, across, down, cut)
+    if n.b.is_copy { v.place_cut(n.row, n.col, across, down, cut) }
+}
+
+/// Notes which transform is where, for `fill_tree`.
+fn Av1.place_cut(mut v: Av1, row: u64, col: u64, across: u64, down: u64, cut: (u64, u64)) {
+    for y in row..std.num.min(row + down, v.rows) { for x in col..std.num.min(col + across, v.cols) { v.cuts[0][y * v.cols + x] = (cut.0 | cut.1 << 4).to_u8() } }
+}
+
+/// `Split_Tx_Size`: the longer side is cut in half, or both.
+priv fn cut_once(cut: (u64, u64)) -> (u64, u64) { if cut.0 > cut.1 { (cut.0 - 1, cut.1) } else if cut.1 > cut.0 { (cut.0, cut.1 - 1) } else { (std.num.max(cut.0 - 1, 2), std.num.max(cut.1 - 1, 2)) } }
+
+/// Notes the transforms for the blocks below and to the right.
+fn Av1.note_cut(mut v: Av1, row: u64, col: u64, across: u64, down: u64, cut: (u64, u64)) {
+    for i in col..std.num.min(col + across, v.cols) { v.above_cut[i] = cut.0.to_u8() }
+    for i in row..row + down { v.beside_cut[i & 31] = cut.1.to_u8() }
+}
+
+/// `read_var_tx_size`: how a copy is cut, which says so step by step.
+fn Av1.read_cuts(mut v: Av1, row: u64, col: u64, cut: (u64, u64), depth: u64) {
+    if row >= v.rows || col >= v.cols { return }
+    let n = v.now
+    let (across, down) = (1u64 << (cut.0 - 2), 1u64 << (cut.1 - 2))
+    if cut != (2, 2) && depth < 2 {
+        let above: u64 = v.above_cut[col].to_u64()
+        if row == n.row {
+            above = if n.has_above[0] { above } else { 6 }
+            if n.has_above[0] {
+                let b = v.block_at(row - 1, col)
+                if b.is_copy && b.skip { above = b.wide.to_u64() }
+            }
+        }
+        let beside: u64 = v.beside_cut[row & 31].to_u64()
+        if col == n.col {
+            beside = if n.has_left[0] { beside } else { 6 }
+            if n.has_left[0] {
+                let b = v.block_at(row, col - 1)
+                if b.is_copy && b.skip { beside = b.high.to_u64() }
+            }
+        }
+        let largest = std.num.min(std.num.max(n.b.wide, n.b.high), 6).to_u64()
+        let context = (if std.num.max(cut.0, cut.1) != largest { 3u64 } else { 0 }) + (6 - largest) * 6 + (if above < cut.0 { 1u64 } else { 0 }) + if beside < cut.1 { 1 } else { 0 }
+        if v.s.flag(AT_CUTS + context * 2) {
+            let next = cut_once(cut)
+            let y = row
+            while y < row + down {
+                let x = col
+                while x < col + across {
+                    v.read_cuts(y, x, next, depth + 1)
+                    x += 1 << (next.0 - 2)
+                }
+                y += 1 << (next.1 - 2)
+            }
+            return
+        }
+    }
+    v.now.cut = cut
+    v.note_cut(row, col, across, down, cut)
+    v.place_cut(row, col, across, down, cut)
+}
+
+// --- Palettes -----------------------------------------------------------------------------------
+
+/// `palette_mode_info`
+fn Av1.read_palettes(mut v: Av1, above: Av1Block, beside: Av1Block) {
+    let n = v.now
+    let depth = v.q.depth
+    let kind = (n.b.wide + n.b.high).to_u64() - 6
+    let palette = Palette { inks: [[0; 8]; 3] }
+    if n.b.mode == 0 {
+        let context: u64 = (if above.inks[0] > 0 { 1 } else { 0 }) + if beside.inks[0] > 0 { 1 } else { 0 }
+        if v.s.flag(AT_PALETTE + (kind * 3 + context) * 2) {
+            let count = v.s.read(AT_PALETTE_SIZE + kind * 7, 7) + 2
+            v.now.b.inks[0] = count.to_u8()
+            palette.inks[0] = v.read_colours(0, count, above, beside)
+        }
+    }
+    if n.has_colour && n.b.colour_mode == 0 && v.s.flag(AT_COLOUR_PALETTE + if v.now.b.inks[0] > 0 { 2 } else { 0 }) {
+        let count = v.s.read(AT_COLOUR_PALETTE_SIZE + kind * 7, 7) + 2
+        v.now.b.inks[1] = count.to_u8()
+        palette.inks[1] = v.read_colours(1, count, above, beside)
+        // The second colour is on its own, or goes by steps with a sign.
+        if v.s.number(1) == 1 {
+            let bits = depth - 4 + v.s.number(2).to_u64()
+            palette.inks[2][0] = v.s.number(depth).to_i16()
+            for i in 1..count {
+                let by = v.s.number(bits).to_i32()
+                if by != 0 && v.s.number(1) == 1 { by = -by }
+                palette.inks[2][i] = ((palette.inks[2][i - 1].to_i32() + by) & ((1i32 << depth.to_i32()) - 1)).to_i16()
+            }
+        } else { for i in 0..count { palette.inks[2][i] = v.s.number(depth).to_i16() } }
+    }
+    if v.now.b.inks != [0; 2] {
+        v.now.palette = palette
+        v.now.b.palette = v.palettes.len().to_u32()
+        v.palettes.push(palette)
+    }
+}
+
+/// Reads the colours of a plane, from small to large: some are those of the blocks around, and the others go by steps.
+fn Av1.read_colours(mut v: Av1, p: u64, count: u64, above: Av1Block, beside: Av1Block) -> [i16; 8] {
+    let depth = v.q.depth
+    let known: Vec<i16> = []
+    // `get_palette_cache`: nothing comes from another row of squares.
+    if v.now.row % 16 != 0 { for i in 0..above.inks[p].to_u64() { known.push(v.palettes[above.palette].inks[p][i]) } }
+    for i in 0..beside.inks[p].to_u64() { known.push(v.palettes[beside.palette].inks[p][i]) }
+    known.sort()
+    known.dedup()
+    let out: Vec<i16> = []
+    for x in known {
+        if out.len() == count { break }
+        if v.s.number(1) == 1 { out.push(x) }
+    }
+    if out.len() < count {
+        let last = v.s.number(depth)
+        out.push(last.to_i16())
+        if out.len() < count {
+            let bits = depth - 3 + v.s.number(2).to_u64()
+            let most = (1u32 << depth.to_u32()) - 1
+            while out.len() < count {
+                last = std.num.min(last + v.s.number(bits) + if p == 0 { 1 } else { 0 }, most)
+                out.push(last.to_i16())
+                // As many bits as what is left can need.
+                let left = most - last + if p == 0 { 0 } else { 1 }
+                bits = std.num.min(bits, doublings(1, left.to_u64()))
+            }
+        }
+    }
+    out.sort()
+    let inks = [0i16; 8]
+    for i in 0..count { inks[i] = out[i] }
+    inks
+}
+
+/// `palette_tokens`: which colour each sample has, from corner to corner. `k` is 0 for brightness and 1 for colours.
+@overflow(wrap)
+fn Av1.read_inks(mut v: Av1, k: u64) {
+    let n = v.now
+    let count = n.b.inks[k].to_u64()
+    let (sx, sy) = v.halves(k)
+    let (wide, high) = (1u64 << n.b.wide.to_u64() >> sx, 1u64 << n.b.high.to_u64() >> sy)
+    let (across, down) = (std.num.min(1u64 << n.b.wide.to_u64(), (v.cols - n.col) * 4) >> sx, std.num.min(1u64 << n.b.high.to_u64(), (v.rows - n.row) * 4) >> sy)
+    if wide < 4 {
+        wide += 2
+        across += 2
+    }
+    if high < 4 {
+        high += 2
+        down += 2
+    }
+    let starts: [[u64; 7]; 2] = [[AT_INK_2, AT_INK_3, AT_INK_4, AT_INK_5, AT_INK_6, AT_INK_7, AT_INK_8], [AT_COLOUR_INK_2, AT_COLOUR_INK_3, AT_COLOUR_INK_4, AT_COLOUR_INK_5, AT_COLOUR_INK_6, AT_COLOUR_INK_7, AT_COLOUR_INK_8]]
+    let at = starts[k][count - 2]
+    v.room.inks[k][0] = v.s.below(count.to_u32()).to_u8()
+    for i in 1..across + down - 1 {
+        let x = std.num.min(i, across - 1)
+        let last = if i + 1 > down { i + 1 - down } else { 0 }
+        loop {
+            let (order, context) = ink_order(v.room.inks[k], (i - x) * 64 + x, i > x, x > 0)
+            v.room.inks[k][(i - x) * 64 + x] = order[v.s.read(at + context * count, count)]
+            if x == last { break }
+            x -= 1
+        }
+    }
+    // Outside of the picture it goes on like at its edge.
+    for y in 0..down { for x in across..wide { v.room.inks[k][y * 64 + x] = v.room.inks[k][y * 64 + across - 1] } }
+    for y in down..high { for x in 0..wide { v.room.inks[k][y * 64 + x] = v.room.inks[k][(down - 1) * 64 + x] } }
+}
+
+/// `get_palette_color_context`: the colours from the likeliest on, by those above and to the left, and how much these agree.
+@overflow(wrap)
+priv fn ink_order(map: [u8], at: u64, has_above: bool, has_left: bool) -> ([u8; 8], u64) {
+    let order: [u8; 8] = [0, 1, 2, 3, 4, 5, 6, 7]
+    let near: [(u8, u32); 3] = [(0, 0); 3]
+    let count: u64 = 0
+    // The ones on both sides count twice, and that in the corner once.
+    for (is_there, back, worth) in [(has_left, 1u64, 2u32), (has_above && has_left, 65, 1), (has_above, 64, 2)] {
+        if !is_there { continue }
+        let ink = map[at - back]
+        let i: u64 = 0
+        while i < count && near[i].0 != ink { i += 1 }
+        near[i] = (ink, near[i].1 + worth)
+        if i == count { count += 1 }
+    }
+    // Of those that count as much, the first in the palette is first.
+    for i in 1..count {
+        let k = i
+        while k > 0 && (near[k].1 > near[k - 1].1 || near[k].1 == near[k - 1].1 && near[k].0 < near[k - 1].0) {
+            let x = near[k]
+            near[k] = near[k - 1]
+            near[k - 1] = x
+            k -= 1
+        }
+    }
+    for i in 0..count {
+        let k: u64 = i
+        while order[k] != near[i].0 { k += 1 }
+        while k > i {
+            order[k] = order[k - 1]
+            k -= 1
+        }
+        order[i] = near[i].0
+    }
+    // `Palette_Color_Context`
+    let context: u64 = match near[0].1 + 2 * near[1].1 + 2 * near[2].1 { 2 => 0, 5 => 4, 6 => 3, 7 => 2, _ => 1 }
+    (order, context)
+}

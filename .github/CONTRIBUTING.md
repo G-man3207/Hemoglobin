@@ -13,7 +13,7 @@ Thank you for helping. One person looks at everything that comes in, and these r
 - One change each, with a test that fails without it.
 - `blood check && blood lint && blood test` passes.
 - You can have three open at a time.
-- Workflows wait until the maintainer starts them. That is so for everybody.
+- No workflow runs on a pull request from outside. The maintainer runs the checks.
 - Changes to `.github/` need an issue in which we agreed on them. Without one they are closed.
 - What you send is under the [GPL, version 3](../LICENSE), like the rest.
 

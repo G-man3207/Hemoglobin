@@ -116,12 +116,15 @@ pub enum Moment { ResponseStart, ResponseEnd, Interactive, LoadedStart, LoadedEn
 /// Fills in what the browser said about the page. The page calls it when `In.Open` came.
 pub fn opened(mut p: page.Page) {
     p.web.api.history_length = p.opening.history_length
+    p.web.api.first_entry = p.opening.entries.get_cloned(p.opening.entry.to_u64())
     p.web.api.state = .None
     open_storages(mut p)
     p.web.api.name = p.opening.name.clone()
     if p.opening.has_opener && !has_window(p, page.OPENER) { p.web.api.windows.push(Opened { id: page.OPENER }) }
     if p.opening.kind == .Worker { become_worker(mut p) } else { for name in ["WorkerNavigator", "WorkerLocation", "FileReaderSync"] { hide_global(mut p, name) } }
     if p.opening.trusted { for i in 0..PARTS.len() { if PARTS[i].trusted { add_globals(mut p, i) } } }
+    // Scripts may have looked at the window before this document came into it.
+    tell_entries(mut p, "read", [js.TRUE])
 }
 
 /// Notes that something happened to the page just now.
@@ -223,7 +226,12 @@ priv fn window_do(mut p: page.Page, f: WindowDo, a: js.Args) -> js.Value fails {
             let _ = js.call(mut p, f, js.UNDEFINED, [])?
         }
         .Print => { if !is_forbidden(p, "allow-modals") { p.print()? } }
-        .Blur | .Stop | .MoveTo | .MoveBy | .ResizeTo | .ResizeBy | .CaptureEvents | .ReleaseEvents => {}
+        .Stop => {
+            stop_going(mut p, false)
+            p.loader.leaving = .None
+            p.out.push(.Halt)
+        }
+        .Blur | .MoveTo | .MoveBy | .ResizeTo | .ResizeBy | .CaptureEvents | .ReleaseEvents => {}
         .Close => p.out.push(.Close)
         .Open => { return open_window(mut p, a)? }
         .Scroll | .ScrollTo | .ScrollBy => {
@@ -447,13 +455,7 @@ priv fn window_help(mut p: page.Page, f: WindowHelper, a: js.Args) -> js.Value f
     }
 }
 
-priv fn new_uuid(mut p: page.Page) -> str {
-    let b = random_bytes(mut p, 16)
-    b[6] = b[6] & 0x0F | 0x40
-    b[8] = b[8] & 0x3F | 0x80
-    let id = std.enc.hex_str(b)
-    "${id[..8]}-${id[8..12]}-${id[12..16]}-${id[16..20]}-${id[20..]}"
-}
+priv fn new_uuid(mut p: page.Page) -> str { page.uuid_of(random_bytes(mut p, 16)) }
 
 /// Whether nobody on the way could change this page, or one around it. A page without a server is as safe as whoever made it.
 pub fn is_secure(p: page.Page) -> bool {
@@ -510,21 +512,37 @@ priv fn go_there(mut p: page.Page, to: url.Url, replace: bool, referrer: str, po
         })
         return false
     }
-    let old = parse_url(page_address(p))
-    if to.fragment.is_some() && old is .Some(o) && o.without_fragment() == to.without_fragment() {
-        if address.len() > MAX_ADDRESS { return true }
-        let again = replace || o.text() == address
-        move_to(mut p, address, .None, again)
-        p.web.api.state = .Some(js.NULL)
-        if o.text() != address { fragment_changed(mut p, o.text(), address) }
-        scroll_to_fragment(mut p, to.fragment ?? "")
-        return true
-    }
+    if moves_within(mut p, to, replace) { return true }
     p.leave(page.Navigation {
         url: address, method: "GET", body: [], content_type: "", replace, new_tab: false, reload: false,
         by_user: user_is_active(p), referrer: referrer.clone(), policy: policy.clone(),
     })
     false
+}
+
+/// Goes to an address if that is a place in this document, and answers whether it is.
+fn moves_within(mut p: page.Page, to: url.Url, replace: bool) -> bool {
+    let o = parse_url(page_address(p)) ?? return false
+    if to.fragment.is_none() || o.without_fragment() != to.without_fragment() { return false }
+    let address = to.text()
+    if address.len() > MAX_ADDRESS { return true }
+    let again = replace || o.text() == address
+    if !may_go(mut p, if again { "replace" } else { "push" }, address, true) { return true }
+    // The new entry keeps what the old one did, unless somebody says something else.
+    let kept: Option<Vec<u8>> = if p.opening.entries.get_cloned(p.opening.entry.to_u64()) is .Some(e) { e.state.clone() } else { .None }
+    move_to(mut p, address, .None, again)
+    if kept.is_some() { keep_state(mut p, p.opening.entry.to_u64(), move kept) }
+    p.web.api.state = .Some(js.NULL)
+    has_moved(mut p, again)
+    fragment_changed(mut p, o.text(), address)
+    scroll_to_fragment(mut p, to.fragment ?? "")
+    true
+}
+
+/// Another window of this process wants this one to go somewhere.
+pub fn led(mut p: page.Page, move n: page.Navigation) {
+    if n.method == "GET" && !n.reload && parse_url(n.url) is .Some(u) && moves_within(mut p, u, n.replace) { return }
+    p.leave(move n)
 }
 
 /// The browser takes no longer ones.
@@ -535,8 +553,25 @@ const MAX_STATE: u64 = 32 * 1024 * 1024
 /// The document has another address now.
 priv fn move_to(mut p: page.Page, address: str, state: Option<Vec<u8>>, replace: bool) {
     p.opening.url = address.clone()
-    if !replace { p.web.api.history_length = std.num.min(p.web.api.history_length + 1, 50) }
-    p.out.push(.History { url: address.clone(), state: state.clone(), replace })
+    if !replace {
+        p.web.api.history_length = std.num.min(p.web.api.history_length + 1, 50)
+        p.tell_scroll()
+    }
+    let (key, id) = (new_uuid(mut p), new_uuid(mut p))
+    let at = p.opening.entry.to_u64()
+    if p.opening.entries.is_empty() {
+        // An empty page that a window begins with has none.
+    } else if replace && at < p.opening.entries.len() {
+        key = p.opening.entries[at].key.clone()
+        p.opening.entries[at] = page.Entry { key: key.clone(), id: id.clone(), url: address.clone() }
+    } else {
+        p.opening.entries.truncate(at + 1)
+        p.opening.entries.push(page.Entry { key: key.clone(), id: id.clone(), url: address.clone() })
+        // As many as the browser keeps.
+        if p.opening.entries.len() > 50 { let _ = p.opening.entries.try_remove(0) }
+        p.opening.entry = (p.opening.entries.len() - 1).to_u32()
+    }
+    p.out.push(.History { url: address.clone(), state: state.clone(), replace, key, id })
 }
 
 /// `history.state`: the same object as long as the entry stays the same.
@@ -558,11 +593,8 @@ priv fn change_history(mut p: page.Page, a: js.Args) fails { js.Throw } {
     if !p.vm.arg(a, 1).is_undefined() {
         let text = text_arg(mut p, a, 1)?
         let new = resolve(p, text)
-        let old = parse_url(address)
         // Only the path and what follows may change, or a page could pretend to be another site.
-        let fits = new is .Some(n) && old is .Some(o) && n.scheme == o.scheme && n.username == o.username
-            && n.password == o.password && n.host == o.host && n.port == o.port
-        if !fits {
+        if !(new is .Some(n) && can_become(p, n)) {
             let name = if replace { "replaceState" } else { "pushState" }
             fail dom_error(
                 mut p, "SecurityError",
@@ -572,8 +604,10 @@ priv fn change_history(mut p: page.Page, a: js.Args) fails { js.Throw } {
         if new is .Some(n) { address = n.text() }
         if address.len() > MAX_ADDRESS { fail dom_error(mut p, "DataCloneError", "The address is too long.") }
     }
+    if !p.web.hooks[Hook.index(.Navigates)].is_undefined() && !may_go(mut p, if replace { "replace" } else { "push" }, address, true, .Some(packed.bytes.clone())) { return }
     move_to(mut p, address, .Some(packed.bytes.clone()), replace)
     p.web.api.state = .Some(unpack(mut p, packed) ?? js.NULL)
+    has_moved(mut p, replace)
 }
 
 /// The user went back or forward within the document: `In.Traverse`.

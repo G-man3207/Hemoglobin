@@ -21,7 +21,7 @@ A web browser written from scratch in [Blood](https://blood-lang.org), for Linux
 | `engine/html/` | `html` | Parsing and printing HTML |
 | `engine/css/` | `css` | Stylesheets, selectors, computed styles |
 | `engine/font/` | `font` | Font files, shaping, glyph pixels |
-| `engine/paint/` | `paint` | Drawing into memory |
+| `engine/paint/` | `paint` | Drawing into memory, or onto paper as a PDF |
 | `engine/layout/` | `layout` | Where everything goes, hit testing, painting the page |
 | `engine/url/` | `url` | Web addresses |
 | `engine/web/` | `web` | What scripts see of the page: `document`, events, `fetch` |

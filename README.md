@@ -12,7 +12,7 @@ It is made for people and for agents. People get a small, quiet window. Agents g
 
 ## Build
 
-Needs [Blood](https://blood-lang.org) 0.0.22; `workspace.blood` picks the version.
+Needs [Blood](https://blood-lang.org) 0.0.23; `workspace.blood` picks the version.
 
     blood pkg fetch
     blood build hemo.main -o ./hemo
@@ -49,22 +49,26 @@ Every command prints what an agent, or a person at a terminal, wants to know nex
     main:
       heading 1 "Todos"
       form:
-        textbox "What needs doing?" e13
-        button "Add" e14
+        textbox "What needs doing?" e1
+        button "Add" e2
       2 left
 
     > fill
-    - textbox "What needs doing?" e13
-    + textbox "What needs doing?" e13 = "Buy bread" (focused)
+    ~ textbox "What needs doing?" e1 = "Buy bread"
 
     > press
+    ~ textbox "What needs doing?" e1
+    + checkbox "Buy bread" e3
     - 2 left
-    + checkbox "Buy bread" e43
     + 3 left
+    sent: POST /api/todos 201
 
-- `e13` is a reference. Commands also take a CSS selector, `"text=Add"`, or a point of a screenshot such as `120,300`.
+- Answers tell what is new since the last one: `+` came, `-` went, and `~` is different now. Where the focus went is told when it isn't where the command was.
+- `e1` is a reference. It never means another thing later, and stays when the page makes the same thing anew. Commands also take a CSS selector, `"text=Add"`, or a point of a screenshot such as `120,300`.
 - Actions go the way of a real mouse and keyboard. What a person couldn't click, because it is hidden, disabled or covered, is refused with the reason.
-- Answers end with what went wrong meanwhile: errors in the console, failed requests, dialogs, crashes. The exit status is 1 when a step failed.
+- Lines with `!` say what went wrong meanwhile: errors in the console, failed requests with what the server said, a lost focus, a page that scrolls sideways, dialogs, crashes. The exit status is 1 when a step failed.
+- `hemo audit` finds what the text can't show: things that are covered, cut off, hard to read, too small, broken or without a name. `hemo resize 390 844 then audit` does it for a phone.
+- `hemo network /api` shows what was sent there and what came back, and the messages of a WebSocket. `hemo location America/New_York then reload` shows the page as people there see it.
 - The first command starts a browser in the background, and the next ones use it. `--once` leaves nothing running, for scripts and CI. `--session NAME` keeps several apart.
 - `hemo open URL then pdf page.pdf` prints, with what `@media print` and `@page` say.
 - A PDF file is a page, too: `snapshot` gives its text and links, page by page, and `pdf` saves the file itself.

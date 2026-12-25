@@ -1,0 +1,691 @@
+namespace media
+
+// How the samples of a picture come about: from other pictures, from the samples around them, and from coefficients.
+// When all are there, the edges between blocks are smoothed.
+
+// --- From other pictures ------------------------------------------------------------------------
+
+/// Takes the samples of a macroblock from the pictures it points into: clause 8.4.2.
+@overflow(wrap)
+fn H264.compensate(mut h: H264, m: Here, pps: Pps, s: Slice) {
+    let w = h.wide * 4
+    let (i, j) = ((m.y * w + m.x) * 4, (m.y * w + m.x * 2))
+    // What moves the same way is taken at once: within a quarter, beside another one, and above it.
+    let even = [true; 4]
+    let (beside, above) = (true, true)
+    for l in 0..2 {
+        let v = [STILL; 4]
+        let r = [0i8; 4]
+        for q in 0..4 {
+            let a = i + q / 2 * 2 * w + q % 2 * 2
+            v[q] = h.now.moves[l][a]
+            r[q] = h.now.indices[l][j + q / 2 * h.wide * 2 + q % 2]
+            if h.now.moves[l][a + 1] != v[q] || h.now.moves[l][a + w] != v[q] || h.now.moves[l][a + w + 1] != v[q] { even[q] = false }
+        }
+        beside = beside && v[0] == v[1] && v[2] == v[3] && r[0] == r[1] && r[2] == r[3]
+        above = above && v[0] == v[2] && v[1] == v[3] && r[0] == r[2] && r[1] == r[3]
+    }
+    if even[0] && even[1] && even[2] && even[3] && (beside || above) {
+        let (wide, tall): (u64, u64) = (if beside { 4 } else { 2 }, if above { 4 } else { 2 })
+        if beside && above { h.pic.flags[m.at] |= EVEN }
+        h.move_part(m, pps, s, 0, 0, wide, tall)
+        if !beside { h.move_part(m, pps, s, 2, 0, wide, tall) }
+        if !above { h.move_part(m, pps, s, 0, 2, wide, tall) }
+        return
+    }
+    for q in 0..4 {
+        let (x, y) = (q % 2 * 2, q / 2 * 2)
+        if even[q] { h.move_part(m, pps, s, x, y, 2, 2) } else { for k in 0..4 { h.move_part(m, pps, s, x + k % 2, y + k / 2, 1, 1) } }
+    }
+}
+
+/// How one or two guesses become samples: `(a * by.0 + b * by.1 + round >> shift) + plus`.
+@derive(Copy)
+priv struct Join {
+    by: (i32, i32)
+    round: i32
+    shift: i32
+    plus: i32
+}
+
+/// Takes one part, of which the size is in blocks of 4 samples.
+@overflow(wrap)
+priv fn H264.move_part(mut h: H264, m: Here, pps: Pps, s: Slice, bx: u64, by: u64, wide: u64, tall: u64) {
+    let (x, y) = (m.x * 4 + bx, m.y * 4 + by)
+    let (i, j) = (y * h.wide * 4 + x, y / 2 * h.wide * 2 + x / 2)
+    let (stride, stride2) = (h.stride(0), h.stride(1))
+    let (first, first2, next) = (h.origin(0), h.origin(1), h.next_plane())
+    let n: u64 = 0
+    let indices = [0u64; 2]
+    let last: u64 = 0
+    for l in 0..2 {
+        let index = h.now.indices[l][j]
+        if index < 0 { continue }
+        indices[n] = index.to_u64()
+        last = l
+        let (dx, dy) = (h.now.moves[l][i].x.to_i64(), h.now.moves[l][i].y.to_i64())
+        let from = h.lists[l][index.to_u64()]
+        let at = first + near(y * 4, dy >> 2, h.high * 16, tall * 4, MARGIN) * stride + near(x * 4, dx >> 2, h.wide * 16, wide * 4, MARGIN)
+        between(h.kept[from].planes[0], stride, at, (dx & 3).to_u64(), (dy & 3).to_u64(), tall * 4, mut h.guess[n])
+        let at = first2 + near(y * 2, dy >> 3, h.high * 8, tall * 2, MARGIN / 2) * stride2 + near(x * 2, dx >> 3, h.wide * 8, wide * 2, MARGIN / 2)
+        between_colours(h.kept[from].planes[1], stride2, at, next, (dx & 7).to_i32(), (dy & 7).to_i32(), tall * 2, mut h.guess[n])
+        n += 1
+    }
+    let how = [Join { by: (1, 0), round: 0, shift: 0, plus: 0 }; 3]
+    for p in 0..3 { how[p] = if n == 2 { h.join_two(pps, s, indices, p) } else { join_one(pps, s, last, indices[0], p) } }
+    join(mut h.now.planes[0], first + y * 4 * stride + x * 4, 0, stride, wide * 4, tall * 4, h.guess[0], h.guess[1], how[0], how[0])
+    join(mut h.now.planes[1], first2 + y * 2 * stride2 + x * 2, next, stride2, wide * 2, tall * 2, h.guess[0], h.guess[1], how[1], how[2])
+}
+
+/// Where a part comes from that starts at `at` and moves by `by`. Far outside a picture of `size` everything looks like
+/// its edge, so the margin is enough. What is before the picture wraps around, until the origin is added.
+@inline
+@overflow(wrap)
+priv fn near(at: u64, by: i64, size: u64, part: u64, margin: u64) -> u64 {
+    std.num.clamp(at.to_i64() + by, 2 - margin.to_i64(), (size + margin - part - 3).to_i64()).to_u64()
+}
+
+/// The weights of a single guess: clause 8.4.3.
+priv fn join_one(pps: Pps, s: Slice, l: u64, index: u64, p: u64) -> Join {
+    if s.weights[l].len() <= index || !(s.kind == .P && pps.weighs_p || s.kind == .B && pps.weighs_b == 1) { return Join { by: (1, 0), round: 0, shift: 0, plus: 0 } }
+    let w = s.weights[l][index]
+    let log = s.log[if p == 0 { 0 } else { 1 }]
+    Join { by: (w.by[p], 0), round: if log > 0 { 1i32 << (log - 1) } else { 0 }, shift: log, plus: w.plus[p] }
+}
+
+priv fn H264.join_two(h: H264, pps: Pps, s: Slice, indices: [u64; 2], p: u64) -> Join {
+    let mean = Join { by: (1, 1), round: 1, shift: 1, plus: 0 }
+    if pps.weighs_b == 1 {
+        if s.weights[0].len() <= indices[0] || s.weights[1].len() <= indices[1] { return mean }
+        let (a, b) = (s.weights[0][indices[0]], s.weights[1][indices[1]])
+        let log = s.log[if p == 0 { 0 } else { 1 }]
+        return Join { by: (a.by[p], b.by[p]), round: 1i32 << log, shift: log + 1, plus: a.plus[p] + b.plus[p] + 1 >> 1 }
+    }
+    if pps.weighs_b == 0 { return mean }
+    let (first, second) = (h.lists[0][indices[0]], h.lists[1][indices[1]])
+    if h.kept[first].mark == .Long || h.kept[second].mark == .Long { return mean }
+    let .Some(share) = h.share(first, second) else { return mean }
+    let by = share >> 2
+    if by < -64 || by > 128 || by == 32 { mean } else { Join { by: (64 - by, by), round: 32, shift: 6, plus: 0 } }
+}
+
+@inline(always)
+priv fn wide16(v: simd<u8, 16>) -> simd<i16, 16> { std.simd.i16x16.widen_u8(v) }
+
+@inline(always)
+priv fn row(p: [u8], at: u64) -> simd<i16, 16> { wide16(std.simd.u8x16.load(p, at)) }
+
+@inline(always)
+priv fn choose(m: simd<bool, 16>, a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> { std.simd.i16x16.select(m, a, b) }
+
+@inline(always)
+priv fn many(x: i32) -> simd<i16, 16> { std.simd.i16x16.splat(x.to_i16()) }
+
+@inline(always)
+priv fn limited_row(v: simd<i16, 16>) -> simd<i16, 16> { v.max(many(0)).min(many(255)) }
+
+/// Numbers from 0 to 255 as bytes.
+@inline(always)
+priv fn bytes_of(v: simd<i16, 16>) -> simd<u8, 16> {
+    let from = v.to_array()
+    let to = [0u8; 16]
+    for i in 0..16 { to[i] = from[i].to_u8() }
+    std.simd.u8x16.from_array(to)
+}
+
+/// What lies between the two in the middle of six samples, 32 times as large.
+@inline(always)
+@overflow(wrap)
+priv fn six(a: simd<i16, 16>, b: simd<i16, 16>, c: simd<i16, 16>, d: simd<i16, 16>, e: simd<i16, 16>, f: simd<i16, 16>) -> simd<i16, 16> {
+    ((c + d << 2) - (b + e)) * many(5) + a + f
+}
+
+@inline(always)
+priv fn across(p: [u8], at: u64) -> simd<i16, 16> { six(row(p, at - 2), row(p, at - 1), row(p, at), row(p, at + 1), row(p, at + 2), row(p, at + 3)) }
+
+@inline(always)
+@overflow(wrap)
+priv fn rounded(v: simd<i16, 16>) -> simd<i16, 16> { limited_row(v + many(16) >> 5) }
+
+@inline(always)
+@overflow(wrap)
+priv fn mean(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> { a + b + many(1) >> 1 }
+
+/// Takes brightness between the samples of a picture, `fx` and `fy` quarters from the one at `at`, in rows of 16:
+/// clause 8.4.2.2.1.
+@overflow(wrap)
+priv fn between(p: [u8], stride: u64, at: u64, fx: u64, fy: u64, rows: u64, mut out: [u8]) {
+    let (right, below) = (fx / 3, fy / 3 * stride)
+    if fy == 0 {
+        for y in 0..rows {
+            let i = at + y * stride
+            let v = if fx == 0 { row(p, i) } else { rounded(across(p, i)) }
+            if fx & 1 != 0 { v = mean(v, row(p, i + right)) }
+            bytes_of(v).store(mut out, y * 16)
+        }
+        return
+    }
+    if fx == 2 || fy == 2 && fx != 0 {
+        // First the ones between two in a row, and then between those.
+        let start = at - stride * 2
+        let (a, b, c, d, e) = (across(p, start), across(p, start + stride), across(p, start + stride * 2), across(p, start + stride * 3), across(p, start + stride * 4))
+        for y in 0..rows {
+            let f = across(p, start + (y + 5) * stride)
+            let (outer, near, inner) = (a + f, b + e, c + d)
+            // `outer - near * 5 + inner * 20 + 512 >> 10` without larger numbers.
+            let v = limited_row(((outer - near >> 2).sat_sub(near).sat_add(inner) >> 2) + inner + many(32) >> 6)
+            if fx != 2 {
+                let i = at + y * stride + right
+                v = mean(v, rounded(six(row(p, i - stride * 2), row(p, i - stride), row(p, i), row(p, i + stride), row(p, i + stride * 2), row(p, i + stride * 3))))
+            } else if fy != 2 { v = mean(v, rounded(if fy == 1 { c } else { d })) }
+            bytes_of(v).store(mut out, y * 16)
+            a = b
+            b = c
+            c = d
+            d = e
+            e = f
+        }
+        return
+    }
+    let start = at + right - stride * 2
+    let (a, b, c, d, e) = (row(p, start), row(p, start + stride), row(p, start + stride * 2), row(p, start + stride * 3), row(p, start + stride * 4))
+    for y in 0..rows {
+        let f = row(p, start + (y + 5) * stride)
+        let v = rounded(six(a, b, c, d, e, f))
+        if fx != 0 { v = mean(v, rounded(across(p, at + y * stride + below))) } else if fy & 1 != 0 { v = mean(v, if fy == 1 { c } else { d }) }
+        bytes_of(v).store(mut out, y * 16)
+        a = b
+        b = c
+        c = d
+        d = e
+        e = f
+    }
+}
+
+/// The same for both colours at once, in eighths: clause 8.4.2.2.2. The second one is `next` behind the first.
+@overflow(wrap)
+priv fn between_colours(p: [u8], stride: u64, at: u64, next: u64, x: i32, y: i32, rows: u64, mut out: [u8]) {
+    let (a, b, c, d) = (many((8 - x) * (8 - y)), many(x * (8 - y)), many((8 - x) * y), many(x * y))
+    let (left, right) = (both(p, at, next), both(p, at + 1, next))
+    for i in 0..rows {
+        let from = at + (i + 1) * stride
+        let (left2, right2) = (both(p, from, next), both(p, from + 1, next))
+        let v = if x | y == 0 { left } else { bytes_of(wide16(left) * a + wide16(right) * b + wide16(left2) * c + wide16(right2) * d + many(32) >> 6) }
+        v.store(mut out, 256 + i * 16)
+        left = left2
+        right = right2
+    }
+}
+
+/// Eight samples at one place, and eight that are `next` behind.
+@inline(always)
+@overflow(wrap)
+priv fn both(p: [u8], at: u64, next: u64) -> simd<u8, 16> { std.simd.u8x16.select(before(8), std.simd.u8x16.load(p, at), std.simd.u8x16.load(p, at + next - 8)) }
+
+/// Which of 16 lanes come before `n`.
+@inline(always)
+priv fn before(n: u64) -> simd<bool, 16> { std.simd.u8x16.from_array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]) < std.simd.u8x16.splat(n.to_u8()) }
+
+/// One number for the first eight lanes, and one for the others.
+@inline(always)
+priv fn halves(x: i32, y: i32) -> simd<i16, 16> { std.simd.i16x16.select(before(8), many(x), many(y)) }
+
+/// Puts a part into the picture. With colours the first one is in the first half of each row of the guesses, and goes to
+/// `at`, and the second one is in the other half, and goes `next` behind.
+@overflow(wrap)
+priv fn join(mut plane: [u8], at: u64, next: u64, stride: u64, wide: u64, tall: u64, a: [u8], b: [u8], how: Join, second: Join) {
+    let inside = before(wide)
+    let from: u64 = if next == 0 { 0 } else { 256 }
+    let is_plain = how.by.1 == 0 && how.by.0 == 1 && how.plus == 0 && how.shift == 0 && second.by.0 == 1 && second.plus == 0
+    let (wa, wb) = (halves(how.by.0, second.by.0), halves(how.by.1, second.by.1))
+    let (round, plus) = (many(how.round), halves(how.plus, second.plus))
+    for y in 0..tall {
+        let (i, t) = (at + y * stride, from + y * 16)
+        let v = std.simd.u8x16.load(a, t)
+        if !is_plain { v = bytes_of(limited_row((wide16(v) * wa + row(b, t) * wb + round >> how.shift.to_i16()) + plus)) }
+        std.simd.u8x16.select(inside, v, std.simd.u8x16.load(plane, i)).store(mut plane, i)
+        if next > 0 { std.simd.u8x16.select(inside, end(v), std.simd.u8x16.load(plane, i + next)).store(mut plane, i + next) }
+    }
+}
+
+// --- From the samples around --------------------------------------------------------------------
+
+/// Makes the samples of a macroblock: those that aren't taken from other pictures, and what the coefficients add.
+fn H264.reconstruct(mut h: H264, m: Here, pps: Pps, b: Block) {
+    let stride = h.stride(0)
+    let at = h.origin(0) + (m.y * stride + m.x) * 16
+    let coded = h.pic.coded[m.at]
+    // Whether the samples around may be used.
+    let w = h.wide
+    let left = m.left && (!pps.keeps_intra || h.pic.flags[m.at - 1] & INTRA != 0)
+    let up = m.up && (!pps.keeps_intra || h.pic.flags[m.at - w] & INTRA != 0)
+    let up_right = m.up_right && (!pps.keeps_intra || h.pic.flags[m.at - w + 1] & INTRA != 0)
+    let up_left = m.up_left && (!pps.keeps_intra || h.pic.flags[m.at - w - 1] & INTRA != 0)
+    if b.kind == .Whole { guess_square(mut h.now.planes[0], at, stride, 16, b.mode, left, up) }
+    let size: u64 = if b.big { 2 } else { 1 }
+    let k: u64 = 0
+    while k < 16 {
+        let (x, y) = ((PLACES[k] & 3).to_u64(), (PLACES[k] >> 2).to_u64())
+        let to = at + (y * stride + x) * 4
+        if b.kind == .Pieces {
+            let has_left = x > 0 || left
+            let has_up = y > 0 || up
+            let has_corner = if x > 0 && y > 0 { true } else if x > 0 { up } else if y > 0 { left } else { up_left }
+            // Within the macroblock only those are there that came before.
+            let has_right = if y == 0 { if x + size < 4 { up } else { up_right } } else { x + size < 4 && ORDER[y * 4 - 4 + x + size] < ORDER[y * 4 + x] }
+            let mode = h.pic.modes[(m.y * 4 + y) * w * 4 + m.x * 4 + x]
+            guess_block(mut h.now.planes[0], to, stride, size * 4, mode, has_left, has_up, has_corner, has_right)
+        }
+        if coded >> (y * 4 + x).to_u16() & 1 != 0 || h.levels[k * 16] != 0 {
+            if b.big { add_8x8(mut h.now.planes[0], to, stride, mut h.levels, k * 16) } else { add_4x4(mut h.now.planes[0], to, stride, mut h.levels, k * 16) }
+        }
+        k += size * size
+    }
+    let stride = h.stride(1)
+    for p in 1..3 {
+        let at = h.origin(p) + (m.y * stride + m.x) * 8
+        if b.kind != .Inter { guess_square(mut h.now.planes[1], at, stride, 8, b.colour_mode, left, up) }
+        if b.pattern >> 4 == 0 { continue }
+        for k in 0..4 {
+            let base = 192 + p * 64 + k * 16
+            let (x, y) = (k % 2, k / 2)
+            if h.levels[base] != 0 || h.pic.counts[p][(m.y * 2 + y) * w * 2 + m.x * 2 + x] != 0 { add_4x4(mut h.now.planes[1], at + (y * stride + x) * 4, stride, mut h.levels, base) }
+        }
+    }
+}
+
+@inline
+priv fn limited_byte(x: i32) -> u8 { std.num.clamp(x, 0, 255).to_u8() }
+
+/// Fills a square of 16 samples in a row, or of 8 for colours, with a guess from those around it: clauses 8.3.3 and 8.3.4.
+priv fn guess_square(mut p: [u8], at: u64, stride: u64, size: u64, mode: u32, left: bool, up: bool) {
+    // The two have the same modes in another order.
+    let mode = if size == 8 && mode is 0 | 2 { mode ^ 2 } else { mode }
+    let above = at - stride
+    match mode {
+        0 => for y in 0..size { p.copy_within(at + y * stride, above, size) }
+        1 => for y in 0..size {
+            let i = at + y * stride
+            let v = p[i - 1]
+            for x in 0..size { p[i + x] = v }
+        }
+        2 => {
+            // Colours have a mean for each 4x4 block.
+            let part: u64 = if size == 8 { 4 } else { 16 }
+            for k in 0..(if size == 8 { 4u64 } else { 1 }) {
+                let (bx, by) = (k % 2 * 4, k / 2 * 4)
+                let (across, beside) = (0i32, 0i32)
+                for i in 0..part {
+                    across += p[above + bx + i].to_i32()
+                    beside += p[at + (by + i) * stride - 1].to_i32()
+                }
+                // Those at one edge only look at that one, if they can.
+                let (a, b) = (up && (k != 2 || !left), left && (k != 1 || !up))
+                let n = part.to_i32()
+                let v = if a && b { (across + beside + n) / (n * 2) } else if a { (across + n / 2) / n } else if b { (beside + n / 2) / n } else { 128 }
+                for y in 0..part { for x in 0..part { p[at + (by + y) * stride + bx + x] = v.to_u8() } }
+            }
+        }
+        _ => {
+            // A slope.
+            let half = size / 2
+            let (a, b) = (0i32, 0i32)
+            for i in 0..half {
+                let k = i.to_i32() + 1
+                a += k * (p[above + half + i].to_i32() - p[above + half - 2 - i].to_i32())
+                b += k * (p[at + (half + i) * stride - 1].to_i32() - p[at + (half - 1 - i) * stride - stride - 1].to_i32())
+            }
+            if size == 16 {
+                a = 5 * a + 32 >> 6
+                b = 5 * b + 32 >> 6
+            } else {
+                a = 34 * a + 32 >> 6
+                b = 34 * b + 32 >> 6
+            }
+            let start = 16 * (p[at + (size - 1) * stride - 1].to_i32() + p[above + size - 1].to_i32()) + 16
+            let back = half.to_i32() - 1
+            for y in 0..size { for x in 0..size { p[at + y * stride + x] = limited_byte(start + a * (x.to_i32() - back) + b * (y.to_i32() - back) >> 5) } }
+        }
+    }
+}
+
+/// The mean of one sample of an edge and the next.
+@inline
+priv fn pair(e: [i32; 27], i: u64) -> u8 { (e[i] + e[i + 1] + 1 >> 1).to_u8() }
+
+/// The mean of one, and half as much of those next to it.
+@inline
+priv fn three(e: [i32; 27], i: u64) -> u8 { (e[i - 1] + e[i] * 2 + e[i + 1] + 2 >> 2).to_u8() }
+
+/// Fills a block of 4 or 8 samples in a row with a guess from those around it: clauses 8.3.1.2 and 8.3.2.2.
+priv fn guess_block(mut p: [u8], at: u64, stride: u64, size: u64, mode: i8, left: bool, up: bool, corner: bool, right: bool) {
+    // From the lowest one on the left up to the corner at `c`, and on to the right. The last on both ends are there twice.
+    let e = [0i32; 27]
+    let c = size + 1
+    let above = at - stride
+    for i in 0..size {
+        e[c - 1 - i] = p[at + i * stride - 1].to_i32()
+        e[c + 1 + i] = p[above + i].to_i32()
+        e[c + 1 + size + i] = if right { p[above + size + i].to_i32() } else { p[above + size - 1].to_i32() }
+    }
+    e[c] = p[above - 1].to_i32()
+    let end = c + size * 2
+    e[0] = e[1]
+    e[end + 1] = e[end]
+    if size == 8 {
+        // Larger blocks smooth the edge first, without what isn't there.
+        let f = e
+        for i in 1..=end { f[i] = three(e, i).to_i32() }
+        if !corner {
+            f[c + 1] = e[c + 1] * 3 + e[c + 2] + 2 >> 2
+            f[c - 1] = e[c - 1] * 3 + e[c - 2] + 2 >> 2
+        }
+        if !left || !up { f[c] = if up { e[c] * 3 + e[c + 1] + 2 >> 2 } else if left { e[c] * 3 + e[c - 1] + 2 >> 2 } else { e[c] } }
+        e = f
+        e[0] = e[1]
+        e[end + 1] = e[end]
+    }
+    let v = [0u8; 64]
+    match mode {
+        0 => for y in 0..size { for x in 0..size { v[y * 8 + x] = e[c + 1 + x].to_u8() } }
+        1 => for y in 0..size { for x in 0..size { v[y * 8 + x] = e[c - 1 - y].to_u8() } }
+        2 => {
+            let (a, b) = (0i32, 0i32)
+            for i in 0..size {
+                a += e[c + 1 + i]
+                b += e[c - 1 - i]
+            }
+            let n = size.to_i32()
+            let mean = if left && up { (a + b + n) / (n * 2) } else if up { (a + n / 2) / n } else if left { (b + n / 2) / n } else { 128 }
+            v = [mean.to_u8(); 64]
+        }
+        3 => for y in 0..size { for x in 0..size { v[y * 8 + x] = three(e, c + 2 + x + y) } }
+        4 => for y in 0..size { for x in 0..size { v[y * 8 + x] = three(e, c + x - y) } }
+        5 => for y in 0..size { for x in 0..size {
+            let i = c + x - y / 2
+            v[y * 8 + x] = if y > x * 2 + 1 { three(e, c + 1 + x * 2 - y) } else if y & 1 == 0 { pair(e, i) } else { three(e, i) }
+        } }
+        6 => for y in 0..size { for x in 0..size {
+            let i = c - 1 + x / 2 - y
+            v[y * 8 + x] = if x > y * 2 + 1 { three(e, c - 1 + x - y * 2) } else if x & 1 == 0 { pair(e, i) } else { three(e, i + 1) }
+        } }
+        7 => for y in 0..size { for x in 0..size {
+            let i = c + 1 + x + y / 2
+            v[y * 8 + x] = if y & 1 == 0 { pair(e, i) } else { three(e, i + 1) }
+        } }
+        _ => for y in 0..size { for x in 0..size {
+            let k = y + x / 2
+            v[y * 8 + x] = if k + 2 > size { e[1].to_u8() } else if x & 1 == 0 { pair(e, c - 2 - k) } else { three(e, c - 2 - k) }
+        } }
+    }
+    for y in 0..size { for x in 0..size { p[at + y * stride + x] = v[y * 8 + x] } }
+}
+
+// --- From coefficients --------------------------------------------------------------------------
+
+/// Adds what the coefficients of a 4x4 block make, and clears them: clause 8.5.12.2.
+@overflow(wrap)
+priv fn add_4x4(mut p: [u8], at: u64, stride: u64, mut levels: [i32], from: u64) {
+    let d = [0i32; 16]
+    for i in 0..16 {
+        d[i] = levels[from + i]
+        levels[from + i] = 0
+    }
+    for i in 0..4 {
+        let (a, b) = (d[i * 4] + d[i * 4 + 2], d[i * 4] - d[i * 4 + 2])
+        let (c, e) = ((d[i * 4 + 1] >> 1) - d[i * 4 + 3], d[i * 4 + 1] + (d[i * 4 + 3] >> 1))
+        d[i * 4] = a + e
+        d[i * 4 + 1] = b + c
+        d[i * 4 + 2] = b - c
+        d[i * 4 + 3] = a - e
+    }
+    for i in 0..4 {
+        let (a, b) = (d[i] + d[i + 8] + 32, d[i] - d[i + 8] + 32)
+        let (c, e) = ((d[i + 4] >> 1) - d[i + 12], d[i + 4] + (d[i + 12] >> 1))
+        d[i] = a + e
+        d[i + 4] = b + c
+        d[i + 8] = b - c
+        d[i + 12] = a - e
+    }
+    for y in 0..4 { for x in 0..4 { p[at + y * stride + x] = limited_byte(p[at + y * stride + x].to_i32() + (d[y * 4 + x] >> 6)) } }
+}
+
+/// The same for an 8x8 block: clause 8.5.13.
+@overflow(wrap)
+priv fn add_8x8(mut p: [u8], at: u64, stride: u64, mut levels: [i32], from: u64) {
+    let d = [0i32; 64]
+    for i in 0..64 {
+        d[i] = levels[from + i]
+        levels[from + i] = 0
+    }
+    for i in 0..8 { eight(mut d, i * 8, 1) }
+    for i in 0..8 {
+        d[i] += 32
+        eight(mut d, i, 8)
+    }
+    for y in 0..8 { for x in 0..8 { p[at + y * stride + x] = limited_byte(p[at + y * stride + x].to_i32() + (d[y * 8 + x] >> 6)) } }
+}
+
+@inline
+@overflow(wrap)
+priv fn eight(mut d: [i32; 64], i: u64, by: u64) {
+    let (d0, d1, d2, d3) = (d[i], d[i + by], d[i + by * 2], d[i + by * 3])
+    let (d4, d5, d6, d7) = (d[i + by * 4], d[i + by * 5], d[i + by * 6], d[i + by * 7])
+    let (e0, e2, e4, e6) = (d0 + d4, d0 - d4, (d2 >> 1) - d6, d2 + (d6 >> 1))
+    let (e1, e3) = (d5 - d3 - d7 - (d7 >> 1), d1 + d7 - d3 - (d3 >> 1))
+    let (e5, e7) = (d7 - d1 + d5 + (d5 >> 1), d3 + d5 + d1 + (d1 >> 1))
+    let (f0, f2, f4, f6) = (e0 + e6, e2 + e4, e2 - e4, e0 - e6)
+    let (f1, f3, f5, f7) = (e1 + (e7 >> 2), e3 + (e5 >> 2), (e3 >> 2) - e5, e7 - (e1 >> 2))
+    d[i] = f0 + f7
+    d[i + by] = f2 + f5
+    d[i + by * 2] = f4 + f3
+    d[i + by * 3] = f6 + f1
+    d[i + by * 4] = f6 - f1
+    d[i + by * 5] = f4 - f3
+    d[i + by * 6] = f2 - f5
+    d[i + by * 7] = f0 - f7
+}
+
+// --- Edges --------------------------------------------------------------------------------------
+
+/// Smooths the edges between the blocks of the whole picture: clause 8.7.
+@overflow(wrap)
+fn H264.smooth(mut h: H264) {
+    let w = h.wide
+    let (stride, stride2) = (h.stride(0), h.stride(1))
+    let (first, first2, next) = (h.origin(0), h.origin(1), h.next_plane())
+    for at in 0..w * h.high {
+        let slice = h.pic.slice[at]
+        if slice == 0 { continue }
+        let f = h.filters[slice.to_u64() - 1]
+        if f.kind == 1 { continue }
+        let (x, y) = (at % w, at / w)
+        let flags = h.pic.flags[at]
+        // Where everything moves as one and nothing is added, there are no edges inside.
+        let count: u64 = if flags & (INTRA | EVEN) == EVEN && h.pic.coded[at] == 0 { 1 } else { 4 }
+        // First the edges that go down, and then those that go across.
+        for way in 0..2 {
+            let other = if way == 0 { at - 1 } else { at - w }
+            let is_edge = if way == 0 { x == 0 } else { y == 0 }
+            for e in 0..count {
+                if e & 1 != 0 && flags & BIG != 0 || e == 0 && (is_edge || f.kind == 2 && h.pic.slice[other] != slice) { continue }
+                let near = if e == 0 { other } else { at }
+                let strengths = h.strengths(at, near, x, y, way, e)
+                if strengths == 0 { continue }
+                let (qa, qb) = (h.pic.qp[at].to_i32(), h.pic.qp[near].to_i32())
+                let to = places(qa + qb + 1 >> 1, f)
+                let start = first + (y * stride + x) * 16 + (if way == 0 { e } else { e * stride }) * 4
+                smooth_edge(mut h.now.planes[0], start, stride, if way == 0 { stride * 8 } else { 8 }, way == 0, 16, strengths, to, to)
+                // Colours have half as many edges.
+                if e & 1 != 0 { continue }
+                let u = places(colour_qp(qa, f.chroma[0]) + colour_qp(qb, f.chroma[0]) + 1 >> 1, f)
+                let v = places(colour_qp(qa, f.chroma[1]) + colour_qp(qb, f.chroma[1]) + 1 >> 1, f)
+                let start = first2 + (y * stride2 + x) * 8 + (if way == 0 { e } else { e * stride2 }) * 2
+                smooth_edge(mut h.now.planes[1], start, stride2, next, way == 0, 8, strengths, u, v)
+            }
+        }
+    }
+}
+
+/// The places in the tables for an edge between blocks that were made this coarse.
+@inline
+@overflow(wrap)
+priv fn places(qp: i32, f: Filter) -> (u64, u64) { (std.num.clamp(qp + f.alpha, 0, 51).to_u64(), std.num.clamp(qp + f.beta, 0, 51).to_u64()) }
+
+/// How strong the four parts of an edge have to be smoothed, in a byte each: clause 8.7.2.1.
+@overflow(wrap)
+priv fn H264.strengths(h: H264, at: u64, near: u64, x: u64, y: u64, way: u64, e: u64) -> u32 {
+    if (h.pic.flags[at] | h.pic.flags[near]) & INTRA != 0 { return if e == 0 { 0x0404_0404 } else { 0x0303_0303 } }
+    let (ca, cb) = (h.pic.coded[at].to_u32(), h.pic.coded[near].to_u32())
+    let (w, w8) = (h.wide * 4, h.wide * 2)
+    let (first, first8) = (y * 4 * w + x * 4, y * 2 * w8 + x * 2)
+    // From one part to the next, and to the other side.
+    let (along, back) = if way == 0 { (w, 1u64) } else { (1u64, w) }
+    let (at4, at8) = if way == 0 { (first + e, first8 + e / 2) } else { (first + e * w, first8 + e / 2 * w8) }
+    let near8 = if e & 1 != 0 { at8 } else if way == 0 { at8 - 1 } else { at8 - w8 }
+    let out: u32 = 0
+    // Between two that each move as one, all parts are the same.
+    let is_even = h.pic.flags[at] & h.pic.flags[near] & EVEN != 0 && ca | cb == 0
+    for k in 0..(if is_even { 1u64 } else { 4 }) {
+        let (this, that) = if way == 0 { (k * 4 + e, k * 4 + (e + 3) % 4) } else { (e * 4 + k, (e + 3) % 4 * 4 + k) }
+        if (ca >> this.to_u32() | cb >> that.to_u32()) & 1 != 0 {
+            out |= 2 << (k * 8).to_u32()
+            continue
+        }
+        let a = at4 + k * along
+        let b = a - back
+        let step = if way == 0 { k / 2 * w8 } else { k / 2 }
+        let (r0, r1) = (h.now.refs[0][at8 + step], h.now.refs[1][at8 + step])
+        let (s0, s1) = (h.now.refs[0][near8 + step], h.now.refs[1][near8 + step])
+        let (m0, m1, n0, n1) = (h.now.moves[0][a], h.now.moves[1][a], h.now.moves[0][b], h.now.moves[1][b])
+        let same = r0 == s0 && r1 == s1 && !is_far(m0, n0) && !is_far(m1, n1) || r0 == s1 && r1 == s0 && !is_far(m0, n1) && !is_far(m1, n0)
+        if !same { out |= 1 << (k * 8).to_u32() }
+    }
+    if is_even { out * 0x0101_0101 } else { out }
+}
+
+/// Whether two motions differ by a whole sample.
+@inline
+@overflow(wrap)
+priv fn is_far(a: Move, b: Move) -> bool { (a.x.to_i32() - b.x.to_i32() + 3).to_u32() > 6 || (a.y.to_i32() - b.y.to_i32() + 3).to_u32() > 6 }
+
+/// Smooths the 16 lines across an edge. The first sample behind it is at `at`, and `next` further is that of the ninth line:
+/// 8 lines are for one colour, and 8 for the other. `down` is for edges that go down. `u` and `v` are places in the tables,
+/// for the first and the other lines.
+@overflow(wrap)
+priv fn smooth_edge(mut p: [u8], at: u64, stride: u64, next: u64, down: bool, lines: u64, strengths: u32, u: (u64, u64), v: (u64, u64)) {
+    let (alpha, beta) = (halves(EDGES[u.0].to_i32(), EDGES[v.0].to_i32()), halves(EDGES[52 + u.1].to_i32(), EDGES[52 + v.1].to_i32()))
+    if EDGES[u.0] == 0 && EDGES[v.0] == 0 { return }
+    let strong = strengths & 4 != 0
+    // How much each part may change, and 1 more, so that 0 is for parts that stay.
+    let c = [0u8; 16]
+    for k in 0..4 {
+        let s = (strengths >> (k * 8).to_u32() & 7).to_u64()
+        if s == 0 { continue }
+        c[k] = if strong { 1 } else { CLIPS[(s - 1) * 52 + u.0] + 1 }
+        c[k + 4] = if strong { 1 } else { CLIPS[(s - 1) * 52 + v.0] + 1 }
+    }
+    let lanes: [u8; 16] = if lines == 16 { [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3] } else { [0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7] }
+    let clip = wide16(std.simd.u8x16.swizzle(std.simd.u8x16.from_array(c), std.simd.u8x16.from_array(lanes))) - many(1)
+    let x = [std.simd.u8x16.splat(0); 8]
+    if !down {
+        let start = at - stride * 4
+        for i in 0..8 { x[i] = both(p, start + i * stride, next) }
+        if !smooth_lines(mut x, alpha, beta, clip, strong, lines == 16) { return }
+        for i in 1..7 {
+            let to = start + i * stride
+            if lines == 16 {
+                x[i].store(mut p, to)
+            } else {
+                std.simd.u8x16.select(before(8), x[i], std.simd.u8x16.load(p, to)).store(mut p, to)
+                std.simd.u8x16.select(before(8), std.simd.u8x16.load(p, to + next - 8), x[i]).store(mut p, to + next - 8)
+            }
+        }
+        return
+    }
+    // The same with rows for columns.
+    let start = at - 4
+    let rows = [std.simd.u8x16.splat(0); 16]
+    for i in 0..8 {
+        rows[i] = std.simd.u8x16.load(p, start + i * stride)
+        rows[i + 8] = std.simd.u8x16.load(p, start + next + i * stride)
+        x[i] = woven(rows[i], rows[i + 8])
+    }
+    x = weave(weave(weave(x)))
+    if !smooth_lines(mut x, alpha, beta, clip, strong, lines == 16) { return }
+    x = weave(weave(weave(x)))
+    for i in 0..16 {
+        let row = if i & 1 == 0 { x[i / 2] } else { end(x[i / 2]) }
+        std.simd.u8x16.select(before(8), row, rows[i]).store(mut p, start + (if i < 8 { i * stride } else { next + (i - 8) * stride }))
+    }
+}
+
+/// The first eight of `a` and of `b`, in turns.
+@inline(always)
+priv fn woven(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    let (x, y) = (a.to_array(), b.to_array())
+    let out = [0u8; 16]
+    for i in 0..8 {
+        out[i * 2] = x[i]
+        out[i * 2 + 1] = y[i]
+    }
+    std.simd.u8x16.from_array(out)
+}
+
+/// Puts what is four rows apart side by side. Three times make columns of rows with eight.
+@inline(always)
+priv fn weave(v: [simd<u8, 16>; 8]) -> [simd<u8, 16>; 8] {
+    [
+        woven(v[0], v[4]), woven(end(v[0]), end(v[4])), woven(v[1], v[5]), woven(end(v[1]), end(v[5])),
+        woven(v[2], v[6]), woven(end(v[2]), end(v[6])), woven(v[3], v[7]), woven(end(v[3]), end(v[7])),
+    ]
+}
+
+/// The last eight first.
+@inline(always)
+priv fn end(v: simd<u8, 16>) -> simd<u8, 16> { std.simd.u8x16.alignr(v, v, 8) }
+
+@inline(always)
+@overflow(wrap)
+priv fn apart(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> { (a - b).max(b - a) }
+
+/// Smooths 16 lines of eight samples, of which the edge is in the middle: clauses 8.7.2.3 and 8.7.2.4. `clip` is how much
+/// a sample may change, or -1 for lines that stay. Answers whether anything changed.
+@inline
+@overflow(wrap)
+priv fn smooth_lines(mut v: [simd<u8, 16>; 8], alpha: simd<i16, 16>, beta: simd<i16, 16>, clip: simd<i16, 16>, strong: bool, is_luma: bool) -> bool {
+    let (p2, p1, p0) = (wide16(v[1]), wide16(v[2]), wide16(v[3]))
+    let (q0, q1, q2) = (wide16(v[4]), wide16(v[5]), wide16(v[6]))
+    let there = (apart(p0, q0) < alpha) & (apart(p1, p0) < beta) & (apart(q1, q0) < beta) & (clip > many(-1))
+    if !there.any() { return false }
+    let (flat_p, flat_q) = (apart(p2, p0) < beta, apart(q2, q0) < beta)
+    if strong {
+        let (a, b) = (p1 * many(2) + p0 + q1 + many(2) >> 2, q1 * many(2) + q0 + p1 + many(2) >> 2)
+        if is_luma {
+            let close = there & (apart(p0, q0) < (alpha >> 2) + many(2))
+            let (deep_p, deep_q) = (close & flat_p, close & flat_q)
+            let middle = p0 + q0
+            let (p3, q3) = (wide16(v[0]), wide16(v[7]))
+            v[1] = bytes_of(choose(deep_p, (p3 + p2) * many(2) + p2 + p1 + middle + many(4) >> 3, p2))
+            v[2] = bytes_of(choose(deep_p, p2 + p1 + middle + many(2) >> 2, p1))
+            v[5] = bytes_of(choose(deep_q, q2 + q1 + middle + many(2) >> 2, q1))
+            v[6] = bytes_of(choose(deep_q, (q3 + q2) * many(2) + q2 + q1 + middle + many(4) >> 3, q2))
+            a = choose(deep_p, p2 + (p1 + middle) * many(2) + q1 + many(4) >> 3, a)
+            b = choose(deep_q, q2 + (q1 + middle) * many(2) + p1 + many(4) >> 3, b)
+        }
+        v[3] = bytes_of(choose(there, a, p0))
+        v[4] = bytes_of(choose(there, b, q0))
+        return true
+    }
+    let (none, one) = (many(0), many(1))
+    let most = if is_luma { clip + choose(flat_p, one, none) + choose(flat_q, one, none) } else { clip + one }
+    let by = choose(there, ((q0 - p0) * many(4) + p1 - q1 + many(4) >> 3).min(most).max(none - most), none)
+    v[3] = bytes_of(limited_row(p0 + by))
+    v[4] = bytes_of(limited_row(q0 - by))
+    if is_luma {
+        let half = p0 + q0 + one >> 1
+        v[2] = bytes_of(p1 + choose(there & flat_p, (p2 + half - p1 * many(2) >> 1).min(clip).max(none - clip), none))
+        v[5] = bytes_of(q1 + choose(there & flat_q, (q2 + half - q1 * many(2) >> 1).min(clip).max(none - clip), none))
+    }
+    true
+}

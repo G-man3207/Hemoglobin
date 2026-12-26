@@ -34,16 +34,19 @@ priv struct Waiting { calls: Option<wasm.Paused>, func: u32, asked: u32 }
 priv struct Shown { memory: u32, buffer: js.Object, cell: u32, grown: u32, follows: bool, shared: bool }
 
 /// A call of a function, where its results will be, and how many calls there were before it. `may_wait`: a promise stands
-/// for it, so it can stand still.
+/// for it, so it can stand still. `asks`: the function of the page that it waits for, and the place for what that gives.
 @derive(Copy)
-priv struct Unfinished { func: u32, at: u64, depth: u64, may_wait: bool }
+priv struct Unfinished { func: u32, at: u64, depth: u64, may_wait: bool, asks: Option<(u32, u64)> = .None }
 
 @derive(Copy, js.Builtins)
 pub enum WasmHelper {
     /// `(Module, Instance, Memory, Table, Global, Tag, Exception, Suspending, goOn)`: the last one ends calls that take long.
     WasmClasses
-    /// `(again)`: goes on with the last unfinished call for a while. Answers what it gives, or `again`.
+    /// `(again, value, threw)`: goes on with the last unfinished call for a while. Answers what it gives, or `again`. `value` is what
+    /// the function gave or threw that it asked for.
     WasmGoOn
+    /// `()`: the function of the page that this call asks for, and its arguments, or `undefined`.
+    WasmAsked
     /// `(bytes, checks, builtins, strings)`: the number of the module. With `checks` it only answers whether it is one. The last
     /// two are lists of functions, and the name of a module with all strings, that it needn't get from the page.
     WasmCompile
@@ -289,8 +292,9 @@ priv fn start_wasm(mut p: page.Page, func: u32, given: Vec<js.Value>, may_wait: 
     finish_wasm(mut p, x)?
 }
 
-priv fn finish_wasm(mut p: page.Page, x: Unfinished) -> js.Value fails { js.Throw } {
-    go_on_with(mut p, x, true)? ?? {
+priv fn finish_wasm(mut p: page.Page, call: Unfinished) -> js.Value fails { js.Throw } {
+    let x = call
+    go_on_with(mut p, mut x, true)? ?? {
         p.web.api.wasm.unfinished.push(x)
         // `follow` in the script goes on with it.
         if x.may_wait { return p.web.api.wasm.waiter }
@@ -315,8 +319,9 @@ priv fn results_of(mut p: page.Page, func: u32, out: Vec<u64>) -> js.Value fails
 }
 
 /// Runs a call and whatever it calls outside, and answers its results. It shares its fuel with the scripts. When
-/// that is gone and nobody in Blood waits for the call, it answers nothing: the page has to look around first.
-priv fn go_on_with(mut p: page.Page, x: Unfinished, may_rest: bool) -> Option<js.Value> fails { js.Throw } {
+/// that is gone and nobody in Blood waits for the call, it answers nothing: the page has to look around first. Neither does it in a
+/// Worker when it asks for something: the script makes that call, which can wait there for an answer from the network.
+priv fn go_on_with(mut p: page.Page, mut x: Unfinished, may_rest: bool) -> Option<js.Value> fails { js.Throw } {
     loop {
         lend_bytes(mut p)
         p.web.api.wasm.store.fuel = p.vm.exec.fuel
@@ -331,6 +336,10 @@ priv fn go_on_with(mut p: page.Page, x: Unfinished, may_rest: bool) -> Option<js
             }
             .Outside(f, place) => {
                 let .Outside(i) = p.web.api.wasm.store.funcs[f].kind else { continue }
+                if may_rest && p.opening.kind == .Worker && p.vm.exec.nesting == 0 && !p.web.api.wasm.callables[i].waits && !is_unspeakable(p, p.web.api.wasm.store.funcs[f].signature) {
+                    x.asks = .Some((f, place))
+                    return .None
+                }
                 let n = p.web.api.wasm.store.signature(p.web.api.wasm.store.funcs[f].signature).params.len()
                 let given = [p.web.api.wasm.store.at(place + k) for k in 0..n]
                 if p.web.api.wasm.callables[i].waits && x.may_wait {
@@ -454,10 +463,25 @@ priv fn wasm_help(mut p: page.Page, f: WasmHelper, a: js.Args) -> js.Value fails
         }
         .WasmGoOn => {
             let last = p.web.api.wasm.unfinished.try_pop() ?? return js.UNDEFINED
-            go_on_with(mut p, last, true)? ?? {
+            if std.mem.replace(mut last.asks, .None) is .Some((f, place)) {
+                let v = p.vm.arg(a, 1)
+                let answer: Result<Vec<u64>, js.Throw> = if p.vm.to_bool(p.vm.arg(a, 2)) { .Err(js.Throw { value: v }) } else { try bits_of_answer(mut p, f, v) }
+                take_answer(mut p, last, place, answer)?
+            }
+            go_on_with(mut p, mut last, true)? ?? {
                 p.web.api.wasm.unfinished.push(last)
                 x
             }
+        }
+        .WasmAsked => {
+            let last = p.web.api.wasm.unfinished.len().checked_sub(1) ?? return js.UNDEFINED
+            let .Some((f, place)) = p.web.api.wasm.unfinished[last].asks else { return js.UNDEFINED }
+            let .Outside(i) = p.web.api.wasm.store.funcs[f].kind else { return js.UNDEFINED }
+            let kinds = p.web.api.wasm.store.signature(p.web.api.wasm.store.funcs[f].signature).params.clone()
+            let args: Vec<js.Value> = []
+            for k in 0..kinds.len() { args.push(from_wasm(mut p, p.web.api.wasm.store.at(place + k), kinds[k])?) }
+            let list = p.vm.new_array(move args)
+            p.vm.new_array([p.web.api.wasm.callables[i].f, list.value()]).value()
         }
         .WasmCompile => {
             let bytes = need_bytes(mut p, x)?
@@ -762,7 +786,7 @@ priv fn wasm_instance(mut p: page.Page, module: js.Value, items: js.Value) -> js
     match started {
         .Ok(.Some(f)) => if p.web.api.wasm.store.funcs[f].kind is .Outside(k) { let _ = call_outside(mut p, f, k, [])? } else {
             let x = begin_wasm(mut p, f, [], false)?
-            let _ = go_on_with(mut p, x, false)?
+            let _ = go_on_with(mut p, mut x, false)?
         }
         .Ok(.None) => {}
         .Err(t) => fail js.new_error(mut p, .RuntimeError, "WebAssembly.Instance(): ${t.message()}")

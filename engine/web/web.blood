@@ -198,7 +198,10 @@ pub enum Hook {
 
 @derive(Copy)
 pub enum Fn {
-    /// Properties and methods of nodes: `node.blood` and the files next to it.
+    /// Properties and methods of nodes and other objects: `node.blood` and the files next to it.
+    Get(Property)
+    Set(Property)
+    Do(Method)
     Node(NodeFn)
     /// What the built-in scripts call: `helpers.blood`.
     Help(Helper)
@@ -255,7 +258,9 @@ pub fn call(mut p: page.Page, f: Fn, this: js.Value, a: js.Args) -> js.Value fai
         come_home(mut p, home)
         return r?
     }
+    let roams = js.stay(mut p)
     let r = try call_here(mut p, f, this, a)
+    p.vm.exec.roams = roams
     if p.web.api.too_early { return call_again(mut p, this, a) }
     r?
 }
@@ -292,7 +297,17 @@ priv fn once_fonts_came(mut p: page.Page, this: js.Value, move call: Vec<js.Valu
 @inline(always)
 priv fn call_here(mut p: page.Page, f: Fn, this: js.Value, a: js.Args) -> js.Value fails { js.Throw } {
     match f {
-        .Node(x) => node_call(mut p, x, this, a)?
+        .Get(x) => get_property(mut p, x, this)?
+        .Set(x) => {
+            if a.len == 0 { fail too_few(mut p, a, 1) }
+            set_property(mut p, x, this, p.vm.arg(a, 0))?
+            js.UNDEFINED
+        }
+        .Do(x) => {
+            if p.near.is_shared() && meet(mut p, x, this, a)? is .Some(v) { return v }
+            do_method(mut p, x, this, a)?
+        }
+        .Node(x) => node_call(mut p, x, a)?
         .Help(x) => help(mut p, x, a)?
         .Event(x) => event_call(mut p, x, this, a)?
         .Send(x) => send_help(mut p, x, a)?
@@ -411,17 +426,30 @@ priv const EXCEPTIONS: [(str, str); 25] = [
 
 // --- Properties without a slot ------------------------------------------------------------------
 
-/// Goes to the page that an object belongs to: whatever is behind it is there. Answers the realm to come back to.
-priv fn go_to(mut p: page.Page, o: js.Object) -> u8 {
-    let (home, there) = (p.vm.realm, p.vm.objs[o.id].realm)
-    if there != home { js.turn(mut p, there) }
+/// Where `come_home` goes: a realm, and `Exec.roams`.
+@derive(Copy)
+priv struct Home { realm: u8, roams: bool }
+
+/// Goes to the page that an object belongs to: whatever is behind it is there. Answers how to come back.
+priv fn go_to(mut p: page.Page, o: js.Object) -> Home {
+    let home = Home { realm: p.vm.realm, roams: p.vm.exec.roams }
+    p.vm.exec.roams = false
+    js.turn(mut p, p.vm.objs[o.id].realm)
     home
 }
 
 /// Whether an object belongs to the page at work. What stands for something in a page has a number that only counts there.
 priv fn is_here(p: page.Page, o: js.Object) -> bool { p.vm.objs[o.id].realm == p.vm.realm }
 
-priv fn come_home(mut p: page.Page, home: u8) { if p.vm.realm != home { js.turn(mut p, home) } }
+priv fn come_home(mut p: page.Page, home: Home) {
+    p.vm.exec.roams = home.roams
+    js.turn(mut p, home.realm)
+}
+
+/// Whether a script of this realm, which `p` is the page of, sets `key` of a node as if the page had put nothing on the node itself. A sandbox
+/// of a test suite doesn't see that. React learns there which values are its own, and takes no notice of those. Playwright fills fields from
+/// the page's own scripts, so for `value` that holds there, too.
+pub fn looks_through(p: page.Page, realm: u8, key: js.Key) -> bool { p.web.api.boxes.contains(realm) || p.web.api.is_driven && key == js.Name.Value.key() }
 
 /// A property of a `.Host` object that no shape holds, such as `list[0]` or `localStorage.token`.
 pub fn host_prop(mut p: page.Page, o: js.Object, k: js.Key) -> Option<js.Desc> {
@@ -583,9 +611,20 @@ pub fn trace(p: page.Page, mut m: js.Marker) {
     }
     for i in 0..p.tasks.len() { if p.tasks.get(i) is .Some(t) { t.trace(mut m) } }
     p.requests.for_each { _, f => m.value(f) }
-    mark_tree(p, dom.DOCUMENT, mut m)
+    // One after the other, and not from parent to child: this is for every collection, and there may be a hundred thousand.
+    for i in 1..p.dom.nodes.len() {
+        if p.dom.nodes[i].wrapper == 0 && p.dom.nodes[i].content.is_none() || !p.dom.is_connected(dom.NodeId { i: i.to_u32() }) { continue }
+        if p.dom.nodes[i].wrapper != 0 { m.object(js.Object { id: p.dom.nodes[i].wrapper }) }
+        if p.dom.nodes[i].content.is_some() { mark_tree(p, p.dom.nodes[i].content, mut m) }
+    }
     p.trace(mut m)
-    for n in p.held_nodes() { mark_tree(p, p.dom.root(n), mut m) }
+    // Every picture that loads is among these, and all of them in one tree.
+    let done: Set<u32> = Set.new()
+    for n in p.held_nodes() {
+        if p.dom.is_connected(n) { continue }
+        let top = p.dom.root(n)
+        if done.insert(top.i) { mark_tree(p, top, mut m) }
+    }
 }
 
 /// Marks the objects of all nodes under `root`, shadow trees and template contents included.
@@ -607,9 +646,9 @@ priv fn mark_tree(p: page.Page, root: dom.NodeId, mut m: js.Marker) {
 pub fn trace_detached(p: page.Page, mut done: Set<u32>, mut m: js.Marker) -> bool {
     let news = false
     for i in 1..p.dom.nodes.len() {
-        let w = p.dom.nodes[i].wrapper
-        if w == 0 || !m.has(js.Object { id: w }) { continue }
-        let top = p.dom.outer_root(dom.NodeId { i: i.to_u32() })
+        let (n, w) = (dom.NodeId { i: i.to_u32() }, p.dom.nodes[i].wrapper)
+        if w == 0 || p.dom.is_connected(n) || !m.has(js.Object { id: w }) { continue }
+        let top = p.dom.outer_root(n)
         if top == dom.DOCUMENT || !done.insert(top.i) { continue }
         mark_tree(p, top, mut m)
         news = true
@@ -651,6 +690,7 @@ pub fn free_nodes(mut p: page.Page) {
     let _ = keep.insert(dom.DOCUMENT.i)
     let _ = keep.insert(p.dom.inert.i)
     for n in used {
+        if p.dom.is_connected(n) { continue }
         let _ = keep.insert(p.dom.outer_root(n).i)
         let _ = keep.insert(p.dom.nodes[n.i].doc.i)
     }

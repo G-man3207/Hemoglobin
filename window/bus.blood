@@ -1,0 +1,182 @@
+/// Messages over D-Bus: with IBus, which has a bus of its own, and with the user's desktop.
+namespace hemo.window
+
+struct Bus {
+    /// -1: there is none, and nothing here does anything.
+    fd: i32
+    inbox: std.bytes.Bytes
+    outbox: std.bytes.Bytes
+    /// The number of the last message.
+    serial: u32
+    /// It let us in.
+    is_open: bool
+}
+
+/// What somebody said: an answer to the call `answers`, an error about it, or a signal with this name.
+struct Letter {
+    kind: u8
+    answers: u32
+    name: str
+    body: Vec<u8>
+}
+
+const ANSWERED: u8 = 2
+const FAILED: u8 = 3
+const SIGNAL: u8 = 4
+
+/// Nobody has more to say at once.
+priv const MAX_NEWS: u64 = 1024 * 1024
+
+fn Bus.new(fd: i32) -> Bus { Bus { fd, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), serial: 0, is_open: false } }
+
+/// Connects to the bus with this address.
+fn Bus.open(address: str) -> Bus needs { std.sys.Fs, std.os.Libc } {
+    let path = path_of(address)
+    if path == "" { return Bus.new(-1) }
+    let b = Bus.new(std.os.into_raw(std.os.unix_connect_nonblocking(path) catch { std.os.Errno { .. } => return Bus.new(-1) }))
+    // The kernel tells the bus whether that is true.
+    let user = ""
+    for line in (std.sys.Fs.read_text("/proc/self/status") ?? "").lines() { if line.starts_with("Uid:") { user = line[4..].clone().trim().split("\t")[0].clone() } }
+    b.outbox.push_byte(0)
+    b.outbox.push_str("AUTH EXTERNAL ")
+    let digits: [u8] = user
+    for d in digits { b.outbox.push_str("3${d - '0'}") }
+    b.outbox.push_str("\r\n")
+    b
+}
+
+/// The path in an address such as `unix:path=/run/user/1000/bus,guid=6b2e`.
+priv fn path_of(address: str) -> str { if address.starts_with("unix:path=") { address[10..].clone().split(",")[0].clone() } else { "" } }
+
+/// Queues a call, and answers its number. `kinds`: the types of what is in the body.
+fn Bus.call(mut b: Bus, to: str, path: str, interface: str, name: str, kinds: str, body: [u8]) -> u32 {
+    let fields = std.bytes.Bytes.new()
+    for (code, kind, text) in [(1u8, "o", path.clone()), (6, "s", to.clone()), (2, "s", interface.clone()), (3, "s", name.clone()), (8, "g", kinds.clone())] {
+        if text == "" { continue }
+        align(mut fields, 8)
+        fields.push_byte(code)
+        fields.push_byte(1)
+        fields.push_str(kind)
+        fields.push_byte(0)
+        if kind == "g" { fields.push_byte(text.len().to_u8()) } else { fields.push_u32_le(text.len().to_u32()) }
+        fields.push_str(text)
+        fields.push_byte(0)
+    }
+    b.serial += 1
+    // Little-endian, a call, and the version of the protocol.
+    b.outbox.push_bytes(b"l\x01\0\x01")
+    b.outbox.push_u32_le(body.len().to_u32())
+    b.outbox.push_u32_le(b.serial)
+    b.outbox.push_u32_le(fields.len().to_u32())
+    align(mut fields, 8)
+    b.outbox.push_bytes(fields)
+    b.outbox.push_bytes(body)
+    b.serial
+}
+
+priv fn align(mut out: std.bytes.Bytes, to: u64) { while out.len() % to != 0 { out.push_byte(0) } }
+
+priv fn aligned(at: u64, to: u64) -> u64 { (at + to - 1) / to * to }
+
+/// Adds a text to a body.
+priv fn put_text(mut body: std.bytes.Bytes, text: str) {
+    align(mut body, 4)
+    body.push_u32_le(text.len().to_u32())
+    body.push_str(text)
+    body.push_byte(0)
+}
+
+/// Sends what it takes right now. Answers whether something is left.
+fn Bus.flush(mut b: Bus) -> bool needs { std.os.Libc } {
+    if b.outbox.is_empty() || b.fd < 0 { return false }
+    let fd = std.os.from_raw(b.fd)
+    let result: Result<u64, std.os.Errno> = try std.os.send(fd, b.outbox)
+    let _ = std.os.into_raw(move fd)
+    // An end shows when reading.
+    if result is .Ok(n) { b.outbox.consume(n) }
+    !b.outbox.is_empty()
+}
+
+/// Everything that was said since the last time, or nothing any more when the bus is gone.
+fn Bus.read(mut b: Bus) -> Option<Vec<Letter>> needs { std.os.Libc } {
+    let chunk: Vec<u8> = Vec.zeroed_u8(16 * 1024)
+    loop {
+        let n = try {
+            std.sys.read_raw(b.fd, mut chunk)?
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EAGAIN { break }
+                return .None
+            }
+        }
+        if n == 0 || b.inbox.len() > MAX_NEWS { return .None }
+        b.inbox.push_bytes(chunk[..n])
+        if n < chunk.len() { break }
+    }
+    b.digest()
+}
+
+/// Takes every whole message out of the inbox. Once the bus let us in, `is_open` turns true, and calls can go there.
+fn Bus.digest(mut b: Bus) -> Option<Vec<Letter>> {
+    let letters: Vec<Letter> = []
+    if !b.is_open {
+        let answer = std.text.from_utf8_lossy(b.inbox)
+        if !answer.ends_with("\r\n") { return .Some(letters) }
+        b.inbox.clear()
+        if !answer.starts_with("OK ") { return .None }
+        b.is_open = true
+        b.outbox.push_str("BEGIN\r\n")
+        let _ = b.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", "", [])
+    }
+    let inbox = std.mem.take(mut b.inbox)
+    let at: u64 = 0
+    while at + 16 <= inbox.len() {
+        let head = inbox.view_range(at, inbox.len())
+        let size = aligned(16 + word_at(head, 12).to_u64(), 8) + word_at(head, 4).to_u64()
+        if head[0] != 'l' || size > MAX_NEWS { return .None }
+        if at + size > inbox.len() { break }
+        letters.push(read_letter(inbox.view_range(at, at + size)))
+        at += size
+    }
+    b.inbox.push_bytes(inbox.view_range(at, inbox.len()))
+    .Some(letters)
+}
+
+priv fn read_letter(message: [u8]) -> Letter {
+    let (answers, name): (u32, str) = (0, "")
+    let end = 16 + word_at(message, 12).to_u64()
+    let at: u64 = 16
+    while at < end {
+        // A number for what it is, its type, and then it.
+        at = aligned(at, 8)
+        let (what, kind) = (byte_at(message, at), byte_at(message, at + 2))
+        at += 4
+        if kind == 'u' {
+            if what == 5 { answers = word_at(message, at) }
+            at += 4
+        } else if kind == 'g' {
+            at += byte_at(message, at).to_u64() + 2
+        } else {
+            if what == 3 { name = text_at(message, at) }
+            at += word_at(message, at).to_u64() + 5
+        }
+    }
+    Letter { kind: message[1], answers, name, body: message[std.num.min(aligned(end, 8), message.len())..].to_vec() }
+}
+
+/// A text after its length. What isn't there is empty.
+priv fn text_at(m: [u8], at: u64) -> str {
+    let (from, to) = (at + 4, at + 4 + word_at(m, at).to_u64())
+    if to > m.len() { "" } else { std.text.from_utf8_lossy(m[from..to]) }
+}
+
+/// The number in a variant, or in one that is in another: `v` and then `u` or `b`. Nothing if it is something else.
+priv fn number_in(body: [u8], from: u64) -> Option<u32> {
+    let at = from
+    // How long the type is, the type, and a zero.
+    while byte_at(body, at) == 1 && byte_at(body, at + 1) == 'v' { at += 3 }
+    let kind = byte_at(body, at + 1)
+    let place = aligned(at + 3, 4)
+    if byte_at(body, at) != 1 || kind != 'u' && kind != 'b' || place + 4 > body.len() { return .None }
+    .Some(word_at(body, place))
+}

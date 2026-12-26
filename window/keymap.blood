@@ -1,0 +1,425 @@
+/// Keymaps as Wayland hands them over: text in the format of the X Keyboard Extension. It is read into the same `Keymap` that an X
+/// server answers with. The compositor writes that text, whatever the user chose, so nothing in it may stop us.
+namespace hemo.window
+
+/// What was read so far, all of it by names. Modifiers are bits: the first eight are real, and the others have names in `virtuals`.
+priv struct Reading {
+    codes: Map<str, u8>
+    types: Vec<NamedType> = []
+    virtuals: Vec<str> = []
+    /// What real modifiers the virtual ones stand for.
+    reals: Vec<u32> = []
+    /// Keys with this symbol are that virtual modifier, or only those where it comes first.
+    meanings: Vec<(u32, u32, bool)> = []
+    keys: Vec<NamedKey> = []
+    symbols: Map<str, u32>
+}
+
+priv struct NamedType {
+    name: str
+    mods: u32 = 0
+    /// For some modifiers, the level that they give, and those that still count then.
+    levels: Vec<(u32, u8, u32)> = []
+}
+
+priv struct NamedKey {
+    code: u8
+    groups: Vec<Vec<u32>> = []
+    /// Of each group, if somebody said it.
+    types: [Option<u8>; 4] = [.None; 4]
+    /// What to do in groups that it doesn't have, as in `Key.groups`.
+    beyond: u8 = 0
+    mods: u8 = 0
+    /// Its virtual modifiers. If nobody named them, its symbols say what they are.
+    virtuals: Option<u32> = .None
+}
+
+/// Nobody has that many modifiers with a name, types or levels.
+const MOST_VIRTUALS: u64 = 24
+const MOST_TYPES: u64 = 250
+const MOST_LEVELS: u64 = 64
+
+const REALS: [str; 8] = ["Shift", "Lock", "Control", "Mod1", "Mod2", "Mod3", "Mod4", "Mod5"]
+
+/// Reads a keymap. What isn't understood is left out.
+fn read_keymap(text: [u8]) -> Keymap {
+    let r = Reading { codes: Map.new(), symbols: named_symbols() }
+    let at: u64 = 0
+    loop {
+        let w = next_word(text, mut at)
+        match w {
+            "" => break
+            "alias" => { // alias <A> = <B>;
+                let name = next_word(text, mut at)
+                let _ = next_word(text, mut at)
+                if r.codes.get_cloned(next_word(text, mut at)) is .Some(code) { r.codes.insert(name, code) }
+            }
+            "virtual_modifiers" => read_virtuals(mut r, text, mut at)
+            "type" => read_type(mut r, text, mut at)
+            // interpret ISO_Level3_Shift+AnyOf(all) { virtualModifier= LevelThree; useModMapMods=level1; };
+            "interpret" => {
+                let symbol = symbol_of(r, next_word(text, mut at))
+                r.meanings.push((symbol, 0, false))
+            }
+            "virtualModifier" | "useModMapMods" => {
+                let _ = next_word(text, mut at)
+                let bits = if w == "virtualModifier" { read_mods(mut r, text, mut at) } else { 0 }
+                let is_first = w == "useModMapMods" && next_word(text, mut at).ends_with("1")
+                let last = r.meanings.len().saturating_sub(1)
+                if last < r.meanings.len() { r.meanings[last] = (r.meanings[last].0, r.meanings[last].1 | bits, r.meanings[last].2 || is_first) }
+            }
+            "key" => read_key(mut r, text, mut at)
+            "modifier_map" => { // modifier_map Mod1 { <LALT>, <META> };
+                let mods = read_mods(mut r, text, mut at).to_u8()
+                loop {
+                    let name = next_word(text, mut at)
+                    if name == "" || name == "}" { break }
+                    let code = r.codes.get_cloned(name) ?? continue
+                    for k in mut r.keys { if k.code == code { k.mods |= mods } }
+                }
+            }
+            _ => if w.starts_with("<") { // <AE01> = 10;
+                let _ = next_word(text, mut at)
+                let code = std.num.parse_u64(next_word(text, mut at)) ?? 0
+                if code > 0 && code < 256 { r.codes.insert(w, code.to_u8()) }
+            }
+        }
+    }
+    r.finish()
+}
+
+/// The next name, number, `<KEY>`, text without its quotes, or sign. Empty at the end.
+priv fn next_word(text: [u8], mut at: u64) -> str {
+    loop {
+        if at >= text.len() { return "" }
+        // A comment goes to the end of its line.
+        if text[at] == '#' || text[at] == '/' && byte_at(text, at + 1) == '/' { while at < text.len() && text[at] != '\n' { at += 1 } } else if text[at] <= ' ' { at += 1 } else { break }
+    }
+    let (from, first) = (at, text[at])
+    at += 1
+    let end: u8 = if first == '<' { '>' } else if first == '"' { '"' } else { 0 }
+    if end != 0 {
+        while at < text.len() && text[at] != end { at += 1 }
+        at = std.num.min(at + 1, text.len())
+        return std.text.from_utf8_lossy(if first == '<' { text[from..at] } else { text[from + 1..std.num.max(at - 1, from + 1)] })
+    }
+    if is_part_of_name(first) { while at < text.len() && is_part_of_name(text[at]) { at += 1 } }
+    std.text.from_utf8_lossy(text[from..at])
+}
+
+priv fn is_part_of_name(c: u8) -> bool { c == '_' || c >= '0' && c <= '9' || std.text.is_ascii_alpha(c) || c >= 128 }
+
+/// The number at the end of `Level2`, `Group1` or `3`, counted from 0 on.
+priv fn number_in(w: str) -> u64 {
+    let digits: str = ""
+    for c in w.chars() { if c >= '0' && c <= '9' { std.text.push_char(mut digits, c) } }
+    (std.num.parse_u64(digits) ?? 1).saturating_sub(1)
+}
+
+/// `virtual_modifiers NumLock,LevelThree=Mod5;`
+priv fn read_virtuals(mut r: Reading, text: [u8], mut at: u64) {
+    let last: u32 = 0
+    loop {
+        let w = next_word(text, mut at)
+        match w {
+            "" | ";" => return
+            "," => {}
+            "=" => {
+                let real = read_mods(mut r, text, mut at)
+                if last >> 8 != 0 { r.reals[last.trailing_zeros() - 8] |= real & 0xFF }
+                // That took the sign after it, too.
+                if byte_at(text, at - 1) == ';' { return }
+            }
+            _ => last = modifier(mut r, w)
+        }
+    }
+}
+
+/// The bit of a modifier, which is new if nobody named it before.
+priv fn modifier(mut r: Reading, name: str) -> u32 {
+    for i in 0..REALS.len() { if REALS[i] == name { return 1 << i.to_u32() } }
+    if name == "none" || name == "None" || name == "" { return 0 }
+    if name == "all" { return 0xFF }
+    if name.starts_with("0x") { return hex(name[2..]) & 0xFF }
+    let i = r.virtuals.find_index({ x => x == name }) ?? r.virtuals.len()
+    if i >= MOST_VIRTUALS { return 0 }
+    if i == r.virtuals.len() {
+        r.virtuals.push(name.clone())
+        r.reals.push(0)
+    }
+    0x100 << i.to_u32()
+}
+
+/// `Shift+LevelThree`, and the sign after it.
+priv fn read_mods(mut r: Reading, text: [u8], mut at: u64) -> u32 {
+    let out: u32 = 0
+    loop {
+        let w = next_word(text, mut at)
+        if w == "+" { continue }
+        if w == "" || !is_part_of_name(w.byte(0)) { return out }
+        out |= modifier(mut r, w)
+    }
+}
+
+/// `type "ALPHABETIC" { modifiers= Shift+Lock; map[Shift]= 2; preserve[Lock]= Lock; level_name[1]= "Base"; };`
+priv fn read_type(mut r: Reading, text: [u8], mut at: u64) {
+    let t = NamedType { name: next_word(text, mut at) }
+    loop {
+        let w = next_word(text, mut at)
+        match w {
+            "" | "}" => break
+            "modifiers" => {
+                let _ = next_word(text, mut at)
+                t.mods = read_mods(mut r, text, mut at)
+            }
+            "map" | "preserve" => {
+                let _ = next_word(text, mut at)
+                let mods = read_mods(mut r, text, mut at)
+                let _ = next_word(text, mut at)
+                let i = t.levels.find_index({ x => x.0 == mods }) ?? t.levels.len()
+                if i >= MOST_LEVELS { continue }
+                if i == t.levels.len() { t.levels.push((mods, 0, 0)) }
+                if w == "map" { t.levels[i].1 = std.num.min(number_in(next_word(text, mut at)), 255).to_u8() } else { t.levels[i].2 = read_mods(mut r, text, mut at) }
+            }
+            _ => {}
+        }
+    }
+    if r.types.len() < MOST_TYPES { r.types.push(move t) }
+}
+
+/// `key <AD01> { [ q, Q ] };` or `key <AD01> { type[1]= "FOUR_LEVEL", symbols[1]= [ q, Q, at, Greek_OMEGA ], actions[1]= [ NoAction() ] };`
+priv fn read_key(mut r: Reading, text: [u8], mut at: u64) {
+    let k = NamedKey { code: r.codes.get_cloned(next_word(text, mut at)) ?? 0 }
+    let _ = next_word(text, mut at)
+    loop {
+        let w = next_word(text, mut at)
+        match w {
+            "" | "}" => break
+            "type" => {
+                // For one group, or for all.
+                let g: Option<u64> = .None
+                if next_word(text, mut at) == "[" {
+                    g = .Some(number_in(next_word(text, mut at)))
+                    let _ = next_word(text, mut at)
+                    let _ = next_word(text, mut at)
+                }
+                let name = next_word(text, mut at)
+                let found = r.type_named(name)
+                for i in 0..4 { if g.is_none() || g == .Some(i) { k.types[i] = .Some(found) } }
+            }
+            "symbols" | "actions" => {
+                let _ = next_word(text, mut at)
+                let g = number_in(next_word(text, mut at))
+                for _ in 0..3 { let _ = next_word(text, mut at) }
+                let list = read_symbols(r, text, mut at)
+                if w == "actions" || g >= 4 { continue }
+                while k.groups.len() <= g { k.groups.push([]) }
+                k.groups[g] = move list
+            }
+            "[" => {
+                let list = read_symbols(r, text, mut at)
+                if k.groups.len() < 4 { k.groups.push(move list) }
+            }
+            "virtualMods" => {
+                let _ = next_word(text, mut at)
+                k.virtuals = .Some(read_mods(mut r, text, mut at))
+                if byte_at(text, at - 1) == '}' { break }
+            }
+            "groupsClamp" => k.beyond = 0x40
+            "groupsRedirect" => {
+                let _ = next_word(text, mut at)
+                k.beyond = 0x80 | (number_in(next_word(text, mut at)) & 3).to_u8() << 4
+            }
+            _ => {}
+        }
+    }
+    if k.code != 0 {
+        r.keys.retain({ x => x.code != k.code })
+        r.keys.push(move k)
+    }
+}
+
+/// The symbols of a group up to the `]`, one for each level. Of several for one level, in braces, the first counts.
+priv fn read_symbols(r: Reading, text: [u8], mut at: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let (inside, has_one) = (false, false)
+    loop {
+        let w = next_word(text, mut at)
+        match w {
+            "" | "]" => return out
+            "{" => {
+                inside = true
+                has_one = false
+            }
+            "}" => {
+                if inside && !has_one && out.len() < MOST_LEVELS { out.push(0) }
+                inside = false
+            }
+            "," | "(" | ")" => {}
+            _ => {
+                if !(inside && has_one) && out.len() < MOST_LEVELS { out.push(symbol_of(r, w)) }
+                has_one = true
+            }
+        }
+    }
+}
+
+priv fn Reading.type_named(r: Reading, name: str) -> u8 { (r.types.find_index({ t => t.name == name }) ?? 255).to_u8() }
+
+/// Puts together what belongs together, now that all of it is known.
+priv fn Reading.finish(move r: Reading) -> Keymap {
+    let map = Keymap.new()
+    for k in r.keys {
+        if k.mods == 0 { continue }
+        let bits = k.virtuals ?? 0
+        for (symbol, its, is_first) in r.meanings {
+            if k.virtuals.is_none() && (if is_first { k.groups.get_view(0) is .Some(g) && g.get_cloned(0) == .Some(symbol) } else { k.groups.any({ g => g.contains(symbol) }) }) { bits |= its }
+        }
+        for i in 0..r.reals.len() { if bits & (0x100 << i.to_u32()) != 0 { r.reals[i] |= k.mods.to_u32() } }
+    }
+    for t in r.types {
+        let levels: Vec<Level> = []
+        for (mods, level, kept) in t.levels {
+            let real = r.real_mods(mods)
+            // One with a modifier that no key has is never on.
+            if mods == 0 || real != 0 { levels.push(Level { mods: real, level, kept: r.real_mods(kept) }) }
+        }
+        map.types.push(KeyType { mods: r.real_mods(t.mods), levels })
+    }
+    for k in r.keys {
+        let width: u64 = 0
+        for g in k.groups { width = std.num.max(width, g.len()) }
+        let types: [u8; 4] = [255; 4]
+        let first = map.syms.len()
+        for i in 0..k.groups.len() {
+            types[i] = k.types[i] ?? r.type_named(usual_type(k.groups[i]))
+            for l in 0..width { map.syms.push(k.groups[i].get_cloned(l) ?? 0) }
+        }
+        map.keys[k.code] = Key { first, width: width.to_u8(), groups: k.groups.len().to_u8() | k.beyond, types, mods: k.mods }
+    }
+    map.note_modifiers()
+    map
+}
+
+priv fn Reading.real_mods(r: Reading, mods: u32) -> u8 {
+    let out = mods & 0xFF
+    for i in 0..r.reals.len() { if mods & (0x100 << i.to_u32()) != 0 { out |= r.reals[i] } }
+    out.to_u8()
+}
+
+/// The type of a group where nobody named one, by its symbols.
+priv fn usual_type(symbols: [u32]) -> str {
+    let is_pad = symbols[..std.num.min(symbols.len(), 2)].any({ s => s >= 0xFF80 && s <= 0xFFBD })
+    if symbols.len() < 2 { "ONE_LEVEL" }
+    else if symbols.len() == 2 { if is_pair(symbols) { "ALPHABETIC" } else if is_pad { "KEYPAD" } else { "TWO_LEVEL" } }
+    else if symbols.len() > 4 { "" }
+    else if is_pair(symbols) { if is_pair(symbols[2..]) { "FOUR_LEVEL_ALPHABETIC" } else { "FOUR_LEVEL_SEMIALPHABETIC" } }
+    else if is_pad { "FOUR_LEVEL_KEYPAD" } else { "FOUR_LEVEL" }
+}
+
+/// Whether they begin with a small letter and its capital.
+priv fn is_pair(symbols: [u32]) -> bool {
+    if symbols.len() < 2 { return false }
+    let (small, big) = (character(symbols[0]) ?? return false, character(symbols[1]) ?? return false)
+    small != big && std.text.upper_char(small) == big && std.text.lower_char(big) == small
+}
+
+/// The number of a symbol: letters and digits are their own names, and `U20AC` is a character of Unicode.
+priv fn symbol_of(r: Reading, w: str) -> u32 {
+    if w.len() == 1 { return w.byte(0).to_u32() }
+    if r.symbols.get_cloned(w) is .Some(known) { return known }
+    if w.starts_with("0x") { return hex(w[2..]) }
+    let c = if w.len() >= 5 && w.byte(0) == 'U' { hex(w[1..]) } else { 0 }
+    if c > 0 && c <= 0x10_FFFF { 0x0100_0000 + c } else { 0 }
+}
+
+priv fn hex(digits: str) -> u32 { (std.num.parse_u64_radix(digits, 16) ?? 0).to_u32() }
+
+/// `KEY_NAMES` as a map.
+priv fn named_symbols() -> Map<str, u32> {
+    let out: Map<str, u32> = Map.new()
+    let (number, start) = (0u32, "")
+    for w in KEY_NAMES.split_whitespace() {
+        if w.byte(0) == '=' {
+            number = hex(w[1..])
+            start = ""
+        } else if w.byte(0) == '+' { start = w[1..].clone() } else {
+            if w != "-" { out.insert("$start$w", number) }
+            number += 1
+        }
+    }
+    out
+}
+
+/// What the symbols are called that the world's keyboard layouts have, from the X protocol's list. `=6A1` is the number of the next
+/// one, and each after that has the next number, `+Greek_` is what they all begin with from there on, and `-` leaves one out.
+const KEY_NAMES: str = """
+    =20 space exclam quotedbl numbersign dollar percent ampersand apostrophe parenleft parenright asterisk plus comma minus period slash =3A colon semicolon
+    less equal greater question at =5B bracketleft backslash bracketright asciicircum underscore grave =7B braceleft bar braceright asciitilde =A0 nobreakspace
+    exclamdown cent sterling currency yen brokenbar section diaeresis copyright ordfeminine guillemotleft notsign hyphen registered macron degree plusminus
+    twosuperior threesuperior acute mu paragraph periodcentered cedilla onesuperior masculine guillemotright onequarter onehalf threequarters questiondown
+    Agrave Aacute Acircumflex Atilde Adiaeresis Aring AE Ccedilla Egrave Eacute Ecircumflex Ediaeresis Igrave Iacute Icircumflex Idiaeresis ETH Ntilde Ograve
+    Oacute Ocircumflex Otilde Odiaeresis multiply Oslash Ugrave Uacute Ucircumflex Udiaeresis Yacute THORN ssharp agrave aacute acircumflex atilde adiaeresis
+    aring ae ccedilla egrave eacute ecircumflex ediaeresis igrave iacute icircumflex idiaeresis eth ntilde ograve oacute ocircumflex otilde odiaeresis division
+    oslash ugrave uacute ucircumflex udiaeresis yacute thorn ydiaeresis =1A1 Aogonek breve Lstroke - Lcaron Sacute - - Scaron Scedilla Tcaron Zacute - Zcaron
+    Zabovedot - aogonek ogonek lstroke - lcaron sacute caron - scaron scedilla tcaron zacute doubleacute zcaron zabovedot Racute - - Abreve - Lacute Cacute -
+    Ccaron - Eogonek - Ecaron - - Dcaron Dstroke Nacute Ncaron - - Odoubleacute - - Rcaron Uring - Udoubleacute - - Tcedilla - racute - - abreve - lacute cacute
+    - ccaron - eogonek - ecaron - - dcaron dstroke nacute ncaron - - odoubleacute - - rcaron uring - udoubleacute - - tcedilla abovedot =2A1 Hstroke - - - -
+    Hcircumflex - - Iabovedot - Gbreve Jcircumflex - - - - hstroke - - - - hcircumflex - - idotless - gbreve jcircumflex =2C5 Cabovedot Ccircumflex =2D5
+    Gabovedot - - Gcircumflex - - - - Ubreve Scircumflex =2E5 cabovedot ccircumflex =2F5 gabovedot - - gcircumflex - - - - ubreve scircumflex =3A2 kra Rcedilla
+    - Itilde Lcedilla - - - Emacron Gcedilla Tslash =3B3 rcedilla - itilde lcedilla - - - emacron gcedilla tslash ENG - eng Amacron =3C7 Iogonek - - - -
+    Eabovedot - - Imacron - Ncedilla Omacron Kcedilla =3D9 Uogonek - - - Utilde Umacron - amacron =3E7 iogonek - - - - eabovedot - - imacron - ncedilla omacron
+    kcedilla =3F9 uogonek - - - utilde umacron =4A1 +kana_ fullstop openingbracket closingbracket comma conjunctive WO a i u e o ya yu yo tsu + prolongedsound
+    +kana_ A I U E O KA KI KU KE KO SA SHI SU SE SO TA CHI TSU TE TO NA NI NU NE NO HA HI FU HE HO MA MI MU ME MO YA YU YO RA RI RU RE RO WA N + voicedsound
+    semivoicedsound =5AC Arabic_comma =5BB +Arabic_ semicolon - - - question_mark - hamza maddaonalef hamzaonalef hamzaonwaw hamzaunderalef hamzaonyeh alef beh
+    tehmarbuta teh theh jeem hah khah dal thal ra zain seen sheen sad dad tah zah ain ghain =5E0 +Arabic_ tatweel feh qaf kaf lam meem noon ha waw alefmaksura
+    yeh fathatan dammatan kasratan fatha damma kasra shadda sukun =6A1 Serbian_dje Macedonia_gje Cyrillic_io Ukrainian_ie Macedonia_dse +Ukrainian_ i yi
+    +Cyrillic_ je lje nje + Serbian_tshe Macedonia_kje Ukrainian_ghe_with_upturn Byelorussian_shortu Cyrillic_dzhe numerosign Serbian_DJE Macedonia_GJE
+    Cyrillic_IO Ukrainian_IE Macedonia_DSE +Ukrainian_ I YI +Cyrillic_ JE LJE NJE + Serbian_TSHE Macedonia_KJE Ukrainian_GHE_WITH_UPTURN Byelorussian_SHORTU
+    +Cyrillic_ DZHE yu a be tse de ie ef ghe ha i shorti ka el em en o pe ya er es te u zhe ve softsign yeru ze sha e shcha che hardsign YU A BE TSE DE IE EF
+    GHE HA I SHORTI KA EL EM EN O PE YA ER ES TE U ZHE VE SOFTSIGN YERU ZE SHA E SHCHA CHE HARDSIGN =7AF Greek_horizbar =7C1 +Greek_ ALPHA BETA GAMMA DELTA
+    EPSILON ZETA ETA THETA IOTA KAPPA LAMDA MU NU XI OMICRON PI RHO SIGMA - TAU UPSILON PHI CHI PSI OMEGA =7E1 +Greek_ alpha beta gamma delta epsilon zeta eta
+    theta iota kappa lamda mu nu xi omicron pi rho sigma finalsmallsigma tau upsilon phi chi psi omega =8BC lessthanequal notequal greaterthanequal integral
+    therefore variation infinity - - nabla - - approximate similarequal - - - ifonlyif - identical =8D6 radical - - - includedin includes intersection union
+    logicaland logicalor =8EF partialderivative =8F6 function - - - - leftarrow uparrow rightarrow downarrow =9EA lowrightcorner uprightcorner upleftcorner
+    lowleftcorner crossinglines - - horizlinescan5 - - leftt rightt bott topt vertbar =AA7 thinspace - emdash endash - - - ellipsis - onethird =AB6 onesixth
+    =ABC leftanglebracket - rightanglebracket - - - - oneeighth threeeighths fiveeighths seveneighths - - trademark =AD0 leftsinglequotemark
+    rightsinglequotemark leftdoublequotemark rightdoublequotemark - permille minutes seconds =AE0 enopencircbullet =AE6 enfilledcircbullet =AEC club diamond
+    heart - - dagger doubledagger - - - - malesymbol femalesymbol - - - caret singlelowquotemark doublelowquotemark =BC4 downstile =BCA jot =BD3 upstile =CE0
+    +hebrew_ aleph bet gimel dalet he waw zain chet tet yod finalkaph kaph lamed finalmem mem finalnun nun samech ayin finalpe pe finalzade zade qoph resh shin
+    taw =DA1 +Thai_ kokai khokhai khokhuat khokhwai khokhon khorakhang ngongu chochan choching chochang soso chochoe yoying dochada topatak thothan
+    thonangmontho thophuthao nonen dodek totao thothung thothahan thothong nonu bobaimai popla phophung fofa phophan fofan phosamphao moma yoyak rorua ru loling
+    lu wowaen sosala sorusi sosua hohip lochula oang honokhuk paiyannoi saraa maihanakat saraaa saraam sarai saraii saraue sarauee sarau sarauu phinthu - - - -
+    baht sarae saraae sarao saraaimaimuan saraaimaimalai lakkhangyao maiyamok maitaikhu maiek maitho maitri maichattawa thanthakhat nikhahit - - leksun leknung
+    leksong leksam leksi lekha lekhok lekchet lekpaet lekkao =13BC OE oe Ydiaeresis =20AC EuroSign =FE03 +ISO_ Level3_Shift Level3_Latch Level3_Lock - -
+    Next_Group - Prev_Group - First_Group - Last_Group - - +ISO_Level5_ Shift Latch Lock =FE20 ISO_Left_Tab =FE34 ISO_Enter =FE50 +dead_ grave acute circumflex
+    tilde macron breve abovedot diaeresis abovering doubleacute caron cedilla ogonek iota - - belowdot hook horn stroke abovecomma abovereversedcomma
+    doublegrave belowring belowmacron belowcircumflex - belowbreve - invertedbreve belowcomma currency =FF08 BackSpace Tab Linefeed Clear - Return =FF13 Pause
+    Scroll_Lock Sys_Req =FF1B Escape - - - - Multi_key Kanji Muhenkan Henkan_Mode Romaji Hiragana Katakana Hiragana_Katakana Zenkaku Hankaku Zenkaku_Hankaku - -
+    Kana_Lock - - Eisu_toggle Hangul - - Hangul_Hanja =FF50 Home Left Up Right Down Prior Next End =FF60 Select Print Execute Insert - Undo Redo Menu Find
+    Cancel Help Break =FF7E Mode_switch Num_Lock =FF89 +KP_ Tab - - - Enter =FF95 +KP_ Home Left Up Right Down Prior Next End Begin Insert Delete =FFAA +KP_
+    Multiply Add Separator Subtract Decimal Divide 0 1 2 3 4 5 6 7 8 9 - - - Equal + F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12 F13 F14 F15 F16 F17 F18 F19 F20 F21
+    F22 F23 F24 =FFE1 +Shift_ L R +Control_ L R + Caps_Lock Shift_Lock +Meta_ L R +Alt_ L R +Super_ L R +Hyper_ L R =100012C Ibreve ibreve =1000174 Wcircumflex
+    =100018F SCHWA =10001A0 Ohorn ohorn =10001AF Uhorn uhorn - - - - Zstroke zstroke EZH =10001E6 Gcaron gcaron =1000259 schwa =1000292 ezh =1000300 +combining_
+    grave acute - tilde =1000309 combining_hook =1000323 combining_belowdot =1000492 +Cyrillic_ GHE_bar ghe_bar - - ZHE_descender zhe_descender - - KA_descender
+    ka_descender KA_vertstroke ka_vertstroke - - - - EN_descender en_descender =10004AE +Cyrillic_ U_straight u_straight U_straight_bar u_straight_bar
+    HA_descender ha_descender - - CHE_descender che_descender CHE_vertstroke che_vertstroke SHHA shha =10004D8 +Cyrillic_ SCHWA schwa =10004E2 +Cyrillic_
+    I_macron i_macron - - - - O_bar o_bar - - - - U_macron u_macron =1000531 +Armenian_ AYB BEN GIM DA YECH ZA E AT TO ZHE INI LYUN KHE TSA KEN HO DZA GHAT TCHE
+    MEN HI NU SHA VO CHA PE JE RA SE VEV TYUN RE TSO VYUN PYUR KE O FE - - - apostrophe accent exclam separation_mark question - - ayb ben gim da yech za e at
+    to zhe ini lyun khe tsa ken ho dza ghat tche men hi nu sha vo cha pe je ra se vev tyun re tso vyun pyur ke o fe ligature_ew - full_stop hyphen =1000653
+    +Arabic_ madda_above hamza_above hamza_below =1000660 +Arabic_ 0 1 2 3 4 5 6 7 8 9 percent =1000670 Arabic_superscript_alef =1000679 +Arabic_ tteh - - - -
+    peh =1000686 +Arabic_ tcheh - ddal =1000691 Arabic_rreh =1000698 Arabic_jeh =10006A4 +Arabic_ veh - - - - keheh =10006AF Arabic_gaf =10006BA +Arabic_
+    noon_ghunna - - - heh_doachashmee - - heh_goal =10006CC Farsi_yeh =10006D2 +Arabic_ yeh_baree - fullstop =10006F0 +Farsi_ 0 1 2 3 4 5 6 7 8 9 =1000D82
+    +Sinh_ ng h2 - a aa ae aee i ii u uu ri rii lu luu e ee ai o oo au - - - ka kha ga gha ng2 nga ca cha ja jha nya jnya nja tta ttha dda ddha nna ndda tha
+    thha dha dhha na - ndha pa pha ba bha ma mba ya ra - la - - va sha ssha sa ha lla fa - - - al - - - - aa2 ae2 aee2 i2 ii2 u2 - uu2 - ru2 e2 ee2 ai2 o2 oo2
+    au2 lu2 =1000DF2 +Sinh_ ruu2 luu2 kunddaliya =10010D0 +Georgian_ an ban gan don en vin zen tan in kan las man nar on par zhar rae san tar un phar khar ghan
+    qar shin chin can jil cil char xan jhan hae he hie we har hoe fi =1001E02 Babovedot babovedot =1001E0A Dabovedot dabovedot =1001E1E Fabovedot fabovedot
+    =1001E36 Lbelowdot lbelowdot =1001E40 Mabovedot mabovedot =1001E56 Pabovedot pabovedot =1001E60 Sabovedot sabovedot =1001E6A Tabovedot tabovedot =1001E82
+    Wacute wacute Wdiaeresis wdiaeresis =1001EB8 Ebelowdot ebelowdot =1001ECA Ibelowdot ibelowdot Obelowdot obelowdot =1001EE4 Ubelowdot ubelowdot =1002070
+    zerosuperior - - - foursuperior fivesuperior sixsuperior sevensuperior eightsuperior ninesuperior =1002080 zerosubscript onesubscript twosubscript
+    threesubscript foursubscript fivesubscript sixsubscript sevensubscript eightsubscript ninesubscript =10020A6 NairaSign - RupeeSign - NewSheqelSign DongSign
+    =1002202 partdifferential - - emptyset - - elementof notelementof =100221A squareroot =1002248 approxeq =1008FF11 XF86AudioLowerVolume XF86AudioMute
+    XF86AudioRaiseVolume XF86AudioPlay XF86AudioStop XF86AudioPrev XF86AudioNext XF86HomePage - - XF86Search =1008FF26 XF86Back XF86Forward XF86Stop XF86Refresh
+    =1008FF30 XF86Favorites XF86AudioPause =1008FF57 XF86Copy XF86Cut =1008FF6D XF86Paste =1008FF73 XF86Reload =1008FF8B XF86ZoomIn XF86ZoomOut =FFFF Delete =AB
+    guillemetleft =BA ordmasculine guillemetright =3A2 kappa =FF55 +Page_ Up Down =FF7E ISO_Group_Shift =FF9A +KP_Page_ Up Down
+    """

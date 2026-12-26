@@ -1,14 +1,15 @@
-/// Windows on the screen. This is an X11 client of our own, straight over the server's socket;
-/// Wayland desktops run it through XWayland.
+/// Windows on the screen. This is a client of our own for Wayland and for X11, straight over the socket of either. What is only
+/// about Wayland is in `wayland.blood`, `seat.blood`, `offers.blood` and `keymap.blood`.
 namespace hemo.window
 
-/// The connection to the X server and what we know about it. One thread owns it.
+/// The connection to the compositor or the X server, and what we know about it. One thread owns it.
 ///
-/// Every turn of the main loop: wait for `fd`, `read` what happened, `draw` what changed unless
-/// `busy`, and `flush`.
+/// Every turn of the main loop: wait for one of `watches` or until `due`, `read` what happened, and draw what changed unless
+/// `busy`.
 pub struct Display {
-    /// For `std.sys.Poll`: watch it for reading, and for writing as long as `flush` answers true.
-    pub fd: i32
+    priv fd: i32
+    /// When there is something to `read` whatever comes, by `std.sys.Clock`: a key that is held down.
+    pub due: u64 = std.u64.MAX
     /// Device pixels per CSS pixel.
     pub scale: f32
     /// Programs that write down what was copied shall leave out what comes from here.
@@ -55,6 +56,7 @@ pub struct Display {
     priv primary: str
     priv pasting: Option<Pasting>
     priv drag: Option<Drag>
+    priv way: Way
 }
 
 /// One of our windows.
@@ -130,18 +132,29 @@ const MAX_MESSAGE: u64 = 64 * 1024 * 1024
 /// How long the server may take to answer while we connect, in milliseconds.
 const PATIENCE: i32 = 10_000
 
-/// Connects to the display that $DISPLAY names.
-pub fn Display.open() -> Display needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { NoDisplay } {
-    let name = std.sys.Env.var("DISPLAY") ?? ""
-    if name.is_empty() { fail NoDisplay { why: "No display: set DISPLAY, or use hemo's headless commands." } }
-    let (number, screen) = parse_name(name)?
-    let path = "/tmp/.X11-unix/X$number"
-    let fd = try {
+/// Connects to the desktop: over Wayland if a compositor answers where $WAYLAND_DISPLAY says, and otherwise to the X server that
+/// $DISPLAY names. With HEMO_X11=1 only that counts.
+pub fn Display.open() -> Display needs { std.sys.Env, std.sys.Fs, std.os.Libc, Memory, hemo.Paper } fails { NoDisplay } {
+    let compositor = std.sys.Env.var("WAYLAND_DISPLAY") ?? ""
+    if compositor != "" && std.sys.Env.var("HEMO_X11") != .Some("1") && (try open_way(compositor)) is .Ok(d) { return d }
+    open_x()?
+}
+
+/// Connects to a socket.
+priv fn reach(name: str, path: str) -> i32 needs { std.os.Libc } fails { NoDisplay } {
+    try {
         std.os.into_raw(std.os.unix_connect_nonblocking(path)?)
     } catch {
         std.os.Errno { code } =>
             fail NoDisplay { why: "No display at $name: $path: ${std.sys.io_of(code, path).kind.message()}." }
     }
+}
+
+priv fn open_x() -> Display needs { std.sys.Env, std.sys.Fs, std.os.Libc, Memory } fails { NoDisplay } {
+    let name = std.sys.Env.var("DISPLAY") ?? ""
+    if name.is_empty() { fail NoDisplay { why: "No display: set WAYLAND_DISPLAY or DISPLAY, or use hemo's headless commands." } }
+    let (number, screen) = parse_name(name)?
+    let fd = reach(name, "/tmp/.X11-unix/X$number")?
     errdefer std.sys.close_raw(fd)
     let d = Display.new(fd)
     d.outbox.push_bytes(greeting(find_cookie(number)))
@@ -211,7 +224,7 @@ fn Display.new(fd: i32) -> Display {
         extensions: Map.new(), gc: 0, cursor_font: 0, cursors: [], theme: "", pointer_size: 0, see_through: 0, windows: [],
         hidden: 0, time: 0, clicks: Clicks.new(),
         smooth: false, axes: [], keyboard: Keyboard.new(), shared: Shared.new(), drawing: Drawing {}, clipboard: "", primary: "",
-        pasting: .None, drag: .None,
+        pasting: .None, drag: .None, way: Way.new(),
     }
 }
 
@@ -290,7 +303,7 @@ priv fn greeting(cookie: [u8]) -> std.bytes.Bytes {
 }
 
 /// Waits for the server to accept us. Answers its whole first message.
-priv fn Display.hear_setup(mut d: Display, name: str) -> Vec<u8> needs { std.os.Libc } fails { NoDisplay } {
+priv fn Display.hear_setup(mut d: Display, name: str) -> Vec<u8> needs { std.os.Libc, Memory } fails { NoDisplay } {
     loop {
         d.exchange()?
         let m = d.inbox.view_of()
@@ -306,18 +319,19 @@ priv fn Display.hear_setup(mut d: Display, name: str) -> Vec<u8> needs { std.os.
     }
 }
 
-/// Waits until the server has answered everything.
-priv fn Display.settle(mut d: Display) needs { std.os.Libc } fails { NoDisplay } {
+/// Waits until the other side has answered everything.
+fn Display.settle(mut d: Display) needs { std.os.Libc, Memory } fails { NoDisplay } {
     let events: Vec<Event> = []
     loop {
         digest(mut d, mut events)
-        if d.asked.is_empty() { return }
+        while load_keymap(mut d) { digest(mut d, mut events) }
+        if d.asked.is_empty() && !d.way.waits { return }
         d.exchange()?
     }
 }
 
 /// Sends what is queued and waits for something to come in.
-priv fn Display.exchange(mut d: Display) needs { std.os.Libc } fails { NoDisplay } {
+priv fn Display.exchange(mut d: Display) needs { std.os.Libc, Memory } fails { NoDisplay } {
     loop {
         let more = d.flush()
         let wanted = if more { std.os.POLLIN | std.os.POLLOUT } else { std.os.POLLIN }
@@ -338,10 +352,12 @@ priv fn Display.exchange(mut d: Display) needs { std.os.Libc } fails { NoDisplay
 }
 
 /// Everything that happened since the last time. Never waits.
-pub fn Display.read(mut d: Display) -> Vec<Event> needs { std.os.Libc } {
+pub fn Display.read(mut d: Display) -> Vec<Event> needs { std.os.Libc, Memory, hemo.Paper, std.sys.Clock, std.sys.ProcSys, std.sys.Fs, std.sys.Env } {
     let events: Vec<Event> = []
     let end = d.receive()
     digest(mut d, mut events)
+    while load_keymap(mut d) { digest(mut d, mut events) }
+    if d.way.is_on { work(mut d, mut events) }
     // Some answers can't wait for the rest of the main loop: a new keymap, a paste.
     if d.sent < d.outbox.len() { let _ = d.flush() }
     if end is .Some(why) { events.push(Event { window: Window { id: 0 }, kind: .Gone(why.clone()) }) }
@@ -349,12 +365,12 @@ pub fn Display.read(mut d: Display) -> Vec<Event> needs { std.os.Libc } {
 }
 
 /// Takes in what the server sent so far. Answers why the connection ended, if it did.
-priv fn Display.receive(mut d: Display) -> Option<str> needs { std.os.Libc } {
+priv fn Display.receive(mut d: Display) -> Option<str> needs { std.os.Libc, Memory } {
     let chunk: Vec<u8> = Vec.zeroed_u8(64 * 1024)
     // Enough for one turn of the main loop. What is left wakes it again.
     for _ in 0..64 {
         let n = try {
-            std.sys.read_raw(d.fd, mut chunk)?
+            if d.way.is_on { read_way(mut d, mut chunk)? } else { std.sys.read_raw(d.fd, mut chunk)? }
         } catch {
             std.os.Errno { code } => {
                 if code == std.os.EAGAIN { return .None }
@@ -368,9 +384,18 @@ priv fn Display.receive(mut d: Display) -> Option<str> needs { std.os.Libc } {
     .None
 }
 
+/// Sends what is queued, and says what to wait for now. Forget whatever isn't in there any more before you wait: it was closed.
+pub fn Display.watches(mut d: Display) -> Vec<hemo.Watch> needs { std.os.Libc, Memory } {
+    let all: Vec<hemo.Watch> = [hemo.Watch { fd: d.fd, write: d.flush() }]
+    for fd in std.mem.take(mut d.way.seat.spent) { std.sys.close_raw(fd) }
+    for p in d.way.seat.pipes { all.push(hemo.Watch { fd: p.fd, write: p.is_out }) }
+    all
+}
+
 /// Sends what the server takes right now. Answers whether something is left: then call it again
 /// once `fd` can be written.
-pub fn Display.flush(mut d: Display) -> bool needs { std.os.Libc } {
+priv fn Display.flush(mut d: Display) -> bool needs { std.os.Libc, Memory } {
+    while !d.way.goes.is_empty() && d.sent < d.outbox.len() { if !pass_on(mut d) { return true } }
     // `send` and not `write`: a server that is gone must not end us with a signal.
     let fd = std.os.from_raw(d.fd)
     let left = false

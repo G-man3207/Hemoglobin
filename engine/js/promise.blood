@@ -27,6 +27,8 @@ pub enum Reaction {
     Then { ok: Value, error: Value, next: Object }
     /// Goes on with a call that waits.
     Resume(Object)
+    /// It is one of those that `Promise.all` waits for: see `gather_plain`.
+    Part { list: Object, index: u32 }
 }
 
 pub fn PromiseState.trace(s: PromiseState, mut m: Marker) {
@@ -41,6 +43,7 @@ pub fn Reaction.trace(r: Reaction, mut m: Marker) {
             m.object(next)
         }
         .Resume(waiter) => m.object(waiter)
+        .Part { list, .. } => m.object(list)
     }
 }
 
@@ -117,6 +120,10 @@ pub fn take_job(mut p: page.Page) -> Value fails { Throw } {
                 }
                 (next, f, [value])
             }
+            .React { reaction: .Part { list, index }, value, threw } => {
+                part_settled(mut p, list, index, value, threw)
+                continue
+            }
             .Adopt { promise, thenable, then } => {
                 let _ = promise_adopt(mut p, promise, thenable, then)
                 continue
@@ -137,6 +144,10 @@ priv fn promise_react(mut p: page.Page, r: Reaction, value: Value, threw: bool) 
                 return if next.is_none() { run(mut p, f, UNDEFINED, [value]) } else { promise_run(mut p, f, UNDEFINED, [value], next) }
             }
             if threw { reject_promise(mut p, next, value) } else { resolve_promise(mut p, next, value) }
+            .Done(UNDEFINED)
+        }
+        .Part { list, index } => {
+            part_settled(mut p, list, index, value, threw)
             .Done(UNDEFINED)
         }
     }
@@ -249,6 +260,7 @@ pub fn promise_of(mut p: page.Page, v: Value) -> Value fails { Throw } { promise
 /// `v` when it is a promise that `c` made, or else a new one that `c` makes and `v` resolves.
 priv fn promise_from(mut p: page.Page, v: Value, c: Value) -> Value fails { Throw } {
     if v.is_obj() && p.vm.objs[v.index()].kind is .Promise(_) {
+        if c == p.vm.ctor(.Promise).value() && p.vm.is_plain(v.as_obj(), .Promise) { return v }
         if get_name(mut p, v.as_obj(), .Constructor)? == c { return v }
     }
     if c == p.vm.ctor(.Promise).value() {
@@ -302,6 +314,67 @@ fn Vm.promise_function(mut vm: Vm, promise: Object, rejects: bool) -> Value {
     vm.add_obj(proto, .Native(NativeFunc { call, data: promise.value() }), EXTENSIBLE | EXOTIC | LAZY).value()
 }
 
+// --- Promise.all --------------------------------------------------------------------------------
+
+/// How many cells of the list below come before the values.
+priv const GATHERED: u64 = 3
+
+/// `Promise.all(items)`, or `Promise.allSettled(items)`, where no script could see how it is done. Otherwise `undefined`. A list has the promise
+/// that it gives, how many it still waits for, whether it waits for all in any case, and the values.
+priv fn gather_plain(mut p: page.Page, c: Value, items: Value, settled: Value) -> Value fails { Throw } {
+    if c != p.vm.ctor(.Promise).value() || !p.vm.is_plain_list(items) || !p.vm.has_plain_promises() { return UNDEFINED }
+    let all = p.vm.objs[items.index()].items.clone()
+    for x in all {
+        if x == EMPTY { return UNDEFINED }
+        if x.is_obj() && p.vm.objs[x.index()].kind is .Promise(_) && !(p.vm.is_plain(x.as_obj(), .Promise) && p.vm.shapes[p.vm.objs[x.index()].shape].props.is_empty()) { return UNDEFINED }
+    }
+    let promise = new_promise(mut p.vm)
+    let cells: Vec<Value> = [promise.value(), Value.int(all.len() + 1), settled]
+    for _ in all { cells.push(UNDEFINED) }
+    let list = p.vm.new_values(move cells)
+    for i in 0..all.len() {
+        let reaction = Reaction.Part { list, index: i.to_u32() }
+        if all[i].is_obj() {
+            let next = promise_from(mut p, all[i], c)?
+            p.vm.promise_listen(next.as_obj(), reaction)
+        } else {
+            p.vm.jobs.push_back(.React { reaction, value: all[i], threw: false })
+        }
+    }
+    part_done(mut p, list)
+    promise.value()
+}
+
+/// Whether `Promise.resolve` and `then` are still what they were at the start.
+priv fn Vm.has_plain_promises(mut vm: Vm) -> bool {
+    let resolve = vm.own_slot(vm.ctor(.Promise), Name.Resolve.key()) ?? Desc {}
+    let then = vm.own_slot(vm.proto(.Promise), Name.Then.key()) ?? Desc {}
+    vm.objs[resolve.value.obj_or_none().id].kind is .Native(f) && f.call is .Data(.Promise(.Static(.Resolve)))
+        && vm.objs[then.value.obj_or_none().id].kind is .Native(g) && g.call is .Data(.Promise(.Method(.Then)))
+}
+
+priv fn part_settled(mut p: page.Page, list: Object, index: u32, value: Value, threw: bool) {
+    let settled = p.vm.element(list, 2) == TRUE
+    if threw && !settled { return reject_promise(mut p, p.vm.element(list, 0).as_obj(), value) }
+    let v = value
+    if settled {
+        let word = p.vm.new_str(if threw { "rejected" } else { "fulfilled" })
+        v = p.vm.new_record([(.Status, word.value()), (if threw { Name.Reason } else { .Value }, value)]).value()
+    }
+    p.vm.objs[list.id].items[GATHERED + index.to_u64()] = v
+    part_done(mut p, list)
+}
+
+/// There is one less to wait for. After the last one the promise gets the values.
+priv fn part_done(mut p: page.Page, list: Object) {
+    let left = p.vm.element(list, 1).as_num() - 1.0
+    p.vm.objs[list.id].items[1] = Value.num(left)
+    if left > 0.0 { return }
+    let values = p.vm.objs[list.id].items[GATHERED..].to_vec()
+    let made = p.vm.new_array(move values)
+    resolve_promise(mut p, p.vm.element(list, 0).as_obj(), made.value())
+}
+
 // --- What scripts see ---------------------------------------------------------------------------
 
 @derive(Copy)
@@ -321,15 +394,14 @@ pub enum PromiseFn {
 pub enum PromiseHelper {
     /// `(list)`: the error of `Promise.any`.
     Aggregate
+    /// `(c, items, settled)`: what `gather_plain` says.
+    PromiseAll
     /// `(c)`: `Promise.withResolvers.call(c)`
     Capability
     /// `(c, v)`: `Promise.resolve.call(c, v)`
     PromiseFrom
-    /// `(new.target)`: a promise.
+    /// `(new.target)`: a promise and its functions, as `Promise.withResolvers` gives them.
     PromiseNew
-    /// `(promise)`: the function that resolves it, and the one that rejects it.
-    PromiseResolver
-    PromiseRejecter
 }
 
 @derive(Copy, Builtins)
@@ -399,27 +471,23 @@ priv fn promise_call(mut p: page.Page, f: PromiseFn, this: Value, a: Args) -> Va
                 p.vm.define(e.as_obj(), Name.Errors.key(), x, HIDDEN)
                 e
             }
+            .PromiseAll => gather_plain(mut p, x, p.vm.arg(a, 1), p.vm.arg(a, 2))?
             .Capability => p.vm.capability_object(promise_capability(mut p, x)?)
             .PromiseFrom => promise_from(mut p, p.vm.arg(a, 1), x)?
             .PromiseNew => {
                 let proto = proto_from(mut p, x, .Promise)?
                 let promise = new_promise(mut p.vm)
                 p.vm.replace_proto(promise, proto)
-                promise.value()
+                let (resolve, reject) = p.vm.promise_functions(promise)
+                p.vm.capability_object(Capability { promise: promise.value(), resolve, reject })
             }
-            .PromiseResolver => p.vm.promise_function(x.as_obj(), false)
-            .PromiseRejecter => p.vm.promise_function(x.as_obj(), true)
         }
     }
 }
 
 /// `{ promise, resolve, reject }`
 priv fn Vm.capability_object(mut vm: Vm, c: Capability) -> Value {
-    let o = vm.new_object()
-    vm.define(o, Name.Promise.key(), c.promise, OPEN)
-    vm.define(o, Name.Resolve.key(), c.resolve, OPEN)
-    vm.define(o, Name.Reject.key(), c.reject, OPEN)
-    o.value()
+    vm.new_record([(.Promise, c.promise), (.Resolve, c.resolve), (.Reject, c.reject)]).value()
 }
 
 /// Whether the functions made in this turn still count. They don't after this.

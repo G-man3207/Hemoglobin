@@ -44,9 +44,8 @@ priv fn Declared.text(d: Declared) -> str { if d.prop == .Custom { d.name.clone(
 /// The declarations in the text of a `style` attribute that are valid.
 priv fn read_declared(mut p: page.Page, text: str) -> Vec<Declared> {
     let s = css.Sheet.new("")
-    let k = std.mem.replace(mut p.css.cascade, css.Cascade.new())
-    let all = k.read_decls(mut p.css, mut s, text)
-    p.css.cascade = move k
+    let x = p.css.scratch()
+    let all = x.read_decls(mut p.css, mut s, text)
     declared_in(mut p.css, s, 0, all)
 }
 
@@ -108,10 +107,8 @@ priv fn declare(mut p: page.Page, name: str, value: str, important: bool) -> Opt
     let to = s.add(mut p.css, value).to.to_u64()
     if css.find_kind(s.tokens, 0, to, .Semicolon) < to { return .None }
     let word = p.css.words.word(name)
-    let k = std.mem.replace(mut p.css.cascade, css.Cascade.new())
-    let found = k.check_decl(mut p.css, s, word, 0, to)
-    p.css.cascade = move k
-    let d = found ?? return .None
+    let x = p.css.scratch()
+    let d = x.check_decl(mut p.css, s, word, 0, to) ?? return .None
     // `el.style.color = "red !important"` does nothing. But in Chrome it does with `var()`, and websites look right only then.
     if d.important && (d.prop == .Custom || !waits(value)) { return .None }
     d.important = d.important || important
@@ -482,39 +479,55 @@ priv fn this_style(mut p: page.Page, this: js.Value) -> Styled fails { js.Throw 
     fail illegal(mut p)
 }
 
-/// The `style` attribute or the rule that a script wrote last, and what it says: pages set dozens of properties one by one.
-pub struct LastStyled {
-    node: dom.NodeId
-    rule: (u32, u32)
-    text: str
-    list: Vec<Declared>
+/// What a `style` attribute or a rule said when a script last looked at it or changed it. Pages set dozens of properties one by one, and
+/// some of many elements for every frame of an animation.
+pub struct KnownStyle {
+    text: str = ""
+    list: Vec<Declared> = []
+    /// The text is as `written` makes it.
+    is_ours: bool = false
 }
 
-pub fn LastStyled.new() -> LastStyled { LastStyled { node: dom.NONE, rule: (0, 0), text: "", list: [] } }
+/// How many `Web.styled` keeps.
+priv const MAX_STYLED: u64 = 4096
 
-/// Whether that is what `x` still says.
-priv fn is_last_styled(p: page.Page, x: Styled) -> bool {
-    let l: view LastStyled = p.web.styled
-    if l.text == "" { return false }
+priv fn Styled.key(x: Styled) -> u64 {
     match x {
-        .Attribute(n) => l.node == n && p.dom.nodes[n.i].flags & dom.STYLE_OFF == 0 && l.text == p.dom.attr_or_empty(n, "style")
-        .Rule { sheet, rule } => l.node.is_none() && l.rule == (sheet, rule) && rule_says(p, sheet, rule, l.text)
-        .Computed { .. } => false
+        .Attribute(n) => n.i.to_u64()
+        .Rule { sheet, rule } => 1 << 63 | sheet.to_u64() << 32 | rule.to_u64()
+        .Computed { .. } => std.u64.MAX
     }
 }
 
-/// The declarations that scripts can change. A computed style has none.
-priv fn declarations(mut p: page.Page, x: Styled) -> Vec<Declared> {
-    if is_last_styled(p, x) { return p.web.styled.list.clone() }
+/// The declarations that scripts can change. A computed style has none. Whoever takes them gives them back with `keep_style`.
+priv fn take_style(mut p: page.Page, x: Styled) -> KnownStyle {
+    let known = p.web.styled.remove(x.key()) ?? KnownStyle {}
     match x {
         .Attribute(n) => {
+            if p.dom.nodes[n.i].flags & dom.STYLE_OFF != 0 { return KnownStyle {} }
             let text = p.dom.attr_or_empty(n, "style")
-            if text == "" || p.dom.nodes[n.i].flags & dom.STYLE_OFF != 0 { return [] }
-            read_declared(mut p, text)
+            if text == "" { return KnownStyle {} }
+            if known.text == text { return known }
+            let list = read_declared(mut p, text)
+            KnownStyle { text: move text, list: move list }
         }
-        .Rule { sheet, rule } => rule_declared(mut p, sheet, rule)
-        .Computed { .. } => []
+        .Rule { sheet, rule } => if known.text != "" && rule_says(p, sheet, rule, known.text) { known } else { KnownStyle { list: rule_declared(mut p, sheet, rule) } }
+        .Computed { .. } => KnownStyle {}
     }
+}
+
+priv fn keep_style(mut p: page.Page, x: Styled, move k: KnownStyle) {
+    if k.text == "" { return }
+    if p.web.styled.len() >= MAX_STYLED { p.web.styled = Map.new() }
+    p.web.styled.insert(x.key(), move k)
+}
+
+/// A copy of them.
+priv fn declarations(mut p: page.Page, x: Styled) -> Vec<Declared> {
+    let k = take_style(mut p, x)
+    let all = k.list.clone()
+    keep_style(mut p, x, move k)
+    all
 }
 
 /// `longer`: what they are as text, unless sides become a shorthand.
@@ -525,14 +538,14 @@ priv fn put_declarations(mut p: page.Page, x: Styled, move all: Vec<Declared>, m
     match x {
         .Attribute(n) => {
             if all.is_empty() && !p.dom.has_attr(n, "style") { return }
-            p.web.styled = LastStyled { node: n, rule: (0, 0), text: text.clone(), list: move all }
+            keep_style(mut p, x, KnownStyle { text: text.clone(), list: move all, is_ours: true })
             p.dom.set_attr(n, "style", move text)
             p.dom.nodes[n.i].flags |= dom.STYLE_FINE
             changed(mut p)?
         }
         .Rule { sheet, rule } => {
             set_rule_declared(mut p, sheet, rule, text)
-            p.web.styled = LastStyled { node: dom.NONE, rule: (sheet, rule), text: move text, list: move all }
+            keep_style(mut p, x, KnownStyle { text: move text, list: move all, is_ours: true })
         }
         .Computed { .. } => { fail dom_error(mut p, "NoModificationAllowedError", "These styles are computed, and therefore read-only.") }
     }
@@ -566,16 +579,16 @@ priv fn set_style(mut p: page.Page, x: Styled, name: str, value: str, important:
         return put_declarations(mut p, x, move all)?
     }
     let .Some(d) = declare(mut p, name, text, important) else { return }
-    let is_last = is_last_styled(p, x)
-    let all = if is_last { std.mem.take(mut p.web.styled.list) } else { declarations(mut p, x) }
+    let k = take_style(mut p, x)
+    let all = std.mem.take(mut k.list)
     // Pages often write what is there already, for every frame of an animation.
     if all.any({ y => y.prop == d.prop && y.name == d.name && y.value == d.value && y.important == d.important }) && !is_covered(all, d) {
-        if is_last { p.web.styled.list = move all }
-        return
+        k.list = move all
+        return keep_style(mut p, x, move k)
     }
     // Libraries that copy styles set hundreds, one after the other.
-    if is_last && !is_shorthand(d.prop) && !all.any({ y => y.prop == d.prop && y.name == d.name || is_shorthand(y.prop) && y.prop.longhands().contains(d.prop) }) {
-        let longer = "${p.web.styled.text} ${written([d.clone()])}"
+    if k.is_ours && !is_shorthand(d.prop) && !all.any({ y => y.prop == d.prop && y.name == d.name || is_shorthand(y.prop) && y.prop.longhands().contains(d.prop) }) {
+        let longer = "${k.text} ${written([d.clone()])}"
         all.push(move d)
         return put_declarations(mut p, x, move all, .Some(move longer))?
     }
@@ -700,9 +713,11 @@ priv fn style_prop_of(mut p: page.Page, k: js.Key) -> Option<css.Prop> {
 /// The value of a property, and whether it is important.
 priv fn style_value(mut p: page.Page, x: Styled, prop: css.Prop) -> (str, bool) {
     if x is .Computed { node, part } { return (computed_value(mut p, node, part, prop), false) }
-    let all = declarations(mut p, x)
+    let k = take_style(mut p, x)
     // `@page` and `@font-face` have declarations of their own kind under names such as `margin`.
-    declared_value(mut p, all, prop) ?? find_declared(all, prop.css_name()) ?? ("", false)
+    let found = declared_value(mut p, k.list, prop) ?? find_declared(k.list, prop.css_name()) ?? ("", false)
+    keep_style(mut p, x, move k)
+    found
 }
 
 /// `style.color` and `style[0]`.

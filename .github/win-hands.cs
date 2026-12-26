@@ -1,6 +1,7 @@
 // The hands of somebody at a Windows, for win-window.ps1: [Hands]::Do(STEP...)
 //   move X Y   click X Y [TIMES]   right X Y   middle X Y   down X Y   drag X Y   up X Y   wheel DX DY   xbutton N   by DX DY
 //   key [ctrl+][shift+][alt+][win+]NAME   type TEXT   text TEXT   wait MS
+// NAME can be the number that Windows has for the key, #DD, or that of its place on the keyboard, @0D.
 // Places count from the upper left of the window in front, in pixels. `type` presses the keys of the American keyboard, `text` types signs without
 // keys, as the panel for emoji does.
 using System;
@@ -69,7 +70,7 @@ public static class Hands {
             var w = GetOpenClipboardWindow(); int id = 0; string now = "nobody";
             if (w != IntPtr.Zero) { GetWindowThreadProcessId(w, out id); var kind = new StringBuilder(100); GetClassNameW(w, kind, 100); now = System.Diagnostics.Process.GetProcessById(id).ProcessName + "/" + kind; }
             if (seen.Count == 0 || !seen[seen.Count - 1].EndsWith(now)) seen.Add((int)(DateTime.Now - from).TotalMilliseconds + " ms " + now);
-            Thread.Sleep(1);
+            Rest(1);
         }
         return string.Join(", ", seen);
     }
@@ -82,9 +83,20 @@ public static class Hands {
         using (var b = new Bitmap(GetSystemMetrics(78), GetSystemMetrics(79))) using (var g = Graphics.FromImage(b)) { g.CopyFromScreen(GetSystemMetrics(76), GetSystemMetrics(77), 0, 0, b.Size); b.Save(file, ImageFormat.Png); }
     }
 
+    /// Waits, but not as a program that hangs: whoever copies something waits for the one that did so before.
+    static void Rest(int ms) { var until = DateTime.Now.AddMilliseconds(ms); do { Application.DoEvents(); Thread.Sleep(1); } while (DateTime.Now < until); }
+    [DllImport("user32", CharSet = CharSet.Unicode)] static extern IntPtr LoadKeyboardLayoutW(string id, uint how);
+    [DllImport("user32")] static extern bool PostMessageW(IntPtr w, uint what, IntPtr a, IntPtr b);
+    /// Another keyboard for the window in front: 00000407 is the German one.
+    static IntPtr layout = IntPtr.Zero;
+    public static void Keyboard(string id) { layout = LoadKeyboardLayoutW(id, 1); PostMessageW(Ours(), 0x50, IntPtr.Zero, layout); Rest(500); }
+    [DllImport("user32")] static extern uint MapVirtualKeyExW(uint code, uint how, IntPtr layout);
+
     static void Send(Input i) { SendInput(1, new[] { i }, Marshal.SizeOf(typeof(Input))); Thread.Sleep(15); }
     static void Press(uint flags, uint data = 0) { Send(new Input { kind = 0, it = new Either { mouse = new Mouse { flags = flags, data = data } } }); }
+    /// From 0x10000 on it is the place on the keyboard that counts, whatever is there.
     static void Strike(uint key, bool up) {
+        if (key >= 0x10000) { Send(new Input { kind = 1, it = new Either { key = new Key { scan = (ushort)(key & 0xFF), flags = 8u | (up ? 2u : 0) | ((key & 0x100) != 0 ? 1u : 0) } } }); return; }
         bool more = key >= 0x21 && key <= 0x2E || key == 0x5B || key == 0xA3 || key == 0xA5;
         Send(new Input { kind = 1, it = new Either { key = new Key { key = (ushort)key, scan = (ushort)MapVirtualKeyW(key, 0), flags = (up ? 2u : 0) | (more ? 1u : 0) } } });
     }
@@ -98,6 +110,7 @@ public static class Hands {
         if (name.Length > 1 && name[0] == 'f' && uint.TryParse(name.Substring(1), out n)) return 0x6F + n;
         if (name.StartsWith("num") && uint.TryParse(name.Substring(3), out n)) return 0x60 + n;
         if (name.StartsWith("#")) return Convert.ToUInt32(name.Substring(1), 16);
+        if (name.StartsWith("@")) return 0x10000 | Convert.ToUInt32(name.Substring(1), 16);
         return (uint)VkKeyScanW(name[0]) & 0xFF;
     }
     static void Combine(string all) {
@@ -136,7 +149,7 @@ public static class Hands {
                 case "keyup": Strike(Code(all.Dequeue()), true); break;
                 case "type": foreach (var c in all.Dequeue()) { int k = VkKeyScanW(c); bool shift = (k & 0x100) != 0; if (shift) Strike(0x10, false); Strike((uint)k & 0xFF, false); Strike((uint)k & 0xFF, true); if (shift) Strike(0x10, true); } break;
                 case "text": foreach (var c in all.Dequeue()) foreach (var up in new[] { 0u, 2u }) Send(new Input { kind = 1, it = new Either { key = new Key { scan = c, flags = 4 | up } } }); break;
-                case "wait": Thread.Sleep(number()); break;
+                case "wait": Rest(number()); break;
                 default: throw new Exception("What is " + step + "?");
             }
             if (step != "drag") held = Place();

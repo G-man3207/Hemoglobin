@@ -32,6 +32,7 @@ addEventListener('mousemove', e => { if (document.pointerLockElement) say(`${e.m
 '@ | Set-Content site\index.html -Encoding utf8
 '<!doctype html><title>Second</title><h1>Second</h1>' | Set-Content site\second.html -Encoding utf8
 $server = Start-Process python '-m http.server 8765 --bind 127.0.0.1 --directory site' -PassThru -WindowStyle Hidden
+foreach ($i in 1..50) { try { $null = Invoke-WebRequest http://127.0.0.1:8765/ -UseBasicParsing; break } catch { Start-Sleep -Milliseconds 200 } }
 $n = 0
 function shot($name) { $script:n++; [Hands]::Shot("$PWD\out\$('{0:00}' -f $script:n)-$name.png") }
 function title($what) { Start-Sleep -Milliseconds 400; "$what`: $([Hands]::Title() -replace ' \S+ Hemoglobin$')" }
@@ -39,11 +40,18 @@ function place { $r = [Hands]::Place(); "$($r.X) $($r.Y) $($r.Width) $($r.Height
 # Places count from the upper left of the window in front.
 function hands { [Hands]::Do($args) }
 function part($name) { $script:is_on = -not $Only -or $Only -match $name; if ($script:is_on) { "--- $name" }; $script:is_on }
-$from = Get-Date
-$hemo = Start-Process .\hemo.exe 'http://127.0.0.1:8765/' -PassThru -NoNewWindow -RedirectStandardOutput out\hemo.txt -RedirectStandardError out\hemo-errors.txt
-foreach ($i in 1..100) { if ([Hands]::Find('Hemoglobin')) { break }; Start-Sleep -Milliseconds 100 }
-"The window came after $([int]((Get-Date) - $from).TotalMilliseconds) ms"
-Start-Sleep 3; shot page; "It is at $(place)"; title 'at the start'
+# The first start has to look at all fonts, and the second one knows them.
+foreach ($start in 'first', 'second') {
+    $from = Get-Date
+    $hemo = Start-Process .\hemo.exe 'http://127.0.0.1:8765/' -PassThru -NoNewWindow -RedirectStandardOutput out\hemo.txt -RedirectStandardError out\hemo-errors.txt
+    $null = $hemo.Handle
+    foreach ($i in 1..1000) { if ([Hands]::Find('Hemoglobin')) { break }; Start-Sleep -Milliseconds 10 }
+    "The $start window came after $([int]((Get-Date) - $from).TotalMilliseconds) ms"
+    foreach ($ms in 300, 700, 1500, 4000) { Start-Sleep -Milliseconds ([Math]::Max(1, $ms - ((Get-Date) - $from).TotalMilliseconds)); shot "$start-$ms" }
+    if ($start -eq 'first') { $r = [Hands]::Place(); [Hands]::Do(@('click', ($r.Width - 23), 18)); "it ended: $($hemo.WaitForExit(5000)), status $($hemo.ExitCode)" }
+}
+"There are $((Get-ChildItem C:\Windows\Fonts -Include *.ttf, *.ttc, *.otf -Recurse).Count) fonts"
+"It is at $(place)"; title 'at the start'
 Get-CimInstance Win32_Process -Filter "Name='hemo.exe'" | Format-Table ProcessId, ParentProcessId, @{n='private MB';e={[int]($_.PrivatePageCount/1MB)}}, @{n='working MB';e={[int]($_.WorkingSetSize/1MB)}}, CommandLine | Out-String -Width 200
 Get-Content out\hemo.txt, out\hemo-errors.txt
 
@@ -56,7 +64,7 @@ if (part Typing) {
 }
 if (part Clipboard) {
     $clip = [System.Windows.Forms.Clipboard]
-    hands key escape click 500 640 key ctrl+a key ctrl+c wait 500; "text: $($clip::GetText().Substring(0, 60) -replace "`r`n", '\r\n')"; "html: $($clip::GetText('Html') -replace "`r?`n", ' ' | ForEach-Object { $_.Substring(0, 300) })"
+    hands key escape click 500 640 key ctrl+a key ctrl+c wait 500; "text: $($clip::GetText() -replace "`r`n", '\r\n')"; "html: $($clip::GetText('Html') -replace "`r?`n", ' ')"
     $data = New-Object System.Windows.Forms.DataObject; $data.SetText('bold'); $data.SetText("Version:0.9`r`nStartHTML:0000000105`r`nEndHTML:0000000160`r`nStartFragment:0000000105`r`nEndFragment:0000000116`r`n<b>bold</b>", 'Html'); $clip::SetDataObject($data, $true)
     hands click 100 230 key ctrl+v; title 'text with HTML'
     $clip::SetImage((New-Object System.Drawing.Bitmap 30, 20)); hands key ctrl+v wait 400; title 'a picture'
@@ -85,7 +93,7 @@ if (part Window) {
     $r = [Hands]::Place(); hands move ($r.Width - 69) 18 wait 1500; shot 'over-large-button'; hands click ($r.Width - 69) 18 wait 800; "by the button: $(place)"; $r = [Hands]::Place(); hands click ($r.Width - 69) 18 wait 800; "and back: $(place)"
     hands key alt+space wait 600; shot 'system-menu'; hands key escape right 500 18 wait 600; shot 'menu-of-bar'; hands key escape
     hands key win+left wait 1200; "Win+Left: $(place)"; shot left-half; hands key win+up wait 800 key win+down wait 800; "and Win+Up, Win+Down: $(place)"
-    hands click ($r.Width - 115) 18 wait 1000; "put away: $([Hands]::IsIconic())"; [Hands]::Restore(); Start-Sleep 1; title 'back again'
+    $r = [Hands]::Place(); hands click ($r.Width - 115) 18 wait 1000; "put away: $([Hands]::IsIconic())"; [Hands]::Restore(); Start-Sleep 1; title 'back again'
 }
 if (part Tabs) {
     hands key ctrl+t wait 800 type 'example.com' wait 600; shot address; hands key escape wait 100 key ctrl+w wait 500; title 'after a tab came and went'

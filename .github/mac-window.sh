@@ -6,7 +6,7 @@ sw_vers
 cat > site/index.html <<'PAGE'
 <!doctype html><html lang=en><title>Tasks</title><style>body { font: 16px system-ui; margin: 24px } p { margin: 6px 0 } .long { height: 3000px; background: linear-gradient(#fff, #9cf) }</style>
 <h1 onclick="this.requestPointerLock()">Tasks</h1><form onsubmit="event.preventDefault(); done.textContent = n.value; n.value = ''"><input id=n aria-label=New> <button>Add</button> <b id=done></b></form>
-<textarea id=t cols=40 rows=3></textarea> <button onclick="document.documentElement.requestFullscreen()">Fill the screen</button> <a href="/second.html">A link</a>
+<textarea id=t cols=40 rows=3></textarea> <button onclick="document.documentElement.requestFullscreen()">Fill the screen</button> <a href="/second.html">A link</a> <a href="/second.html" download=second.txt>Keep it</a> <a href="mailto:me@example.com">Write</a>
 <p style="font-size: 32px">😀 Grüße, 日本語</p><div class=long></div>
 <script>
 // The title of the window tells what the page has heard.
@@ -14,6 +14,7 @@ let last = [], told = 0
 const say = text => { last.push(text); last = last.slice(-6); clearTimeout(told); told = setTimeout(() => { document.title = last.join(' | ') + ` [${n.value}] [${t.value.replace(/\n/g, '↩')}] ${Math.round(scrollY)} ${innerWidth}x${innerHeight}@${devicePixelRatio}` }, 60) }
 const mods = e => ['ctrl', 'alt', 'shift', 'meta'].filter(m => e[m + 'Key']).join('+')
 for (const type of ['keydown', 'keyup', 'mousedown', 'mouseup', 'contextmenu', 'compositionstart', 'compositionend', 'paste', 'copy']) addEventListener(type, e => say(`${type} ${e.key ?? e.button ?? e.data ?? ''} ${mods(e)}`.trim()), true)
+addEventListener('wheel', e => say(`wheel ${e.deltaX},${e.deltaY} ${mods(e)}`.trim()))
 for (const type of ['scroll', 'resize', 'fullscreenchange', 'focus', 'blur']) addEventListener(type, () => say(type))
 document.addEventListener('visibilitychange', () => say(document.visibilityState))
 document.addEventListener('pointerlockchange', () => say(document.pointerLockElement ? 'held' : 'free'))
@@ -47,10 +48,12 @@ hands key 0 cmd key 7 cmd wait 200 click $(at 100 230) key 9 cmd wait 200 type '
 printf 'from elsewhere' | pbcopy; hands key 9 cmd; title pasted
 hands key 36 type 'one two' key 123 cmd type '<' key 124 cmd type '>' key 0 ctrl type '(' key 14 ctrl type ')' key 123 alt type '_'; title 'ends of lines'
 hands key 51 alt key 14 ctrl key 51 cmd; title 'deleted'
+hands move $(at 500 500) wheel 0 -60 wait 400; title 'the wheel'; hands wheel 0 60
 hands type 'e' hold 14 1200 wait 500; shot hold; hands key 19 wait 300; title 'an accent of a key that is held'
 hands key 49 cmd ctrl wait 2500; shot emoji; hands key 53 wait 500; title 'emoji and symbols'
+hands move $(at 500 500) wheel 0 -60 wait 400; title 'the wheel after that'; hands wheel 0 60
 hands key 0 cmd key 51 writes com.apple.inputmethod.Kotoeri.RomajiTyping wait 1500 type 'nihongo' wait 700; title 'a draft in Japanese'; shot japanese
-hands key 49 wait 700 key 49 wait 1200; shot japanese-words; hands move $(at 500 500) wheel 0 -90 wait 500 wheel 0 90; title 'scrolled in the middle of that'; hands key 36 wait 500 key 36 wait 700; title 'written in Japanese'; hands writes com.apple.keylayout.ABC wait 500
+hands key 49 wait 700 key 49 wait 1200; shot japanese-words; hands key 36 wait 500 key 36 wait 700; title 'written in Japanese'; hands move $(at 500 500) wheel 0 -60 wait 400; title 'the wheel after that'; hands wheel 0 60 writes com.apple.keylayout.ABC wait 3000
 
 echo '--- The mouse'
 hands move $(at 500 500) wheel 0 -300 wait 600; title wheel; hands wheel 0 900 wait 600; title 'and back'
@@ -66,6 +69,9 @@ hands key 24 cmd key 24 cmd wait 500; title zoomed; hands key 29 cmd wait 300
 hands press $(at 495 230) cmd wait 800; title 'a link with Command'; hands key 48 ctrl wait 800; title 'the next tab'; hands key 13 cmd wait 500
 hands click $(at 495 230) wait 1000; title 'a link'; hands key 33 cmd wait 1000; title 'back'; hands key 30 cmd wait 1000; title 'forward'
 hands move $(at 500 500) fingers 12 0 8 wait 200; shot swipe; hands fingers 12 0 12 wait 200; shot 'swipe-far'; hands off wait 1200; title 'back by two fingers'
+hands click $(at 545 230) wait 1500; echo "a download: $(cat ~/Downloads/second.txt), $(xattr -p com.apple.quarantine ~/Downloads/second.txt)"
+hands click $(at 600 230) wait 1000; shot outside; hands key 53 wait 300
+hands key 31 cmd wait 2500; shot panel; hands key 5 cmd shift wait 1500 type "$PWD/site/second.html" wait 1000 key 36 wait 1500; shot 'panel-file'; hands key 36 wait 2000; title 'a file from the panel'; hands key 33 cmd wait 1000
 for menu in Hemoglobin Edit View Window; do events "click menu bar item \"$menu\" of menu bar 1 of $US" > /dev/null & sleep 1; shot "menu-$menu"; hands key 53; wait $!; sleep 0.5; done
 events "click menu item \"New Window\" of menu \"File\" of menu bar 1 of $US" > /dev/null; sleep 2; shot 'two-windows'
 hands key 50 cmd wait 500; title 'the other window'; hands key 50 cmd wait 300 key 13 cmd wait 800; echo "windows: $(events "get name of every window of $US")"
@@ -85,6 +91,9 @@ osascript -l JavaScript .github/mac-screen.js 25 2> out/screen.txt & sleep 6; ca
 events "set position of window 1 of $US to {$((x + 100)), $((y + 60))}"; sleep 2; place; title 'on the sharp one'; shot sharp '-D 2'
 hands move $(at 400 400) wheel 0 -120 wait 500; title 'scrolled there'; shot sharp-scrolled '-D 2'; wait $!; sleep 1; echo "the screen is gone: $(place)"; title 'on the other one'
 
+echo '--- An agent on the page of the user, and a window for test suites'
+./hemo --window snapshot > out/agent.txt 2>&1 & agent=$!; sleep 2; shot agent; hands key 36 wait 1500; shot 'agent-in'; kill $agent 2> /dev/null; head -c 300 out/agent.txt
+./hemo --remote-debugging-port=9333 > out/driver.txt 2>&1 & suite=$!; sleep 2; curl -s http://127.0.0.1:9333/json/version | head -c 300; curl -s -X PUT 'http://127.0.0.1:9333/json/new?http://127.0.0.1:8765/second.html' | head -c 300; sleep 4; shot suite; kill $suite; sleep 1; cat out/driver.txt
 echo '--- A private window, and what all of it costs'
 events "click menu item \"New Private Window\" of menu \"File\" of menu bar 1 of $US" > /dev/null; sleep 4; shot private; ps -axo pid,ppid,command | grep '[h]emo'; hands key 13 cmd wait 1500
 top -l 2 -s 5 -stats pid,ppid,cpu,mem,command | grep hemo | tail -n $(($(pgrep hemo | wc -l)))

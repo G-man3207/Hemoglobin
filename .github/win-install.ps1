@@ -14,6 +14,12 @@ try {
     $said
     want ($said -match 'hemo \S+ is in ' -and $said -match 'in your PATH now' -and $said -match 'then: hemo ' -and $said -match '(?m)^0\s*$') 'it installs with Windows PowerShell, runs at once by its name, and leaves nothing else there'
     want ((path) -eq "%USERPROFILE%\bin;$to") 'its folder is in the PATH, and the rest of that stays as it was'
+    $link = "$([Environment]::GetFolderPath('Programs'))\Hemoglobin.lnk"
+    $about = "HKCU:\$((Get-ItemProperty HKCU:\Software\RegisteredApplications).Hemoglobin)"
+    $opens = (Get-Item "HKCU:\Software\Classes\$((Get-ItemProperty "$about\URLAssociations").https)\shell\open\command").GetValue('')
+    want ((New-Object -ComObject WScript.Shell).CreateShortcut($link).TargetPath -eq "$to\Hemoglobin.exe" -and $opens -eq "`"$to\Hemoglobin.exe`" --link `"%1`"") 'it is in the start menu, and among the browsers that Windows knows'
+    $kind = { $b = [IO.File]::ReadAllBytes("$to\$args"); $b[[BitConverter]::ToInt32($b, 60) + 92] }
+    want ((& $kind hemo.exe) -eq 3 -and (& $kind Hemoglobin.exe) -eq 2 -and (Get-Item "$to\Hemoglobin.exe").VersionInfo.FileDescription -eq 'Hemoglobin') 'one is for terminals and one is not, and both say what they are'
 
     & "$to\hemo.exe" open 'data:text/html,<p>before'
     # Another one by its size, so that nobody takes the one for the other.
@@ -31,7 +37,7 @@ try {
     Start-Sleep 2
     powershell -NoProfile -Command "irm $at/install.ps1 | iex"
     Get-ChildItem $to | Format-Table Name, Length
-    want (-not (Get-ChildItem $to | Where-Object Name -notin hemo.exe, LICENSE, UNICODE-LICENSE.txt, HYPHENS-LICENSE.txt)) 'nothing old stays behind'
+    want (-not (Get-ChildItem $to | Where-Object Name -notin hemo.exe, Hemoglobin.exe, remove.ps1, LICENSE, UNICODE-LICENSE.txt, HYPHENS-LICENSE.txt)) 'nothing old stays behind'
 
     # Some program that opens no page: the one that is there stays.
     Copy-Item C:\Windows\System32\where.exe next\hemo.exe -Force
@@ -39,6 +45,10 @@ try {
     $ErrorActionPreference = 'Continue'
     $said = powershell -NoProfile -Command "irm $at/install.ps1 | iex" 2>&1 | Out-String
     $said
-    want ($LASTEXITCODE -ne 0 -and $said -match 'does not run here' -and (Get-ChildItem $to).Count -eq 4 -and (& "$to\hemo.exe" --version) -match '^hemo') "what doesn't run doesn't come"
+    want ($LASTEXITCODE -ne 0 -and $said -match 'does not run here' -and (Get-ChildItem $to).Count -eq 6 -and (& "$to\hemo.exe" --version) -match '^hemo') "what doesn't run doesn't come"
     Copy-Item hemoglobin-windows-x86_64.zip web -Force
+    $remove = (Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Hemoglobin).UninstallString
+    & "$to\hemo.exe" open 'data:text/html,<p>still there' | Out-Null
+    cmd /c $remove
+    want (-not (Test-Path $to) -and -not (Test-Path $link) -and -not (Test-Path $about) -and (path) -eq '%USERPROFILE%\bin' -and (Test-Path $env:LOCALAPPDATA\Hemoglobin)) 'it goes again, and leaves only what it kept for the user'
 } finally { if ($args[0] -ne 'stay') { Stop-Process $server } }

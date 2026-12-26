@@ -1,6 +1,6 @@
 # Hemoglobin
 
-A web browser written from scratch in [Blood](https://blood-lang.org), for Linux and macOS, and so far without a window for Windows. The command is `hemo`. It has to be small, secure, easy to build on, and as good for agents that test web apps as for people. Language docs: `blood guide list`, and the `references/` in the `share/skill` folder of the toolchain.
+A web browser written from scratch in [Blood](https://blood-lang.org), for Linux, macOS and Windows. The command is `hemo`. It has to be small, secure, easy to build on, and as good for agents that test web apps as for people. Language docs: `blood guide list`, and the `references/` in the `share/skill` folder of the toolchain.
 
 ## Rules
 
@@ -30,6 +30,7 @@ A web browser written from scratch in [Blood](https://blood-lang.org), for Linux
 | `engine/page/` | `page` | One page as a whole, its event loop, and the protocol with the browser |
 | `access/` | `hemo.access` | The window and its pages for screen readers, over D-Bus |
 | `cocoa/` | `cocoa` | The windows on macOS: AppKit, in a process of its own that decides nothing. `window/desk.blood` does |
+| `user32/` | `user32` | The same on Windows: USER32 and its neighbours |
 | `desk/` | `desk` | What the two of them say to each other |
 | everything else | `hemo` | The browser process: network, storage, window, agents, one process per page |
 

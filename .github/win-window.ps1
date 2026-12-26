@@ -48,6 +48,7 @@ foreach ($start in 'first', 'second') {
     foreach ($i in 1..1000) { if ([Hands]::Find('Hemoglobin')) { break }; Start-Sleep -Milliseconds 10 }
     "The $start window came after $([int]((Get-Date) - $from).TotalMilliseconds) ms"
     foreach ($ms in 300, 700, 1500, 4000) { Start-Sleep -Milliseconds ([Math]::Max(1, $ms - ((Get-Date) - $from).TotalMilliseconds)); shot "$start-$ms" }
+    "The $start start took $([int]((Get-Process -Id $hemo.Id).CPU * 1000)) ms of the processor"
     if ($start -eq 'first') { $first = $from; $r = [Hands]::Place(); [Hands]::Do(@('click', ($r.Width - 23), 18)); "it ended: $($hemo.WaitForExit(5000)), status $($hemo.ExitCode)" }
 }
 "The list of fonts was there after $([int]((Get-Item $env:LOCALAPPDATA\Hemoglobin\Cache\fonts*).LastWriteTime - $first).TotalMilliseconds) ms"

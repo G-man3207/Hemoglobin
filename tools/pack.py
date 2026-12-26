@@ -140,6 +140,41 @@ def mac_app(folder, hemo):
     return app
 
 
+def box(name, value=b'', inner=(), is_text=False):
+    """What the version of a program for Windows is made of: a name, a value, and more of these, each from a multiple of four on."""
+    out = b''
+    for part in (name + '\0').encode('utf-16le'), value, *inner:
+        out += bytes(-(6 + len(out)) % 4 if out else 0) + part
+    return struct.pack('<HHH', 6 + len(out), len(value) // 2 if is_text else len(value), is_text) + out
+
+
+def dress(hemo):
+    """Gives the program for Windows its icon, and a name for lists of programs."""
+    import ctypes
+    from ctypes import c_void_p, c_uint16, c_uint32
+    kernel = ctypes.WinDLL('kernel32')
+    kernel.BeginUpdateResourceW.restype = c_void_p
+    kernel.BeginUpdateResourceW.argtypes = [ctypes.c_wchar_p, c_uint32]
+    kernel.UpdateResourceW.argtypes = [c_void_p, c_void_p, c_void_p, c_uint16, ctypes.c_char_p, c_uint32]
+    kernel.EndUpdateResourceW.argtypes = [c_void_p, c_uint32]
+    version = re.search(r'VERSION: str = "(.+)"', (HERE / 'browser.blood').read_text())[1]
+    sizes = [16, 20, 24, 32, 40, 48, 64, 256]
+    pictures = [drawn(hemo, size) for size in sizes]
+    icons, group, about, any_language, english = 3, 14, 16, 0, 0x409
+    entries = b''.join(struct.pack('<BBBBHHIH', size % 256, size % 256, 0, 0, 1, 32, len(png), i + 1) for i, (size, png) in enumerate(zip(sizes, pictures)))
+    a, b, c = map(int, version.split('.'))
+    fixed = struct.pack('<13I', 0xFEEF04BD, 0x10000, a << 16 | b, c << 16, a << 16 | b, c << 16, 0x3F, 0, 0x40004, 1, 0, 0, 0)
+    words = {'FileDescription': 'Hemoglobin', 'ProductName': 'Hemoglobin', 'FileVersion': version, 'ProductVersion': version, 'OriginalFilename': 'hemo.exe'}
+    said = [box(name, (text + '\0').encode('utf-16le'), is_text=True) for name, text in words.items()]
+    everything = box('VS_VERSION_INFO', fixed, [box('StringFileInfo', inner=[box('040904B0', inner=said, is_text=True)], is_text=True), box('VarFileInfo', inner=[box('Translation', struct.pack('<HH', english, 1200))], is_text=True)])
+    update = kernel.BeginUpdateResourceW(str(hemo), 0)
+    for kind, number, data in *((icons, i + 1, png) for i, png in enumerate(pictures)), (group, 1, struct.pack('<HHH', 0, 1, len(sizes)) + entries), (about, 1, everything):
+        if not kernel.UpdateResourceW(update, kind, number, any_language, data, len(data)):
+            sys.exit('Windows takes no icon for the program')
+    if not kernel.EndUpdateResourceW(update, 0):
+        sys.exit('Windows writes no icon into the program')
+
+
 def fill(app, hemo):
     def put(path, data):
         (app / path).parent.mkdir(parents=True, exist_ok=True)
@@ -178,7 +213,9 @@ def main():
     if WINDOWS:
         archive = out / 'hemoglobin-windows-x86_64.zip'
         with tempfile.TemporaryDirectory() as folder, zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as packed:
-            for file in built(pathlib.Path(folder)), *(HERE / name for _, name in LICENCES):
+            hemo = built(pathlib.Path(folder))
+            dress(hemo)
+            for file in hemo, HERE / 'packaging/remove.ps1', *(HERE / name for _, name in LICENCES):
                 packed.writestr(zipfile.ZipInfo(file.name), file.read_bytes(), zipfile.ZIP_DEFLATED, 9)
         print(f'{archive}: {archive.stat().st_size / 1e6:.1f} MB')
         return

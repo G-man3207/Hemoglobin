@@ -1,4 +1,4 @@
-# Puts the newest release of Hemoglobin into %LOCALAPPDATA%\Programs\Hemoglobin. The same line again updates it.
+# Puts the newest release of Hemoglobin into %LOCALAPPDATA%\Programs\Hemoglobin, and into the start menu. The same line again updates it.
 #
 #     irm https://raw.githubusercontent.com/G-man3207/Hemoglobin/main/install.ps1 | iex
 
@@ -17,12 +17,43 @@
         Remove-Item "$new\file.zip"
         # A page needs more of the system than the program itself.
         if (-not (& "$new\hemo.exe" --once open 'data:text/html,hello' | Select-String hello -Quiet)) { throw 'Hemoglobin does not run here. It needs Windows 10 or 11, and a processor of Intel or AMD with AVX2.' }
+        # The same for the start menu and for links, where nobody wants a terminal. One byte tells Windows which of the two a program is.
+        $program = [IO.File]::ReadAllBytes("$new\hemo.exe")
+        $program[[BitConverter]::ToInt32($program, 60) + 92] = 2
+        [IO.File]::WriteAllBytes("$new\Hemoglobin.exe", $program)
         # Nothing can take the place of a program that runs, but it can get another name, and goes on by that until it ends. The next time it goes.
-        if (Test-Path "$to\hemo.exe") { Move-Item "$to\hemo.exe" "$to\$(New-Guid).old" }
+        Get-Item "$to\*.exe" | ForEach-Object { Move-Item $_ "$to\$(New-Guid).old" }
         Move-Item "$new\*" $to -Force
         Remove-Item "$to\*.old" -Force -ErrorAction SilentlyContinue
     } finally { Remove-Item $new -Recurse -Force -ErrorAction SilentlyContinue }
-    "$(& "$to\hemo.exe" --version) is in $to."
+    "$(& "$to\hemo.exe" --version) is in $to, and Hemoglobin in the start menu."
+    $app = "$to\Hemoglobin.exe"
+    $link = (New-Object -ComObject WScript.Shell).CreateShortcut("$([Environment]::GetFolderPath('Programs'))\Hemoglobin.lnk")
+    $link.TargetPath = $app
+    $link.Save()
+    # Windows asks people itself which browser opens links, and lists those that say here what they open. The last entry is for "Installed apps".
+    $browser = 'Software\Clients\StartMenuInternet\Hemoglobin'
+    $files = @{}
+    '.htm', '.html', '.xhtml', '.pdf', '.svg', '.webp', '.avif' | ForEach-Object { $files[$_] = 'HemoglobinPage' }
+    $entries = @{
+        'Software\Classes\HemoglobinPage' = @{ '' = 'Web page' }
+        'Software\Classes\HemoglobinPage\DefaultIcon' = @{ '' = "$app,0" }
+        'Software\Classes\HemoglobinPage\shell\open\command' = @{ '' = "`"$app`" --link `"%1`"" }
+        "$browser\Capabilities" = @{ ApplicationName = 'Hemoglobin'; ApplicationDescription = 'A web browser written from scratch in Blood'; ApplicationIcon = "$app,0" }
+        "$browser\Capabilities\URLAssociations" = @{ http = 'HemoglobinPage'; https = 'HemoglobinPage' }
+        "$browser\Capabilities\FileAssociations" = $files
+        'Software\RegisteredApplications' = @{ Hemoglobin = "$browser\Capabilities" }
+        'Software\Microsoft\Windows\CurrentVersion\Uninstall\Hemoglobin' = @{
+            DisplayName = 'Hemoglobin'; DisplayIcon = "$app,0"; InstallLocation = $to; URLInfoAbout = 'https://github.com/G-man3207/Hemoglobin'; NoModify = 1; NoRepair = 1
+            EstimatedSize = [int]((Get-ChildItem "$to\*" -Exclude *.old | Measure-Object Length -Sum).Sum / 1KB)
+            UninstallString = "powershell -NoProfile -ExecutionPolicy Bypass -File `"$to\remove.ps1`""
+        }
+    }
+    foreach ($place in $entries.Keys) {
+        $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($place)
+        foreach ($name in $entries[$place].Keys) { $key.SetValue($name, $entries[$place][$name]) }
+        $key.Close()
+    }
     # As it is written there: .NET would put the folders of today in the place of names such as %USERPROFILE%.
     $path = (Get-Item HKCU:\Environment).GetValue('Path', '', 'DoNotExpandEnvironmentNames')
     if (($path -split ';') -notcontains $to) {
@@ -32,5 +63,5 @@
         $env:Path += ";$to"
         'That folder is in your PATH now. Terminals that are open already may have to start again.'
     }
-    'Run "hemo help" for what agents and scripts can do. There is no window on Windows yet.'
+    'To open links with it: Settings, Apps, Default apps, Hemoglobin. Run "hemo help" for what agents and scripts can do.'
 }

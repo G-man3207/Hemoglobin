@@ -1,0 +1,366 @@
+/// Calculations as scripts read them back: as simple as they get without knowing fonts or sizes, and in an order of their own.
+/// CSS Values 4, 10.10 to 10.13.
+namespace css
+
+@derive(Copy, Eq)
+priv enum Sort {
+    /// A number, or `none`, the name of a channel, or a function that isn't a calculation: its text stands for itself.
+    Number, Text,
+    Sum, Product, Negate, Invert,
+    /// `min()` and the others. A way of rounding comes first in `round()`, and `no-clamp` in `progress()`.
+    Function,
+}
+
+priv struct Calculation {
+    sort: Sort
+    x: f64 = 0.0
+    /// The unit of a number, which is `%` for percentages and nothing for those without; the name of a function, or the text.
+    name: str = ""
+    parts: Vec<Calculation> = []
+}
+
+priv fn number(x: f64, unit: str) -> Calculation { Calculation { sort: .Number, x, name: unit.clone() } }
+
+priv fn word(text: str) -> Calculation { Calculation { sort: .Text, name: text.clone() } }
+
+priv fn is_calc(name: str) -> bool { name is "calc" | "-webkit-calc" }
+
+/// The text of the calculation that is all of `v`, or nothing if it has something in it that isn't one. With `is_share` percentages are
+/// numbers of their own, and not a part of something that could be negative.
+fn Css.written_math(mut c: Css, prop: Prop, v: [Token], is_share: bool) -> Option<str> {
+    let r = Reader.new(Cx.new(Style.initial(), NO_VIEW), prop, v)
+    r.zoom = 1.0
+    let x = try r.tree(mut c, prop)
+    match move x {
+        .Ok(tree) if r.done() => .Some(math_text(simple(move tree, is_share)))
+        _ => .None
+    }
+}
+
+// --- Reading ------------------------------------------------------------------------------------
+
+/// `a + b - c`
+priv fn Reader.sum_tree(mut r: Reader, mut c: Css, prop: Prop) -> Calculation fails { Bad } {
+    let out = Calculation { sort: .Sum, parts: [r.product_tree(mut c, prop)?] }
+    while r.peek().is_delim('+') || r.peek().is_delim('-') {
+        let minus = r.peek().is_delim('-')
+        r.next()
+        let b = r.product_tree(mut c, prop)?
+        out.parts.push(if minus { Calculation { sort: .Negate, parts: [move b] } } else { move b })
+    }
+    out
+}
+
+/// `a * b / c`
+priv fn Reader.product_tree(mut r: Reader, mut c: Css, prop: Prop) -> Calculation fails { Bad } {
+    let out = Calculation { sort: .Product, parts: [r.tree(mut c, prop)?] }
+    while r.peek().is_delim('*') || r.peek().is_delim('/') {
+        let divide = r.peek().is_delim('/')
+        r.next()
+        let b = r.tree(mut c, prop)?
+        out.parts.push(if divide { Calculation { sort: .Invert, parts: [move b] } } else { move b })
+    }
+    out
+}
+
+/// A number, or something in brackets.
+priv fn Reader.tree(mut r: Reader, mut c: Css, prop: Prop) -> Calculation fails { Bad } {
+    let t = r.peek()
+    let out = match t.kind {
+        .Number => number(t.num, "")
+        .Percent => number(t.num, "%")
+        .Dimension => {
+            // Those that are always as large have one unit for all.
+            let (kind, size) = r.unit(t.unit)?
+            if kind == ANGLE { number(t.num * size, "deg") } else if kind == TIME { number(t.num * size, "s") } else if kind == RESOLUTION { number(t.num * size, "dppx") } else if t.unit is .Px | .Cm
+                | .Mm | .Q | .In | .Pt | .Pc { number(t.num * size, "px") } else { number(t.num, lower(c, t.word)) }
+        }
+        .Name => match r.word(c) {
+            "e" => number(std.f64.E, "")
+            "pi" => number(std.f64.PI, "")
+            "infinity" => number(std.f64.INFINITY, "")
+            "-infinity" => number(std.f64.NEG_INFINITY, "")
+            "nan" => number(std.f64.NAN, "")
+            name => word(name)
+        }
+        .OpenRound => {
+            let outer = r.enter()?
+            let x = r.sum_tree(mut c, prop)?
+            r.leave(outer)?
+            return x
+        }
+        .Function => {
+            let name = r.function(c)
+            // What these stand for is only known later, and it needn't be a number.
+            if name is "var" | "env" | "attr" | "if" { fail Bad {} }
+            if !is_math(name) {
+                let (from, to) = (r.i, after(r.v, r.i))
+                let text = c.written_in(prop, r.v[from..to], 0)
+                let outer = r.enter()?
+                r.i = r.end
+                r.leave(outer)?
+                return word(text)
+            }
+            return r.function_tree(mut c, prop, name)?
+        }
+        _ => { fail Bad {} }
+    }
+    r.next()
+    out
+}
+
+priv fn Reader.function_tree(mut r: Reader, mut c: Css, prop: Prop, name: str) -> Calculation fails { Bad } {
+    let outer = r.enter()?
+    let out = Calculation { sort: .Function, name: name.clone() }
+    if is_calc(name) { out = r.sum_tree(mut c, prop)? } else if is_counting(name) { out = word("$name()") } else {
+        if name == "round" && r.word(c) is "nearest" | "up" | "down" | "to-zero" {
+            // The usual way goes without saying.
+            if r.word(c) != "nearest" { out.parts.push(word(r.word(c))) }
+            r.next()
+            if !r.comma() { fail Bad {} }
+        } else if name == "progress" && r.eat(c, "no-clamp") { out.parts.push(word("no-clamp")) }
+        loop {
+            out.parts.push(r.sum_tree(mut c, prop)?)
+            if !r.comma() { break }
+        }
+    }
+    r.leave(outer)?
+    out
+}
+
+/// The tree of a length that is known but for percentages, and for what `size` stands for.
+fn Css.length_tree(c: Css, l: Length) -> Calculation {
+    if l.expr == 0 {
+        if l.percent == 0.0 { return number(l.px.to_f64(), "px") }
+        let share = number(l.percent.to_f64(), "%")
+        return if l.px == 0.0 { share } else { Calculation { sort: .Sum, parts: [move share, number(l.px.to_f64(), "px")] } }
+    }
+    let e = c.exprs[l.expr]
+    if e.ask is .Some(ask) { return word(c.ask_text(ask, c.length_text(e.a))) }
+    if e.op == .Size { return word("size") }
+    let a = c.length_tree(e.a)
+    let (name, inner) = (keyword_text(e.op), c.exprs[e.a.expr])
+    match e.op {
+        .Add => Calculation { sort: .Sum, parts: [move a, c.length_tree(e.b)] }
+        .Multiply => Calculation { sort: .Product, parts: [move a, if e.b.expr != 0 { c.length_tree(e.b) } else { number(e.b.px.to_f64(), "") }] }
+        .Divide => Calculation { sort: .Product, parts: [move a, Calculation { sort: .Invert, parts: [number(e.b.px.to_f64(), "")] }] }
+        .Sin | .Cos | .Tan | .Asin | .Acos | .Atan | .Sqrt | .Abs | .Sign => Calculation { sort: .Function, name, parts: [move a] }
+        // `clamp()` is kept as the larger of its lower end and a `min()`.
+        .Max if e.a.expr != 0 && inner.op == .Min => Calculation { sort: .Function, name: "clamp", parts: [c.length_tree(e.b), c.length_tree(inner.a), c.length_tree(inner.b)] }
+        .Nearest => Calculation { sort: .Function, name: "round", parts: [move a, c.length_tree(e.b)] }
+        .Up | .Down | .ToZero => Calculation { sort: .Function, name: "round", parts: [word(name), move a, c.length_tree(e.b)] }
+        _ => {
+            // `min(a, b, c)` is kept as `min(min(a, b), c)`.
+            if e.op is .Min | .Max && a.sort == .Function && a.name == name {
+                a.parts.push(c.length_tree(e.b))
+                a
+            } else { Calculation { sort: .Function, name, parts: [move a, c.length_tree(e.b)] } }
+        }
+    }
+}
+
+/// `size` so many times, and `plus`, as it stands in `calc-size()`.
+fn Css.sized_text(c: Css, times: f32, plus: Length) -> str {
+    let tree = c.length_tree(plus)
+    if times != 0.0 {
+        let size = if times == 1.0 { word("size") } else { Calculation { sort: .Product, parts: [number(times.to_f64(), ""), word("size")] } }
+        tree = if plus == px(0.0) { move size } else { Calculation { sort: .Sum, parts: [move tree, move size] } }
+    }
+    bare(tree_text(simple(move tree, false)))
+}
+
+// --- Making it simple ---------------------------------------------------------------------------
+
+/// With `is_share` percentages are numbers of their own.
+priv fn simple(move x: Calculation, is_share: bool) -> Calculation {
+    let Calculation { sort, x: value, name, parts: all } = move x
+    if sort is .Number | .Text { return Calculation { sort, x: value, name: move name } }
+    let parts: Vec<Calculation> = []
+    for p in move all { parts.push(simple(move p, is_share)) }
+    match sort {
+        .Negate => {
+            if parts[0].sort == .Number { return number(0.0 - parts[0].x, parts[0].name) }
+            if parts[0].sort == .Negate { return parts[0].parts[0].clone() }
+            if parts[0].sort != .Sum { return Calculation { sort: .Negate, parts: move parts } }
+            Calculation { sort: .Sum, parts: [simple(Calculation { sort: .Negate, parts: [p.clone()] }, is_share) for p in parts[0].parts] }
+        }
+        .Invert => {
+            if parts[0].sort == .Number && parts[0].name == "" { return number(1.0 / parts[0].x, "") }
+            if parts[0].sort == .Invert { return parts[0].parts[0].clone() }
+            Calculation { sort: .Invert, parts: move parts }
+        }
+        .Sum => simple_sum(parts)
+        .Product => simple_product(parts)
+        _ => simple_function(name, parts, is_share)
+    }
+}
+
+/// Those of the same sort in it take part themselves.
+priv fn flat(parts: Vec<Calculation>, sort: Sort) -> Vec<Calculation> {
+    let out: Vec<Calculation> = []
+    for p in parts { if p.sort == sort { out.append_cloned(p.parts) } else { out.push(p.clone()) } }
+    out
+}
+
+/// Numbers with the same unit become one.
+priv fn simple_sum(parts: Vec<Calculation>) -> Calculation {
+    let out: Vec<Calculation> = []
+    for p in flat(parts, .Sum) {
+        let same = if p.sort == .Number { out.find_index({ o => o.sort == .Number && o.name == p.name }) } else { Option<u64>.None }
+        if same is .Some(i) { out[i].x += p.x } else { out.push(p.clone()) }
+    }
+    if out.len() == 1 { out[0].clone() } else { Calculation { sort: .Sum, parts: move out } }
+}
+
+priv fn simple_product(parts: Vec<Calculation>) -> Calculation {
+    let (rest, factor): (Vec<Calculation>, Option<f64>) = ([], .None)
+    for p in flat(parts, .Product) { if p.sort == .Number && p.name == "" { factor = .Some((factor ?? 1.0) * p.x) } else { rest.push(p.clone()) } }
+    if rest.is_empty() { return number(factor ?? 1.0, "") }
+    // A sum of numbers is multiplied one by one.
+    if factor is .Some(by) && rest.len() == 1 && rest[0].sort == .Sum && rest[0].parts.all({ p => p.sort == .Number }) {
+        return Calculation { sort: .Sum, parts: [number(p.x * by, p.name) for p in rest[0].parts] }
+    }
+    // Numbers with units become one as well: a unit that is above and below the line is gone, and one may be left.
+    let (value, above, below): (f64, Vec<str>, Vec<str>) = (factor ?? 1.0, [], [])
+    let others: Vec<Calculation> = []
+    for p in rest {
+        if p.sort == .Number {
+            value *= p.x
+            above.push(p.name.clone())
+        } else if p.sort == .Invert && p.parts[0].sort == .Number {
+            value /= p.parts[0].x
+            below.push(p.parts[0].name.clone())
+        } else { others.push(p.clone()) }
+    }
+    if above.len() + below.len() > 0 {
+        let is_known = true
+        for unit in below { if above.find_index({ u => u == unit }) is .Some(i) { let _ = above.try_remove(i) } else { is_known = false } }
+        if is_known && above.len() < 2 {
+            rest = move others
+            factor = .None
+            rest.push(number(value, if above.is_empty() { "" } else { above[0] }))
+        }
+    }
+    if factor is .Some(by) { rest.push(number(by, "")) }
+    if rest.len() == 1 { rest[0].clone() } else { Calculation { sort: .Product, parts: move rest } }
+}
+
+/// Whether a unit is always as large.
+priv fn is_fixed(unit: str, is_share: bool) -> bool { unit is "" | "px" | "deg" | "s" | "dppx" || is_share && unit == "%" }
+
+priv fn simple_function(name: str, parts: Vec<Calculation>, is_share: bool) -> Calculation {
+    let parts = parts.clone()
+    let (from, way) = if parts[0].sort == .Text && name is "round" | "progress" { (1u64, parts[0].name.clone()) } else { (0u64, "") }
+    let numbers = parts.slice(from, parts.len())
+    let unit = if numbers.find_index({ p => p.sort == .Number }) is .Some(i) { numbers[i].name.clone() } else { "" }
+    // An end of `clamp()` can be `none`.
+    let is_known = (is_fixed(unit, is_share) || name == "progress" && unit == "%") && numbers.all({ p => p.sort == .Number && p.name == unit || name == "clamp" && p.sort == .Text && p.name == "none" })
+    if is_known {
+        let x = [p.x for p in numbers]
+        let one: Option<(f64, str)> = match name {
+            "min" | "max" => .Some((folded(if name == "min" { .Min } else { .Max }, x), unit.clone()))
+            // Of one number that is it without its sign.
+            "hypot" => .Some((compute(.Abs, folded(.Hypot, x), 0.0), unit.clone()))
+            "clamp" if x.len() == 3 => {
+                let v = if numbers[2].sort == .Text { x[1] } else { compute(.Min, x[1], x[2]) }
+                .Some((if numbers[0].sort == .Text { v } else { compute(.Max, v, x[0]) }, unit.clone()))
+            }
+            "round" => .Some((compute(match way { "up" => .Up, "down" => .Down, "to-zero" => .ToZero, _ => .Nearest }, x[0], if x.len() > 1 { x[1] } else { 1.0 }), unit.clone()))
+            "progress" if x.len() == 3 => .Some((progress(x[0], x[1], x[2], way == ""), ""))
+            "sqrt" => .Some((compute(.Sqrt, x[0], 0.0), ""))
+            "exp" => .Some((compute(.Pow, std.f64.E, x[0]), ""))
+            "log" => .Some((compute(.Log, x[0], if x.len() > 1 { x[1] } else { std.f64.E }), ""))
+            "sin" | "cos" | "tan" => .Some((compute(keyword<MathOp>(name) ?? .Sin, if unit == "" { x[0] * 180.0 / std.f64.PI } else { x[0] }, 0.0), ""))
+            "asin" | "acos" | "atan" => .Some((compute(keyword<MathOp>(name) ?? .Asin, x[0], 0.0), "deg"))
+            "atan2" if x.len() == 2 => .Some((compute(.Atan2, x[0], x[1]), "deg"))
+            "sign" => .Some((compute(.Sign, x[0], 0.0), ""))
+            "abs" => .Some((compute(.Abs, x[0], 0.0), unit.clone()))
+            "mod" | "rem" | "pow" if x.len() == 2 => .Some((compute(keyword<MathOp>(name) ?? .Mod, x[0], x[1]), unit.clone()))
+            _ => .None
+        }
+        if move one is .Some((x, unit)) { return number(x, unit) }
+    }
+    if name is "min" | "max" {
+        let out: Vec<Calculation> = []
+        for p in parts {
+            let same = if p.sort == .Number && p.name != "%" { out.find_index({ o => o.sort == .Number && o.name == p.name }) } else { Option<u64>.None }
+            if same is .Some(i) { out[i].x = compute(if name == "min" { .Min } else { .Max }, out[i].x, p.x) } else { out.push(p.clone()) }
+        }
+        if out.len() == 1 { return out[0].clone() }
+        parts = move out
+    }
+    Calculation { sort: .Function, name: name.clone(), parts: move parts }
+}
+
+priv fn folded(op: MathOp, x: Vec<f64>) -> f64 {
+    let out = x[0]
+    for i in 1..x.len() { out = compute(op, out, x[i]) }
+    out
+}
+
+/// How far `x` is on the way from `from` to `to`.
+fn progress(x: f64, from: f64, to: f64, is_limited: bool) -> f64 {
+    if from == to { return if is_limited || x == from { 0.0 } else if x > from { std.f64.INFINITY } else { std.f64.NEG_INFINITY } }
+    let out = (x - from) / (to - from)
+    if is_limited && !out.is_nan() { out.max(0.0).min(1.0) } else { out }
+}
+
+// --- As text ------------------------------------------------------------------------------------
+
+priv fn math_text(x: Calculation) -> str {
+    match x.sort {
+        .Text if x.name.ends_with(")") => x.name.clone()
+        // Most functions stand on their own. These don't in Chrome.
+        .Function if !(x.name is "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "atan2" | "pow" | "sqrt" | "log" | "exp") => tree_text(x)
+        _ => "calc(${bare(tree_text(x))})"
+    }
+}
+
+/// Without the brackets around all of it.
+priv fn bare(text: str) -> str { if text.starts_with("(") && text.ends_with(")") { text[1..text.len() - 1].clone() } else { text.clone() } }
+
+priv fn tree_text(x: Calculation) -> str {
+    match x.sort {
+        .Number => {
+            if x.x.is_finite() { return "${number_text(x.x.to_f32())}${x.name}" }
+            let size = if x.x.is_nan() { "NaN" } else if x.x > 0.0 { "infinity" } else { "-infinity" }
+            if x.name == "" { size } else { "($size * 1${x.name})" }
+        }
+        .Text => x.name.clone()
+        .Function => {
+            let out = "${x.name}("
+            for i in 0..x.parts.len() {
+                // There is no comma behind `no-clamp`.
+                out.push(if i == 0 { "" } else if x.name == "progress" && x.parts[i - 1].sort == .Text { " " } else { ", " })
+                out.push(bare(tree_text(x.parts[i])))
+            }
+            out.push(")")
+            out
+        }
+        .Negate => "(-1 * ${tree_text(x.parts[0])})"
+        .Invert => "(1 / ${tree_text(x.parts[0])})"
+        .Sum | .Product => {
+            let parts = sorted(x.parts)
+            let out = "(${tree_text(parts[0])}"
+            for i in 1..parts.len() {
+                let p: view Calculation = parts[i]
+                if x.sort == .Product {
+                    out.push(if p.sort == .Invert { " / ${tree_text(p.parts[0])}" } else { " * ${tree_text(p)}" })
+                } else if p.sort == .Negate { out.push(" - ${tree_text(p.parts[0])}") } else if p.sort == .Number && p.x < 0.0 { out.push(" - ${tree_text(number(-p.x, p.name))}") } else {
+                    out.push(" + ${tree_text(p)}")
+                }
+            }
+            out.push(")")
+            out
+        }
+    }
+}
+
+/// First the plain number, then percentages, then the others by the names of their units, and then everything else as it stands.
+priv fn sorted(parts: Vec<Calculation>) -> Vec<Calculation> {
+    let out = parts.clone()
+    out.sort_by { a, b => place_of(a).cmp(place_of(b)) }
+    out
+}
+
+priv fn place_of(x: Calculation) -> str { if x.sort != .Number { "~" } else if x.name == "%" { "%" } else { x.name.clone() } }

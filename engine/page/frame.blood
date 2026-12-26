@@ -40,6 +40,7 @@ pub struct Screen {
     /// The browser wants all of the next picture, not only what is different.
     whole: bool
     seen: Seen
+    chosen: Chosen = .Nothing
     /// The texts that highlights are on, and `Highlights.version` as of then, or `None` when styles changed since.
     lit: Map<u32, Vec<layout.Lit>> = Map.new()
     lit_at: Option<u64> = .None
@@ -68,6 +69,10 @@ struct Seen {
     /// The window has the keyboard.
     focused: bool
 }
+
+/// What there is to see of the selection of the page: marked text, or the caret of an editor and where it can be.
+@derive(Copy, Eq)
+enum Chosen { Nothing, Text, Caret(layout.Area) }
 
 @derive(Copy, Eq)
 enum Step { Rest, Size, Scroll, Calls, Layout, Observe, Move, Paint }
@@ -104,7 +109,7 @@ fn Page.wants_frame(p: Page) -> bool {
     if p.hidden || p.opening.kind == .Worker || p.holds_picture() { return false }
     p.looks_different() || p.screen.resized || p.screen.zoomed || !p.scrolled.is_empty() || p.web.glides.move_on() || !p.fonts.wanted.is_empty() || web.wants_frame(p) || web.has_new_canvas(p) || p.has_new_shot() || p.css.cascade.changed || p.moves_at() <= p.now || p.flips_at() <= p.now
         || p.effect != .None || p.css.has_motion_events()
-        || p.screen.seen != p.sees() || p.screen.rolled.is_some() || p.has_caret() && p.now >= p.screen.blinks + BLINK
+        || p.screen.seen != p.sees() || p.screen.rolled.is_some() || p.caret_blinks() && p.now >= p.screen.blinks + BLINK
 }
 
 /// When styles change by themselves the next time: transitions and animations.
@@ -115,7 +120,7 @@ fn Page.begin_frame(mut p: Page) -> bool {
     p.screen.began = .Some(p.now)
     p.screen.next = p.now + FRAME
     p.screen.ticked = p.vm.now
-    p.css.now = p.vm.now
+    p.css.now = p.shared_time(p.vm.now)
     p.screen.rounds = 0
     true
 }
@@ -168,7 +173,7 @@ fn Page.frame_step(mut p: Page) {
             }
             if web.is_canceled(p, f) { return }
             // They all get the same time, however long the ones before took.
-            let t = js.Value.num(web.time_at(p, p.screen.ticked))
+            let t = js.Value.num(web.clock(p))
             p.ended(js.run(mut p, f.call, js.UNDEFINED, [t]))
         }
         .Layout => {
@@ -238,17 +243,26 @@ priv fn Page.finish_frame(mut p: Page) {
     let was = p.screen.seen
     if was.focus != sees.focus || was.selection != sees.selection || was.dom != sees.dom || was.focused != sees.focused {
         // The caret stays on while someone types.
-        if !p.screen.caret || was.focused != sees.focused { p.note_node(p.dom.focus) }
+        if !p.screen.caret || was.focused != sees.focused { p.note_caret() }
         p.screen.blinks = p.now
         p.screen.caret = true
-    } else if p.has_caret() && p.now >= p.screen.blinks + BLINK {
-        p.note_node(p.dom.focus)
+    } else if p.caret_blinks() && p.now >= p.screen.blinks + BLINK {
+        p.note_caret()
         p.screen.blinks = p.now
         p.screen.caret = !p.screen.caret
     }
     // Everything else that changes with these has another style or another layout.
-    if was.focus != sees.focus || was.selection != sees.selection { p.screen.changed = true }
     if was.hover != sees.hover || was.active != sees.active { for n in [was.hover, sees.hover, was.active, sees.active] { p.note_controls(n) } }
+    if was.focus != sees.focus { for n in [was.focus, sees.focus] { p.note_controls(n) } }
+    let chosen = p.sees_chosen()
+    let before = std.mem.replace(mut p.screen.chosen, chosen)
+    if before != chosen || was.selection != sees.selection {
+        for x in [before, chosen] { match x {
+            .Nothing => {}
+            .Text => { p.screen.changed = true }
+            .Caret(a) => p.screen.parts.areas.push(a)
+        } }
+    }
     p.screen.seen = sees
     if p.screen.rolled is .Some(at) && p.now >= at + 200.0 {
         p.tell_scroll()
@@ -303,7 +317,7 @@ fn Page.show(mut p: Page) {
     let parts = p.parts_to_paint(right, down)
     p.screen.changed = false
     let changes: Vec<(u32, u32, u32, u32)> = []
-    let caret = p.screen.caret && p.has_caret()
+    let caret = p.has_caret() && (p.screen.caret || p.caret_is_still())
     if parts is .Some(areas) {
         let canvas = std.mem.replace(mut p.screen.front, paint.Canvas.new(0, 0))
         for a in areas {
@@ -361,7 +375,7 @@ fn Page.draw(mut p: Page, mut canvas: paint.Canvas, x: f32, y: f32, scale: f32, 
             state.from = nothing
             state.to = nothing
         }
-    }
+    } else if caret && !p.dom.is_text_field(p.dom.focus) { web.show_caret(p, mut state) }
     layout.paint_page(mut p.tree, p.dom, p.css, mut p.fonts, p.images, state, mut canvas)
     // Again, if there were pictures whose pixels weren't there.
     if p.images.wake_drawn(std.mem.take(mut canvas.files), p.now) { layout.paint_page(mut p.tree, p.dom, p.css, mut p.fonts, p.images, state, mut canvas) }
@@ -393,8 +407,26 @@ priv fn Page.place_of(p: Page, at: dom.Point, start: bool) -> layout.Place {
 
 /// Whether text can be typed now, so that a caret shows.
 fn Page.has_caret(p: Page) -> bool {
-    p.screen.picture != .None && p.focused && p.dom.focus.is_some() && (p.dom.is_text_field(p.dom.focus) || web.is_editable(p, p.dom.focus))
+    p.focused && p.dom.focus.is_some() && (p.dom.is_text_field(p.dom.focus) || web.is_editable(p, p.dom.focus))
 }
+
+priv fn Page.sees_chosen(p: Page) -> Chosen {
+    if web.selected(p) is .Some(s) && s.from != s.to { return .Text }
+    if !p.has_caret() || p.dom.is_text_field(p.dom.focus) { return .Nothing }
+    let .Some((_, r)) = web.caret_of_editor(p) else { return .Nothing }
+    // A block is as wide as a letter.
+    let wide = r.h.max(r.w)
+    .Caret(layout.Area { left: r.x - wide, top: r.y - wide, right: r.x + r.w + wide, bottom: r.y + r.h + wide })
+}
+
+/// Notes that the caret comes or goes.
+priv fn Page.note_caret(mut p: Page) {
+    if p.screen.chosen is .Caret(a) { p.screen.parts.areas.push(a) } else if p.dom.is_text_field(p.dom.focus) { p.note_node(p.dom.focus) }
+}
+
+fn Page.caret_is_still(p: Page) -> bool { p.has_caret() && p.css.style(p.dom.focus).caret.still }
+
+fn Page.caret_blinks(p: Page) -> bool { p.screen.picture != .None && p.has_caret() && !p.caret_is_still() }
 
 const SQUARE: u64 = 64
 

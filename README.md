@@ -18,7 +18,7 @@ Nothing in it comes from another browser. The HTML and CSS engines, layout, font
 
 This puts the [newest release](https://github.com/G-man3207/Hemoglobin/releases/latest) into `~/.local`, and the same line again updates it. It is for Linux with glibc 2.34, from 2021, or later, on arm64 or on x86-64 with AVX2. The AppImage there runs as it is.
 
-On a Mac with a chip of Apple and macOS 15 or later the same line puts the app into `~/Applications`, and `hemo` beside it. The window is new there: VoiceOver can't read it yet, and files come from a list of our own instead of the panel of the system.
+On a Mac with a chip of Apple and macOS 15 or later the same line puts the app into `~/Applications`, and `hemo` beside it. The window is new there, and VoiceOver can't read it yet.
 
 On Windows 10 and 11 there is no window yet, but all that works without one: the commands, MCP, and suites for Playwright, Puppeteer and WebDriver. In PowerShell, and again for an update:
 

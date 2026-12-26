@@ -25,6 +25,10 @@ pub struct Download {
     again: Option<page.Navigation> = .None
     /// In seconds since 1970.
     begun: i64 = 0
+    /// How its server knows this very file, if it can go on in the middle of it: `ETag` or `Last-Modified`.
+    mark: str = ""
+    /// How much of it was there already when it did that.
+    pub had: u64 = 0
 }
 
 const MAX_DOWNLOADS: u64 = 1000
@@ -35,6 +39,12 @@ priv const STOPPED: str = "it was stopped"
 pub fn Download.is_running(d: Download) -> bool { d.number != 0 }
 
 pub fn Download.can_retry(d: Download) -> bool { d.error != "" && d.again.is_some() }
+
+/// It broke off, and what came of it is still there.
+pub fn Download.can_go_on(d: Download) -> bool { d.can_retry() && d.mark != "" && d.got > 0 }
+
+/// For how long it has been on its way.
+pub fn Download.seconds(d: Download) -> u64 needs { std.sys.Clock } { std.num.max(wall_seconds() - d.begun, 0).to_u64() }
 
 /// What the file is called, or will be.
 pub fn Download.title(d: Download) -> str {
@@ -86,21 +96,27 @@ fn with_ending(name: str, kind: str) -> str {
 
 pub fn Browser.stop_download(mut b: Browser, id: u32) needs { Machine } { if b.downloads.find_index({ d => d.id == id && d.is_running() }) is .Some(k) { b.end_download(k, STOPPED) } }
 
-/// Asks once more for a file that didn't come.
+/// Asks once more for a file that didn't come, or for the rest of it.
 pub fn Browser.retry_download(mut b: Browser, id: u32) needs { Machine } {
     let k = b.downloads.find_index({ d => d.id == id && d.can_retry() }) ?? return
     let .Some(d) = b.downloads.try_remove(k) else { return }
-    if d.again is .Some(n) { b.fetch_file(d.tab, .None, d.name, n.clone()) }
+    let .Some(n) = d.again else { return }
+    if !d.can_go_on() { return b.fetch_file(d.tab, .None, d.name, n.clone()) }
+    let number = b.take_number()
+    b.net.navigate(number, .None, n.clone(), net.Who { extras: [("range", "bytes=${d.got}-"), ("if-range", d.mark.clone())], fresh: true, ..b.who_at(0) })
+    b.downloads.push(Download { number, error: "", begun: wall_seconds(), had: d.got, ..d.clone() })
+    b.tell_downloads()
 }
 
 /// Forgets the downloads that are over, not their files.
-pub fn Browser.forget_downloads(mut b: Browser, since: i64 = 0) {
+pub fn Browser.forget_downloads(mut b: Browser, since: i64 = 0) needs { std.sys.Fs } {
+    for d in b.downloads { if d.begun >= since && d.can_go_on() { d.remove_files() } }
     b.downloads.retain({ d => d.is_running() || d.begun < since })
     b.tell_downloads()
 }
 
 /// The browser ends, and with it what hasn't come yet.
-fn Browser.end_downloads(b: Browser) needs { std.sys.Fs } { for d in b.downloads { if d.is_running() && d.path != "" { d.remove_files() } } }
+fn Browser.end_downloads(b: Browser) needs { std.sys.Fs } { for d in b.downloads { if (d.is_running() || d.can_go_on()) && d.path != "" { d.remove_files() } } }
 
 priv fn Download.remove_files(d: Download) needs { std.sys.Fs } { for path in [d.path.clone(), d.part()] { std.sys.Fs.remove(path) ?? () } }
 
@@ -119,9 +135,11 @@ fn Browser.begin_download(mut b: Browser, tab: u32, number: u32, h: page.Head, n
         }
     }
     let size: Option<u64> = if header(h, "content-encoding") == "" { try std.num.parse_u64(header(h, "content-length")) } else { .None }
+    let tag = header(h, "etag")
+    let mark = if size.is_none() || header(h, "accept-ranges") != "bytes" { "" } else if tag.starts_with("\"") { tag } else { header(h, "last-modified") }
     b.downloads.retain({ d => d.number != number })
     if b.downloads.len() >= MAX_DOWNLOADS { let _ = b.downloads.try_remove(0) }
-    b.downloads.push(Download { url: h.url.clone(), path: path.clone(), name: name.clone(), size, number, tab, id: number, by, way, again: again.clone(), begun: wall_seconds() })
+    b.downloads.push(Download { url: h.url.clone(), path: path.clone(), name: name.clone(), size, number, tab, id: number, by, way, again: again.clone(), begun: wall_seconds(), mark })
     b.news.push(.Notice("Downloading ${b.downloads[b.downloads.len() - 1].title()}"))
     b.tell_downloads()
     // The page is still there, and its scripts count on it.
@@ -138,6 +156,17 @@ fn Browser.hear_download(mut b: Browser, number: u32, move m: page.In) needs { M
         .Head(h) => {
             let (tab, name, by) = (b.downloads[k].tab, b.downloads[k].name.clone(), b.downloads[k].by)
             if h.status >= 400 { return b.end_download(k, "the server answered ${h.status}") }
+            let got = b.downloads[k].got
+            if got > 0 {
+                // Otherwise it is another file by now, and all of that comes.
+                if h.status == 206 && header(h, "content-range").starts_with("bytes $got-") { return }
+                std.sys.Fs.remove(b.downloads[k].part()) ?? ()
+                b.downloads[k].got = 0
+                b.downloads[k].had = 0
+                b.downloads[k].size = try std.num.parse_u64(header(h, "content-length"))
+                b.downloads[k].mark = ""
+                return
+            }
             b.begin_download(tab, number, h, name, by, 0, b.downloads[k].again.clone())
         }
         .Body { data, done, .. } => {
@@ -158,7 +187,8 @@ priv fn Browser.end_download(mut b: Browser, k: u64, error: str) needs { Machine
     b.downloads[k].error = error.clone()
     let (id, by, way, address, path) = (b.downloads[k].id, b.downloads[k].by, b.downloads[k].way, b.downloads[k].url.clone(), b.downloads[k].path.clone())
     if path != "" { b.tell_saved(id, by, way, address, if error == "" { .Some(path.clone()) } else { .None }) }
-    if error != "" && path != "" { b.downloads[k].remove_files() }
+    if error == STOPPED { b.downloads[k].mark = "" }
+    if error != "" && path != "" && !b.downloads[k].can_go_on() { b.downloads[k].remove_files() }
     let text = b.downloads[k].line()
     let title = b.downloads[k].title()
     if error == "" { b.news.push(.Notice("Saved $title")) } else if error != STOPPED { b.news.push(.Notice("$title didn't come: $error")) }

@@ -2,7 +2,7 @@
 
 A web browser written from scratch in [Blood](https://blood-lang.org), for Linux. The command is `hemo`.
 
-Nothing in it comes from another browser: the HTML and CSS engines, layout, fonts, painting, JavaScript, WebAssembly, the video decoders, the network code and the window are our own. It builds to one program of about 19 MB that needs nothing but the C library.
+Nothing in it comes from another browser: the HTML and CSS engines, layout, fonts, painting, JavaScript, WebAssembly, the video decoders, the network code and the window are our own. It builds to one program of about 23 MB that needs nothing but the C library.
 
 It is made for people and for agents. People get a small, quiet window. Agents get any page as short text, and act on it with commands that say what they changed.
 
@@ -17,7 +17,7 @@ Needs [Blood](https://blood-lang.org) 0.0.23; `workspace.blood` picks the versio
     blood pkg fetch
     blood build hemo.main --lto thin -o ./hemo
 
-`tools/appimage.py` makes an AppImage of 10 MB instead, which also runs on older systems: any with glibc 2.34, such as Ubuntu 22.04. Both need a processor with AVX2.
+`tools/appimage.py` makes an AppImage of 12 MB instead, which also runs on older systems: any with glibc 2.34, such as Ubuntu 22.04. Both need a processor with AVX2.
 
 GNOME knows an app and its icon only by a desktop file. With `hemo` in the `PATH`:
 

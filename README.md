@@ -59,17 +59,16 @@ Every command prints what an agent, or a person at a terminal, wants to know nex
     > press
     ~ textbox "What needs doing?" e1
     + checkbox "Buy bread" e3
-    - 2 left
-    + 3 left
+    ~ 3 left (was 2)
     sent: POST /api/todos 201
 
-- Answers tell what is new since the last one: `+` came, `-` went, and `~` is different now, also in frames and in the page around a frame. Of a page that you come back to, or load again, only what is different is told; `snapshot` shows all of it. Where the focus went is told when it isn't where the command was.
-- `e1` is a reference. It never means another thing later, and stays when the page makes the same thing anew. Commands also take a CSS selector or `"text=Add"`, which they look for in frames, too, if the page doesn't have it, or a point of a screenshot such as `120,300`.
-- What looks like the row of a table is told as one, whatever it is made of: `row: Tea | 2 € | button "Pay" e7`.
+- Answers tell what is new since the last one: `+` came, `-` went, and `~` is different now, also in frames and in the page around a frame. Of a page that you come back to, or load again, only what is different is told; `snapshot` shows all of it. Where the focus went is told when it isn't where the command was, and what showed only until an answer came as `meanwhile: Loading…`.
+- `e1` is a reference. It never means another thing later, and stays when the page makes the same thing anew. Commands also take a name or a text as answers have it, such as `Add` or `'button "Add"'`, a CSS selector, or a point of a screenshot such as `120,300`. What the page doesn't have they look for in its frames.
+- What looks like the row of a table is told as one, whatever it is made of: `row: Tea | 2 € | button "Pay" e7`. So are short items of lists, and boxes of one kind: `item: Tea | 4.5 of 5`.
 - Actions go the way of a real mouse and keyboard. What a person couldn't click, because it is hidden, disabled or covered, is refused with the reason.
 - `--size 390x844@3 --touch` makes it a phone: pages are as wide as their `<meta name=viewport>` asks for, clicks are taps, and `drag` swipes. `resize` changes that later.
 - Lines with `!` say what went wrong meanwhile: errors in the console, failed requests with what the server said, those that got no answer yet, a lost focus, a page that scrolls sideways, dialogs, crashes. The exit status is 1 when a step failed.
-- `hemo audit` finds what the text can't show: things that are covered, cut off, hard to read, too small, broken or without a name. `hemo resize 390 844 then audit` does it for a phone.
+- `hemo audit` finds what the text can't show: things that are covered, out of reach, cut off, hard to read, too small, broken or without a name. `hemo resize 390x844 --touch then audit` does it for a phone.
 - `hemo network /api` shows what was sent there and what came back, and the messages of a WebSocket. `hemo location America/New_York then reload` shows the page as people there see it.
 - The first command starts a browser in the background, and the next ones use it. `--once` leaves nothing running, for scripts and CI. `--session NAME` keeps several apart.
 - `hemo open URL then pdf page.pdf` prints, with what `@media print` and `@page` say.
@@ -95,7 +94,7 @@ The driver takes BiDi, too, at `ws://127.0.0.1:4444/session`.
 
 - Every session is a browser of its own, with its own cookies, so suites can run side by side.
 - `hemo:options` can have `window` (true shows one), `width`, `height`, `scale`, `dark` and `touch`.
-- Pages with bad certificates never open, so a session that wants `acceptInsecureCerts` is refused.
+- `acceptInsecureCerts` and `ignoreHTTPSErrors` count for servers on this computer. From elsewhere pages with bad certificates never open.
 - Only programs on this computer can connect, and no website can.
 - Of BiDi, screencasts, extensions, `setBypassCSP` and the emulation of forced colours, scrollbars, text layout and the viewport tag are missing, and a new window is a new tab.
 - Playwright and Puppeteer can't do everything over BiDi yet, whatever the browser. In Playwright touch, `postData()` of requests, `emulateMedia` for more than the colour scheme and transparent screenshots are missing, in Puppeteer `resourceType()`, `emulateMediaFeatures()`, `metrics()` and `accessibility`.

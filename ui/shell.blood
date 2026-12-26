@@ -44,6 +44,17 @@ priv struct Shell {
     is_held: bool = false
     face_cursor: css.Cursor = .Default
     page_cursor: css.Cursor = .Default
+    /// Where the mouse was last.
+    mouse_at: (f32, f32)
+    /// The page that has the mouse for itself, and how far that went in it. The pointer stays in the window all the same: it goes back
+    /// to the middle whenever it is far from that, and until then the next place counts from the last one.
+    locked: u32 = 0
+    went: (f32, f32)
+    goes_back: bool = false
+    /// Where it was before.
+    lock_from: (f32, f32)
+    /// When the user took the mouse back. A page that wants it again right away doesn't get it.
+    freed_at: u64 = 0
     /// Keys that were shortcuts: nobody hears of their release either.
     swallowed: Vec<str> = []
     /// How far the wheel turned towards the next zoom step.
@@ -101,6 +112,9 @@ const FILES_PAUSE: u64 = 200_000_000
 const WARNING: u64 = 8_000_000_000
 /// How long an input method may think about a key.
 const THINKING: u64 = 1_000_000_000
+
+/// For so long the mouse stays the user's.
+const FREE: u64 = 1_250_000_000
 /// Pages get their files in memory, so there is an end to it.
 const MOST_UPLOAD: u64 = 200 * 1024 * 1024
 
@@ -121,7 +135,7 @@ pub fn open(move options: hemo.Options, addresses: [str])
     if process != 0 { d.set_owner(w, process.to_u32(), std.sys.Env.hostname() ?? "localhost") }
     let is_private = options.private_of != ""
     d.is_private = is_private
-    let s = Shell { d: move d, w, width, height, look: Look.now(), icons: Map.new(), method: hemo.window.Method.open(is_private) }
+    let s = Shell { d: move d, w, width, height, look: Look.now(), icons: Map.new(), method: hemo.window.Method.open(is_private), mouse_at: (0.0, 0.0), went: (0.0, 0.0), lock_from: (0.0, 0.0) }
     options.view = s.page_view()
     hemo.with_browser(move options) { mut b =>
         let page = INTERFACE.replace("{KIND}", if is_private { "private" } else { "" }).replace("{MARK}", hemo.MARK).replace("{VERSION}", hemo.VERSION)
@@ -185,6 +199,7 @@ priv fn Shell.hear(mut s: Shell, mut b: hemo.Browser, move n: hemo.News) needs {
             let kind = page.ChooseKind.name(page.ChooseKind.index(c.kind))
             tell(mut b, "choose", "{\"kind\":${quote(kind)},\"x\":$x,\"y\":$y,\"width\":$width,\"height\":$height,\"value\":${quote(c.value)},\"min\":${quote(c.min)},\"max\":${quote(c.max)},\"step\":${c.step},\"suggested\":[${std.text.join(suggested, ",")}]}")
         }
+        .TakeMouse { page: asker, on } => if on { s.lock(mut b, asker) } else if asker == s.locked { s.unlock(mut b) }
         .Found { page, count, at } => if page == s.shown { tell(mut b, "found", "{\"count\":$count,\"at\":$at}") }
         .Copy(text) => s.d.offer(text, .Clipboard)
         .Selected(text) => s.d.offer(text, .Primary)
@@ -223,6 +238,7 @@ priv fn Shell.follow(mut s: Shell, mut b: hemo.Browser) needs { Desk } {
         if !s.done { let _ = b.open_tab("about:blank", true) }
         return
     }
+    if s.locked != 0 && (b.tabs[i].live != s.live || !b.has_page(s.locked)) { s.unlock(mut b) }
     if b.tabs[i].live != s.live {
         s.live = b.tabs[i].live
         s.tell_focus(mut b)
@@ -680,6 +696,7 @@ priv fn Shell.read(mut s: Shell, mut b: hemo.Browser) needs { Desk } {
             .Refused(why) => tell(mut b, "notice", quote("The display refused something: $why"))
             .Focused(on) => {
                 s.is_focused = on
+                if !on { s.unlock(mut b) }
                 if on && s.method.fd < 0 { s.method = hemo.window.Method.open(s.d.is_private) }
                 s.leave_draft()
                 s.tell_focus(mut b)
@@ -754,7 +771,55 @@ priv fn Shell.take_files(mut s: Shell, mut b: hemo.Browser, x: f32, y: f32, path
 /// The files are elsewhere now.
 priv fn Shell.leave_files(mut s: Shell, mut b: hemo.Browser) needs { Desk } { if std.mem.replace(mut s.carries, false) { b.send(s.shown, .MouseLeft) } }
 
+/// Gives the mouse to a page alone: a game that looks around with it.
+priv fn Shell.lock(mut s: Shell, mut b: hemo.Browser, asker: u32) needs { Desk } {
+    if s.over_face || !s.is_focused || s.locked != 0 || s.freed_at != 0 && std.sys.Clock.now() < s.freed_at + FREE { return b.send(asker, .MouseTaken(false)) }
+    s.locked = asker
+    s.went = (0.0, 0.0)
+    s.lock_from = s.mouse_at
+    s.middle()
+    s.point()
+    b.send(asker, .MouseTaken(true))
+    tell(mut b, "notice", quote("The page has your mouse. Press Escape to get it back."))
+}
+
+priv fn Shell.unlock(mut s: Shell, mut b: hemo.Browser) needs { Desk } {
+    if s.locked == 0 { return }
+    b.send(s.locked, .MouseTaken(false))
+    s.locked = 0
+    s.is_held = false
+    let scale = s.d.scale
+    s.d.put_pointer(s.w, (s.lock_from.0 * scale).to_u32(), (s.lock_from.1 * scale).to_u32())
+    s.point()
+}
+
+/// Sends the pointer to the middle of the window.
+priv fn Shell.middle(mut s: Shell) needs { Desk } {
+    s.goes_back = true
+    s.d.put_pointer(s.w, s.width / 2, s.height / 2)
+}
+
+priv fn apart(a: (f32, f32), b: (f32, f32)) -> f32 { (a.0 - b.0).abs() + (a.1 - b.1).abs() }
+
+/// The mouse moves for the page that has it alone.
+priv fn Shell.move_locked(mut s: Shell, mut b: hemo.Browser, m: page.Mouse) needs { Desk } {
+    let (view, zoom) = (s.view(), s.zoom(b))
+    let middle = ((s.width / 2).to_f32() / s.d.scale, (s.height / 2).to_f32() / s.d.scale)
+    // It is there now, and may have gone on from there already.
+    if s.goes_back && apart((m.x, m.y), middle) <= apart((m.x, m.y), s.mouse_at) {
+        s.goes_back = false
+        s.mouse_at = middle
+    }
+    s.went = (s.went.0 + (m.x - s.mouse_at.0) / zoom, s.went.1 + (m.y - s.mouse_at.1) / zoom)
+    let stays = m.kind == .Move && (m.x, m.y) == s.mouse_at
+    s.mouse_at = (m.x, m.y)
+    if !stays { b.send(s.locked, .Mouse(page.Mouse { x: s.went.0, y: s.went.1, ..m })) }
+    if !s.goes_back && ((m.x - middle.0).abs() > view.width / 4.0 || (m.y - middle.1).abs() > view.height / 4.0) { s.middle() }
+}
+
 priv fn Shell.move_mouse(mut s: Shell, mut b: hemo.Browser, m: page.Mouse) needs { Desk } {
+    if s.locked != 0 { return s.move_locked(mut b, m) }
+    s.mouse_at = (m.x, m.y)
     s.leave_files(mut b)
     if m.button > 2 && m.kind != .Move {
         // The buttons at the side.
@@ -780,6 +845,7 @@ priv fn Shell.turn_wheel(mut s: Shell, mut b: hemo.Browser, x: f32, y: f32, dx: 
         s.turned = 0.0
         return s.act(mut b, if up { "zoom in" } else { "zoom out" })
     }
+    if s.locked != 0 { return b.send(s.locked, .Wheel { x: s.went.0, y: s.went.1, dx, dy, mods }) }
     s.follow_mouse(mut b, x, y)
     let zoom = if s.over_face { 1.0 } else { s.zoom(b) }
     let (x, y) = s.place(b, x, y)
@@ -787,10 +853,13 @@ priv fn Shell.turn_wheel(mut s: Shell, mut b: hemo.Browser, x: f32, y: f32, dx: 
 }
 
 priv fn Shell.take_key(mut s: Shell, mut b: hemo.Browser, k: page.KeyPress, raw: hemo.window.RawKey) needs { Desk } {
-    if k.down && k.key == "Escape" && s.page_full {
+    if k.down && k.key == "Escape" && (s.page_full || s.locked != 0) {
         // Whatever the page says to that.
         s.swallowed.push(k.code.clone())
-        return b.leave_full(b.active)
+        if s.locked != 0 { s.freed_at = std.sys.Clock.now() }
+        s.unlock(mut b)
+        if s.page_full { b.leave_full(b.active) }
+        return
     }
     if k.down {
         let what = shortcut(k)
@@ -948,7 +1017,7 @@ priv fn Shell.soil(mut s: Shell, p: Part) { s.soiled = .Some(if s.soiled is .Som
 
 priv fn Shell.soil_all(mut s: Shell) { s.soiled = .Some(Part.of(0, 0, s.width, s.height)) }
 
-priv fn Shell.point(mut s: Shell) needs { Desk } { s.d.set_cursor(s.w, if s.over_face { s.face_cursor } else { s.page_cursor }) }
+priv fn Shell.point(mut s: Shell) needs { Desk } { s.d.set_cursor(s.w, if s.locked != 0 { .None } else if s.over_face { s.face_cursor } else { s.page_cursor }) }
 
 /// Draws what changed, unless the display is still busy with the last time.
 priv fn Shell.draw(mut s: Shell, mut b: hemo.Browser) needs { Desk } {

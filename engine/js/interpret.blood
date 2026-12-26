@@ -34,13 +34,17 @@ priv fn operand_c(w: u64) -> u64 { w >> 48 }
 @inline(always)
 priv fn signed(x: u64) -> f64 { x.to_u16().to_i16().to_f64() }
 
+/// The lowest bit of c: whether to jump when the comparison holds.
+@inline(always)
+priv fn wants(w: u64) -> bool { w & (1 << 48) != 0 }
+
 @inline(always)
 priv fn whole(x: i32) -> Value { Value { bits: x.to_f64().to_bits() } }
 
 /// What a value counts as where only true and false do.
 @inline(always)
 priv fn truth(objs: Vec<ObjCell>, strs: Vec<StrCell>, bigints: Pool<std.bigint.BigInt>, v: Value) -> bool {
-    if v.bits & TAG == SPECIAL { return v == TRUE }
+    if v.tag() == SPECIAL >> 48 { return v == TRUE }
     if v.is_obj() { return objs[v.index()].flags & UNDETECTABLE == 0 }
     if v.is_num() { return v.as_num() != 0.0 && v.as_num() == v.as_num() }
     if v.is_str() { return strs[v.as_str().id].len != 0 }
@@ -61,6 +65,103 @@ priv fn go(code: [u64], mut pc: u64, goes: bool) -> bool {
     pc < from
 }
 
+/// The property of `x` that a cache knows, or `EMPTY`.
+@inline(always)
+priv fn known_prop(objs: Vec<ObjCell>, slots: Vec<Value>, epoch: u32, x: Value, c: Cache) -> Value {
+    if x.is_obj() {
+        if objs[x.index()].shape != c.shape { return EMPTY }
+        if c.holder.is_none() { return slots[objs[x.index()].base.to_u64() + c.slot.to_u64()] }
+        return if c.epoch == epoch { slots[objs[c.holder.id].base.to_u64() + c.slot.to_u64()] } else { EMPTY }
+    }
+    if x.is_str() && c.shape == PRIMITIVE_SHAPES + STRING_INDEX && c.epoch == epoch { slots[objs[c.holder.id].base.to_u64() + c.slot.to_u64()] } else { EMPTY }
+}
+
+// What `interpret` calls when the quick way doesn't do. `@cold` puts that apart from the quick ways: the processor keeps only so much code
+// at hand, and waits for the rest.
+
+@cold
+priv fn read_prop_apart(mut p: page.Page, x: Value, more: u64, to: u32) fails { Throw } { read_prop(mut p, x, more, to)? }
+
+@cold
+priv fn operate_apart(mut p: page.Page, op: Op, x: Value, y: Value) -> Value fails { Throw } { operate(mut p, op, x, y)? }
+
+@cold
+priv fn more_apart(mut p: page.Page, w: u64) fails { Throw } { let _ = if w & 0xFFFF < Op.index(.NewObject) { interpret_more(mut p, w)? } else { interpret_rest(mut p, w)? } }
+
+/// `read_prop`. The code goes on where that says: a getter may be a function of a script.
+@inline(always)
+priv fn look_up(mut p: page.Page, x: Value, more: u64, to: u64, mut pc: u64, mut base: u64) fails { Throw } {
+    p.vm.exec.pc = pc.to_u32()
+    read_prop_apart(mut p, x, more, to.to_u32())?
+    pc = p.vm.exec.pc.to_u64()
+    base = p.vm.exec.base.to_u64()
+}
+
+/// An instruction that takes more than a few steps. Answers whether the call that Blood code waits for has ended.
+@inline(always)
+priv fn leave(mut p: page.Page, w: u64, mut pc: u64, mut base: u64) -> bool fails { Throw } {
+    p.vm.exec.pc = pc.to_u32()
+    let done = if w & 0xFFFF < Op.index(.NewObject) { interpret_more(mut p, w)? } else { interpret_rest(mut p, w)? }
+    pc = p.vm.exec.pc.to_u64()
+    base = p.vm.exec.base.to_u64()
+    done
+}
+
+/// The same for one that has a quick way, and can't call anything.
+@inline(always)
+priv fn apart(mut p: page.Page, w: u64, mut pc: u64) fails { Throw } {
+    p.vm.exec.pc = pc.to_u32()
+    more_apart(mut p, w)?
+    pc = p.vm.exec.pc.to_u64()
+}
+
+/// Any of the calls, with everything in place.
+@inline(always)
+@overflow(wrap)
+priv fn start_call(mut p: page.Page, w: u64, mut pc: u64, mut base: u64) fails { Throw } {
+    p.vm.exec.pc = pc.to_u32()
+    let (at, count, to) = (base + operand_b(w), operand_c(w), operand_a(w))
+    let f = p.vm.exec.stack[at]
+    let quick = if f.is_obj() { p.vm.objs[f.index()].quick } else { Quick.None }
+    if quick == .Script && p.vm.objs[f.index()].kind is .Function(g) {
+        push_frame(mut p, f, g, at.to_u32(), count.to_u32(), UNDEFINED, to.to_u32(), .Plain, base.to_u32())?
+        pc = p.vm.exec.pc.to_u64()
+        base = at
+        return
+    }
+    if quick != .None && quick != .Special {
+        let v = quick_call(mut p.vm, quick, at, count)
+        if v != EMPTY {
+            p.vm.exec.stack[base + to] = v
+            return
+        }
+    }
+    begin_call(mut p, at.to_u32(), count.to_u32(), to.to_u32(), .Plain)?
+    pc = p.vm.exec.pc.to_u64()
+    base = p.vm.exec.base.to_u64()
+}
+
+/// How two numbers compare for an instruction.
+@inline(always)
+priv fn compare_numbers(op: Op, x: f64, y: f64) -> bool {
+    match op {
+        .Less => x < y
+        .LessEq | .JumpLessEq | .JumpLessEqInt => x <= y
+        .Greater | .JumpGreaterInt => x > y
+        .GreaterEq | .JumpGreaterEq => x >= y
+        .NotEq | .NotSame => x != y
+        _ => x == y
+    }
+}
+
+/// Whether it is time for a rest after a jump back. Otherwise it has been counted.
+@inline(always)
+priv fn is_time(mut fuel: u64, debt: u64, limit: u64) -> bool {
+    if fuel <= 1 || debt >= limit { return true }
+    fuel -= 1
+    false
+}
+
 /// The inner loop looks at the code and at the registers of the running call without asking the page each time where they are.
 /// `registers` always has the same length, which is as many as an operand can name, so no register needs a check. Whatever could
 /// move them, or have another call run, ends that loop, and the outer one looks again.
@@ -69,7 +170,7 @@ priv fn go(code: [u64], mut pc: u64, goes: bool) -> bool {
 priv fn interpret(mut p: page.Page) -> Halt fails { Throw } {
     let pc = p.vm.exec.pc.to_u64()
     let base = p.vm.exec.base.to_u64()
-    // The code just went back, so it may be time for a rest.
+    // The code just went back, and nobody has counted it yet.
     let back = false
     loop {
         if back {
@@ -156,7 +257,7 @@ priv fn interpret(mut p: page.Page) -> Halt fails { Throw } {
                     let (x, y) = (registers[operand_b(w)], registers[operand_c(w)])
                     if x.is_num() && y.is_num() { registers[a] = Value.num(x.as_num() - y.as_num()) } else {
                         p.vm.exec.pc = pc.to_u32()
-                        p.vm.exec.stack[base + a] = operate(mut p, .Sub, x, y)?
+                        p.vm.exec.stack[base + a] = operate_apart(mut p, .Sub, x, y)?
                         break
                     }
                 }
@@ -164,7 +265,7 @@ priv fn interpret(mut p: page.Page) -> Halt fails { Throw } {
                     let (x, y) = (registers[operand_b(w)], registers[operand_c(w)])
                     if x.is_num() && y.is_num() { registers[a] = Value.num(x.as_num() * y.as_num()) } else {
                         p.vm.exec.pc = pc.to_u32()
-                        p.vm.exec.stack[base + a] = operate(mut p, .Mul, x, y)?
+                        p.vm.exec.stack[base + a] = operate_apart(mut p, .Mul, x, y)?
                         break
                     }
                 }
@@ -172,7 +273,7 @@ priv fn interpret(mut p: page.Page) -> Halt fails { Throw } {
                     let (x, y) = (registers[operand_b(w)], registers[operand_c(w)])
                     if x.is_num() && y.is_num() { registers[a] = Value.num(x.as_num() / y.as_num()) } else {
                         p.vm.exec.pc = pc.to_u32()
-                        p.vm.exec.stack[base + a] = operate(mut p, .Div, x, y)?
+                        p.vm.exec.stack[base + a] = operate_apart(mut p, .Div, x, y)?
                         break
                     }
                 }
@@ -180,7 +281,7 @@ priv fn interpret(mut p: page.Page) -> Halt fails { Throw } {
                     let (x, y) = (registers[operand_b(w)], registers[operand_c(w)])
                     if x.is_num() && y.is_num() { registers[a] = Value.num(mod_numbers(x.as_num(), y.as_num())) } else {
                         p.vm.exec.pc = pc.to_u32()
-                        p.vm.exec.stack[base + a] = operate(mut p, .Mod, x, y)?
+                        p.vm.exec.stack[base + a] = operate_apart(mut p, .Mod, x, y)?
                         break
                     }
                 }
@@ -188,7 +289,7 @@ priv fn interpret(mut p: page.Page) -> Halt fails { Throw } {
                     let (x, y) = (registers[operand_b(w)], registers[operand_c(w)])
                     if x.is_num() && y.is_num() { registers[a] = whole(wrap_int32(x.as_num()) & wrap_int32(y.as_num())) } else {
                         p.vm.exec.pc = pc.to_u32()
-                        p.vm.exec.stack[base + a] = operate(mut p, .BitAnd, x, y)?
+                        p.vm.exec.stack[base + a] = operate_apart(mut p, .BitAnd, x, y)?
                         break
                     }
                 }
@@ -196,7 +297,7 @@ priv fn interpret(mut p: page.Page) -> Halt fails { Throw } {
                     let (x, y) = (registers[operand_b(w)], registers[operand_c(w)])
                     if x.is_num() && y.is_num() { registers[a] = whole(wrap_int32(x.as_num()) | wrap_int32(y.as_num())) } else {
                         p.vm.exec.pc = pc.to_u32()
-                        p.vm.exec.stack[base + a] = operate(mut p, .BitOr, x, y)?
+                        p.vm.exec.stack[base + a] = operate_apart(mut p, .BitOr, x, y)?
                         break
                     }
                 }
@@ -204,7 +305,7 @@ priv fn interpret(mut p: page.Page) -> Halt fails { Throw } {
                     let (x, y) = (registers[operand_b(w)], registers[operand_c(w)])
                     if x.is_num() && y.is_num() { registers[a] = whole(wrap_int32(x.as_num()) ^ wrap_int32(y.as_num())) } else {
                         p.vm.exec.pc = pc.to_u32()
-                        p.vm.exec.stack[base + a] = operate(mut p, .BitXor, x, y)?
+                        p.vm.exec.stack[base + a] = operate_apart(mut p, .BitXor, x, y)?
                         break
                     }
                 }
@@ -220,7 +321,7 @@ priv fn interpret(mut p: page.Page) -> Halt fails { Throw } {
                     let x = registers[operand_b(w)]
                     if x.is_num() { registers[a] = Value.num(x.as_num() - signed(operand_c(w))) } else {
                         p.vm.exec.pc = pc.to_u32()
-                        p.vm.exec.stack[base + a] = operate(mut p, .Sub, x, Value.num(signed(operand_c(w))))?
+                        p.vm.exec.stack[base + a] = operate_apart(mut p, .Sub, x, Value.num(signed(operand_c(w))))?
                         break
                     }
                 }
@@ -228,7 +329,7 @@ priv fn interpret(mut p: page.Page) -> Halt fails { Throw } {
                     let x = registers[operand_b(w)]
                     if x.is_num() { registers[a] = Value.num(x.as_num() * signed(operand_c(w))) } else {
                         p.vm.exec.pc = pc.to_u32()
-                        p.vm.exec.stack[base + a] = operate(mut p, .Mul, x, Value.num(signed(operand_c(w))))?
+                        p.vm.exec.stack[base + a] = operate_apart(mut p, .Mul, x, Value.num(signed(operand_c(w))))?
                         break
                     }
                 }
@@ -236,7 +337,7 @@ priv fn interpret(mut p: page.Page) -> Halt fails { Throw } {
                     let x = registers[operand_b(w)]
                     if x.is_num() { registers[a] = whole(wrap_int32(x.as_num()) & operand_c(w).to_u16().to_i16().to_i32()) } else {
                         p.vm.exec.pc = pc.to_u32()
-                        p.vm.exec.stack[base + a] = operate(mut p, .BitAnd, x, Value.num(signed(operand_c(w))))?
+                        p.vm.exec.stack[base + a] = operate_apart(mut p, .BitAnd, x, Value.num(signed(operand_c(w))))?
                         break
                     }
                 }
@@ -244,7 +345,7 @@ priv fn interpret(mut p: page.Page) -> Halt fails { Throw } {
                     let x = registers[operand_b(w)]
                     if x.is_num() { registers[a] = whole(wrap_int32(x.as_num()) | operand_c(w).to_u16().to_i16().to_i32()) } else {
                         p.vm.exec.pc = pc.to_u32()
-                        p.vm.exec.stack[base + a] = operate(mut p, .BitOr, x, Value.num(signed(operand_c(w))))?
+                        p.vm.exec.stack[base + a] = operate_apart(mut p, .BitOr, x, Value.num(signed(operand_c(w))))?
                         break
                     }
                 }
@@ -268,7 +369,7 @@ priv fn interpret(mut p: page.Page) -> Halt fails { Throw } {
                     let x = registers[operand_b(w)]
                     if x.is_num() { registers[a] = whole(wrap_int32(x.as_num()) << (operand_c(w).to_i32() & 31)) } else {
                         p.vm.exec.pc = pc.to_u32()
-                        p.vm.exec.stack[base + a] = operate(mut p, .Shl, x, Value.num(signed(operand_c(w))))?
+                        p.vm.exec.stack[base + a] = operate_apart(mut p, .Shl, x, Value.num(signed(operand_c(w))))?
                         break
                     }
                 }
@@ -276,7 +377,7 @@ priv fn interpret(mut p: page.Page) -> Halt fails { Throw } {
                     let x = registers[operand_b(w)]
                     if x.is_num() { registers[a] = whole(wrap_int32(x.as_num()) >> (operand_c(w).to_i32() & 31)) } else {
                         p.vm.exec.pc = pc.to_u32()
-                        p.vm.exec.stack[base + a] = operate(mut p, .Shr, x, Value.num(signed(operand_c(w))))?
+                        p.vm.exec.stack[base + a] = operate_apart(mut p, .Shr, x, Value.num(signed(operand_c(w))))?
                         break
                     }
                 }
@@ -284,52 +385,58 @@ priv fn interpret(mut p: page.Page) -> Halt fails { Throw } {
                     let x = registers[operand_b(w)]
                     if x.is_num() { registers[a] = Value { bits: (wrap_int32(x.as_num()).to_u32() >> (operand_c(w).to_u32() & 31)).to_f64().to_bits() } } else {
                         p.vm.exec.pc = pc.to_u32()
-                        p.vm.exec.stack[base + a] = operate(mut p, .UShr, x, Value.num(signed(operand_c(w))))?
+                        p.vm.exec.stack[base + a] = operate_apart(mut p, .UShr, x, Value.num(signed(operand_c(w))))?
                         break
                     }
                 }
                 .Not => { registers[a] = Value.bool(!truth(p.vm.objs, p.vm.strs, p.vm.bigints, registers[operand_b(w)])) }
+                .Less | .LessEq | .Greater | .GreaterEq | .Eq | .NotEq | .Same | .NotSame => {
+                    let (x, y) = (registers[operand_b(w)], registers[operand_c(w)])
+                    if x.is_num() && y.is_num() { registers[a] = Value.bool(compare_numbers(Op.at(w & 0xFFFF), x.as_num(), y.as_num())) } else {
+                        apart(mut p, w, mut pc)?
+                        break
+                    }
+                }
+                .Numeric => {
+                    let x = registers[operand_b(w)]
+                    if x.is_num() { registers[a] = x } else {
+                        apart(mut p, w, mut pc)?
+                        break
+                    }
+                }
 
                 // --- Jumps
                 .Jump => {
                     let from = pc
                     pc = w >> 32
-                    if pc < from {
-                        back = true
-                        break
-                    }
+                    back = pc < from && is_time(mut p.vm.exec.fuel, p.vm.debt, p.vm.debt_limit)
+                    if back { break }
                 }
                 .JumpIf => if truth(p.vm.objs, p.vm.strs, p.vm.bigints, registers[a]) {
                     let from = pc
                     pc = w >> 32
-                    if pc < from {
-                        back = true
-                        break
-                    }
+                    back = pc < from && is_time(mut p.vm.exec.fuel, p.vm.debt, p.vm.debt_limit)
+                    if back { break }
                 }
                 .JumpUnless => if !truth(p.vm.objs, p.vm.strs, p.vm.bigints, registers[a]) {
                     let from = pc
                     pc = w >> 32
-                    if pc < from {
-                        back = true
-                        break
-                    }
+                    back = pc < from && is_time(mut p.vm.exec.fuel, p.vm.debt, p.vm.debt_limit)
+                    if back { break }
                 }
                 .JumpNullish => { if registers[a].is_nullish() { pc = w >> 32 } }
                 .JumpNotNullish => { if !registers[a].is_nullish() { pc = w >> 32 } }
                 .JumpEqNull | .JumpNotEqNull => if is_like_null(p.vm.objs, registers[a]) == (Op.at(w & 0xFFFF) == .JumpEqNull) {
                     let from = pc
                     pc = w >> 32
-                    if pc < from {
-                        back = true
-                        break
-                    }
+                    back = pc < from && is_time(mut p.vm.exec.fuel, p.vm.debt, p.vm.debt_limit)
+                    if back { break }
                 }
                 .JumpDefined => { if !registers[a].is_undefined() { pc = w >> 32 } }
                 .JumpLess => {
-                    let (x, y, want) = (registers[a], registers[operand_b(w)], operand_c(w) != 0)
+                    let (x, y, want) = (registers[a], registers[operand_b(w)], wants(w))
                     if x.is_num() && y.is_num() {
-                        back = go(code, mut pc, (x.as_num() < y.as_num()) == want)
+                        back = go(code, mut pc, (x.as_num() < y.as_num()) == want) && is_time(mut p.vm.exec.fuel, p.vm.debt, p.vm.debt_limit)
                         if back { break }
                     } else {
                         p.vm.exec.pc = pc.to_u32()
@@ -339,9 +446,9 @@ priv fn interpret(mut p: page.Page) -> Halt fails { Throw } {
                     }
                 }
                 .JumpGreater => {
-                    let (x, y, want) = (registers[a], registers[operand_b(w)], operand_c(w) != 0)
+                    let (x, y, want) = (registers[a], registers[operand_b(w)], wants(w))
                     if x.is_num() && y.is_num() {
-                        back = go(code, mut pc, (x.as_num() > y.as_num()) == want)
+                        back = go(code, mut pc, (x.as_num() > y.as_num()) == want) && is_time(mut p.vm.exec.fuel, p.vm.debt, p.vm.debt_limit)
                         if back { break }
                     } else {
                         p.vm.exec.pc = pc.to_u32()
@@ -351,9 +458,9 @@ priv fn interpret(mut p: page.Page) -> Halt fails { Throw } {
                     }
                 }
                 .JumpLessInt => {
-                    let (x, y, want) = (registers[a], signed(operand_b(w)), operand_c(w) != 0)
+                    let (x, y, want) = (registers[a], signed(operand_b(w)), wants(w))
                     if x.is_num() {
-                        back = go(code, mut pc, (x.as_num() < y) == want)
+                        back = go(code, mut pc, (x.as_num() < y) == want) && is_time(mut p.vm.exec.fuel, p.vm.debt, p.vm.debt_limit)
                         if back { break }
                     } else {
                         p.vm.exec.pc = pc.to_u32()
@@ -363,9 +470,9 @@ priv fn interpret(mut p: page.Page) -> Halt fails { Throw } {
                     }
                 }
                 .JumpGreaterEqInt => {
-                    let (x, y, want) = (registers[a], signed(operand_b(w)), operand_c(w) != 0)
+                    let (x, y, want) = (registers[a], signed(operand_b(w)), wants(w))
                     if x.is_num() {
-                        back = go(code, mut pc, (x.as_num() >= y) == want)
+                        back = go(code, mut pc, (x.as_num() >= y) == want) && is_time(mut p.vm.exec.fuel, p.vm.debt, p.vm.debt_limit)
                         if back { break }
                     } else {
                         p.vm.exec.pc = pc.to_u32()
@@ -375,51 +482,93 @@ priv fn interpret(mut p: page.Page) -> Halt fails { Throw } {
                     }
                 }
                 .JumpSame => {
-                    let (x, y, want) = (registers[a], registers[operand_b(w)], operand_c(w) != 0)
-                    if x.is_num() && y.is_num() || x == y {
-                        back = go(code, mut pc, (!x.is_num() || x.as_num() == y.as_num()) == want)
-                        if back { break }
-                    } else {
+                    let (x, y, want) = (registers[a], registers[operand_b(w)], wants(w))
+                    // Two strings can say the same, and two BigInts.
+                    if x != y && (x.is_str() && y.is_str() && p.vm.strs[x.as_str().id].len == p.vm.strs[y.as_str().id].len || x.is_bigint() && y.is_bigint()) {
                         let yes = same_values(mut p.vm, x, y)
                         back = go(p.vm.exec.code, mut pc, yes == want)
                         break
                     }
+                    back = go(code, mut pc, (if x.is_num() && y.is_num() { x.as_num() == y.as_num() } else { x == y }) == want) && is_time(mut p.vm.exec.fuel, p.vm.debt, p.vm.debt_limit)
+                    if back { break }
                 }
                 .JumpSameInt => {
                     let x = registers[a]
-                    back = go(code, mut pc, (x.is_num() && x.as_num() == signed(operand_b(w))) == (operand_c(w) != 0))
+                    back = go(code, mut pc, (x.is_num() && x.as_num() == signed(operand_b(w))) == (wants(w))) && is_time(mut p.vm.exec.fuel, p.vm.debt, p.vm.debt_limit)
                     if back { break }
                 }
                 .JumpSpecial => {
-                    back = go(code, mut pc, (registers[a].bits == SPECIAL | operand_b(w)) == (operand_c(w) != 0))
+                    back = go(code, mut pc, (registers[a].bits == SPECIAL | operand_b(w)) == (wants(w))) && is_time(mut p.vm.exec.fuel, p.vm.debt, p.vm.debt_limit)
                     if back { break }
                 }
-                .JumpLessEq | .JumpGreaterEq | .JumpEq | .JumpLessEqInt | .JumpGreaterInt | .JumpTypeOf => {
-                    p.vm.exec.pc = pc.to_u32()
-                    let _ = interpret_more(mut p, w)?
-                    let from = pc
-                    pc = p.vm.exec.pc.to_u64()
-                    back = pc < from
-                    break
+                .JumpLessEq | .JumpGreaterEq | .JumpEq | .JumpLessEqInt | .JumpGreaterInt => {
+                    let op = Op.at(w & 0xFFFF)
+                    let (x, y) = (registers[a], if op is .JumpLessEqInt | .JumpGreaterInt { Value { bits: signed(operand_b(w)).to_bits() } } else { registers[operand_b(w)] })
+                    if x.is_num() && y.is_num() {
+                        back = go(code, mut pc, compare_numbers(op, x.as_num(), y.as_num()) == (wants(w))) && is_time(mut p.vm.exec.fuel, p.vm.debt, p.vm.debt_limit)
+                        if back { break }
+                    } else {
+                        let from = pc
+                        apart(mut p, w, mut pc)?
+                        back = pc < from
+                        break
+                    }
+                }
+                .JumpTypeOf => {
+                    back = go(code, mut pc, (type_of(p.vm.objs, registers[a]) == TypeName.at(operand_b(w))) == (wants(w))) && is_time(mut p.vm.exec.fuel, p.vm.debt, p.vm.debt_limit)
+                    if back { break }
                 }
 
                 // --- Properties
                 .GetProp => {
-                    let x = registers[operand_b(w)]
-                    let more = code[pc]
+                    let (x, more) = (registers[operand_b(w)], code[pc])
                     pc += 1
-                    let c = p.vm.exec.caches[more >> 32]
-                    if x.is_obj() && p.vm.objs[x.index()].shape == c.shape && (c.holder.is_none() || c.epoch == p.vm.epoch) {
-                        let from = if c.holder.is_none() { x.index() } else { c.holder.id }
-                        registers[a] = p.vm.slots[p.vm.objs[from].base.to_u64() + c.slot.to_u64()]
-                    } else if x.is_str() && c.shape == PRIMITIVE_SHAPES + STRING_INDEX && c.epoch == p.vm.epoch {
-                        registers[a] = p.vm.slots[p.vm.objs[c.holder.id].base.to_u64() + c.slot.to_u64()]
-                    } else {
-                        p.vm.exec.pc = pc.to_u32()
-                        read_prop(mut p, x, more, a.to_u32())?
-                        pc = p.vm.exec.pc.to_u64()
-                        base = p.vm.exec.base.to_u64()
+                    let v = known_prop(p.vm.objs, p.vm.slots, p.vm.epoch, x, p.vm.exec.caches[more >> 32])
+                    if v == EMPTY {
+                        look_up(mut p, x, more, a, mut pc, mut base)?
                         break
+                    }
+                    registers[a] = v
+                }
+                .GetMethod => {
+                    let (x, more) = (registers[operand_b(w)], code[pc])
+                    pc += 1
+                    registers[a + 1] = x
+                    let v = known_prop(p.vm.objs, p.vm.slots, p.vm.epoch, x, p.vm.exec.caches[more >> 32])
+                    if v == EMPTY {
+                        look_up(mut p, x, more, a, mut pc, mut base)?
+                        break
+                    }
+                    registers[a] = v
+                }
+                .GetTwo => {
+                    let (x, more) = (registers[operand_b(w)], code[pc])
+                    pc += 1
+                    let y = known_prop(p.vm.objs, p.vm.slots, p.vm.epoch, x, p.vm.exec.caches[more >> 32])
+                    if y == EMPTY {
+                        look_up(mut p, x, more, a, mut pc, mut base)?
+                        break
+                    }
+                    registers[a] = y
+                    let next = code[pc]
+                    let v = known_prop(p.vm.objs, p.vm.slots, p.vm.epoch, registers[operand_b(next)], p.vm.exec.caches[code[pc + 1] >> 32])
+                    if v != EMPTY {
+                        registers[operand_a(next)] = v
+                        pc += 2
+                    }
+                }
+                .GetSlotProp => {
+                    let cell = registers[operand_b(w)].index()
+                    let y = p.vm.slots[p.vm.objs[cell].base.to_u64() + operand_c(w)]
+                    if y == EMPTY {
+                        p.vm.exec.pc = pc.to_u32()
+                        fail unset_error(mut p)
+                    }
+                    registers[a] = y
+                    let v = known_prop(p.vm.objs, p.vm.slots, p.vm.epoch, y, p.vm.exec.caches[code[pc + 1] >> 32])
+                    if v != EMPTY {
+                        registers[operand_a(code[pc])] = v
+                        pc += 2
                     }
                 }
                 .GetLength => {
@@ -431,10 +580,7 @@ priv fn interpret(mut p: page.Page) -> Halt fails { Throw } {
                     } else if x.is_str() {
                         registers[a] = Value.int(p.vm.strs[x.as_str().id].len.to_u64())
                     } else {
-                        p.vm.exec.pc = pc.to_u32()
-                        read_prop(mut p, x, more, a.to_u32())?
-                        pc = p.vm.exec.pc.to_u64()
-                        base = p.vm.exec.base.to_u64()
+                        look_up(mut p, x, more, a, mut pc, mut base)?
                         break
                     }
                 }
@@ -443,11 +589,16 @@ priv fn interpret(mut p: page.Page) -> Halt fails { Throw } {
                     let more = code[pc]
                     pc += 1
                     let c = p.vm.exec.caches[more >> 32]
-                    if x.is_obj() && p.vm.objs[x.index()].shape == c.shape && c.holder.is_none() {
+                    let known = x.is_obj() && p.vm.objs[x.index()].shape == c.shape
+                    if known && c.holder.is_none() {
+                        p.vm.slots[p.vm.objs[x.index()].base.to_u64() + c.slot.to_u64()] = v
+                    } else if known && c.epoch == p.vm.epoch && p.vm.objs[x.index()].flags & (EXTENSIBLE | USED_AS_PROTO | LAZY) == EXTENSIBLE && c.slot.to_u64() < slot_room(p.vm.objs[x.index()].class) {
+                        // A new property, and there is room for it.
+                        p.vm.objs[x.index()].shape = c.holder.id
                         p.vm.slots[p.vm.objs[x.index()].base.to_u64() + c.slot.to_u64()] = v
                     } else {
                         p.vm.exec.pc = pc.to_u32()
-                        write_prop(mut p, x, more, v, operand_c(w) != 0)?
+                        write_prop(mut p, x, more, v, wants(w))?
                         pc = p.vm.exec.pc.to_u64()
                         base = p.vm.exec.base.to_u64()
                         break
@@ -456,9 +607,12 @@ priv fn interpret(mut p: page.Page) -> Halt fails { Throw } {
                 .GetItem => {
                     let (x, k) = (registers[operand_b(w)], registers[operand_c(w)])
                     let v = EMPTY
-                    if x.is_obj() && k.is_num() && p.vm.objs[x.index()].kind is .Array {
+                    if x.is_obj() && k.is_num() {
                         let i = k.as_num().to_u32()
-                        if i.to_f64() == k.as_num() && i < p.vm.objs[x.index()].items.len() { v = p.vm.objs[x.index()].items[i] }
+                        if i.to_f64() == k.as_num() {
+                            if p.vm.objs[x.index()].kind is .Array { if i < p.vm.objs[x.index()].items.len() { v = p.vm.objs[x.index()].items[i] } }
+                            else if p.vm.objs[x.index()].kind is .View(s) { v = peek_view(p.vm.buffers, s, i.to_u64()) }
+                        }
                     }
                     if v != EMPTY { registers[a] = v } else {
                         p.vm.exec.pc = pc.to_u32()
@@ -483,13 +637,18 @@ priv fn interpret(mut p: page.Page) -> Halt fails { Throw } {
                 .SetItem | .SetItemStrict => {
                     let (x, k, v) = (registers[a], registers[operand_b(w)], registers[operand_c(w)])
                     let done = false
-                    if x.is_obj() && k.is_num() && p.vm.objs[x.index()].kind is .Array {
+                    if x.is_obj() && k.is_num() {
                         let i = k.as_num().to_u32()
                         let cell = x.index()
-                        if i.to_f64() == k.as_num() && i < p.vm.objs[cell].items.len() && p.vm.objs[cell].items[i] != EMPTY
-                            && p.vm.objs[cell].flags & (FROZEN | USED_AS_PROTO) == 0 {
-                            p.vm.objs[cell].items[i] = v
-                            done = true
+                        if i.to_f64() == k.as_num() {
+                            if p.vm.objs[cell].kind is .Array {
+                                if i < p.vm.objs[cell].items.len() && p.vm.objs[cell].items[i] != EMPTY && p.vm.objs[cell].flags & (FROZEN | USED_AS_PROTO) == 0 {
+                                    p.vm.objs[cell].items[i] = v
+                                    done = true
+                                }
+                            } else if p.vm.objs[cell].kind is .View(s) && v.is_num() {
+                                done = poke_view(mut p.vm.buffers, s, i.to_u64(), v.as_num())
+                            }
                         }
                     }
                     if !done {
@@ -502,35 +661,27 @@ priv fn interpret(mut p: page.Page) -> Halt fails { Throw } {
                 }
 
                 // --- Calls
-                .Call | .CallMethod => {
-                    if tick(mut p, pc - 1) { return .Paused }
-                    p.vm.exec.pc = pc.to_u32()
-                    let at = base + operand_b(w)
-                    if Op.at(w & 0xFFFF) == .Call { p.vm.exec.stack[at + 1] = UNDEFINED }
-                    let f = p.vm.exec.stack[at]
-                    let quick = if f.is_obj() { p.vm.objs[f.index()].quick } else { Quick.None }
-                    if quick == .Script && p.vm.objs[f.index()].kind is .Function(g) {
-                        pc = enter(mut p, f, g, at.to_u32(), operand_c(w).to_u32(), a.to_u32(), base.to_u32())?.to_u64()
-                        base = at
-                        break
+                .Call | .CallMethod | .CallWith | .CallMethodWith => {
+                    let (op, at, here) = (Op.at(w & 0xFFFF), operand_b(w), pc - 1)
+                    if op == .Call || op == .CallWith { registers[at + 1] = UNDEFINED }
+                    if op == .CallWith || op == .CallMethodWith {
+                        let from = code[pc]
+                        pc += 1
+                        if from & 0xFFFF != 0 { registers[at + 2] = registers[from & 0xFFFF] }
+                        if from >> 16 & 0xFFFF != 0 { registers[at + 3] = registers[from >> 16 & 0xFFFF] }
+                        if from >> 32 & 0xFFFF != 0 { registers[at + 4] = registers[from >> 32 & 0xFFFF] }
+                        if from >> 48 != 0 { registers[at + 5] = registers[from >> 48] }
                     }
-                    if quick != .None && quick != .Special {
-                        let v = quick_call(mut p.vm, quick, at, operand_c(w))
-                        if v != EMPTY {
-                            p.vm.exec.stack[base + a] = v
-                            break
-                        }
-                    }
-                    begin_call(mut p, at.to_u32(), operand_c(w).to_u32(), a.to_u32(), .Plain)?
-                    pc = p.vm.exec.pc.to_u64()
-                    base = p.vm.exec.base.to_u64()
+                    if tick(mut p, here) { return .Paused }
+                    start_call(mut p, w, mut pc, mut base)?
                     break
                 }
-                .Return => {
-                    let v = registers[a]
+                .Return | .ReturnNothing => {
+                    let v = if Op.at(w & 0xFFFF) == .Return { registers[a] } else { UNDEFINED }
                     let n = p.vm.exec.frames.len() - 1
                     let f = p.vm.exec.frames[n]
-                    if f.kind == .Plain && f.to != NOWHERE && f.realm == p.vm.realm {
+                    if (f.kind == .Plain || f.kind == .Construct) && f.to != NOWHERE && f.realm == p.vm.realm {
+                        if f.kind == .Construct && !v.is_obj() { v = registers[THIS_REGISTER] }
                         p.vm.exec.frames.truncate(n)
                         pc = f.pc.to_u64()
                         base = f.base.to_u64()
@@ -542,14 +693,28 @@ priv fn interpret(mut p: page.Page) -> Halt fails { Throw } {
                         if end_call(mut p, v)? { return .Done }
                         pc = p.vm.exec.pc.to_u64()
                         base = p.vm.exec.base.to_u64()
+                        // An `Op.Each` may have called the next one.
+                        back = true
                     }
                     break
                 }
+                .CoerceThis if registers[THIS_REGISTER].is_obj() => {}
+                .Destructure if !registers[a].is_nullish() => { pc += 1 }
+                .NextName => {
+                    let from = operand_b(w)
+                    let (list, i) = (registers[from].index(), registers[from + 2].as_num().to_u32())
+                    // The object still has the shape that the list of names belongs to: then none is gone.
+                    if p.vm.shapes[p.vm.objs[registers[from + 1].index()].shape].names.id == list && i < p.vm.objs[list].items.len() {
+                        registers[a] = p.vm.objs[list].items[i]
+                        registers[from + 2] = Value { bits: (i + 1).to_f64().to_bits() }
+                        pc += 1
+                    } else {
+                        apart(mut p, w, mut pc)?
+                        break
+                    }
+                }
                 _ => {
-                    p.vm.exec.pc = pc.to_u32()
-                    if interpret_more(mut p, w)? { return .Done }
-                    pc = p.vm.exec.pc.to_u64()
-                    base = p.vm.exec.base.to_u64()
+                    if leave(mut p, w, mut pc, mut base)? { return .Done }
                     break
                 }
             }
@@ -647,7 +812,7 @@ priv fn interpret_more(mut p: page.Page, w: u64) -> bool fails { Throw } {
         }
         .ToObject => { p.vm.exec.stack[a] = to_object(mut p, p.vm.exec.stack[b])?.value() }
         .Concat => { p.vm.exec.stack[a] = join_values(mut p, b, rc)? }
-        .JumpLessEq | .JumpGreaterEq | .JumpEq | .JumpLessEqInt | .JumpGreaterInt | .JumpTypeOf => {
+        .JumpLessEq | .JumpGreaterEq | .JumpEq | .JumpLessEqInt | .JumpGreaterInt => {
             let more = next_word(mut p)
             let x = p.vm.exec.stack[a]
             let yes = match op {
@@ -655,8 +820,7 @@ priv fn interpret_more(mut p: page.Page, w: u64) -> bool fails { Throw } {
                 .JumpGreaterEq => compare_values(mut p, .GreaterEq, x, p.vm.exec.stack[b])?
                 .JumpEq => loose_eq(mut p, x, p.vm.exec.stack[b])?
                 .JumpLessEqInt => compare_values(mut p, .LessEq, x, Value.num(signed(operand_b(w))))?
-                .JumpGreaterInt => compare_values(mut p, .Greater, x, Value.num(signed(operand_b(w))))?
-                _ => p.vm.type_name(x) == TypeName.at(operand_b(w)).word()
+                _ => compare_values(mut p, .Greater, x, Value.num(signed(operand_b(w))))?
             }
             if yes == (rc != 0) { jump_away(mut p, more) }
         }
@@ -703,21 +867,23 @@ priv fn interpret_more(mut p: page.Page, w: u64) -> bool fails { Throw } {
             if !p.vm.is_private_key(name) { name = p.vm.new_private(p.vm.key_str(name)) }
             p.vm.exec.stack[a] = Value.symbol(name)
         }
-        _ => { return interpret_rest(mut p, op, ra, rb, rc)? }
+        _ => {}
     }
     false
 }
 
-/// More of the same: calls, and what makes things.
+/// More of the same, from `NewObject` on: what makes things, calls, and all behind those.
 @inline(never)
-priv fn interpret_rest(mut p: page.Page, op: Op, ra: u32, rb: u32, rc: u32) -> bool fails { Throw } {
+@overflow(wrap)
+priv fn interpret_rest(mut p: page.Page, w: u64) -> bool fails { Throw } {
     let base = p.vm.exec.base
+    let (ra, rb, rc) = (operand_a(w).to_u32(), operand_b(w).to_u32(), operand_c(w).to_u32())
     let (a, b, c) = (base + ra, base + rb, base + rc)
-    match op {
+    match Op.at(w & 0xFFFF) {
         .NewObject => { p.vm.exec.stack[a] = p.vm.new_object().value() }
         .MakeObject => { p.vm.exec.stack[a] = p.vm.make_object(next_word(mut p), b).value() }
         .MakeArray => {
-            let items = p.vm.exec.stack[b.to_u64()..(b + rc).to_u64()].to_vec()
+            let items = p.vm.take_from_stack(b.to_u64(), rc.to_u64())
             p.vm.exec.stack[a] = p.vm.new_array(move items).value()
         }
         .Append => {
@@ -729,6 +895,13 @@ priv fn interpret_rest(mut p: page.Page, op: Op, ra: u32, rb: u32, rc: u32) -> b
             let more = next_word(mut p)
             let x = p.vm.exec.stack[b]
             if append_array(mut p, p.vm.exec.stack[a].as_obj(), x) { jump_away(mut p, more) } else { begin_iteration(mut p, c, x, more.to_u32() * ITERATE_RESULT)? }
+        }
+        .SpreadWhole => {
+            let more = next_word(mut p)
+            if p.vm.is_plain_list(p.vm.exec.stack[b]) {
+                p.vm.exec.stack[a] = p.vm.exec.stack[b]
+                jump_away(mut p, more)
+            }
         }
         .Closure => {
             let code = next_word(mut p).to_u32()
@@ -794,6 +967,7 @@ priv fn interpret_rest(mut p: page.Page, op: Op, ra: u32, rb: u32, rc: u32) -> b
             let v = call_native(mut p, f, UNDEFINED, Args { base: b + 2, len: rc, new_target: UNDEFINED, data: UNDEFINED })?
             p.vm.exec.stack[a] = v
         }
+        .Each => { return next_element(mut p)? }
         .ReturnThis => {
             let v = p.vm.exec.stack[a]
             if !v.is_obj() {

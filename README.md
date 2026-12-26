@@ -2,7 +2,7 @@
 
 A web browser written from scratch in [Blood](https://blood-lang.org), for Linux. The command is `hemo`.
 
-Nothing in it comes from another browser: the HTML and CSS engines, layout, fonts, painting, JavaScript, WebAssembly, the video decoders, the network code and the window are our own. It builds to one program of about 19 MB that needs nothing but the C library.
+Nothing in it comes from another browser: the HTML and CSS engines, layout, fonts, painting, JavaScript, WebAssembly, the video decoders, the network code and the window are our own. It builds to one program of about 23 MB that needs nothing but the C library.
 
 It is made for people and for agents. People get a small, quiet window. Agents get any page as short text, and act on it with commands that say what they changed.
 

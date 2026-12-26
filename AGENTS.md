@@ -36,7 +36,7 @@ A web browser written from scratch in [Blood](https://blood-lang.org), for Linux
 
 - `blood test engine/css`: the inner loop, for what you are working on.
 - `blood check && blood lint && blood test`: before you call work done. Lint advice counts when it is right.
-- `blood build hemo.main -o ./hemo`: the release build.
+- `blood build hemo.main --lto thin -o ./hemo`: the release build. Without `--lto thin` it is ready a bit sooner and up to a quarter slower.
 
 ## Blood, as we learned it
 

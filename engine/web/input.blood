@@ -23,8 +23,12 @@ pub struct Input {
     priv picking: Picking
     /// Where the caret wants to be across lines of different lengths, while it moves up and down.
     priv goal: Option<f32>
+    /// The field in which a script selected text last, until `MarkedIn` asks.
+    priv marked: dom.NodeId = dom.NONE
     /// The list in which something was chosen last, with the options where that began and where it ended.
     priv picked: (dom.NodeId, u64, u64)
+    /// Which of its options were chosen before the mouse went down with Control.
+    priv chosen_then: Vec<bool> = []
     /// The corner of a box that the mouse holds, and how much more the box measures than the mouse is from the left and the top.
     priv corner: Option<(layout.Handle, f32, f32)> = .None
     /// The open menu of a `<select>`, and what the user typed to find an option, and when.
@@ -134,6 +138,10 @@ pub enum InputHelper {
     ShowMenu
     /// `(input)`: asks the user for files, if the user just did something.
     AskFiles
+    /// `(input)`: asks the user for a date, a time or a colour, if they just did something. Answers what it holds now, or null.
+    AskChoice
+    /// `(input, value)`: puts that in, as long as it still is a field for such a thing. Answers what it holds then, or null.
+    PutChosen
     /// The user's click is used up.
     UseUpClick
     /// The field that the user was asked to choose files for, and whether there are any.
@@ -145,6 +153,10 @@ pub enum InputHelper {
     PutFiles
     /// `(pointerId)`: fails unless it is the mouse.
     CheckPointer
+    /// `(on)`: `Out.TakeMouse`
+    TakeMouse
+    /// `(element, root)`: as what a document or a shadow tree knows it: itself, or a host around it. Null if it isn't in there.
+    SeenIn
     // The focus.
     Focused
     /// What `autofocus` gives the focus to, once.
@@ -201,6 +213,11 @@ pub enum InputHelper {
     NextRadio
     /// `(element, key)`: moves a number or a slider. Answers whether that did something.
     StepBy
+    /// `(element, key)`: what a number would be then, or null if the key does nothing.
+    StepTo
+    /// `(element)`: what of a field the mouse is on besides its text: `ArrowUp` or `ArrowDown`, the key that does the same as this
+    /// arrow, `clear`, `sign`, or empty text.
+    FieldPart
     /// `(element, key, text, isBack)`: what a key does in a date or a time, as `turn_moment` has it.
     TurnMoment
     /// `(element, x)`: the part of a date that is clicked is the one that keys are for.
@@ -239,6 +256,11 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
             // That of an agent stays there too, for `page_moved`. But a finger is nowhere once it is gone.
             p.web.input.inside = !p.view.touch
             let found = hit_at(mut p, p.web.input.x, p.web.input.y)
+            if found.part != p.dom.hover_part {
+                p.dom.hover_part = found.part
+                p.dom.touch(found.node, .Own)
+                if p.dom.hover.is_some() { p.dom.touch(p.dom.hover, .Own) }
+            }
             wrap(mut p, found.node)
         }
         .Hovered => wrap(mut p, p.dom.hover)
@@ -250,6 +272,12 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
         .SetActive => {
             let old = std.mem.replace(mut p.dom.active, n)
             state_changed(mut p, old, n)
+            // Pressing a label presses what it is for.
+            let label = n
+            while label.is_some() && !p.dom.is_tag(label, .Label) { label = p.dom.parent_element(label) }
+            let control = if label.is_some() { p.dom.labeled(label) } else { dom.NONE }
+            let before = std.mem.replace(mut p.dom.pressed, control)
+            if before != control { for x in [before, control] { if x.is_some() { p.dom.touch(x, .Own) } } }
             js.UNDEFINED
         }
         .Around => {
@@ -293,6 +321,18 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
             p.out.push(.Pick { many: p.dom.has_attr(n, "multiple"), accept: p.dom.attr_or_empty(n, "accept") })
             js.UNDEFINED
         }
+        .AskChoice => {
+            if !takes_choice(p.dom, n) || !user_is_active(p) { return js.NULL }
+            ask_choice(mut p, n)
+            text_value(mut p, p.dom.value(n))
+        }
+        .PutChosen => {
+            if !takes_choice(p.dom, n) || !p.dom.is_connected(n) { return js.NULL }
+            let text = text_arg(mut p, a, 1)?
+            p.dom.set_value(n, text, false)
+            p.web.input.before = p.dom.typed_value(n)
+            text_value(mut p, p.dom.value(n))
+        }
         .TakePicked => {
             let field = std.mem.replace(mut p.web.input.asks, dom.NONE)
             let files = std.mem.take(mut p.web.input.uploads)
@@ -319,6 +359,14 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
         .CheckPointer => {
             if js.to_int32(mut p, p.vm.arg(a, 0))? != 1 { fail dom_error(mut p, "NotFoundError", "No active pointer with the given id is found.") }
             js.UNDEFINED
+        }
+        .TakeMouse => {
+            p.out.push(.TakeMouse(p.vm.to_bool(p.vm.arg(a, 0))))
+            js.UNDEFINED
+        }
+        .SeenIn => {
+            let root = node_of(p, p.vm.arg(a, 1))
+            wrap(mut p, seen_in(p.dom, n, root))
         }
         .Focused => wrap(mut p, p.dom.focus)
         .TakeAutofocus => wrap(mut p, take_autofocus(mut p))
@@ -440,13 +488,20 @@ priv fn input_help(mut p: page.Page, f: InputHelper, a: js.Args) -> js.Value fai
             wrap(mut p, next_radio(p.dom, n, key == "ArrowDown" || key == "ArrowRight"))
         }
         .StepBy => js.Value.bool(step_by_key(mut p, n, text_arg(mut p, a, 1)?))
+        .StepTo => {
+            let by = match text_arg(mut p, a, 1)? { "ArrowUp" => 1.0f64, "ArrowDown" => -1.0f64, _ => { return js.NULL } }
+            let to = if p.dom.is_read_only(n) { Option<str>.None } else { stepped(p.dom, n, by) }
+            if to is .Some(text) && text != p.dom.value(n) { text_value(mut p, text) } else { js.NULL }
+        }
+        .FieldPart => text_value(mut p, field_part(p.dom, n))
         .TurnMoment => {
             let (key, text) = (text_arg(mut p, a, 1)?, text_arg(mut p, a, 2)?)
             js.Value.int(turn_moment(mut p, n, key, text, p.vm.to_bool(p.vm.arg(a, 3))))
         }
         .PickMoment => {
             p.update_layout()
-            let part = p.tree.moment_part_at(p.dom, p.css, n, number_arg(p, a, 1) + scroll_of(p.dom, p.dom.html()).0)
+            let on_sign = p.dom.hover_part == layout.part_number(.Sign, false)
+            let part = if on_sign { p.dom.moment(n).parts.len().to_u32() } else { p.tree.moment_part_at(p.dom, p.css, n, number_arg(p, a, 1) + scroll_of(p.dom, p.dom.html()).0) }
             p.dom.pick_moment(n, part.to_u64(), 0)
             js.UNDEFINED
         }
@@ -537,7 +592,7 @@ priv fn port_numbers(mut p: page.Page, all: Vec<u32>) -> js.Value { p.vm.new_arr
 pub fn run_hook(mut p: page.Page, h: Hook, args: [js.Value]) -> js.Outcome {
     let i = Hook.index(h)
     if p.web.hooks[i].is_undefined() {
-        let part = match h { .Mouse | .Files | .Wheel | .Key | .Paste | .Compose => "input", .ChildFocus | .WindowFocus => "focus", .FullScreen => "fullscreen", .Film => "media", .PortPosted => "messages", .Act => "act", .Drive => "driver", .Picked => "forms", .Told => "hemo", .Service => "service", .Posted | .WorkerEnded | .WorkerThrew => "remotes", _ => { return .Done(js.UNDEFINED) } }
+        let part = match h { .Mouse | .Files | .Wheel | .Key | .Paste | .Compose | .MouseTaken => "input", .ChildFocus | .WindowFocus => "focus", .FullScreen => "fullscreen", .Film => "media", .PortPosted => "messages", .Act => "act", .Drive => "driver", .Picked | .Chosen => "forms", .Told => "hemo", .Service => "service", .Posted | .WorkerEnded | .WorkerThrew => "remotes", _ => { return .Done(js.UNDEFINED) } }
         if find_part(part) is .Some(k) { let _ = use_part(mut p, k) }
     }
     let f = p.web.hooks[i]
@@ -617,6 +672,11 @@ pub fn user_did(mut p: page.Page, m: page.In) -> Option<js.Outcome> {
             p.web.input.uploads = files.clone()
             run_hook(mut p, .Picked, [])
         }
+        .Chosen { value, done } => {
+            let v = text_value(mut p, value.clone())
+            run_hook(mut p, .Chosen, [v, js.Value.bool(done)])
+        }
+        .MouseTaken(on) => run_hook(mut p, .MouseTaken, [js.Value.bool(on)])
         .Told { id, text } => {
             let v = text_value(mut p, text.clone())
             run_hook(mut p, .Told, [js.Value.int(id.to_u64()), v])
@@ -895,7 +955,8 @@ priv fn corner_at(mut p: page.Page, x: f32, y: f32) -> Option<layout.Handle> {
 
 priv fn show_pointer(mut p: page.Page, n: dom.NodeId, x: f32, y: f32) {
     if n.is_none() { return }
-    let look = p.css.style(n).cursor
+    let part = css.Pseudo.at((p.dom.hover_part & 0x7F).to_u64())
+    let look = if part != .None && p.css.pseudo(n, part) is .Some(i) { p.css.styles[i].cursor } else { p.css.style(n).cursor }
     if p.css.style(n).resize != .None && corner_at(mut p, x, y) is .Some(h) {
         look = if !h.widens { .NsResize } else if !h.heightens { .EwResize } else { .NwseResize }
     }
@@ -920,6 +981,23 @@ priv fn show_menu(mut p: page.Page, n: dom.NodeId, x: f32, y: f32) {
         x, y, link: if link.is_some() { full_url(p, p.dom.href_or_empty(link)) } else { "" }, image,
         selected: if selected(p) is .Some(s) { text_on_page(mut p, s) } else { "" },
         editable: p.dom.is_text_field(n) || is_editable(p, n),
+    }))
+}
+
+/// Whether the user chooses what is in a field from a calendar and the like.
+priv fn takes_choice(d: dom.Dom, n: dom.NodeId) -> bool {
+    n.is_some() && d.is_tag(n, .Input) && (d.input_type(n).is_moment() || d.input_type(n) == .Color) && !d.is_disabled(n) && (d.input_type(n) == .Color || !d.is_read_only(n))
+}
+
+priv fn ask_choice(mut p: page.Page, n: dom.NodeId) {
+    p.update_layout()
+    let (r, (left, top)) = (bounds(mut p, n), scroll_of(p.dom, p.dom.html()))
+    let list = p.dom.list_of(n)
+    let suggested: Vec<(str, str)> = []
+    if list.is_some() { for o in p.dom.options(list) { if p.dom.value(o) != "" && !p.dom.is_disabled(o) { suggested.push((p.dom.value(o), p.dom.option_label(o))) } } }
+    p.out.push(.Choose(page.Choose {
+        kind: css.keyword<page.ChooseKind>(dom.InputType.name(dom.InputType.index(p.dom.input_type(n)))) ?? .Date, x: r.x - left, y: r.y - top, width: r.w, height: r.h,
+        value: p.dom.value(n), min: p.dom.attr_or_empty(n, "min"), max: p.dom.attr_or_empty(n, "max"), step: (p.dom.limits(n).step ?? 1000.0) / 1000.0, suggested: move suggested,
     }))
 }
 
@@ -1136,19 +1214,18 @@ priv fn collect_stops(p: page.Page, starts: Vec<dom.NodeId>, popover: dom.NodeId
         let hands_on = shadow.is_some() && p.dom.nodes[shadow.i].flags & dom.DELEGATES_FOCUS != 0
         // An open dialog can have the focus, but by itself Tab doesn't stop there.
         let is_quiet = p.dom.is_tag(n, .Dialog) && !p.dom.has_attr(n, "tabindex") && !is_editing_host(p, n)
-        if !hands_on && !is_quiet && can_focus(p, n) && is_group_stop(p.dom, n, back) { out.push(n) }
+        if !hands_on && !is_quiet && can_focus(p, n) && is_group_stop(p.dom, n) { out.push(n) }
         if shadow.is_some() { collect_stops(p, p.dom.children(shadow), dom.NONE, back, depth + 1, mut out) }
         if p.dom.is_tag(n, .Slot) { collect_stops(p, p.dom.assigned(n), dom.NONE, back, depth + 1, mut out) }
         for t in p.dom.top { if t.source == n && t.kind is .Auto | .Hint | .Manual { collect_stops(p, [t.node], t.node, back, depth + 1, mut out) } }
     }
 }
 
-/// Tab stops once in a group of radio buttons: at the one that is on, or at the end it comes from.
-priv fn is_group_stop(d: dom.Dom, n: dom.NodeId, back: bool) -> bool {
-    if !is_radio(d, n) || d.is_checked(n) { return true }
+/// Tab stops once in a group of radio buttons: at the one that is on, or else at the first.
+priv fn is_group_stop(d: dom.Dom, n: dom.NodeId) -> bool {
+    if !is_radio(d, n) || n == d.focus { return true }
     let group = d.radio_group(n).filter { r => !d.is_disabled(r) }
-    if group.is_empty() || group.any({ r => d.is_checked(r) || r == d.focus }) { return n == d.focus }
-    n == group[if back { group.len() - 1 } else { 0 }]
+    group.is_empty() || n == group[group.find_index({ r => d.is_checked(r) }) ?? 0]
 }
 
 priv fn next_radio(d: dom.Dom, n: dom.NodeId, forward: bool) -> dom.NodeId {
@@ -1386,6 +1463,16 @@ priv fn field_kind(p: page.Page, n: dom.NodeId) -> str {
     }
 }
 
+priv fn field_part(d: dom.Dom, n: dom.NodeId) -> str {
+    if d.hover_part == 0 || !d.is_tag(n, .Input) { return "" }
+    if d.hover_part == layout.part_number(.Sign, false) { return "sign" }
+    match d.input_type(n) {
+        .Number => if d.hover_part == layout.part_number(.Button, true) { "ArrowDown" } else { "ArrowUp" }
+        .Search => "clear"
+        _ => ""
+    }
+}
+
 /// Moves a number or a slider one or more steps, as a key says.
 priv fn step_by_key(mut p: page.Page, n: dom.NodeId, key: str) -> bool {
     if p.dom.is_read_only(n) { return false }
@@ -1441,8 +1528,18 @@ priv fn slide_to(mut p: page.Page, n: dom.NodeId, x: f32, y: f32) -> bool {
     let l = p.dom.limits(n)
     let (min, max) = (l.min ?? 0.0, l.max ?? 100.0)
     let (at, is_back) = if down { (y + scroll_of(p.dom, p.dom.html()).1 - r.y, backs.1) } else { (x + scroll_of(p.dom, p.dom.html()).0 - r.x, backs.0) }
-    let part = ((at - from) / room).max(0.0).min(1.0).to_f64()
+    let part = ((at - from) / room).max(0.0).min(1.0)
+    if is_back { part = 1.0 - part }
+    // Near a mark it goes there.
+    let near = 5.0 * p.css.style(n).zoom / room
+    let to = part
+    for tick in layout.slider_ticks(p.dom, n) {
+        if (tick - part).abs() < near {
+            near = (tick - part).abs()
+            to = tick
+        }
+    }
     let before = p.dom.value(n)
-    set_number(mut p, n, min + (max - min) * (if is_back { 1.0 - part } else { part }))
+    set_number(mut p, n, min + (max - min) * to.to_f64())
     p.dom.value(n) != before
 }

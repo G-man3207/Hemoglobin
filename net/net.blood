@@ -72,6 +72,8 @@ struct State {
     curved: Set<str>
     /// Destinations that want one request after the other on a connection.
     single: Set<str>
+    /// Certificates of servers on this computer don't matter.
+    trusts_here: bool = false
     watch: Watch = Watch {}
 }
 
@@ -178,8 +180,12 @@ const MAX_PAGE_LASTING: u64 = 30
 /// Of one page to one host, like other browsers, unless they share a connection.
 const MAX_HOST_WORKING: u64 = 6
 /// How many jobs one page may have, and how much of our memory they get.
-const MAX_JOBS: u64 = 4000
+pub const MAX_JOBS: u64 = 4000
 const MAX_BYTES: u64 = 512 * 1024 * 1024
+/// Frames are pages, too: once all together hold so much, each gets only a little.
+const MANY_BYTES: u64 = 1024 * 1024 * 1024
+const FEW_BYTES: u64 = 8 * 1024 * 1024
+pub const TOO_MUCH: str = "This page wants too much at once"
 /// Messages for the loop. Threads wait when it falls behind.
 const MAX_ANSWERS: u64 = 64
 
@@ -267,6 +273,10 @@ pub fn Net.navigate(n: Net, tab: u32, from: Option<u32>, move t: page.Navigation
 }
 
 /// Makes a new page of a number, and answers its key.
+/// From now on servers on this computer may have any certificate, as a test suite asked for it.
+// shortcut: this counts for all users of the browser, keep them apart once a suite wants to see the refusal in one of them
+pub fn Net.trust_here(n: Net) { std.sync.Shared.with_mutex(n.state, { mut s => s.trusts_here = true }) }
+
 fn Net.add_page(n: Net, tab: u32, who: Who) -> u64 {
     n.forget(tab)
     let key = std.sync.next_unique_id()
@@ -296,13 +306,26 @@ fn State.jar(mut s: State, user: u32) -> u64 {
 pub fn Net.fetch(n: Net, tab: u32, move r: page.Request, passes_on: bool = false, hops: u32 = 0) {
     let key = n.key(tab) ?? return
     let (id, method, address) = (r.id, r.method.clone(), r.url.clone())
-    let size = r.url.len() + r.method.len() + r.referrer.len() + r.referrer_policy.len() + r.integrity.len()
-    for i in 0..r.headers.len() { size += r.headers[i].0.len() + r.headers[i].1.len() }
-    // There are several copies of all but the body.
-    size = 4 * size + r.body.len()
+    let size = size_of(r)
     let from = n.document(key)
     let made = if from is .Some(d) { try { Quest { passes_on, hops, ..Quest.of(move r, d)? } } } else { Result<Quest, Error>.Err(.Failed("This page has no document yet")) }
     n.begin(key, id, method, address, size, move made)
+}
+
+/// About how much of our memory a request takes.
+pub fn size_of(r: page.Request) -> u64 {
+    let size = r.url.len() + r.method.len() + r.referrer.len() + r.referrer_policy.len() + r.integrity.len()
+    for i in 0..r.headers.len() { size += r.headers[i].0.len() + r.headers[i].1.len() }
+    // There are several copies of all but the body.
+    4 * size + r.body.len()
+}
+
+/// Whether a page may have us keep `own` bytes, when all pages together have us keep `all`.
+pub fn may_keep(own: u64, all: u64) -> bool { own <= (if all > MANY_BYTES { FEW_BYTES } else { MAX_BYTES }) }
+
+test "many pages together get no more than a few of them" {
+    let mb: u64 = 1024 * 1024
+    assert may_keep(400 * mb, 900 * mb) && !may_keep(600 * mb, 600 * mb) && !may_keep(400 * mb, 1100 * mb) && may_keep(mb, 9000 * mb)
 }
 
 fn Net.begin(n: Net, tab: u64, id: u32, method: str, address: str, size: u64, move made: Result<Quest, Error>) {
@@ -532,7 +555,7 @@ priv fn Net.serve(n: Net, key: u64, tab: u64, id: u32, move work: Work) needs { 
 fn Net.add(n: Net, tab: u64, id: u32, host: str, lasting: bool, size: u64, move work: Work) {
     let job = Job { key: std.sync.next_unique_id(), tab, id, outlives: work is .Load(q) && q.keepalive, is_socket: work is .Talk(_), work: .Some(work), host: host.clone(), lasting, size }
     let fits = std.sync.Shared.with_mutex(n.state, { mut s => s.add(move job) })
-    if fits { n.schedule() } else { n.refuse(tab, id, "This page wants too much at once") }
+    if fits { n.schedule() } else { n.refuse(tab, id, TOO_MUCH) }
 }
 
 /// Lets jobs start for which there is room now.
@@ -576,10 +599,10 @@ fn Net.gather(n: Net, key: u64, size: u64) fails { Error } {
     let fits = std.sync.Shared.with_mutex(n.state, { mut s =>
         if s.job(key) is .Some(i) {
             s.jobs[i].gathered = size
-            s.bytes_of(s.jobs[i].tab) <= MAX_BYTES
+            s.has_room(s.jobs[i].tab, 0)
         } else { true }
     })
-    if !fits { fail .Failed("This page wants too much at once") }
+    if !fits { fail .Failed(TOO_MUCH) }
 }
 
 /// Waits until no other job of the page decodes something in one go. A few bytes can become very
@@ -609,6 +632,21 @@ pub fn Net.set_embedder(n: Net, tab: u32, embedder: Embedder) {
     let key = n.key(tab) ?? return
     std.sync.Shared.with_mutex(n.state, { mut s =>
         if s.tab(key) is .Some(i) && s.pages[i].document.clone() is .Some(d) { s.pages[i].document = .Some(Document { embedder, ..d }) }
+    })
+}
+
+/// More stylesheets of other websites than any page has.
+const MAX_SHEETS: u64 = 1000
+
+/// A page gets a stylesheet from there.
+fn Net.note_sheet(n: Net, tab: u64, address: str) {
+    let from = url.parse(address, .None) ?? return
+    std.sync.Shared.with_mutex(n.state, { mut s =>
+        if s.tab(tab) is .Some(i) && s.pages[i].document.clone() is .Some(d) && !d.owns(from) && !d.sheets.contains(address) && d.sheets.len() < MAX_SHEETS {
+            let sheets = d.sheets.clone()
+            sheets.push(address.clone())
+            s.pages[i].document = .Some(Document { sheets, ..d })
+        }
     })
 }
 
@@ -756,16 +794,19 @@ fn State.job(s: State, key: u64) -> Option<u64> {
 fn State.add(mut s: State, move j: Job) -> bool {
     let count: u64 = 0
     for x in s.jobs.view_linear() { if x.tab == j.tab { count += 1 } }
-    let fits = count < MAX_JOBS && s.bytes_of(j.tab) + j.size <= MAX_BYTES
+    let fits = count < MAX_JOBS && s.has_room(j.tab, j.size)
     if fits { s.jobs.push_linear(move j) } else { j.release() }
     fits
 }
 
-/// How much the jobs of a page hold.
-fn State.bytes_of(s: State, tab: u64) -> u64 {
-    let sum: u64 = 0
-    for j in s.jobs.view_linear() { if j.tab == tab { sum += j.size + j.gathered } }
-    sum
+/// Whether the jobs of a page may hold `more` than they do.
+fn State.has_room(s: State, tab: u64, more: u64) -> bool {
+    let (own, all) = (more, more)
+    for j in s.jobs.view_linear() {
+        all += j.size + j.gathered
+        if j.tab == tab { own += j.size + j.gathered }
+    }
+    may_keep(own, all)
 }
 
 /// How many jobs have started: of all pages, of this one, and of this one to one host.
@@ -882,7 +923,12 @@ priv fn State.move_page(mut s: State, tab: u64, to: url.Url) -> bool {
     let d = s.pages[i].document.clone() ?? return false
     // The page in a sandbox has no origin, and may change its address like all others.
     let is_near = d.url.origin() != "null" && to.origin() == d.url.origin()
-    if !is_near && !d.owns(to) && to.without_fragment() != d.url.without_fragment() { return false }
+    // `document.open()` gives a document the address of the page that calls it, and its history leads back to the first one. Both can be
+    // `about:srcdoc`, which says nothing about whose it is. But no page of a server may hide behind that where people see it.
+    let first = d.first.clone() ?? d.url.clone()
+    let is_bare = to.scheme == "about" && to.path is "blank" | "srcdoc" && (first.scheme == "about" || !d.above.is_empty())
+    if !is_near && !d.owns(to) && !is_bare && to.without_fragment() != first.without_fragment() { return false }
+    d.first = .Some(first)
     d.url = to.clone()
     s.pages[i].document = .Some(d)
     true

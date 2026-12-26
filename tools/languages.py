@@ -18,6 +18,12 @@ FIELDS = 'GyMEdBhHmsv'
 STYLES = 'full long medium short'.split()
 WIDTHS = 'wide abbreviated narrow'.split()
 UNITS = 'year quarter month week day hour minute second'.split()
+COUNTED = 'year month week day hour minute second millisecond microsecond nanosecond'.split()
+# How `engine/js/zone.blood` calls the zones that have short names, and the usual ones of those in Europe.
+ZONES = {'Europe_Central': 'Central European', 'Europe_Eastern': 'Eastern European', 'Europe_Western': 'Western European', 'America_Eastern': 'Eastern',
+    'America_Central': 'Central', 'America_Mountain': 'Mountain', 'America_Pacific': 'Pacific', 'Atlantic': 'Atlantic', 'Newfoundland': 'Newfoundland',
+    'India': 'India Standard Time', 'Japan': 'Japan', 'Brasilia': 'Brasilia', 'Amazon': 'Amazon', 'Acre': 'Acre', 'Azores': 'Azores'}
+EUROPEAN = {'Central European': 'CET/CEST', 'Eastern European': 'EET/EEST', 'Western European': 'WET/WEST'}
 PLURALS = {'zero': 'z', 'one': 'o', 'two': 't', 'few': 'f', 'many': 'm', '1': '1', 'other': ''}
 
 def load(path):
@@ -156,6 +162,30 @@ def lists(words, tag):
             assert p['start'] == p['middle']
             words[f'{key}{i}'] = p['end'] if p['middle'] == ', ' and p['2'] == p['end'] else ';'.join((p['end'], p['middle'], p['2']))
 
+def counted(words, tag):
+    """What a number of years, months and so on looks like, for three widths. Empty is what equals the next wider width."""
+    units, before = main(tag, 'units', 'units'), [''] * len(COUNTED)
+    for i, width in enumerate(('long', 'short', 'narrow')):
+        entries = [units[width]['duration-' + u] for u in COUNTED]
+        shown = [','.join(shortest({k.split('-')[-1]: v.replace('{0}', '0') for k, v in x.items() if k.startswith('unitPattern-count-') and '-case-' not in k})) for x in entries]
+        words[f'count{i}'] = ';'.join('' if x == y else x for x, y in zip(shown, before))
+        before = shown
+
+def zones(words, tag):
+    """How far a time zone is from UTC, if that isn't as in English, and the short names. `US`, `EU` and `GMT` stand for the usual ones there."""
+    names = main(tag, 'dates', 'timeZoneNames')['timeZoneNames']
+    shape = f"{names['gmtFormat'].replace('{0}', '0')};{names['hourFormat']}"
+    words['gmt'] = '' if shape == 'GMT0;+HH:mm;-HH:mm' else shape
+    short = {ZONES[k]: v['short'] for k, v in names.get('metazone', {}).items() if k in ZONES and 'standard' in v.get('short', {})}
+    own = {k: '/'.join(dict.fromkeys((v['standard'], v.get('daylight', v['standard'])))) for k, v in short.items() if '∅' not in v['standard']}
+    out = ['US'] if own.get('Eastern') == 'EST/EDT' else []
+    if out: own = {k: v for k, v in own.items() if k in EUROPEAN or k not in list(ZONES.values())[3:9]}
+    if EUROPEAN.items() <= own.items():
+        out.append('EU')
+        own = {k: v for k, v in own.items() if k not in EUROPEAN}
+    if names['metazone'].get('GMT', {}).get('short', {}).get('standard') == 'GMT': out.append('GMT')
+    words['zones'] = ','.join(out + [f'{k}={v}' for k, v in own.items()])
+
 def can_be(language, kind, digits):
     """Whether some number with so many digits before the point is of this kind."""
     examples = samples[language].get(f'pluralRule-count-{kind}', '').partition('@')[2]
@@ -233,6 +263,8 @@ def read(tag, own_calendar):
     patterns(words, shapes, calendar, gregorian)
     relative(words, main(tag, 'dates', 'dateFields')['fields'])
     lists(words, tag)
+    counted(words, tag)
+    zones(words, tag)
     numbers(words, tag)
     words['calendar'] = name.replace('gregorian', 'gregory')
     return shapes, words

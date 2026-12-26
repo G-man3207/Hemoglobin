@@ -47,5 +47,6 @@ A web browser written from scratch in [Blood](https://blood-lang.org), for Linux
 - Function pointers can't declare `fails`, and calls through them confuse the ownership checker. Use a `Copy` enum and a `match`.
 - `m.get_view(k)` gives `Option<view V>`; for small values `m.get_cloned(k) ?? fallback` is simpler.
 - In a condition, a closure needs parentheses: `if xs.any({ x => x > 0 })`.
+- A struct has at most 255 fields. `css.Style` has nearly that many: put what belongs together into a struct of its own, like `css.Caret`.
 - `test`, `region`, `view`, `move`, `mut`, `scope`, `fork` and `provide` are keywords.
 - Integer arithmetic traps on overflow, `a - b` on unsigned numbers included. Mark hashing and bit tricks `@overflow(wrap)`.

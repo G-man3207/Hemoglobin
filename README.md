@@ -43,7 +43,7 @@ An empty tab lists where you often go, and after a start it can bring back the t
 Every command prints what an agent, or a person at a terminal, wants to know next:
 
     $ hemo open localhost:3000 then fill "#new" "Buy bread" then press Enter
-    > open
+    > open localhost:3000
     Todos  http://localhost:3000/
 
     main:
@@ -53,10 +53,10 @@ Every command prints what an agent, or a person at a terminal, wants to know nex
         button "Add" e2
       2 left
 
-    > fill
+    > fill #new
     ~ textbox "What needs doing?" e1 = "Buy bread"
 
-    > press
+    > press Enter
     ~ textbox "What needs doing?" e1
     + checkbox "Buy bread" e3
     ~ 3 left (was 2)
@@ -69,7 +69,7 @@ Every command prints what an agent, or a person at a terminal, wants to know nex
 - `--size 390x844@3 --touch` makes it a phone: pages are as wide as their `<meta name=viewport>` asks for, clicks are taps, and `drag` swipes. `resize` changes that later.
 - Lines with `!` say what went wrong meanwhile: errors in the console, failed requests with what the server said, those that got no answer yet, a lost focus, a page that scrolls sideways, dialogs, crashes. The exit status is 1 when a step failed.
 - `hemo audit` finds what the text can't show: things that are covered, out of reach, cut off, hard to read, too small, broken or without a name. `hemo resize 390x844 --touch then audit` does it for a phone.
-- `hemo network /api` shows what was sent there and what came back, and the messages of a WebSocket. `hemo location America/New_York then reload` shows the page as people there see it.
+- `hemo network /api` shows what was sent there and what came back, and the messages of a WebSocket. `hemo network slow 8000 /api` has the answers from there come 8 s later, to look at the page while it waits, and `hemo network fail /api` none at all, until `hemo network ok`. `hemo location America/New_York then reload` shows the page as people there see it.
 - The first command starts a browser in the background, and the next ones use it. `--once` leaves nothing running, for scripts and CI. `--session NAME` keeps several apart.
 - `hemo open URL then pdf page.pdf` prints, with what `@media print` and `@page` say.
 - A PDF file is a page, too: `snapshot` gives its text and links, page by page, and `pdf` saves the file itself.

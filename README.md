@@ -15,7 +15,7 @@ It is made for people and for agents. People get a small, quiet window. Agents g
 Needs [Blood](https://blood-lang.org) 0.0.23; `workspace.blood` picks the version.
 
     blood pkg fetch
-    blood build hemo.main -o ./hemo
+    blood build hemo.main --lto thin -o ./hemo
 
 `tools/appimage.py` makes an AppImage of 10 MB instead, which also runs on older systems: any with glibc 2.34, such as Ubuntu 22.04. Both need a processor with AVX2.
 

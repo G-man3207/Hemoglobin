@@ -41,7 +41,7 @@ exec clang "$@" -Wl,-z,nopack-relative-relocs
 ''')
     clang.chmod(0o755)
     hemo = folder / 'hemo'
-    subprocess.run(['blood', 'build', 'hemo.main', '-o', hemo], check=True, cwd=HERE, env={**os.environ, 'BLOOD_CC': str(clang)})
+    subprocess.run(['blood', 'build', 'hemo.main', '--lto', 'thin', '-o', hemo], check=True, cwd=HERE, env={**os.environ, 'BLOOD_CC': str(clang)})
     return hemo
 
 

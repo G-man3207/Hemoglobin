@@ -5,48 +5,112 @@ namespace hemo
 /// How long a page works before it looks for messages, in nanoseconds.
 const TURN: u64 = 2_000_000
 
+priv const BROWSER: std.sys.Token = std.sys.Token { raw: 0 }
+priv const HANDS: std.sys.Token = std.sys.Token { raw: 1 }
+
 /// Runs a page until the browser closes the socket. Answers the exit status.
-fn page_main() -> u8 needs { Jail, std.Unsafe, std.os.Libc, std.sys.Clock, std.sys.Stdio } {
-    // Before anything is read that a page can influence.
-    if (try lock_in()) is .Err(e) {
-        std.sys.Stdio.eprintln("The page process can't be locked in: error ${e.code}")
-        return 1
+fn page_main() -> u8 needs { Jail, Paper, std.Unsafe, std.os.Libc, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.tasks.Tasks } {
+    let poll = std.sys.Poll.open() catch { std.sys.IoError { .. } => return 1 }
+    std.sys.Poll.register(mut poll, 0, BROWSER, std.sys.Interest.of(.Readable)) catch { std.sys.IoError { .. } => return 1 }
+    // What is unpacked rings it.
+    let made = try poll.waker(HANDS)
+    match move made {
+        .Err(_) => 1
+        .Ok(bell) => {
+            // Before anything is read that a page can influence.
+            let locked = try lock_in()
+            if locked is .Err(e) { std.sys.Stdio.eprintln("The page process can't be locked in: error ${e.code}") } else { live(mut poll, bell) }
+            bell.release()
+            if locked.is_ok() { 0 } else { 1 }
+        }
     }
+}
+
+priv fn live(mut poll: std.sys.Poller, bell: std.sys.Waker) needs { Paper, std.os.Libc, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.tasks.Tasks } {
     let p = page.Page.new()
+    p.near.has_hands = true
+    let sheet = Sheet { fd: SHEET }
     let inbox = std.bytes.Bytes.new()
     // The clock on the wall can jump. The page's starts there and only goes forward.
     let ahead = std.sys.Clock.wall().ns - std.sys.Clock.now().to_i64()
     let status = page.Status.Busy
-    loop {
-        let timeout = match status {
-            .Busy => 0i32
-            .Idle(.None) => -1
-            .Idle(.Some(at)) => (at - page_time(ahead)).ceil().max(0.0).min(3_600_000.0).to_i32()
+    // Only one thread at a time has what is in the last of these.
+    let packed: std.sync.Channel<page.Packed> = std.sync.Channel.new(0)
+    let unpacked: std.sync.Channel<Option<page.Unpacked>> = std.sync.Channel.new(0)
+    let desk: std.sync.Channel<page.Unpacker> = std.sync.Channel.new(0)
+    let _ = desk.try_send(page.Unpacker {})
+    let events: Vec<std.sys.PollEvent> = []
+    scope {
+        let hands: Vec<Hand> = Vec.new_linear()
+        let is_heard = true
+        while is_heard {
+            let timeout: Option<u64> = match status {
+                .Busy => .Some(0)
+                .Idle(.None) => .None
+                .Idle(.Some(at)) => .Some(((at - page_time(ahead)).max(0.0).min(3_600_000.0) * 1.0e6).to_u64())
+            }
+            events.clear()
+            std.sys.Poll.wait(mut poll, mut events, timeout) ?? 0
+            if events.any({ x => x.token.raw == BROWSER.raw }) && !hear_browser(mut p, mut sheet, mut inbox, page_time(ahead)) { break }
+            while unpacked.try_recv() is .Ok(made) {
+                if move made is .Some(x) { p.unpacked(move x) } else if move (try hands.pop_linear()).ok() is .Some(h) { h.join() }
+            }
+            let until = std.sys.Clock.now() + TURN
+            loop {
+                status = p.work(page_time(ahead))
+                is_heard = tell_browser(mut p, mut sheet)
+                if !is_heard || !(status is .Busy) || std.sys.Clock.now() >= until { break }
+            }
+            for x in move std.mem.take(mut p.near.packed) { let _ = packed.try_send(move x) }
+            if hands.len_linear() == 0 && packed.len() > 0 {
+                let task: std.tasks.Task<(), std.tasks.NoError> = fork { unpack_films(packed, unpacked, desk, bell, ahead) }
+                hands.push_linear(Hand { task: move task })
+            }
         }
-        if is_readable(timeout) {
-            if !hear_browser(mut p, mut inbox, page_time(ahead)) { return 0 }
-        }
-        let until = std.sys.Clock.now() + TURN
-        loop {
-            status = p.work(page_time(ahead))
-            if !tell_browser(mut p) { return 0 }
-            if !(status is .Busy) || std.sys.Clock.now() >= until { break }
-        }
+        for h in move hands { h.join() }
     }
+    packed.release()
+    unpacked.release()
+    desk.release()
+}
+
+/// The thread that unpacks films, while there is one.
+priv struct Hand { task: std.tasks.Task<(), std.tasks.NoError> }
+
+priv fn Hand.join(move h: Hand) needs { std.tasks.Tasks } {
+    let Hand { task } = move h
+    std.tasks.Task.join_ok(move task)
+}
+
+/// Unpacks films in another thread, as long as something waits for that. It rings for each picture, and at the end for `None`.
+priv fn unpack_films(packed: std.sync.Channel<page.Packed>, unpacked: std.sync.Channel<Option<page.Unpacked>>, desk: std.sync.Channel<page.Unpacker>, bell: std.sys.Waker, ahead: i64) needs { std.sys.Clock, std.tasks.Tasks } {
+    let u = desk.recv() ?? return
+    loop {
+        while packed.try_recv() is .Ok(x) { u.take(move x) }
+        let made = u.work(page_time(ahead))
+        let .Some(x) = move made else { break }
+        let pixels = u.room_for(x)
+        let (across, rows) = x.wants()
+        if across > 0 {
+            // The threads share the rows.
+            let band = std.num.max(rows.to_u64() / (MOST_HANDS - 1) + 1, 32)
+            let one: view page.Unpacked = x
+            std.tasks.par_for_chunks_mut(mut pixels, band * across.to_u64(), { k, some => one.rows((k * band).to_u32(), mut some) })
+            x.finish(move pixels)
+        }
+        let _ = unpacked.try_send(.Some(move x))
+        bell.wake()
+    }
+    let _ = desk.try_send(move u)
+    let _ = unpacked.try_send(.None)
+    bell.wake()
 }
 
 /// Milliseconds since 1970.
 priv fn page_time(ahead: i64) -> f64 needs { std.sys.Clock } { (std.sys.Clock.now().to_i64() + ahead).to_f64() / 1.0e6 }
 
-/// Waits for a message, for so many milliseconds at most. Below 0 it waits as long as it takes.
-priv fn is_readable(timeout: i32) -> bool needs { std.os.Libc } {
-    let fds = std.os.poll_batch(0, std.os.POLLIN)
-    let n = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), timeout) catch { std.os.Errno { .. } => 0 }
-    n > 0
-}
-
 /// Reads what is there and hands on every whole message. `false` when the browser is gone.
-priv fn hear_browser(mut p: page.Page, mut inbox: std.bytes.Bytes, now: f64) -> bool needs { std.os.Libc, std.sys.Stdio } {
+priv fn hear_browser(mut p: page.Page, mut sheet: Sheet, mut inbox: std.bytes.Bytes, now: f64) -> bool needs { Paper, std.os.Libc, std.sys.Stdio } {
     let n = read_more(0, mut inbox) catch { std.os.Errno { code } => { if code == std.os.EINTR { return true } else { 0 } } }
     if n == 0 { return false }
     let from: u64 = 0
@@ -57,6 +121,11 @@ priv fn hear_browser(mut p: page.Page, mut inbox: std.bytes.Bytes, now: f64) -> 
         let .Ok(m) = move made else {
             std.sys.Stdio.eprintln("The browser sent something that makes no sense")
             return false
+        }
+        match m {
+            .Room(pixels) => { let _ = sheet.map(pixels) }
+            .Taken => sheet.forget_old()
+            _ => {}
         }
         p.hear(move m, now)
         from = end
@@ -74,9 +143,8 @@ priv fn read_message(bytes: [u8]) -> page.In fails { std.Malformed } {
     m
 }
 
-/// Sends what the page has to say, and waits until the browser takes it: pages don't paint faster than
-/// they are shown. `false` when the browser is gone.
-priv fn tell_browser(mut p: page.Page) -> bool needs { std.os.Libc } {
+/// Sends what the page has to say, and waits until the browser takes it. `false` when the browser is gone.
+priv fn tell_browser(mut p: page.Page, mut sheet: Sheet) -> bool needs { Paper, std.os.Libc } {
     if p.out.is_empty() { return true }
     let bytes = std.bytes.Bytes.new()
     let body: buf<u8> = std.buf.new<u8>()
@@ -87,7 +155,20 @@ priv fn tell_browser(mut p: page.Page) -> bool needs { std.os.Libc } {
         bytes.push_u32_le(body.len().to_u32())
         bytes.push_bytes(body.view_of())
         if m is .From(number) { by = number }
-        if m is .Frame { x, y, width, height } { p.of_number(by).frame_pixels(x, y, width, height, mut bytes) }
+        // The sheet is for the first page of the process. What scrolled is another picture everywhere.
+        if m is .Shift { .. } && by == 0 {
+            let b: view paint.Bitmap = p.of_number(by).picture()
+            let _ = sheet.put(b, 0, 0, b.width, b.height)
+        }
+        if m is .Frame { x, y, width, height } {
+            let o = p.of_number(by)
+            let is_there = by == 0 && sheet.put(o.picture(), x, y, width, height)
+            let lies = if is_there { sheet.lies } else { Lies {} }
+            bytes.push_u32_le(lies.across)
+            bytes.push_u32_le(lies.high)
+            bytes.push_u64_le(lies.from)
+            if !is_there { o.frame_pixels(x, y, width, height, mut bytes) }
+        }
     }
     let at: u64 = 0
     while at < bytes.len() {

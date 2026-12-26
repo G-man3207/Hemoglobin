@@ -17,7 +17,7 @@ Needs [Blood](https://blood-lang.org) 0.0.23; `workspace.blood` picks the versio
     blood pkg fetch
     blood build hemo.main --lto thin -o ./hemo
 
-`tools/appimage.py` makes an AppImage of 10 MB instead, which also runs on older systems: any with glibc 2.34, such as Ubuntu 22.04. Both need a processor with AVX2.
+`tools/appimage.py` makes an AppImage of 12 MB instead, which also runs on older systems: any with glibc 2.34, such as Ubuntu 22.04. Both need a processor with AVX2.
 
 GNOME knows an app and its icon only by a desktop file. With `hemo` in the `PATH`:
 

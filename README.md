@@ -20,7 +20,11 @@ This puts the [newest release](https://github.com/G-man3207/Hemoglobin/releases/
 
 On a Mac with a chip of Apple and macOS 15 or later the same line puts the app into `~/Applications`, and `hemo` beside it. The window is new there, and VoiceOver can't read it yet.
 
-On Windows there is no window yet, but all that works without one: the commands, MCP, and suites for Playwright, Puppeteer and WebDriver. It is for x86-64, was tried on Windows Server 2022 and 2025, which are Windows 10 and 11 underneath, and has to be built from the source.
+On Windows 10 and 11 there is no window yet, but all that works without one: the commands, MCP, and suites for Playwright, Puppeteer and WebDriver. In PowerShell, and again for an update:
+
+    irm https://raw.githubusercontent.com/G-man3207/Hemoglobin/main/install.ps1 | iex
+
+This puts `hemo.exe` into `%LOCALAPPDATA%\Programs\Hemoglobin` and that folder into your `Path`, without administrator rights. It is for x86-64 with AVX2, and was tried on Windows Server 2022 and 2025, which are Windows 10 and 11 underneath. To remove it, delete that folder, `%LOCALAPPDATA%\Hemoglobin` with what it kept, and its line in "Edit environment variables for your account".
 
 ## Share a tab with your agent
 

@@ -1,0 +1,124 @@
+// The hands of somebody at a Windows, for win-window.ps1: [Hands]::Do(STEP...)
+//   move X Y   click X Y [TIMES]   right X Y   middle X Y   down X Y   drag X Y   up X Y   wheel DX DY   xbutton N   by DX DY
+//   key [ctrl+][shift+][alt+][win+]NAME   type TEXT   text TEXT   wait MS
+// Places count from the upper left of the window in front, in pixels. `type` presses the keys of the American keyboard, `text` types signs without
+// keys, as the panel for emoji does.
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+
+public static class Hands {
+    [StructLayout(LayoutKind.Sequential)] struct Mouse { public int x, y; public uint data, flags, time; public IntPtr more; }
+    [StructLayout(LayoutKind.Sequential)] struct Key { public ushort key, scan; public uint flags, time; public IntPtr more; }
+    [StructLayout(LayoutKind.Explicit)] struct Either { [FieldOffset(0)] public Mouse mouse; [FieldOffset(0)] public Key key; }
+    [StructLayout(LayoutKind.Sequential)] struct Input { public uint kind; public Either it; }
+    [StructLayout(LayoutKind.Sequential)] struct Rect { public int left, top, right, bottom; }
+    [DllImport("user32", SetLastError = true)] static extern uint SendInput(uint count, Input[] all, int size);
+    [DllImport("user32")] static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32")] static extern bool SetForegroundWindow(IntPtr w);
+    [DllImport("user32")] static extern bool ShowWindow(IntPtr w, int how);
+    [DllImport("user32")] static extern bool IsIconic(IntPtr w);
+    [DllImport("user32", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowW(string kind, string title);
+    [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr w, StringBuilder text, int room);
+    [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr w, StringBuilder text, int room);
+    [DllImport("dwmapi")] static extern int DwmGetWindowAttribute(IntPtr w, int what, out Rect r, int size);
+    [DllImport("user32")] static extern bool GetWindowRect(IntPtr w, out Rect r);
+    [DllImport("user32")] static extern short VkKeyScanW(char c);
+    [DllImport("user32")] static extern uint MapVirtualKeyW(uint code, uint how);
+    [DllImport("user32")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr c);
+    [DllImport("user32")] static extern bool SetProcessDpiAwarenessContext(IntPtr c);
+    [DllImport("user32")] static extern bool SystemParametersInfoW(uint what, int a, IntPtr b, uint how);
+    [DllImport("user32", CharSet = CharSet.Unicode)] static extern IntPtr SendMessageTimeoutW(IntPtr w, uint what, IntPtr a, string b, uint how, uint ms, out IntPtr answer);
+    [DllImport("user32")] static extern int GetSystemMetrics(int i);
+
+    static IntPtr last;
+    /// The window of ours: the one in front, or the last one that was.
+    static IntPtr Ours() {
+        var w = GetForegroundWindow(); var kind = new StringBuilder(100);
+        GetClassNameW(w, kind, 100);
+        if (kind.ToString() == "Hemoglobin") last = w; else if (last == IntPtr.Zero) last = FindWindowW("Hemoglobin", null);
+        return last;
+    }
+    public static void Sharp() { SetProcessDpiAwarenessContext((IntPtr)(-4)); SetThreadDpiAwarenessContext((IntPtr)(-4)); }
+    public static bool Find(string kind) { return FindWindowW(kind, null) != IntPtr.Zero; }
+    public static string Title() { var t = new StringBuilder(2000); GetWindowTextW(Ours(), t, 2000); return t.ToString(); }
+    /// Without the edges that nobody sees.
+    public static Rectangle Place() { Rect r; SetThreadDpiAwarenessContext((IntPtr)(-4)); if (DwmGetWindowAttribute(Ours(), 9, out r, 16) != 0) GetWindowRect(Ours(), out r); return Rectangle.FromLTRB(r.left, r.top, r.right, r.bottom); }
+    public static bool IsIconic() { return IsIconic(Ours()); }
+    public static void Restore() { ShowWindow(Ours(), 9); SetForegroundWindow(Ours()); }
+    public static void Changed() { IntPtr r; SendMessageTimeoutW((IntPtr)0xFFFF, 0x1A, IntPtr.Zero, "ImmersiveColorSet", 2, 2000, out r); }
+    /// So many steps larger than Windows recommends: 125 %, 150 %.
+    public static void Scale(int steps) { SystemParametersInfoW(0x9F, steps, IntPtr.Zero, 1); }
+    public static void Shot(string file) {
+        SetThreadDpiAwarenessContext((IntPtr)(-4));
+        using (var b = new Bitmap(GetSystemMetrics(78), GetSystemMetrics(79))) using (var g = Graphics.FromImage(b)) { g.CopyFromScreen(GetSystemMetrics(76), GetSystemMetrics(77), 0, 0, b.Size); b.Save(file, ImageFormat.Png); }
+    }
+
+    static void Send(Input i) { SendInput(1, new[] { i }, Marshal.SizeOf(typeof(Input))); Thread.Sleep(15); }
+    static void Press(uint flags, uint data = 0) { Send(new Input { kind = 0, it = new Either { mouse = new Mouse { flags = flags, data = data } } }); }
+    static void Strike(uint key, bool up) {
+        bool more = key >= 0x21 && key <= 0x2E || key == 0x5B || key == 0xA3 || key == 0xA5;
+        Send(new Input { kind = 1, it = new Either { key = new Key { key = (ushort)key, scan = (ushort)MapVirtualKeyW(key, 0), flags = (up ? 2u : 0) | (more ? 1u : 0) } } });
+    }
+    static readonly Dictionary<string, uint> KEYS = new Dictionary<string, uint> {
+        { "ctrl", 0x11 }, { "shift", 0x10 }, { "alt", 0x12 }, { "win", 0x5B }, { "altgr", 0xA5 }, { "enter", 0x0D }, { "escape", 0x1B }, { "tab", 9 }, { "space", 0x20 }, { "backspace", 8 }, { "home", 0x24 }, { "end", 0x23 }, { "left", 0x25 },
+        { "up", 0x26 }, { "right", 0x27 }, { "down", 0x28 }, { "delete", 0x2E }, { "insert", 0x2D }, { "pageup", 0x21 }, { "pagedown", 0x22 }, { "pause", 0x13 }, { "caps", 0x14 }, { "convert", 0x1C }, { "kanji", 0x19 },
+    };
+    static uint Code(string name) {
+        uint n;
+        if (KEYS.TryGetValue(name, out n)) return n;
+        if (name.Length > 1 && name[0] == 'f' && uint.TryParse(name.Substring(1), out n)) return 0x6F + n;
+        if (name.StartsWith("num") && uint.TryParse(name.Substring(3), out n)) return 0x60 + n;
+        if (name.StartsWith("#")) return Convert.ToUInt32(name.Substring(1), 16);
+        return (uint)VkKeyScanW(name[0]) & 0xFF;
+    }
+    static void Combine(string all) {
+        var names = all.Split('+');
+        foreach (var x in names) Strike(Code(x), false);
+        Array.Reverse(names);
+        foreach (var x in names) Strike(Code(x), true);
+    }
+    static int x, y;
+    static void To(int nx, int ny, int steps) {
+        var r = Place();
+        int fx = x, fy = y; x = r.Left + nx; y = r.Top + ny;
+        for (int i = 1; i <= steps; i++) { SetCursorPos(fx + (x - fx) * i / steps, fy + (y - fy) * i / steps); Press(1); }
+    }
+    public static void Do(object[] words) {
+        var all = new Queue<string>();
+        foreach (var w in words) all.Enqueue(Convert.ToString(w));
+        Func<int> number = () => int.Parse(all.Dequeue());
+        SetThreadDpiAwarenessContext((IntPtr)(-4));
+        while (all.Count > 0) {
+            var step = all.Dequeue(); int n;
+            switch (step) {
+                case "move": To(number(), number(), 1); break;
+                case "click": To(number(), number(), 1); int times = all.Count > 0 && int.TryParse(all.Peek(), out n) ? number() : 1; for (int i = 0; i < times; i++) { Press(2); Press(4); } break;
+                case "right": To(number(), number(), 1); Press(8); Press(16); break;
+                case "middle": To(number(), number(), 1); Press(32); Press(64); break;
+                case "down": To(number(), number(), 1); Press(2); break;
+                // While a window moves with the mouse, places still count from where it was.
+                case "drag": { int nx = number(), ny = number(); var r = held; for (int i = 1; i <= 20; i++) { SetCursorPos(x + (r.Left + nx - x) * i / 20, y + (r.Top + ny - y) * i / 20); Press(1); } x = r.Left + nx; y = r.Top + ny; break; }
+                case "up": number(); number(); Press(4); break;
+                case "wheel": { int dx = number(), dy = number(); if (dx != 0) Press(0x1000, (uint)dx); if (dy != 0) Press(0x800, (uint)dy); break; }
+                case "xbutton": { uint b = (uint)number(); Press(0x80, b); Press(0x100, b); break; }
+                case "by": Send(new Input { kind = 0, it = new Either { mouse = new Mouse { x = number(), y = number(), flags = 1 } } }); break;
+                case "key": Combine(all.Dequeue()); break;
+                case "keydown": Strike(Code(all.Dequeue()), false); break;
+                case "keyup": Strike(Code(all.Dequeue()), true); break;
+                case "type": foreach (var c in all.Dequeue()) { int k = VkKeyScanW(c); bool shift = (k & 0x100) != 0; if (shift) Strike(0x10, false); Strike((uint)k & 0xFF, false); Strike((uint)k & 0xFF, true); if (shift) Strike(0x10, true); } break;
+                case "text": foreach (var c in all.Dequeue()) foreach (var up in new[] { 0u, 2u }) Send(new Input { kind = 1, it = new Either { key = new Key { scan = c, flags = 4 | up } } }); break;
+                case "wait": Thread.Sleep(number()); break;
+                default: throw new Exception("What is " + step + "?");
+            }
+            if (step != "drag") held = Place();
+        }
+    }
+    static Rectangle held;
+}

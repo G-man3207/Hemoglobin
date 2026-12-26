@@ -29,7 +29,8 @@ A web browser written from scratch in [Blood](https://blood-lang.org), for Linux
 | `engine/web/` | `web` | What scripts see of the page: `document`, events, `fetch` |
 | `engine/page/` | `page` | One page as a whole, its event loop, and the protocol with the browser |
 | `access/` | `hemo.access` | The window and its pages for screen readers, over D-Bus |
-| `cocoa/` | `cocoa` | The windows on macOS: AppKit, in a process of its own that decides nothing. `window/cocoa.blood` does |
+| `cocoa/` | `cocoa` | The windows on macOS: AppKit, in a process of its own that decides nothing. `window/desk.blood` does |
+| `desk/` | `desk` | What the two of them say to each other |
 | everything else | `hemo` | The browser process: network, storage, window, agents, one process per page |
 
 `page.Page` holds everything a page is. Functions that can run a script take `mut p: page.Page` and `fails { js.Throw }`.

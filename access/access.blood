@@ -1,0 +1,492 @@
+/// The window for screen readers and whatever else helps people to use it, over AT-SPI2: a tree of objects on a bus of its own,
+/// which such programs ask, and which tells them what changes. https://gitlab.gnome.org/GNOME/at-spi2-core/-/tree/main/xml has the
+/// interfaces. As long as nobody has such a program this is one quiet connection, and no page is asked for anything.
+namespace hemo.access
+
+/// What the shell knows of the window.
+@derive(Eq)
+pub struct Sight {
+    pub title: str = ""
+    /// The page of the interface, the one that shows below it, and the one of these that has the keyboard.
+    pub face: u32 = 0
+    pub shown: u32 = 0
+    pub typed_into: u32 = 0
+    /// The window has the keyboard.
+    pub is_active: bool = false
+    /// The size of the window in CSS pixels, and where the page begins in it. Pixels of the screen in one of these, and how large the page is.
+    pub width: f32 = 0.0
+    pub height: f32 = 0.0
+    pub top: f32 = 0.0
+    pub scale: f32 = 1.0
+    pub zoom: f32 = 1.0
+    /// Where it is on the screen, in pixels of that, as far as anybody knows.
+    pub left: i32 = 0
+    pub above: i32 = 0
+}
+
+pub struct Access {
+    /// The bus of the session, where we hear whether somebody has such a program, and theirs, as long as somebody does.
+    priv session: hemo.window.Bus
+    priv bus: hemo.window.Bus
+    priv is_wanted: bool = false
+    priv is_ready: bool = false
+    /// The calls of ours that somebody answers.
+    priv asked: Vec<(u32, Wish)> = []
+    /// What our application is in, once we are known there, and the number that it has for us.
+    priv desktop: (str, str)
+    priv is_known: bool = false
+    priv number: i32 = 0
+    /// Somebody looked into the window. From then on we know its pages.
+    priv is_seen: bool = false
+    sight: Sight = Sight {}
+    trees: Vec<Tree> = []
+    /// What has the focus, as far as we told.
+    focus: Thing = .Nothing
+    /// Calls that came, the first of which may wait for a page.
+    priv calls: std.VecDeque<hemo.window.Letter>
+    priv question: Question = Question {}
+    priv notice: Notice = Notice {}
+    /// When to connect again after the bus went away.
+    priv again_at: u64 = std.u64.MAX
+}
+
+/// What our own interface wants to be heard next: where it says that, what, and when that has stayed for long enough.
+struct Notice { of: Thing = .Nothing, text: str = "", due: u64 = std.u64.MAX }
+
+@derive(Copy, Eq)
+priv enum Wish { Status, Address, Desktop }
+
+/// What a path stands for.
+@derive(Copy, Eq)
+enum Thing {
+    Nothing
+    App
+    Window
+    /// Of a page.
+    Item(u32, u64)
+}
+
+priv const PATHS: str = "/org/a11y/atspi/accessible/"
+/// Behind the path of an item: the same as a link.
+const LINK: str = "/link"
+priv const REGISTRY: str = "org.a11y.atspi.Registry"
+priv const ROOT: str = "/org/a11y/atspi/accessible/root"
+/// For so long a call waits for a page, in nanoseconds. Most programs give up after 800 milliseconds.
+const PATIENCE: u64 = 400_000_000
+priv const PAUSE: u64 = 3_000_000_000
+/// Orca passes over what follows sooner than that.
+const STAYS: u64 = 300_000_000
+
+/// Begins to listen whether somebody needs us.
+pub fn Access.open() -> Access needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let a = Access.new(hemo.window.Bus.open(std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") ?? "unix:path=${std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""}/bus"))
+    for rule in ["type='signal',path='/org/a11y/bus',interface='org.freedesktop.DBus.Properties'", "type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.a11y.Bus'"] {
+        let v = hemo.window.Values.new()
+        v.text(rule)
+        let _ = a.session.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", "s", v.bytes)
+    }
+    a.ask_status()
+    a
+}
+
+pub fn Access.new(move session: hemo.window.Bus) -> Access { Access { session, bus: hemo.window.Bus.new(-1), desktop: ("", "/org/a11y/atspi/null"), calls: std.VecDeque.new() } }
+
+/// What to watch for it.
+pub fn Access.watches(mut a: Access) -> Vec<hemo.Watch> needs { std.os.Libc } {
+    let out: Vec<hemo.Watch> = []
+    for write in [(a.session.fd, a.session.flush()), (a.bus.fd, a.bus.flush())] { if write.0 >= 0 { out.push(hemo.Watch { fd: write.0, write: write.1 }) } }
+    out
+}
+
+/// Whether one of its descriptors is ready, and it hears of that in `work`.
+pub fn Access.takes(mut a: Access, fd: i32) -> bool {
+    if fd != a.session.fd && fd != a.bus.fd { return false }
+    a.is_ready = true
+    true
+}
+
+/// When it has to `work` at the latest.
+pub fn Access.due(a: Access) -> u64 { std.num.min(std.num.min(a.again_at, a.question.until), a.notice.due) }
+
+/// Whether somebody has a program that asks for all this.
+pub fn Access.is_on(a: Access) -> bool { a.is_known }
+
+/// Does what there is to do. `sight`: how the window is now.
+pub fn Access.work(mut a: Access, mut b: hemo.Browser, sight: Sight) needs { hemo.Machine } {
+    let now = std.sys.Clock.now()
+    if std.mem.replace(mut a.is_ready, false) {
+        a.hear_session(mut b)
+        a.hear_bus(mut b)
+    }
+    if now >= a.again_at {
+        a.again_at = std.u64.MAX
+        a.ask_address()
+    }
+    if !a.is_known { return }
+    if now >= a.notice.due { a.say_notice() }
+    a.look(mut b, sight)
+    a.answer_calls(mut b)
+}
+
+// --- The two buses ------------------------------------------------------------------------------
+
+/// Asks whether somebody has such a program, but starts nothing for that.
+priv fn Access.ask_status(mut a: Access) {
+    let v = hemo.window.Values.new()
+    v.text("org.a11y.Status")
+    a.asked.push((a.session.call("org.a11y.Bus", "/org/a11y/bus", "org.freedesktop.DBus.Properties", "GetAll", "s", v.bytes, false), .Status))
+}
+
+priv fn Access.ask_address(mut a: Access) { a.asked.push((a.session.call("org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus", "GetAddress", "", []), .Address)) }
+
+priv fn Access.hear_session(mut a: Access, mut b: hemo.Browser) needs { hemo.Machine } {
+    if a.session.fd < 0 { return }
+    let news = a.session.read() ?? {
+        b.unwatch(a.session.fd)
+        close(mut a.session)
+        a.leave(mut b)
+        return
+    }
+    for m in news {
+        if m.kind == hemo.window.SIGNAL {
+            a.ask_status()
+            continue
+        }
+        let wish = a.asked.find_index({ x => x.0 == m.answers && x.1 != .Desktop }) ?? continue
+        let (_, what) = a.asked[wish]
+        let _ = a.asked.try_remove(wish)
+        let g = m.given()
+        if what == .Address {
+            if a.is_wanted && a.bus.fd < 0 && m.kind == hemo.window.ANSWERED { a.bus = hemo.window.Bus.open(g.text()) }
+            continue
+        }
+        let on = false
+        if m.kind == hemo.window.ANSWERED {
+            let end = g.list(8)
+            while g.at < end {
+                g.group()
+                let name = g.text()
+                if g.type() != "b" { break }
+                on = g.word() != 0 && name is "IsEnabled" | "ScreenReaderEnabled" || on
+            }
+        }
+        let was_on = std.mem.replace(mut a.is_wanted, on)
+        // Theirs may be a new one, after the old one went away.
+        if on && a.bus.fd < 0 { a.ask_address() }
+        if !on && was_on { a.leave(mut b) }
+    }
+}
+
+priv fn close(mut x: hemo.window.Bus) needs { std.os.Libc } {
+    if x.fd >= 0 { std.sys.close_raw(x.fd) }
+    x = hemo.window.Bus.new(-1)
+}
+
+/// Nobody needs us any more, or their bus is gone.
+priv fn Access.leave(mut a: Access, mut b: hemo.Browser) needs { hemo.Machine } {
+    if a.bus.fd >= 0 { b.unwatch(a.bus.fd) }
+    close(mut a.bus)
+    for t in a.trees { b.send(t.page, .Access(.Watch(false))) }
+    a = Access { session: std.mem.replace(mut a.session, hemo.window.Bus.new(-1)), is_wanted: a.is_wanted, asked: [x for x in a.asked if x.1 != .Desktop], number: a.number, ..Access.new(hemo.window.Bus.new(-1)) }
+}
+
+priv fn Access.hear_bus(mut a: Access, mut b: hemo.Browser) needs { hemo.Machine } {
+    if a.bus.fd < 0 { return }
+    let had_name = a.bus.name != ""
+    let news = a.bus.read() ?? {
+        a.leave(mut b)
+        if a.is_wanted { a.again_at = std.sys.Clock.now() + PAUSE }
+        return
+    }
+    if !had_name && a.bus.name != "" {
+        let v = hemo.window.Values.new()
+        a.refer(mut v, .App)
+        a.asked.push((a.bus.call(REGISTRY, ROOT, "org.a11y.atspi.Socket", "Embed", "(so)", v.bytes), .Desktop))
+    }
+    for m in move news {
+        if m.kind == hemo.window.CALLED { a.calls.push_back(move m); continue }
+        let wish = a.asked.find_index({ x => x.0 == m.answers && x.1 == .Desktop }) ?? continue
+        let _ = a.asked.try_remove(wish)
+        if m.kind != hemo.window.ANSWERED { continue }
+        let g = m.given()
+        g.group()
+        a.desktop = (g.text(), g.text())
+        a.is_known = true
+        a.tell(.Window, "Window", "Create", "", 0, 0, .Text("Hemoglobin"))
+    }
+}
+
+// --- What there is ------------------------------------------------------------------------------
+
+/// Notes how the window is now, and tells what is different.
+priv fn Access.look(mut a: Access, mut b: hemo.Browser, sight: Sight) needs { hemo.Machine } {
+    if sight != a.sight {
+        let was = std.mem.replace(mut a.sight, Sight { title: sight.title.clone(), ..sight })
+        if was.shown != sight.shown {
+            if was.shown != 0 { a.tell(.Window, "Object", "ChildrenChanged", "remove", 1, 0, .Thing(.Item(was.shown, page.FIRST_ITEM))) }
+            if sight.shown != 0 { a.tell(.Window, "Object", "ChildrenChanged", "add", 1, 0, .Thing(.Item(sight.shown, page.FIRST_ITEM))) }
+        }
+        if was.title != sight.title { a.tell(.Window, "Object", "PropertyChange", "accessible-name", 0, 0, .Text(sight.title.clone())) }
+        if was.is_active != sight.is_active {
+            a.tell(.Window, "Window", if sight.is_active { "Activate" } else { "Deactivate" }, "", 0, 0, .Text(sight.title.clone()))
+            a.tell(.Window, "Object", "StateChanged", "active", if sight.is_active { 1 } else { 0 }, 0, .Nothing)
+        }
+    }
+    if a.is_seen {
+        let there = b.all_in(sight.face)
+        there.append_move(b.all_in(sight.shown))
+        for t in a.trees { if !there.contains(t.page) && b.has_page(t.page) { b.send(t.page, .Access(.Watch(false))) } }
+        a.trees.retain({ t => there.contains(t.page) })
+        for n in [sight.face, sight.shown] { if n != 0 { a.know(mut b, n) } }
+    }
+    a.tell_focus(b)
+}
+
+/// Asks a page what is on it, if nobody has yet.
+priv fn Access.know(mut a: Access, mut b: hemo.Browser, number: u32) needs { std.sys.Clock } {
+    if a.trees.any({ t => t.page == number }) || !b.has_page(number) { return }
+    a.trees.push(Tree.new(number, std.sys.Clock.now()))
+    b.send(number, .Access(.Watch(true)))
+}
+
+fn Access.tree(a: Access, number: u32) -> Option<u64> { a.trees.find_index({ t => t.page == number }) }
+
+/// The page in a frame.
+fn page_in(b: hemo.Browser, number: u32, x: page.Item) -> Option<u32> { .Some(b.pages[b.child(number, x.frame?)?].number) }
+
+/// A page says what is new on it, or answers something.
+pub fn Access.hear_page(mut a: Access, mut b: hemo.Browser, number: u32, move news: page.AccessNews) needs { hemo.Machine } {
+    match move news {
+        .Page { items, focus, caret, from, is_loaded } => {
+            let i = a.tree(number) ?? return
+            if a.trees[i].is_off { return }
+            let is_first = !std.mem.replace(mut a.trees[i].is_there, true)
+            let fresh = [x.id for x in items]
+            let old = a.trees[i].take(move items)
+            if a.trees[i].is_off { b.send(number, .Access(.Watch(false))) }
+            // Frames come with the page that they are in.
+            for id in fresh { if a.trees[i].at(id) is .Some(x) && page_in(b, number, x) is .Some(n) { a.know(mut b, n) } }
+            let t = a.trees[i]
+            let (was_caret, was_from, was_loaded) = (t.caret, t.from, t.is_loaded)
+            a.trees[i].focus = focus
+            // No text is longer than that.
+            a.trees[i].caret = caret.map({ move c => (c.0, std.num.min(c.1, MOST_BYTES.to_u32())) })
+            a.trees[i].from = from.map({ move c => (c.0, std.num.min(c.1, MOST_BYTES.to_u32())) })
+            a.trees[i].is_loaded = is_loaded
+            if !is_first { a.tell_changes(i, old) }
+            let document: Thing = .Item(number, page.FIRST_ITEM)
+            if number != a.sight.face && (is_first || was_loaded != is_loaded) {
+                a.tell(document, "Object", "StateChanged", "busy", if is_loaded { 0 } else { 1 }, 0, .Nothing)
+                if is_loaded { a.tell(document, "Document", "LoadComplete", "", 0, 0, .Nothing) }
+            }
+            a.tell_focus(b)
+            if (a.trees[i].caret, a.trees[i].from) != (was_caret, was_from) { a.tell_caret(i, was_from) }
+            a.answer_calls(mut b)
+        }
+        .Place { ask, area } => {
+            if ask != a.question.ask || a.question.ask == 0 { return }
+            let .Some(r) = area else { return a.found(mut b, .None) }
+            // In the view of the page, so in that of the one around it once we know where the frame is.
+            if a.question.area is .Some(in_frame) { r = page.ItemArea { x: r.x + in_frame.x, y: r.y + in_frame.y, width: in_frame.width, height: in_frame.height } }
+            let around = a.around(b, number)
+            if around is .Item(up, item) {
+                a.question.area = .Some(r)
+                return a.ask(mut b, up, .Where { ask: a.question.ask + 1, item, letters: .None })
+            }
+            a.found(mut b, .Some(r))
+        }
+        .There { ask, item, letter, x, y } => {
+            if ask != a.question.ask || a.question.ask == 0 { return }
+            let i = a.tree(number) ?? return a.found(mut b, .None)
+            let inner: Option<u32> = if a.trees[i].at(item) is .Some(found) { page_in(b, number, found) } else { .None }
+            if inner is .Some(n) { return a.ask(mut b, n, .At { ask: a.question.ask + 1, x, y }) }
+            // Where the interface has nothing the page is seen.
+            if number == a.sight.face && item == page.FIRST_ITEM && a.sight.shown != 0 {
+                return a.ask(mut b, a.sight.shown, .At { ask: a.question.ask + 1, x: a.question.x / a.sight.zoom, y: (a.question.y - a.sight.top) / a.sight.zoom })
+            }
+            a.question.item = .Item(number, item)
+            a.question.letter = letter
+            a.found(mut b, .None)
+        }
+    }
+}
+
+/// The item of the page around a frame that this page is in.
+fn Access.around(a: Access, b: hemo.Browser, number: u32) -> Thing {
+    let i = b.page(number) ?? return .Nothing
+    let .Child(up) = b.pages[i].role else { return .Nothing }
+    let t = a.tree(up) ?? return .Nothing
+    for id in a.trees[t].items.keys_view() { if a.trees[t].at(id) is .Some(x) && x.frame == .Some(b.pages[i].child) { return .Item(up, id) } }
+    .Nothing
+}
+
+/// Things in a thing. What isn't there is `Nothing`.
+fn Access.inside(a: Access, b: hemo.Browser, x: Thing) -> Vec<Thing> {
+    match x {
+        .Nothing => []
+        .App => [.Window]
+        .Window => [Thing.Item(n, page.FIRST_ITEM) for n in [a.sight.face, a.sight.shown] if n != 0]
+        .Item(number, id) => {
+            let i = a.tree(number) ?? return []
+            if a.trees[i].at(id) is .Some(item) && item.frame.is_some() { return if page_in(b, number, item) is .Some(n) { [.Item(n, page.FIRST_ITEM)] } else { [] } }
+            [if c == 0 { Thing.Nothing } else { Thing.Item(number, c) } for c in a.trees[i].inside(id)]
+        }
+    }
+}
+
+/// The one at a place among them, and how many there are. A page can have very many.
+fn Access.child(a: Access, b: hemo.Browser, x: Thing, k: u64) -> (Thing, u64) {
+    if x is .Item(number, id) && a.tree(number) is .Some(i) && a.trees[i].at(id) is .Some(item) && item.frame.is_none() {
+        let c = a.trees[i].child(id, k)
+        return (if c == 0 { .Nothing } else { .Item(number, c) }, item.inside.len())
+    }
+    let all = a.inside(b, x)
+    (if k < all.len() { all[k] } else { .Nothing }, all.len())
+}
+
+/// What a thing is in, and as the how manyth.
+fn Access.parent(a: Access, b: hemo.Browser, x: Thing) -> (Thing, i32) {
+    match x {
+        .Nothing | .App => (.Nothing, -1)
+        .Window => (.App, 0)
+        .Item(number, page.FIRST_ITEM) => match a.around(b, number) { .Nothing => (.Window, if number == a.sight.face { 0 } else { 1 }), up => (up, 0) }
+        .Item(number, id) => {
+            let i = a.tree(number) ?? return (.Nothing, -1)
+            let (up, place) = a.trees[i].up.get_cloned(id) ?? return (.Nothing, -1)
+            (.Item(number, up), place.to_i32())
+        }
+    }
+}
+
+fn Thing.path(x: Thing) -> str {
+    match x { .Nothing => "/org/a11y/atspi/null", .App => ROOT, .Window => "${PATHS}window", .Item(number, id) => "$PATHS$number/$id" }
+}
+
+/// What a path stands for, if that is still there.
+priv fn Access.thing_at(a: Access, path: str) -> Thing {
+    if path == ROOT { return .App }
+    if !path.starts_with(PATHS) { return .Nothing }
+    let rest = path[PATHS.len()..].clone()
+    if rest == "window" { return .Window }
+    let parts = rest.replace(LINK, "").split("/")
+    if parts.len() != 2 { return .Nothing }
+    let (number, id) = (std.num.parse_u64(parts[0]) ?? 0, std.num.parse_u64(parts[1]) ?? 0)
+    if number > std.u32.MAX.to_u64() { return .Nothing }
+    let is_there = id == page.FIRST_ITEM && (number == a.sight.face || number == a.sight.shown) || a.tree(number.to_u32()) is .Some(i) && a.trees[i].items.contains(id)
+    if number != 0 && is_there { .Item(number.to_u32(), id) } else { .Nothing }
+}
+
+/// A reference to something: the name of its program, and its path there.
+fn Access.refer(a: Access, mut v: hemo.window.Values, x: Thing) {
+    v.group()
+    v.text(if x == .Nothing { "" } else { a.bus.name })
+    v.text(x.path())
+}
+
+// --- Questions to pages -------------------------------------------------------------------------
+
+/// Something about places that only a page knows, for the first of `calls`.
+priv struct Question {
+    /// The number of the last one, 0 before the first, and until when it counts.
+    ask: u32 = 0
+    until: u64 = std.u64.MAX
+    is_asked: bool = false
+    is_answered: bool = false
+    /// Where something is, in CSS pixels of the view of the page that was asked last, or what is at this point of the window.
+    area: Option<page.ItemArea> = .None
+    x: f32 = 0.0
+    y: f32 = 0.0
+    item: Thing = .Nothing
+    letter: Option<u32> = .None
+}
+
+priv fn Access.ask(mut a: Access, mut b: hemo.Browser, number: u32, move what: page.AccessAsk) needs { std.sys.Clock } {
+    a.question.ask += 1
+    a.question.is_asked = true
+    if a.question.until == std.u64.MAX { a.question.until = std.sys.Clock.now() + PATIENCE }
+    b.send(number, .Access(what))
+}
+
+/// The answer is there, or there is none.
+priv fn Access.found(mut a: Access, mut b: hemo.Browser, area: Option<page.ItemArea>) needs { hemo.Machine } {
+    a.question.area = area
+    a.question.is_answered = true
+    a.answer_calls(mut b)
+}
+
+/// What became of the question for the call at hand: nothing yet if it is still open, and otherwise that.
+priv fn Access.take_answer(mut a: Access) -> Option<Question> needs { std.sys.Clock } {
+    if !a.question.is_answered && std.sys.Clock.now() < a.question.until { return .None }
+    let q = std.mem.replace(mut a.question, Question { ask: a.question.ask })
+    if !q.is_answered { q.area = .None; q.item = .Nothing }
+    .Some(q)
+}
+
+/// Where a thing is in the window, or some of the characters of its text, in CSS pixels of that. Nothing as long as nobody knows.
+fn Access.area(mut a: Access, mut b: hemo.Browser, x: Thing, letters: Option<(u32, u32)>) -> Option<Option<page.ItemArea>> needs { hemo.Machine } {
+    let .Item(number, id) = x else { return .Some(.Some(page.ItemArea { x: 0.0, y: 0.0, width: a.sight.width, height: a.sight.height })) }
+    if !a.question.is_asked { a.ask(mut b, number, .Where { ask: a.question.ask + 1, item: id, letters }) }
+    let q = a.take_answer()?
+    let r = q.area ?? return .Some(.None)
+    if a.is_in_face(b, number) { return .Some(.Some(r)) }
+    let z = a.sight.zoom
+    .Some(.Some(page.ItemArea { x: r.x * z, y: r.y * z + a.sight.top, width: r.width * z, height: r.height * z }))
+}
+
+priv fn Access.is_in_face(a: Access, b: hemo.Browser, number: u32) -> bool { b.all_in(a.sight.face).contains(number) }
+
+/// What is at a point of the window. Nothing as long as nobody knows.
+fn Access.look_at(mut a: Access, mut b: hemo.Browser, x: f32, y: f32) -> Option<(Thing, Option<u32>)> needs { hemo.Machine } {
+    if !a.question.is_asked {
+        a.question.x = x
+        a.question.y = y
+        a.ask(mut b, a.sight.face, .At { ask: a.question.ask + 1, x, y })
+    }
+    let q = a.take_answer()?
+    .Some((q.item, q.letter))
+}
+
+// --- Calls --------------------------------------------------------------------------------------
+
+/// Answers the calls in the order in which they came, until one has to wait for a page.
+priv fn Access.answer_calls(mut a: Access, mut b: hemo.Browser) needs { hemo.Machine } {
+    while a.calls.get(0) is .Some(first) {
+        let m = first.clone()
+        if m.path == "/org/a11y/atspi/cache" && m.name == "GetItems" {
+            // Whoever wants to know something asks for that.
+            let v = hemo.window.Values.new()
+            let list = v.begin(8)
+            v.end(list, 8)
+            a.bus.answer(m, "a((so)(so)(so)iiassusau)", v.bytes)
+            let _ = a.calls.pop_front()
+            continue
+        }
+        let x = a.thing_at(m.path)
+        if x != .App { a.is_seen = true }
+        if x is .Item(number, _) {
+            a.know(mut b, number)
+            if a.tree(number) is .Some(i) && !a.trees[i].is_there {
+                let until = a.trees[i].asked_at + PATIENCE
+                if std.sys.Clock.now() < until {
+                    a.question.until = until
+                    return
+                }
+                if !a.question.is_asked { a.question.until = std.u64.MAX }
+            }
+        }
+        if x == .Nothing {
+            // Orca knows by these words that something is gone.
+            let id = m.path[m.path.rfind("/") ?? 0..].clone()
+            a.bus.refuse(m, "UnknownObject", "accessible$id does not exist")
+        } else {
+            let v = hemo.window.Values.new()
+            match a.answer(mut b, x, m, mut v) {
+                .Says(types) => a.bus.answer(m, types, v.bytes)
+                .Later => { return }
+                .Never => a.bus.refuse(m, "UnknownMethod", "There is no ${m.interface}.${m.name} here")
+            }
+        }
+        let _ = a.calls.pop_front()
+        a.question = Question { ask: a.question.ask }
+    }
+}

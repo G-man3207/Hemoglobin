@@ -120,6 +120,7 @@ One to use and to learn from is `plugin/examples/blocker`: copied there, it keep
 
 ## What it lacks
 
+- A second window: where other browsers open one, this one opens a tab.
 - Extensions of other browsers.
 - A place for passwords, forms that fill themselves in, and a check of what you spell.
 - A graphics card: WebGL is drawn by the processor, in the process of the page.

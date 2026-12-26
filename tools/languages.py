@@ -18,6 +18,7 @@ FIELDS = 'GyMEdBhHmsv'
 STYLES = 'full long medium short'.split()
 WIDTHS = 'wide abbreviated narrow'.split()
 UNITS = 'year quarter month week day hour minute second'.split()
+COUNTED = 'year month week day hour minute second millisecond microsecond nanosecond'.split()
 PLURALS = {'zero': 'z', 'one': 'o', 'two': 't', 'few': 'f', 'many': 'm', '1': '1', 'other': ''}
 
 def load(path):
@@ -156,6 +157,15 @@ def lists(words, tag):
             assert p['start'] == p['middle']
             words[f'{key}{i}'] = p['end'] if p['middle'] == ', ' and p['2'] == p['end'] else ';'.join((p['end'], p['middle'], p['2']))
 
+def counted(words, tag):
+    """What a number of years, months and so on looks like, for three widths. Empty is what equals the next wider width."""
+    units, before = main(tag, 'units', 'units'), [''] * len(COUNTED)
+    for i, width in enumerate(('long', 'short', 'narrow')):
+        entries = [units[width]['duration-' + u] for u in COUNTED]
+        shown = [','.join(shortest({k.split('-')[-1]: v.replace('{0}', '0') for k, v in x.items() if k.startswith('unitPattern-count-') and '-case-' not in k})) for x in entries]
+        words[f'count{i}'] = ';'.join('' if x == y else x for x, y in zip(shown, before))
+        before = shown
+
 def can_be(language, kind, digits):
     """Whether some number with so many digits before the point is of this kind."""
     examples = samples[language].get(f'pluralRule-count-{kind}', '').partition('@')[2]
@@ -233,6 +243,7 @@ def read(tag, own_calendar):
     patterns(words, shapes, calendar, gregorian)
     relative(words, main(tag, 'dates', 'dateFields')['fields'])
     lists(words, tag)
+    counted(words, tag)
     numbers(words, tag)
     words['calendar'] = name.replace('gregorian', 'gregory')
     return shapes, words

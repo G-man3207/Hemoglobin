@@ -1,0 +1,150 @@
+/// The picture of a page, in memory that its process has as well as the browser: pixels go to the window from there, and not over the
+/// socket. The page can change what is in it at any time, so nothing but colours is ever read from it.
+namespace hemo
+
+shareable extern service Paper {
+    fn memfd_create(name: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "memfd_create"
+    fn ftruncate(fd: i32, size: i64) -> i32 fails { std.os.Errno } = "ftruncate"
+    fn mmap(at: u64, size: u64, access: i32, how: i32, fd: i32, from: i64) -> u64 = "mmap"
+    fn munmap(address: u64, size: u64) -> i32 = "munmap"
+    fn madvise(address: u64, size: u64, advice: i32) -> i32 = "madvise"
+    fn put(to: u64, @ptr from: [u32], bytes: u64) -> u64 = "memcpy"
+    fn get(@ptr mut to: [u32], from: u64, bytes: u64) -> u64 = "memcpy"
+}
+
+/// Which descriptor of a page process it is.
+const SHEET: i32 = 3
+
+struct Sheet {
+    /// -1: there is none.
+    fd: i32 = -1
+    /// Where it is in this process, and how many pixels fit into it.
+    address: u64 = 0
+    room: u64 = 0
+    lies: Lies = Lies {}
+    /// Where the page has the picture that it had before, until the browser took the one that has another size.
+    old: Option<Lies> = .None
+}
+
+/// How a picture lies in there: how many pixels a row has, how many rows there are, and which pixel is the first.
+@derive(Copy, Eq)
+struct Lies {
+    across: u32 = 0
+    high: u32 = 0
+    from: u64 = 0
+}
+
+fn Lies.size(l: Lies) -> u64 { l.across.to_u64() * l.high.to_u64() }
+
+/// A new one, without room yet. It can't get smaller again, whatever a page may find to do: reading behind its end would end the browser.
+fn Sheet.new() -> Sheet needs { Paper, std.os.Libc } {
+    let (close_on_exec, can_seal, add_seals, no_shrinking) = (1u32, 2u32, 1033i32, 2i32)
+    let fd = Paper.memfd_create(c"hemo", close_on_exec | can_seal) catch { std.os.Errno { .. } => return Sheet {} }
+    let _ = std.os.Libc.fcntl(fd, add_seals, no_shrinking) catch { std.os.Errno { .. } => {
+        std.sys.close_raw(fd)
+        return Sheet {}
+    } }
+    Sheet { fd }
+}
+
+/// Makes room for so many pixels. Answers whether there is.
+fn Sheet.grow(mut s: Sheet, pixels: u64) -> bool needs { Paper } {
+    if s.fd < 0 || (try Paper.ftruncate(s.fd, (pixels * 4).to_i64())) is .Err(_) { return false }
+    s.map(pixels)
+}
+
+/// Takes the first so many pixels of it into the memory of this process. They have to be there.
+fn Sheet.map(mut s: Sheet, pixels: u64) -> bool needs { Paper } {
+    let (read_and_write, shared) = (3i32, 1i32)
+    let address = Paper.mmap(0, pixels * 4, read_and_write, shared, s.fd, 0)
+    if address == std.u64.MAX { return false }
+    if s.room > 0 { let _ = Paper.munmap(s.address, s.room * 4) }
+    s.address = address
+    s.room = pixels
+    true
+}
+
+fn Sheet.close(mut s: Sheet) needs { Paper, std.os.Libc } {
+    if s.room > 0 { let _ = Paper.munmap(s.address, s.room * 4) }
+    if s.fd >= 0 { std.sys.close_raw(s.fd) }
+    s = Sheet {}
+}
+
+/// The page puts a part of its picture there, or all of it if that has another size than before: then it goes beside the last one, which
+/// may still show. Answers whether there was room.
+fn Sheet.put(mut s: Sheet, b: paint.Bitmap, x: u32, y: u32, width: u32, height: u32) -> bool needs { Paper } {
+    let (left, top, right, bottom) = (x, y, x + width, y + height)
+    if (s.lies.across, s.lies.high) != (b.width, b.height) {
+        let end = s.lies.from + s.lies.size()
+        let new = Lies { across: b.width, high: b.height, from: if s.lies.from >= b.pixels.len() { 0 } else { end } }
+        if new.from + new.size() > s.room || new.size() != b.pixels.len() { return false }
+        if s.old.is_none() { s.old = .Some(s.lies) }
+        s.lies = new
+        left = 0
+        top = 0
+        right = b.width
+        bottom = b.height
+    }
+    let n = (right - left).to_u64()
+    for row in top..bottom {
+        let at = row.to_u64() * b.width.to_u64() + left.to_u64()
+        let _ = Paper.put(s.address + (s.lies.from + at) * 4, b.pixels.view_of()[at..at + n], n * 4)
+    }
+    true
+}
+
+/// The browser took the last picture: what the one before had is free again, all that is whole pages of memory.
+fn Sheet.forget_old(mut s: Sheet) needs { Paper } {
+    let l = std.mem.replace(mut s.old, .None) ?? return
+    let (in_page, remove) = (1024u64, 9i32)
+    let (from, end) = ((l.from + in_page - 1) / in_page * in_page, (l.from + l.size()) / in_page * in_page)
+    if from < end { let _ = Paper.madvise(s.address + from * 4, (end - from) * 4, remove) }
+}
+
+/// Copies pixels of a picture that lies there from (x, y) on. Answers how many of `to` are in that row.
+fn Sheet.get(s: Sheet, x: u32, y: u32, mut to: [u32]) -> u64 needs { Paper } {
+    if y >= s.lies.high || x >= s.lies.across || s.lies.from + s.lies.size() > s.room { return 0 }
+    let n = std.num.min((s.lies.across - x).to_u64(), to.len)
+    let _ = Paper.get(mut to, s.address + (s.lies.from + y.to_u64() * s.lies.across.to_u64() + x.to_u64()) * 4, n * 4)
+    n
+}
+
+/// A part of the picture that lies there, row by row.
+fn Sheet.part(s: Sheet, x: u32, y: u32, width: u32, height: u32) -> Vec<u8> needs { Paper } {
+    let row = Vec.filled<u32>(width.to_u64(), 0)
+    let out = Vec.filled<u8>(width.to_u64() * height.to_u64() * 4, 0)
+    for k in 0..height {
+        let _ = s.get(x, y + k, mut row)
+        let from = k.to_u64() * width.to_u64()
+        for i in 0..row.len() { std.bytes.store_u32_le_slice(mut out, (from + i) * 4, row[i]) }
+    }
+    out
+}
+
+test "a picture of another size goes beside the last one, which stays until it was taken" {
+    provide { Paper, std.os.Libc } {
+        let s = Sheet.new()
+        assert s.grow(4096) && s.room == 4096
+        let (a, b) = (paint.Canvas.new(40, 20), paint.Canvas.new(30, 50))
+        for i in 0..800 { a.bitmap.pixels[i] = i.to_u32() }
+        for i in 0..1500 { b.bitmap.pixels[i] = 5000 + i.to_u32() }
+        let row = Vec.filled<u32>(4, 0)
+        assert s.put(a.bitmap, 0, 0, 40, 20) && s.get(38, 1, mut row) == 2 && row == [78, 79, 0, 0]
+        a.bitmap.pixels[85] = 7
+        a.bitmap.pixels[84] = 7
+        assert s.put(a.bitmap, 5, 2, 1, 1) && s.get(3, 2, mut row) == 4 && row == [83, 84, 7, 86]
+        // All of it goes over, whatever part is new.
+        let old = s.lies
+        assert s.put(b.bitmap, 3, 3, 1, 1) && s.lies == Lies { across: 30, high: 50, from: 800 } && s.get(0, 49, mut row) == 4 && row[0] == 6470
+        let new = std.mem.replace(mut s.lies, old)
+        assert s.get(0, 19, mut row) == 4 && row[0] == 760
+        s.lies = new
+        s.forget_old()
+        assert s.old.is_none() && s.get(0, 49, mut row) == 4 && row[0] == 6470
+        assert s.part(0, 0, 1, 2).view_of()[0..5] == [136u8, 19, 0, 0, 166]
+        // Before that there is room again, but not for more than there is.
+        assert s.put(a.bitmap, 0, 0, 1, 1) && s.lies.from == 0 && !s.put(paint.Canvas.new(90, 90).bitmap, 0, 0, 90, 90) && s.get(0, 20, mut row) == 0
+        s.close()
+        assert s.fd == -1 && s.room == 0
+    }
+}

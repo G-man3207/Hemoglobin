@@ -11,7 +11,7 @@ pub struct Event {
 pub enum EventKind {
     /// The window has this size now. What it showed stays where it was.
     Resized { width: u32, height: u32 }
-    /// `Display.scale` is another now.
+    /// `Display.scale` or `Display.rate` is another now.
     Rescaled
     /// This part has to be drawn again.
     Exposed { x: u32, y: u32, width: u32, height: u32 }
@@ -31,6 +31,8 @@ pub enum EventKind {
     Place { x: i32, y: i32 }
     /// The text that `paste` asked for.
     Pasted(str)
+    /// The answer to `next_beat`: when the screen began with that picture, by `std.sys.Clock.now`.
+    Beat(u64)
     /// The server turned a request down. That is a mistake in here; everything else goes on.
     Refused(str)
     /// The connection ended, and all windows with it.
@@ -158,7 +160,36 @@ priv fn take_answer(mut d: Display, mut events: Vec<Event>, question: Question, 
         .Place(window) => add(d, mut events, window, .Place { x: std.bytes.load_i16_le(m, 12).to_i32(), y: std.bytes.load_i16_le(m, 14).to_i32() })
         .DragFiles => know_files(mut d, mut events, value_of(m))
         .DragPlace => place_drag(mut d, mut events, m)
+        .Screens => {
+            let (screens, outputs) = (std.num.min(half_at(m, 16), 64).to_u64(), half_at(m, 18).to_u64())
+            d.modes = []
+            d.fastest = 0.0
+            for k in 0..half_at(m, 20).to_u64() {
+                let at = 32 + (screens + outputs + k * 8) * 4
+                d.modes.push((word_at(m, at), rate_of(m, at)))
+            }
+            let randr = extension(d, "RANDR").opcode
+            for k in 1..screens + 1 { ask(mut d, .Screen(k == screens), randr, RANDR_GET_SCREEN, [word_at(m, 28 + k * 4), word_at(m, 12)], []) }
+        }
+        .Screen(is_last) => {
+            // One that is off has none.
+            let mode = word_at(m, 20)
+            if d.modes.find_index({ x => x.0 == mode }) is .Some(i) { d.fastest = d.fastest.max(d.modes[i].1) }
+            let rate = if d.fastest > 0.0 { d.fastest } else { 60.0 }
+            if !is_last || std.mem.replace(mut d.rate, rate) == rate { return }
+            for i in 0..d.windows.len() { add(d, mut events, d.windows[i].id, .Rescaled) }
+        }
     }
+}
+
+/// How many pictures a second a screen shows that is set like this, or 0 where nobody says.
+priv fn rate_of(m: [u8], at: u64) -> f32 {
+    let dots = half_at(m, at + 16).to_f32() * half_at(m, at + 24).to_f32()
+    if dots == 0.0 { return 0.0 }
+    let (half_pictures, double_lines): (u32, u32) = (0x10, 0x20)
+    let how = word_at(m, at + 28)
+    let rate = word_at(m, at + 8).to_f32() / dots * if how & half_pictures != 0 { 2.0 } else { 1.0 } / if how & double_lines != 0 { 2.0 } else { 1.0 }
+    rate.clamp(20.0, 1000.0)
 }
 
 /// The value in an answer to GetProperty, when it is made of bytes.
@@ -238,10 +269,11 @@ priv fn take_event(mut d: Display, mut events: Vec<Event>, m: [u8]) {
                 add(d, mut events, word_at(m, 4), .Focused(on))
             }
         }
-        12 => { // Expose
-            let width = half_at(m, 12).to_u32()
-            let height = half_at(m, 14).to_u32()
-            let area = EventKind.Exposed { x: half_at(m, 8).to_u32(), y: half_at(m, 10).to_u32(), width, height }
+        12 | 13 => { // Expose, GraphicsExposure
+            let area = EventKind.Exposed { x: half_at(m, 8).to_u32(), y: half_at(m, 10).to_u32(), width: half_at(m, 12).to_u32(), height: half_at(m, 14).to_u32() }
+            // What slid since then took the hole along.
+            let since = d.slid.to_u16().wrapping_sub(half_at(m, 2))
+            if d.slid > 0 && since > 0 && since < 0x8000 { area = .Exposed { x: 0, y: 0, width: 0xFFFF, height: 0xFFFF } }
             add(d, mut events, word_at(m, 4), move area)
         }
         22 => { // ConfigureNotify
@@ -268,10 +300,11 @@ priv fn take_event(mut d: Display, mut events: Vec<Event>, m: [u8]) {
             let ours = word_at(m, 8) == atom(d, "WM_PROTOCOLS") && word_at(m, 12) == atom(d, "WM_DELETE_WINDOW")
             if ours { add(d, mut events, word_at(m, 4), .Close) } else { take_drag(mut d, mut events, m) }
         }
-        35 => if m[1] == extension(d, "XInputExtension").opcode { take_input(mut d, mut events, m) }
+        35 => if m[1] == extension(d, "XInputExtension").opcode { take_input(mut d, mut events, m) } else if m[1] == extension(d, "Present").opcode { take_beat(d, mut events, m) }
         _ => {
-            let shm = extension(d, "MIT-SHM")
+            let (shm, randr) = (extension(d, "MIT-SHM"), extension(d, "RANDR"))
             if shm.opcode != 0 && code == shm.first_event { d.shared.finished(word_at(m, 12)) }
+            if randr.opcode != 0 && code == randr.first_event { ask_screens(mut d) }
         }
     }
 }
@@ -397,6 +430,14 @@ priv struct Axis {
     step: f64
     value: f64
     known: bool
+}
+
+/// The answer to `next_beat`, which comes in microseconds.
+priv fn take_beat(d: Display, mut events: Vec<Event>, m: [u8]) {
+    let (is_over, of_beat): (u16, u8) = (1, 1)
+    if half_at(m, 8) != is_over || byte_at(m, 10) != of_beat { return }
+    let at = word_at(m, 24).to_u64() | (word_at(m, 28).to_u64() << 32)
+    add(d, mut events, word_at(m, 16), .Beat(at.wrapping_mul(1000)))
 }
 
 /// Asks for the axes of the mouse and where they are now.

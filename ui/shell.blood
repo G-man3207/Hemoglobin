@@ -31,10 +31,13 @@ priv struct Shell {
     covered: Vec<paint.Rect> = []
     /// From where to where the rows of the interface's picture aren't empty.
     filled: Vec<(u32, u32)> = []
-    /// What of the window has to be drawn again.
-    soiled: Option<Part> = .None
+    /// What of the window has to be drawn again, after the page in it slid that far to the right and down.
+    soiled: Vec<Part> = []
+    slid: Option<(i32, i32)> = .None
     /// Pages whose last frame isn't on the screen yet.
     ahead: Vec<u32> = []
+    /// When it asked the display for the next beat, or 0 once that came.
+    asked_at: u64 = 0
     /// The window has the keyboard, and the interface has it in there.
     is_focused: bool = false
     is_typing: bool = false
@@ -111,6 +114,10 @@ const FILES_PAUSE: u64 = 200_000_000
 const WARNING: u64 = 8_000_000_000
 /// How long an input method may think about a key.
 const THINKING: u64 = 1_000_000_000
+/// With more parts than that all of the window may as well be drawn.
+const MANY_PARTS: u64 = 100
+/// A screen that says nothing for so long is off, or shows other windows.
+const NO_BEAT: u64 = 50_000_000
 
 /// For so long the mouse stays the user's.
 const FREE: u64 = 1_250_000_000
@@ -146,10 +153,15 @@ pub fn open(move options: hemo.Options, addresses: [str])
         while !s.done {
             let watches: Vec<hemo.Watch> = [hemo.Watch { fd: s.d.fd, write: s.d.flush() }]
             if s.method.fd >= 0 { watches.push(hemo.Watch { fd: s.method.fd, write: s.method.flush() }) }
-            let news = b.wait(watches, if s.offered.is_empty() { .None } else { .Some(s.offered_at + THINKING) })
+            let answer_due = if s.offered.is_empty() { std.u64.MAX } else { s.offered_at + THINKING }
+            let beat_due = if s.asked_at == 0 { std.u64.MAX } else { s.asked_at + NO_BEAT }
+            let news = b.wait(watches, .Some(std.num.min(answer_due, beat_due)))
             for n in move news { s.hear(mut b, move n) }
-            if !s.offered.is_empty() && std.sys.Clock.now() >= s.offered_at + THINKING { s.lose_method(mut b) }
+            let now = std.sys.Clock.now()
+            if !s.offered.is_empty() && now >= s.offered_at + THINKING { s.lose_method(mut b) }
+            if s.asked_at != 0 && now >= s.asked_at + NO_BEAT { s.beat(mut b, 0) }
             s.draw(mut b)
+            if b.wants_beat && s.asked_at == 0 { if s.d.next_beat(s.w) { s.asked_at = now } else { b.beat(0) } }
         }
     }?
     if s.lost != "" { fail hemo.window.NoDisplay { why: s.lost.clone() } }
@@ -162,12 +174,17 @@ priv fn Shell.hear(mut s: Shell, mut b: hemo.Browser, move n: hemo.News) needs {
         .Ready(fd) => if fd == s.d.fd { s.read(mut b) } else if fd == s.method.fd { s.hear_method(mut b) }
         .Caret(page) => if page == s.face || page == s.shown { s.tell_caret(mut b) }
         .Tabs => s.follow(mut b)
-        .Frame { page, x, y, width, height } => {
+        .Frame { page, moved, parts } => {
             if page == s.face {
-                if b.picture(page) is .Some(p) { note_filled(mut s.filled, p, y, y + height) }
-                s.soil(Part.of(x, y, width, height))
+                let all: Vec<(u32, u32, u32, u32)> = if moved.is_some() { [(0, 0, s.width, s.height)] } else { parts }
+                for (x0, y0, x1, y1) in all {
+                    if b.picture(page) is .Some(p) { note_filled(mut s.filled, p, y0, y1) }
+                    s.soil(Part { x0, y0, x1, y1 })
+                }
             } else if page == s.shown {
-                s.soil(Part.of(x, y + s.top_row(), width, height))
+                if moved is .Some(by) { s.slide(by) }
+                let top = s.top_row()
+                for (x0, y0, x1, y1) in parts { s.soil(Part { x0, y0: y0.saturating_add(top), x1, y1: y1.saturating_add(top) }) }
             }
             if !s.ahead.contains(page) { s.ahead.push(page) }
         }
@@ -713,6 +730,11 @@ priv fn Shell.read(mut s: Shell, mut b: hemo.Browser) needs { Desk } {
             .Files { x, y, paths, dropped } => s.take_files(mut b, x, y, paths, dropped)
             .Key { press, raw } => s.take_key(mut b, press, raw)
             .Place { x, y } => s.method.place(x, y, 1, s.caret_height)
+            .Beat(at) => {
+                let now = std.sys.Clock.now()
+                // Some screens go by another clock.
+                s.beat(mut b, if at > now + NO_BEAT || at + NO_BEAT < now { now } else { at })
+            }
             .Pasted(text) => b.send(s.paste_to, .Paste(text.clone()))
         }
     }
@@ -987,7 +1009,7 @@ priv fn Shell.view(s: Shell) -> page.View {
     let scale = s.d.scale
     let (width, height) = s.d.screen_size()
     page.View {
-        width: s.width.to_f32() / scale, height: s.height.to_f32() / scale, scale, dark: s.look.dark, reduced_motion: s.look.still, touch: false,
+        width: s.width.to_f32() / scale, height: s.height.to_f32() / scale, scale, rate: s.d.rate, dark: s.look.dark, reduced_motion: s.look.still, touch: false,
         left: s.left, top: s.above, screen_width: width.to_f32() / scale, screen_height: height.to_f32() / scale,
     }
 }
@@ -1012,17 +1034,52 @@ priv fn Shell.fit(mut s: Shell, mut b: hemo.Browser) {
     s.soil_all()
 }
 
-priv fn Shell.soil(mut s: Shell, p: Part) { s.soiled = .Some(if s.soiled is .Some(old) { old.with(p) } else { p }) }
+priv fn Shell.soil(mut s: Shell, p: Part) {
+    let p = p.inside(s.width, s.height) ?? return
+    s.soiled = p.taken_from(s.soiled)
+    s.soiled.push(p)
+    if s.soiled.len() > MANY_PARTS { s.soiled = [Part.of(0, 0, s.width, s.height)] }
+}
 
-priv fn Shell.soil_all(mut s: Shell) { s.soiled = .Some(Part.of(0, 0, s.width, s.height)) }
+priv fn Shell.soil_all(mut s: Shell) { s.soil(Part.of(0, 0, s.width, s.height)) }
+
+/// The page slid in its picture. If the window shows all of the last one, that can slide, too.
+priv fn Shell.slide(mut s: Shell, by: (i32, i32)) {
+    if !s.soiled.is_empty() || s.slid.is_some() || !s.d.can_slide() || std.num.max(by.0.abs(), by.1.abs()) > 30000 { return s.soil_all() }
+    s.slid = .Some(by)
+    // What the interface has over the page stays where it is.
+    let over: Option<Part> = .None
+    let top = s.top_row()
+    for y in top..std.num.max(s.filled.len().to_u32(), top) {
+        let (x0, x1) = s.filled[y]
+        if x0 >= x1 { continue }
+        let row = Part { x0, y0: y, x1, y1: y + 1 }
+        over = .Some(if over is .Some(p) { p.with(row) } else { row })
+    }
+    let p = over ?? return
+    s.soil(p)
+    let (x0, y0, x1, y1) = (p.x0.to_i32() + by.0, p.y0.to_i32() + by.1, p.x1.to_i32() + by.0, p.y1.to_i32() + by.1)
+    if x1 > 0 && y1 > top.to_i32() { s.soil(Part { x0: std.num.max(x0, 0).to_u32(), y0: std.num.max(y0, top.to_i32()).to_u32(), x1: x1.to_u32(), y1: y1.to_u32() }) }
+}
 
 priv fn Shell.point(mut s: Shell) needs { Desk } { s.d.set_cursor(s.w, if s.locked != 0 { .None } else if s.over_face { s.face_cursor } else { s.page_cursor }) }
+
+priv fn Shell.beat(mut s: Shell, mut b: hemo.Browser, at: u64) {
+    s.asked_at = 0
+    b.beat(at)
+}
 
 /// Draws what changed, unless the display is still busy with the last time.
 priv fn Shell.draw(mut s: Shell, mut b: hemo.Browser) needs { Desk } {
     if s.d.busy() { return }
-    if s.soiled is .Some(all) && all.inside(s.width, s.height) is .Some(p) {
-        let (top, ground) = (s.top_row(), if s.look.dark { GROUND[1] } else { GROUND[0] })
+    let (top, ground) = (s.top_row(), if s.look.dark { GROUND[1] } else { GROUND[0] })
+    let parts = std.mem.take(mut s.soiled)
+    if std.mem.replace(mut s.slid, .None) is .Some((right, down)) {
+        let rest: Vec<Part> = [Part { x0: 0, y0: std.num.min(top, s.height), x1: s.width, y1: s.height }]
+        for p in parts { rest = p.taken_from(rest) }
+        if !rest.is_empty() { s.d.slide(s.w, right, down, [(p.x0, p.y0, p.x1 - p.x0, p.y1 - p.y0) for p in rest]) }
+    }
+    for p in parts {
         let row = Vec.filled<u32>((p.x1 - p.x0).to_u64(), 0)
         s.d.begin(s.w, p.x0, p.y0, p.x1 - p.x0, p.y1 - p.y0)
         for y in p.y0..p.y1 {
@@ -1031,7 +1088,6 @@ priv fn Shell.draw(mut s: Shell, mut b: hemo.Browser) needs { Desk } {
             s.d.put(row)
         }
     }
-    s.soiled = .None
     for number in std.mem.take(mut s.ahead) {
         // Pages in the background go on painting once they show.
         if number == s.shown || number == s.face { b.painted(number) } else if b.has(number) { s.ahead.push(number) }

@@ -4,9 +4,16 @@ namespace web
 
 pub struct Custom {
     pub defs: Vec<Definition>
+    /// The objects of the registries, by the numbers that `Dom.registry` gives.
+    // shortcut: one that a script made stays as long as the page, take it out with its last element when a page makes many
+    pub registries: Vec<js.Object>
+    /// Those in which something is being defined.
+    defining: Vec<u32>
     /// Elements whose constructor runs now, the innermost last.
     building: Vec<Building>
-    /// Promises of `whenDefined`, by name.
+    /// For whose registry a constructor makes an element now, the innermost last. Only the first element that it makes counts.
+    making: Vec<(js.Value, Option<u32>)>
+    /// Promises of `whenDefined`, by registry and name.
     waiting: Map<str, js.Object>
     /// Elements that belong to forms, with what they were told last: their form, and whether they are off.
     in_forms: Vec<(dom.NodeId, dom.NodeId, bool)>
@@ -16,8 +23,14 @@ pub struct Custom {
 
 pub struct Definition {
     pub name: str
+    registry: u32
+    /// In `Dom.customs`.
+    key: u64
     /// As in `dom.Custom`.
     of: dom.Tag
+    /// `disabledFeatures`
+    no_shadow: bool
+    pub no_internals: bool
     pub constructor: js.Value
     /// By `Callback`; `undefined` for those it doesn't have.
     callbacks: Vec<js.Value>
@@ -34,16 +47,16 @@ priv struct Building {
 
 @derive(Copy, js.Builtins)
 priv enum Callback {
-    ConnectedCallback, DisconnectedCallback, AdoptedCallback, AttributeChangedCallback, ConnectedMoveCallback,
+    ConnectedCallback, DisconnectedCallback, ConnectedMoveCallback, AdoptedCallback, AttributeChangedCallback,
     // Only for elements that belong to forms.
-    FormAssociatedCallback, FormDisabledCallback, FormResetCallback, FormStateRestoreCallback,
+    FormAssociatedCallback, FormResetCallback, FormDisabledCallback, FormStateRestoreCallback,
 }
 
 @derive(Copy, js.Builtins)
 @js.Builtins(length: 1)
-pub enum CustomDo { @js.Builtins(length: 2) Define, Get, GetName, WhenDefined, Upgrade }
+pub enum CustomDo { @js.Builtins(length: 2) Define, Get, GetName, Initialize, Upgrade, WhenDefined }
 
-pub fn Custom.new() -> Custom { Custom { defs: [], building: [], waiting: Map.new(), in_forms: [], due: Map.new() } }
+pub fn Custom.new() -> Custom { Custom { defs: [], registries: [], defining: [], building: [], making: [], waiting: Map.new(), in_forms: [], due: Map.new() } }
 
 pub fn Custom.trace(c: Custom, mut m: js.Marker) {
     for d in c.defs {
@@ -51,13 +64,40 @@ pub fn Custom.trace(c: Custom, mut m: js.Marker) {
         m.values(d.callbacks)
     }
     c.waiting.for_each { _, o => m.object(o) }
+    for o in c.registries { m.object(o) }
+    for x in c.making { m.value(x.0) }
+}
+
+/// A new registry: the first two stand for none and that of the window.
+priv fn add_registry(mut p: page.Page, proto: js.Object) -> js.Object {
+    let o = p.vm.add_obj(proto, .Host { class: REGISTRY, id: p.web.custom.registries.len().to_u32() }, js.EXTENSIBLE)
+    p.web.custom.registries.push(o)
+    o
+}
+
+/// The registry of a node, as scripts see it.
+priv fn registry_of(p: page.Page, n: dom.NodeId) -> js.Value {
+    let r = p.dom.registry(n)
+    if r == dom.NO_REGISTRY { js.NULL } else { p.web.custom.registries[r].value() }
+}
+
+/// What an option says about the registry for something new in `doc`, or `usual` if it says nothing.
+priv fn registry_option(mut p: page.Page, options: js.Value, doc: dom.NodeId, usual: u32, can_be_none: bool = true) -> u32 fails { js.Throw } {
+    if !options.is_obj() { return usual }
+    let v = option(mut p, options, "customElementRegistry")?
+    if v.is_undefined() { return usual }
+    if v == js.NULL && can_be_none { return dom.NO_REGISTRY }
+    let .Host { class: REGISTRY, id } = p.vm.objs[v.obj_or_none().id].kind else { fail js.type_error(mut p, "The option 'customElementRegistry' is not a CustomElementRegistry.") }
+    // The window of another page has its own.
+    if !is_here(p, v.as_obj()) || id == dom.WINDOW_REGISTRY && p.dom.registry(doc) != id { fail dom_error(mut p, "NotSupportedError", "This is the CustomElementRegistry of another document.") }
+    id
 }
 
 /// The definition for an element, by its place in `Custom.defs`.
 priv fn definition_of(p: page.Page, n: dom.NodeId) -> Option<u64> {
     if !p.dom.is_custom(n) { return .None }
-    let name: view str = p.dom.words.text(p.dom.custom_name(n))
-    p.web.custom.defs.find_index { d => d.name == name }
+    let key = p.dom.definition_of(n)
+    p.web.custom.defs.find_index { d => d.key == key }
 }
 
 /// Whether a name can be that of a custom element.
@@ -68,100 +108,139 @@ priv fn is_custom_name(name: str) -> bool {
     !(name is "annotation-xml" | "color-profile" | "font-face" | "font-face-src" | "font-face-uri" | "font-face-format" | "font-face-name" | "missing-glyph")
 }
 
-priv fn custom_do(mut p: page.Page, x: CustomDo, a: js.Args) -> js.Value fails { js.Throw } {
+priv fn custom_do(mut p: page.Page, x: CustomDo, this: js.Value, a: js.Args) -> js.Value fails { js.Throw } {
+    let .Host { class: REGISTRY, id: registry } = p.vm.objs[this.obj_or_none().id].kind else { fail illegal(mut p) }
     need(mut p, a, CustomDo.length(CustomDo.index(x)))?
     let first = p.vm.arg(a, 0)
     match x {
         .Define => {
-            define_custom(mut p, js.to_text(mut p, first)?, p.vm.arg(a, 1), p.vm.arg(a, 2))?
+            define_custom(mut p, registry, js.to_text(mut p, first)?, p.vm.arg(a, 1), p.vm.arg(a, 2))?
             js.UNDEFINED
         }
         .Get => {
             let name = js.to_text(mut p, first)?
-            for d in p.web.custom.defs { if d.name == name { return d.constructor } }
+            for d in p.web.custom.defs { if d.registry == registry && d.name == name { return d.constructor } }
             js.UNDEFINED
         }
         .GetName => {
             if !p.vm.is_callable(first) { fail js.type_error(mut p, "parameter 1 is not of type 'Function'.") }
-            for d in p.web.custom.defs { if d.constructor == first { return text_value(mut p, d.name.clone()) } }
+            for d in p.web.custom.defs { if d.registry == registry && d.constructor == first { return text_value(mut p, d.name.clone()) } }
             js.NULL
+        }
+        .Initialize => {
+            let root = node_arg(mut p, a, 0)?
+            let doc = if p.dom.kind(root) == .Document { root } else { p.dom.nodes[root.i].doc }
+            if registry == dom.WINDOW_REGISTRY && (doc == root || p.dom.registry(doc) != registry) { fail dom_error(mut p, "NotSupportedError", "This registry is only for its own document.") }
+            if (doc == root || p.dom.is_shadow(root)) && p.dom.registry(root) == dom.NO_REGISTRY { p.dom.set_registry(root, registry) }
+            let n = root
+            let mine: Vec<dom.NodeId> = []
+            while n.is_some() {
+                if p.dom.is_element(n) {
+                    if p.dom.registry(n) == dom.NO_REGISTRY {
+                        p.dom.set_registry(n, registry)
+                        p.dom.note_registry_document(n)
+                    }
+                    if p.dom.registry(n) == registry && p.dom.is_custom(n) { mine.push(n) }
+                }
+                n = p.dom.following(n, root)
+            }
+            for n in mine { upgrade(mut p, n) }
+            js.UNDEFINED
         }
         .WhenDefined => {
             let name = js.to_text(mut p, first)?
-            if p.web.custom.waiting.get_cloned_str(name) is .Some(known) { return known.value() }
+            if p.web.custom.waiting.get_cloned_str("$registry $name") is .Some(known) { return known.value() }
             let promise = js.new_promise(mut p.vm)
             if !is_custom_name(name) {
                 let e = dom_error(mut p, "SyntaxError", "'$name' is not a valid custom element name.")
                 js.reject_promise(mut p, promise, e.value)
                 return promise.value()
             }
-            if p.web.custom.defs.find_index({ d => d.name == name }) is .Some(i) {
+            if p.web.custom.defs.find_index({ d => d.registry == registry && d.name == name }) is .Some(i) {
                 js.resolve_promise(mut p, promise, p.web.custom.defs[i].constructor)
                 return promise.value()
             }
-            p.web.custom.waiting.insert(name, promise)
+            p.web.custom.waiting.insert("$registry $name", promise)
             promise.value()
         }
         .Upgrade => {
             let root = node_arg(mut p, a, 0)?
-            upgrade_inside(mut p, root)
+            upgrade_inside(mut p, root, registry)
             js.UNDEFINED
         }
     }
 }
 
 /// `customElements.define(name, constructor, { extends })`
-priv fn define_custom(mut p: page.Page, name: str, constructor: js.Value, options: js.Value) fails { js.Throw } {
+priv fn define_custom(mut p: page.Page, registry: u32, name: str, constructor: js.Value, options: js.Value) fails { js.Throw } {
     if !p.vm.is_constructor(constructor) { fail js.type_error(mut p, "parameter 2 is not of type 'Function'.") }
     if !is_custom_name(name) { fail dom_error(mut p, "SyntaxError", "'$name' is not a valid custom element name.") }
-    if p.web.custom.defs.any({ d => d.name == name }) {
+    if p.web.custom.defs.any({ d => d.registry == registry && d.name == name }) {
         fail dom_error(mut p, "NotSupportedError", "The name '$name' has already been used with this registry.")
     }
-    if p.web.custom.defs.any({ d => d.constructor == constructor }) {
+    if p.web.custom.defs.any({ d => d.registry == registry && d.constructor == constructor }) {
         fail dom_error(mut p, "NotSupportedError", "This constructor has already been used with this registry.")
     }
     let of = dom.Tag.Other
     let base = option(mut p, options, "extends")?
     if !base.is_undefined() {
         let text = js.to_text(mut p, base)?
+        if registry != dom.WINDOW_REGISTRY { fail dom_error(mut p, "NotSupportedError", "Failed to execute 'define' on 'CustomElementRegistry': 'extends' is only for the registry of the window") }
         of = p.dom.tag(text)
         if tag_interface(of) == .HTMLUnknownElement { fail dom_error(mut p, "NotSupportedError", "Failed to execute 'define' on 'CustomElementRegistry': \"$text\" is ${if is_custom_name(text) { "a valid custom element name" } else { "an HTMLUnknownElement" }}") }
     }
+    if p.web.custom.defining.contains(registry) { fail dom_error(mut p, "NotSupportedError", "Another element is being defined right now.") }
+    p.web.custom.defining.push(registry)
+    let read = try read_definition(mut p, constructor)
+    p.web.custom.defining.retain { x => x != registry }
+    let (callbacks, observed, off, in_forms) = read?
+    let word = p.dom.words.word(name)
+    let key = dom.definition_key(registry, word)
+    p.dom.customs.insert(key, dom.Custom { observed: observed.clone(), of })
+    if in_forms { let _ = p.dom.form_customs.insert(key) }
+    p.web.custom.defs.push(Definition {
+        name: name.clone(), registry, key, of, constructor, callbacks: move callbacks, observed: move observed, no_shadow: off.contains("shadow"), no_internals: off.contains("internals"),
+    })
+    // Those that are in a document already wait for this.
+    if registry == dom.WINDOW_REGISTRY { upgrade_inside(mut p, dom.DOCUMENT, registry) }
+    for (r, doc) in p.dom.registry_documents.clone() { if r == registry { upgrade_inside(mut p, doc, registry) } }
+    if p.web.custom.waiting.remove("$registry $name") is .Some(promise) { js.resolve_promise(mut p, promise, constructor) }
+}
+
+/// What a constructor says about its elements: what they are told, the attributes that they watch, what is off for them, and whether they belong
+/// to forms.
+priv fn read_definition(mut p: page.Page, constructor: js.Value) -> (Vec<js.Value>, Vec<str>, Vec<str>, bool) fails { js.Throw } {
     let proto = js.get_name(mut p, constructor.as_obj(), .Prototype)?
     if !proto.is_obj() { fail js.type_error(mut p, "The constructor's prototype is not an object.") }
     let callbacks: Vec<js.Value> = []
+    for i in 0..Callback.index(.FormAssociatedCallback) { callbacks.push(callback_in(mut p, proto, i)?) }
+    let observed = if callbacks[Callback.index(.AttributeChangedCallback)].is_undefined() { [] } else { texts_in(mut p, constructor, "observedAttributes")? }
+    let off = texts_in(mut p, constructor, "disabledFeatures")?
     let in_forms = p.vm.to_bool(option(mut p, constructor, "formAssociated")?)
-    for i in 0..Callback.count() {
-        if !in_forms && i >= Callback.index(.FormAssociatedCallback) {
-            callbacks.push(js.UNDEFINED)
-            continue
-        }
-        let k = p.vm.key(Callback.name(i))
-        let f = js.get(mut p, proto.as_obj(), k)?
-        if !f.is_undefined() && !p.vm.is_callable(f) { fail js.type_error(mut p, "${Callback.name(i)} is not a function.") }
-        callbacks.push(f)
-    }
-    let observed: Vec<str> = []
-    if !callbacks[Callback.index(.AttributeChangedCallback)].is_undefined() {
-        let list = option(mut p, constructor, "observedAttributes")?
-        if !list.is_undefined() { for v in js.list_from(mut p, list)? { observed.push(js.to_text(mut p, v)?) } }
-    }
-    let word = p.dom.words.word(name)
-    p.dom.customs.insert(word.id, dom.Custom { observed: observed.clone(), of })
-    if in_forms { let _ = p.dom.form_customs.insert(word.id) }
-    p.web.custom.defs.push(Definition { name: name.clone(), of, constructor, callbacks: move callbacks, observed: move observed })
-    // Those that are in the document already wait for this.
-    upgrade_inside(mut p, dom.DOCUMENT)
-    if p.web.custom.waiting.remove(name) is .Some(promise) { js.resolve_promise(mut p, promise, constructor) }
+    for i in Callback.index(.FormAssociatedCallback)..Callback.count() { callbacks.push(if in_forms { callback_in(mut p, proto, i)? } else { js.UNDEFINED }) }
+    (callbacks, observed, off, in_forms)
 }
 
-/// Upgrades every custom element inside `root`, shadow trees included, that can be.
-priv fn upgrade_inside(mut p: page.Page, root: dom.NodeId) {
+priv fn callback_in(mut p: page.Page, proto: js.Value, i: u64) -> js.Value fails { js.Throw } {
+    let f = option(mut p, proto, Callback.name(i))?
+    if !f.is_undefined() && !p.vm.is_callable(f) { fail js.type_error(mut p, "${Callback.name(i)} is not a function.") }
+    f
+}
+
+priv fn texts_in(mut p: page.Page, constructor: js.Value, name: str) -> Vec<str> fails { js.Throw } {
+    let list = option(mut p, constructor, name)?
+    let out: Vec<str> = []
+    if !list.is_undefined() { for v in js.list_from(mut p, list)? { out.push(js.to_text(mut p, v)?) } }
+    out
+}
+
+/// Upgrades every custom element of a registry, or with 0 of any, inside `root`, shadow trees included, that can be.
+priv fn upgrade_inside(mut p: page.Page, root: dom.NodeId, registry: u32 = 0) {
     if p.dom.customs.is_empty() { return }
     let found: Vec<dom.NodeId> = []
     let n = root
     while n.is_some() {
-        if p.dom.is_custom(n) { found.push(n) }
+        if p.dom.is_custom(n) && (registry == 0 || p.dom.registry(n) == registry) { found.push(n) }
         n = p.dom.following_deep(n, root)
     }
     for x in found { upgrade(mut p, x) }
@@ -176,7 +255,10 @@ priv fn upgrade(mut p: page.Page, n: dom.NodeId) {
     // Whatever goes wrong, it isn't tried again.
     p.dom.nodes[n.i].flags |= dom.FAILED
     p.web.custom.building.push(Building { def, node: n })
-    let made = try js.construct(mut p, constructor, [], constructor)
+    let registry = p.web.custom.defs[def].registry
+    let made = if p.web.custom.defs[def].no_shadow && p.dom.nodes[n.i].shadow.is_some() { Result<js.Value, js.Throw>.Err(dom_error(mut p, "NotSupportedError", "The element has a shadow root, which its definition turns off.")) } else {
+        make_for(mut p, constructor, registry)
+    }
     let _ = p.web.custom.building.try_pop()
     match made {
         .Err(e) => {
@@ -184,14 +266,14 @@ priv fn upgrade(mut p: page.Page, n: dom.NodeId) {
             return
         }
         .Ok(o) => {
-            if node_of(p, o.value()) != n {
+            if node_of(p, o) != n {
                 let e = js.type_error(mut p, "The custom element constructor did not produce the element being upgraded.")
                 report_now(mut p, e.value)
                 return
             }
         }
     }
-    p.dom.nodes[n.i].flags = p.dom.nodes[n.i].flags & ~dom.FAILED | dom.UPGRADED
+    p.dom.note_upgrade(n, registry)
     // For `:defined`.
     p.dom.touch(n, .Own)
     for (name, value) in attrs {
@@ -202,6 +284,18 @@ priv fn upgrade(mut p: page.Page, n: dom.NodeId) {
     if p.dom.is_connected(n) { call_back(mut p, n, def, .ConnectedCallback, []) }
     if p.dom.is_form_custom(n) { p.web.custom.in_forms.push((n, dom.NONE, false)) }
     tell_forms(mut p)
+}
+
+/// Runs a constructor for an element with a registry.
+priv fn make_for(mut p: page.Page, constructor: js.Value, registry: u32) -> Result<js.Value, js.Throw> {
+    let depth = p.web.custom.making.len()
+    p.web.custom.making.push((constructor, .Some(registry)))
+    let made = try js.construct(mut p, constructor, [], constructor)
+    p.web.custom.making.truncate(depth)
+    match made {
+        .Ok(o) => .Ok(o.value())
+        .Err(e) => .Err(e)
+    }
 }
 
 /// Tells elements that belong to forms when they have another one, and when they are turned on or off.
@@ -244,7 +338,11 @@ priv fn report_now(mut p: page.Page, error: js.Value) {
 /// `new HTMLElement()` and the like, which is what `super()` calls in a custom element: the element that is being
 /// upgraded, or a new one. `x`: whose constructor this is.
 priv fn construct_custom(mut p: page.Page, x: Interface, a: js.Args, proto: js.Object) -> js.Value fails { js.Throw } {
-    let def = p.web.custom.defs.find_index({ d => d.constructor == a.new_target }) ?? fail js.type_error(mut p, "Illegal constructor")
+    let registry = dom.WINDOW_REGISTRY
+    let last = p.web.custom.making.len()
+    while last > 0 && p.web.custom.making[last - 1].0 != a.new_target { last -= 1 }
+    if last > 0 { registry = std.mem.replace(mut p.web.custom.making[last - 1].1, .None) ?? registry }
+    let def = p.web.custom.defs.find_index({ d => d.registry == registry && d.constructor == a.new_target }) ?? fail js.type_error(mut p, "Illegal constructor")
     let of = p.web.custom.defs[def].of
     if x != (if of == .Other { Interface.HTMLElement } else { tag_interface(of) }) { fail js.type_error(mut p, "Illegal constructor: localName does not match the HTML element interface") }
     for i in 0..p.web.custom.building.len() {
@@ -259,7 +357,8 @@ priv fn construct_custom(mut p: page.Page, x: Interface, a: js.Args, proto: js.O
     }
     let n = p.dom.new_element(if of == .Other { p.web.custom.defs[def].name.clone() } else { of.text() })
     if of != .Other { p.dom.is_names.insert(n.i, p.dom.words.word(p.web.custom.defs[def].name)) }
-    p.dom.nodes[n.i].flags |= dom.UPGRADED
+    p.dom.set_registry(n, registry)
+    p.dom.note_upgrade(n, registry)
     if p.dom.is_form_custom(n) { p.web.custom.in_forms.push((n, dom.NONE, false)) }
     let v = wrap(mut p, n)
     p.vm.replace_proto(v.as_obj(), proto)
@@ -269,19 +368,23 @@ priv fn construct_custom(mut p: page.Page, x: Interface, a: js.Args, proto: js.O
 /// `document.createElement(name)` for a custom element. When its constructor fails, the page gets an
 /// element that does nothing.
 priv fn create_custom(mut p: page.Page, def: u64, name: str) -> js.Value {
-    let constructor = p.web.custom.defs[def].constructor
-    let made = try js.construct(mut p, constructor, [], constructor)
-    let problem = match made {
+    let (constructor, registry) = (p.web.custom.defs[def].constructor, p.web.custom.defs[def].registry)
+    let problem = match make_for(mut p, constructor, registry) {
         .Err(e) => e.value
-        .Ok(o) => {
-            let n = node_of(p, o.value())
+        .Ok(v) => {
+            let n = node_of(p, v)
             if n.is_some() && p.dom.is_element(n) && p.dom.tag_name(n) == name && p.dom.nodes[n.i].attrs.is_empty()
-                && p.dom.nodes[n.i].first.is_none() && p.dom.nodes[n.i].parent.is_none() { return o.value() }
-            dom_error(mut p, "NotSupportedError", "The result must be a new element without attributes, children or parent.").value
+                && p.dom.nodes[n.i].first.is_none() && p.dom.nodes[n.i].parent.is_none() {
+                p.dom.set_registry(n, registry)
+                return v
+            }
+            if n.is_none() || !p.dom.is_element(n) { js.type_error(mut p, "The result must implement HTMLElement interface").value }
+            else { dom_error(mut p, "NotSupportedError", "The result must be a new element without attributes, children or parent.").value }
         }
     }
     report_now(mut p, problem)
     let n = p.dom.new_element(name)
+    p.dom.set_registry(n, registry)
     p.dom.nodes[n.i].flags |= dom.FAILED
     let v = wrap(mut p, n)
     p.vm.replace_proto(v.as_obj(), p.web.proto(.HTMLUnknownElement))

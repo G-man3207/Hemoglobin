@@ -92,8 +92,10 @@ events "set position of window 1 of $US to {$((x + 100)), $((y + 60))}"; sleep 2
 hands move $(at 400 400) wheel 0 -120 wait 500; title 'scrolled there'; shot sharp-scrolled '-D 2'; wait $!; sleep 1; echo "the screen is gone: $(place)"; title 'on the other one'
 
 echo '--- An agent on the page of the user, and a window for test suites'
-./hemo --window snapshot > out/agent.txt 2>&1 & agent=$!; sleep 2; shot agent; hands key 36 wait 1500; shot 'agent-in'; kill $agent 2> /dev/null; head -c 300 out/agent.txt
-./hemo --remote-debugging-port=9333 > out/driver.txt 2>&1 & suite=$!; sleep 2; curl -s http://127.0.0.1:9333/json/version | head -c 300; curl -s -X PUT 'http://127.0.0.1:9333/json/new?http://127.0.0.1:8765/second.html' | head -c 300; sleep 4; shot suite; kill $suite; sleep 1; cat out/driver.txt
+./hemo --window snapshot > out/agent.txt 2>&1 & agent=$!; sleep 2; shot agent; hands click $(at 518 216) wait 2000; shot 'agent-in'; kill $agent 2> /dev/null; head -c 300 out/agent.txt
+./hemo --remote-debugging-port=9333 > out/driver.txt 2>&1 & suite=$!; sleep 2; there=http://127.0.0.1:9333/session
+id=$(curl -s -X POST $there -d '{"capabilities":{}}' | sed 's/.*"sessionId":"\([^"]*\)".*/\1/'); curl -s -X POST "$there/$id/url" -d '{"url":"http://127.0.0.1:8765/second.html"}'; sleep 1; shot suite
+curl -s "$there/$id/title"; curl -s -X DELETE "$there/$id"; kill $suite; sleep 1; cat out/driver.txt
 echo '--- A private window, and what all of it costs'
 events "click menu item \"New Private Window\" of menu \"File\" of menu bar 1 of $US" > /dev/null; sleep 4; shot private; ps -axo pid,ppid,command | grep '[h]emo'; hands key 13 cmd wait 1500
 top -l 2 -s 5 -stats pid,ppid,cpu,mem,command | grep hemo | tail -n $(($(pgrep hemo | wc -l)))

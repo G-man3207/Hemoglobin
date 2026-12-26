@@ -4,7 +4,11 @@ namespace web
 
 /// A 2D context, and what was drawn with it.
 pub struct Board {
+    /// Whoever reads its pixels or changes them calls `draw_now` first.
     canvas: paint.Canvas
+    /// What comes on top of that, in this order, and about how many numbers that has.
+    later: Vec<Later> = []
+    waiting: u64 = 0
     pen: Pen
     saved: Vec<Pen>
     /// The current path, in pixels of the canvas.
@@ -15,8 +19,9 @@ pub struct Board {
     size: (u32, u32)
     /// Nothing shows through: `getContext("2d", { alpha: false })`.
     opaque: bool
-    /// It changed since the page took it for painting.
+    /// It changed since the page took it for painting, or did so while nobody looked.
     fresh: bool
+    unseen: bool = false
     /// A picture was drawn on it that scripts may not read: see `paint.Bitmap`.
     is_secret: bool = false
     /// The OffscreenCanvas, if a `<canvas>` shows its pictures.
@@ -24,6 +29,22 @@ pub struct Board {
     /// The transform that scripts see as none.
     ground: paint.Matrix = paint.IDENTITY
 }
+
+/// Something that is drawn only when somebody looks at the canvas. Charts draw thousands of shapes until then, and what a `clearRect` hides nobody
+/// ever sees.
+enum Later {
+    /// A path in pixels, filled, or its outline under a transform.
+    Shape { path: paint.Path, rule: paint.FillRule, stroke: Option<paint.Stroke>, matrix: paint.Matrix, color: css.Color }
+    Text { glyphs: Vec<font.Glyph>, size: f32, place: paint.Matrix, color: css.Color }
+    Clip { path: paint.Path, rule: paint.FillRule }
+    Save
+    Restore
+    /// All of it is empty again, with nothing clipped and as many calls of `save` open.
+    Clear(u64)
+}
+
+/// How many numbers wait at most.
+priv const MOST_WAITING: u64 = 1_000_000
 
 /// What `save()` keeps.
 pub struct Pen {
@@ -305,14 +326,17 @@ priv fn weigh_canvases(mut p: page.Page) {
 pub fn has_new_canvas(p: page.Page) -> bool { !p.dom.sized.is_empty() || p.web.api.drawing.boards.cells.any({ b => b.fresh && p.dom.is_connected(b.node) }) || has_new_scene(p) }
 
 /// Hands canvases that changed to whoever paints the page. The page calls it before it does. Answers
-/// which. One that isn't on the page waits until it is.
-pub fn show_canvases(mut p: page.Page) -> Vec<dom.NodeId> {
+/// which. One that isn't on the page waits until it is, and all of them until somebody `looks`.
+pub fn show_canvases(mut p: page.Page, looks: bool = true) -> Vec<dom.NodeId> {
     clear_canvases(mut p)
     let news = show_scenes(mut p)
     for i in 0..p.web.api.drawing.boards.cells.len() {
         let n = p.web.api.drawing.boards.cells[i].node
-        if !p.web.api.drawing.boards.cells[i].fresh || !p.dom.is_connected(n) { continue }
+        if !p.web.api.drawing.boards.cells[i].fresh && !(looks && p.web.api.drawing.boards.cells[i].unseen) || !p.dom.is_connected(n) { continue }
         p.web.api.drawing.boards.cells[i].fresh = false
+        p.web.api.drawing.boards.cells[i].unseen = !looks
+        if !looks { continue }
+        draw_now(mut p, i.to_u32())
         p.images.nodes.insert(n.i, p.web.api.drawing.boards.cells[i].canvas.bitmap.clone())
         news.push(n)
     }
@@ -614,13 +638,13 @@ priv fn board_do(mut p: page.Page, x: BoardDo, this: js.Value, a: js.Args) -> js
     match x {
         .Save => {
             let pen = p.web.api.drawing.boards.cells[id].pen.clone()
-            p.web.api.drawing.boards.cells[id].canvas.save()
+            draw_later(mut p, id, .Save)
             p.web.api.drawing.boards.cells[id].saved.push(move pen)
         }
         .Restore => {
             if p.web.api.drawing.boards.cells[id].saved.try_pop() is .Some(pen) {
                 p.web.api.drawing.boards.cells[id].pen = move pen
-                p.web.api.drawing.boards.cells[id].canvas.restore()
+                draw_later(mut p, id, .Restore)
             }
         }
         .Reset => {
@@ -634,21 +658,21 @@ priv fn board_do(mut p: page.Page, x: BoardDo, this: js.Value, a: js.Args) -> js
         }
         .ClearRect => {
             let v = finite_args(mut p, a, count)? ?? return js.UNDEFINED
-            p.web.api.drawing.boards.cells[id].clear(upright(v[0], v[1], v[2], v[3]))
+            clear_rect(mut p, id, upright(v[0], v[1], v[2], v[3]))
         }
         .FillRect | .StrokeRect => {
             let v = finite_args(mut p, a, count)? ?? return js.UNDEFINED
             let path = rect_path(v, p.web.api.drawing.boards.cells[id].pen.matrix)
-            draw_path(mut p, id, path, .NonZero, x is .StrokeRect)
+            draw_path(mut p, id, move path, .NonZero, x is .StrokeRect)
         }
         .BeginPath => { p.web.api.drawing.boards.cells[id].path = paint.Path.new() }
         .Fill | .Stroke => {
             let (path, rule) = path_args(mut p, id, a, 0)?
-            draw_path(mut p, id, path, rule, x is .Stroke)
+            draw_path(mut p, id, move path, rule, x is .Stroke)
         }
         .Clip => {
             let (path, rule) = path_args(mut p, id, a, 0)?
-            p.web.api.drawing.boards.cells[id].canvas.clip_path(path, rule)
+            draw_later(mut p, id, .Clip { path: path.clone(), rule })
             p.web.api.drawing.boards.cells[id].pen.clips.push((move path, rule))
         }
         .IsPointInPath | .IsPointInStroke => {
@@ -1001,6 +1025,52 @@ priv fn add_round_rect(mut out: paint.Path, m: paint.Matrix, v: Vec<f32>, r: Vec
 
 // --- Drawing ------------------------------------------------------------------------------------
 
+/// Notes something to draw, or how to draw what comes next.
+priv fn draw_later(mut p: page.Page, id: u32, move x: Later) {
+    let size: u64 = match x { .Shape { path, .. } | .Clip { path, .. } => path.points.len(), .Text { glyphs, .. } => 5 * glyphs.len(), _ => 0 }
+    if x is .Shape { .. } | .Text { .. } | .Clear(_) { p.web.api.drawing.boards.cells[id].fresh = true }
+    p.web.api.drawing.boards.cells[id].later.push(move x)
+    // The thing itself takes some room, too.
+    p.web.api.drawing.boards.cells[id].waiting += size + 30
+    if p.web.api.drawing.boards.cells[id].waiting > MOST_WAITING { draw_now(mut p, id) }
+}
+
+/// Draws everything that waits.
+fn draw_now(mut p: page.Page, id: u32) {
+    if p.web.api.drawing.boards.cells[id].later.is_empty() { return }
+    let b = std.mem.take(mut p.web.api.drawing.boards.cells[id])
+    for x in move std.mem.take(mut b.later) {
+        match x {
+            .Shape { path, rule, stroke, matrix, color } => if stroke is .Some(style) {
+                let back = matrix.inverse() ?? continue
+                b.canvas.save()
+                b.canvas.transform(matrix)
+                b.canvas.stroke_path(pruned(moved_path(path, back)), style, .Color(color))
+                b.canvas.restore()
+            } else { b.canvas.fill_path(path, rule, .Color(color)) }
+            .Text { glyphs, size, place, color } => {
+                b.canvas.save()
+                b.canvas.transform(place)
+                b.canvas.draw_glyphs(mut p.fonts, glyphs, size, 0.0, 0.0, color)
+                b.canvas.restore()
+            }
+            .Clip { path, rule } => b.canvas.clip_path(path, rule)
+            .Save => b.canvas.save()
+            .Restore => b.canvas.restore()
+            .Clear(open) => {
+                b.canvas.restore_all()
+                for _ in 0..open { b.canvas.save() }
+                b.canvas.clear(if b.opaque { css.BLACK } else { css.TRANSPARENT })
+            }
+        }
+    }
+    b.waiting = 0
+    p.web.api.drawing.boards.cells[id] = move b
+}
+
+/// Whether drawing does no more than to put colours on top of what is there.
+priv fn Pen.is_plain(x: Pen) -> bool { x.mix == 0 && !x.has_shadow() && x.filters.is_empty() }
+
 priv fn Pen.stroke_style(x: Pen) -> paint.Stroke {
     paint.Stroke {
         width: x.width, cap: match x.cap { 0 => .Butt, 1 => .Round, _ => .Square },
@@ -1069,16 +1139,23 @@ priv fn Board.canvas_back(mut b: Board, x: Round, move aside: Option<paint.Canva
 }
 
 /// `clearRect`: whatever the pen is like, what was there goes.
-priv fn Board.clear(mut b: Board, r: paint.Rect) {
-    let m = b.pen.matrix
+priv fn clear_rect(mut p: page.Page, id: u32, r: paint.Rect) {
+    let m = p.web.api.drawing.boards.cells[id].pen.matrix
     let (x0, y0) = m.apply(r.x, r.y)
     let (x1, y1) = m.apply(r.x + r.w, r.y + r.h)
-    let (width, height) = (b.canvas.bitmap.width.to_f32(), b.canvas.bitmap.height.to_f32())
-    if b.pen.clips.is_empty() && m.is_upright() && x0 <= 0.0 && y0 <= 0.0 && x1 >= width && y1 >= height {
-        b.canvas.clear(if b.opaque { css.BLACK } else { css.TRANSPARENT })
-        b.fresh = true
-        return
+    let (width, height) = (p.web.api.drawing.boards.cells[id].canvas.bitmap.width.to_f32(), p.web.api.drawing.boards.cells[id].canvas.bitmap.height.to_f32())
+    if p.web.api.drawing.boards.cells[id].pen.clips.is_empty() && m.is_upright() && x0 <= 0.0 && y0 <= 0.0 && x1 >= width && y1 >= height {
+        // Where nothing is clipped now, nothing is in what `save` keeps.
+        p.web.api.drawing.boards.cells[id].later.clear()
+        p.web.api.drawing.boards.cells[id].waiting = 0
+        return draw_later(mut p, id, .Clear(p.web.api.drawing.boards.cells[id].saved.len()))
     }
+    draw_now(mut p, id)
+    p.web.api.drawing.boards.cells[id].clear(r)
+}
+
+priv fn Board.clear(mut b: Board, r: paint.Rect) {
+    let m = b.pen.matrix
     let mix = std.mem.replace(mut b.pen.mix, MIX_CLEAR)
     let aside = b.canvas_aside(.Shape)
     b.canvas.fill_path(rect_path([r.x, r.y, r.w, r.h], m), .NonZero, .Color(css.BLACK))
@@ -1087,9 +1164,16 @@ priv fn Board.clear(mut b: Board, r: paint.Rect) {
 }
 
 /// Fills a path, or draws its outline. It is in pixels.
-priv fn draw_path(mut p: page.Page, id: u32, path: paint.Path, rule: paint.FillRule, is_stroke: bool) {
+priv fn draw_path(mut p: page.Page, id: u32, move path: paint.Path, rule: paint.FillRule, is_stroke: bool) {
+    let ink: Ink = if is_stroke { p.web.api.drawing.boards.cells[id].pen.stroke } else { p.web.api.drawing.boards.cells[id].pen.fill }
+    if ink is .Color(c) && p.web.api.drawing.boards.cells[id].pen.is_plain() {
+        let (matrix, color) = (p.web.api.drawing.boards.cells[id].pen.matrix, faded(c, p.web.api.drawing.boards.cells[id].pen.alpha))
+        let stroke: Option<paint.Stroke> = if is_stroke { .Some(p.web.api.drawing.boards.cells[id].pen.stroke_style()) } else { .None }
+        if matrix.inverse().is_some() { draw_later(mut p, id, .Shape { path: move path, rule, stroke: move stroke, matrix, color }) }
+        return
+    }
+    draw_now(mut p, id)
     let b = std.mem.take(mut p.web.api.drawing.boards.cells[id])
-    let ink = if is_stroke { b.pen.stroke } else { b.pen.fill }
     if b.pen.matrix.inverse() is .Some(m) {
         for x in b.rounds() {
             let aside = b.canvas_aside(x)
@@ -1298,6 +1382,8 @@ priv fn draw_text(mut p: page.Page, id: u32, text: str, x: f32, y: f32, most: f3
     let left = if pen.align == 4 { x - shown / 2.0 } else if pen.align == 3 || is_end { x - shown } else { x }
     let place = pen.matrix.after(paint.Matrix { a: squeeze, e: left, f: y + baseline_drop(p, pen.baseline, m, pen.size), ..paint.IDENTITY })
     if !is_stroke && pen.fill is .Color(c) {
+        if pen.is_plain() { return draw_later(mut p, id, .Text { glyphs: move glyphs, size: pen.size, place, color: faded(c, pen.alpha) }) }
+        draw_now(mut p, id)
         let b = std.mem.take(mut p.web.api.drawing.boards.cells[id])
         for round in b.rounds() {
             let aside = b.canvas_aside(round)
@@ -1315,7 +1401,7 @@ priv fn draw_text(mut p: page.Page, id: u32, text: str, x: f32, y: f32, most: f3
         append_path(mut path, moved_path(outline, place.after(paint.Matrix { e: at + g.x, f: g.y, ..paint.IDENTITY })))
         at += g.advance
     }
-    draw_path(mut p, id, path, .NonZero, is_stroke)
+    draw_path(mut p, id, move path, .NonZero, is_stroke)
 }
 
 priv fn append_path(mut out: paint.Path, more: paint.Path) {
@@ -1376,6 +1462,7 @@ priv fn picture_of(mut p: page.Page, v: js.Value) -> Option<Picture> {
     let board = item_of(p, o, BOARD)
     if board.is_some() {
         let r = try this_board(mut p, board.value())
+        if r is .Ok(id) { draw_now(mut p, id) }
         return match r { .Ok(id) => .Some(.Board(id)), .Err(_) => .None }
     }
     if scene_of(p, o) is .Some(id) {
@@ -1474,6 +1561,9 @@ priv fn draw_image(mut p: page.Page, id: u32, a: js.Args) fails { js.Throw } {
     for i in 1..a.len { v.push(js.to_number(mut p, p.vm.arg(a, i))?.to_f32()) }
     if !(v.len() is 2 | 4) && v.len() < 8 { fail js.type_error(mut p, "Valid arities are: [3, 5, 9], but ${a.len} arguments provided.") }
     if !v.all({ x => x.is_finite() }) { return }
+    // Reading these numbers may have run a script.
+    if source is .Board(from) { draw_now(mut p, from) }
+    draw_now(mut p, id)
     // Where another canvas can't be read while this one is drawn on, there is a copy.
     let own: Option<paint.Bitmap> = if source is .Blank(_, _) || source is .Board(from) && from == id { picture_copy(mut p, source) } else { .None }
     let drawing: Option<view layout.Drawing> = if source is .Drawing(n) { p.images.of(dom.NodeId { i: n }).drawing } else { .None }
@@ -1591,6 +1681,7 @@ priv fn canvas_help(mut p: page.Page, f: CanvasHelper, a: js.Args) -> js.Value f
             let (left, top) = (js.to_int32(mut p, p.vm.arg(a, 1))?.to_i64(), js.to_int32(mut p, p.vm.arg(a, 2))?.to_i64())
             let (w, h) = (js.to_uint32(mut p, p.vm.arg(a, 3))?, js.to_uint32(mut p, p.vm.arg(a, 4))?)
             if p.web.api.drawing.boards.cells[id].is_secret { fail dom_error(mut p, "SecurityError", "Failed to execute 'getImageData' on 'CanvasRenderingContext2D': The canvas has been tainted by cross-origin data.") }
+            draw_now(mut p, id)
             return new_bytes(mut p, read_pixels(p.web.api.drawing.boards.cells[id].canvas.bitmap, left, top, w, h))
         }
         .PutPixels => {
@@ -1598,6 +1689,7 @@ priv fn canvas_help(mut p: page.Page, f: CanvasHelper, a: js.Args) -> js.Value f
             let bytes = need_bytes(mut p, p.vm.arg(a, 1))?
             let v: Vec<i64> = []
             for i in 2..10u32 { v.push(js.to_int32(mut p, p.vm.arg(a, i))?.to_i64()) }
+            draw_now(mut p, id)
             put_pixels(mut p.web.api.drawing.boards.cells[id], bytes, v)
         }
         .MakePath => {
@@ -1662,6 +1754,7 @@ priv fn canvas_help(mut p: page.Page, f: CanvasHelper, a: js.Args) -> js.Value f
             if canvas_size(p, n) != (b.width, b.height) { for (name, size) in [("width", b.width), ("height", b.height)] { p.dom.set_attr(n, name, "$size") } }
             changed(mut p)?
             clear_canvases(mut p)
+            draw_now(mut p, id)
             p.web.api.drawing.boards.cells[id].canvas.bitmap = move b
             p.web.api.drawing.boards.cells[id].fresh = true
         }

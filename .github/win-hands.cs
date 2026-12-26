@@ -52,6 +52,27 @@ public static class Hands {
     /// Without the edges that nobody sees.
     public static Rectangle Place() { Rect r; SetThreadDpiAwarenessContext((IntPtr)(-4)); if (DwmGetWindowAttribute(Ours(), 9, out r, 16) != 0) GetWindowRect(Ours(), out r); return Rectangle.FromLTRB(r.left, r.top, r.right, r.bottom); }
     public static bool IsIconic() { return IsIconic(Ours()); }
+    [StructLayout(LayoutKind.Sequential)] struct Placement { public int size, flags, shows, minX, minY, maxX, maxY; public Rect usual; }
+    [DllImport("user32")] static extern bool GetWindowPlacement(IntPtr w, ref Placement p);
+    [DllImport("user32")] static extern int GetWindowLongW(IntPtr w, int i);
+    /// What Windows thinks of the window.
+    public static string State() {
+        var p = new Placement { size = 44 }; Rect r; GetWindowPlacement(last, ref p); GetWindowRect(last, out r);
+        return string.Format("shows {0}, style {1:x}, at {2},{3} {4}x{5}, usually {6},{7} {8}x{9}", p.shows, GetWindowLongW(last, -16), r.left, r.top, r.right - r.left, r.bottom - r.top, p.usual.left, p.usual.top, p.usual.right - p.usual.left, p.usual.bottom - p.usual.top);
+    }
+    [DllImport("user32")] static extern IntPtr GetOpenClipboardWindow();
+    [DllImport("user32")] static extern uint GetWindowThreadProcessId(IntPtr w, out int process);
+    /// Who has the clipboard open, during so many milliseconds.
+    public static string ClipboardUsers(int ms) {
+        var seen = new List<string>(); var from = DateTime.Now;
+        while ((DateTime.Now - from).TotalMilliseconds < ms) {
+            var w = GetOpenClipboardWindow(); int id = 0; string now = "nobody";
+            if (w != IntPtr.Zero) { GetWindowThreadProcessId(w, out id); var kind = new StringBuilder(100); GetClassNameW(w, kind, 100); now = System.Diagnostics.Process.GetProcessById(id).ProcessName + "/" + kind; }
+            if (seen.Count == 0 || !seen[seen.Count - 1].EndsWith(now)) seen.Add((int)(DateTime.Now - from).TotalMilliseconds + " ms " + now);
+            Thread.Sleep(1);
+        }
+        return string.Join(", ", seen);
+    }
     public static void Restore() { ShowWindow(Ours(), 9); SetForegroundWindow(Ours()); }
     public static void Changed() { IntPtr r; SendMessageTimeoutW((IntPtr)0xFFFF, 0x1A, IntPtr.Zero, "ImmersiveColorSet", 2, 2000, out r); }
     /// So many steps larger than Windows recommends: 125 %, 150 %.

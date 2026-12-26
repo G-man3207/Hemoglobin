@@ -48,8 +48,9 @@ foreach ($start in 'first', 'second') {
     foreach ($i in 1..1000) { if ([Hands]::Find('Hemoglobin')) { break }; Start-Sleep -Milliseconds 10 }
     "The $start window came after $([int]((Get-Date) - $from).TotalMilliseconds) ms"
     foreach ($ms in 300, 700, 1500, 4000) { Start-Sleep -Milliseconds ([Math]::Max(1, $ms - ((Get-Date) - $from).TotalMilliseconds)); shot "$start-$ms" }
-    if ($start -eq 'first') { $r = [Hands]::Place(); [Hands]::Do(@('click', ($r.Width - 23), 18)); "it ended: $($hemo.WaitForExit(5000)), status $($hemo.ExitCode)" }
+    if ($start -eq 'first') { $first = $from; $r = [Hands]::Place(); [Hands]::Do(@('click', ($r.Width - 23), 18)); "it ended: $($hemo.WaitForExit(5000)), status $($hemo.ExitCode)" }
 }
+"The list of fonts was there after $([int]((Get-Item $env:LOCALAPPDATA\Hemoglobin\Cache\fonts*).LastWriteTime - $first).TotalMilliseconds) ms"
 "There are $((Get-ChildItem C:\Windows\Fonts -Include *.ttf, *.ttc, *.otf -Recurse).Count) fonts"
 "It is at $(place)"; title 'at the start'
 Get-CimInstance Win32_Process -Filter "Name='hemo.exe'" | Format-Table ProcessId, ParentProcessId, @{n='private MB';e={[int]($_.PrivatePageCount/1MB)}}, @{n='working MB';e={[int]($_.WorkingSetSize/1MB)}}, CommandLine | Out-String -Width 200
@@ -64,7 +65,7 @@ if (part Typing) {
 }
 if (part Clipboard) {
     $clip = [System.Windows.Forms.Clipboard]
-    hands key escape click 500 640 key ctrl+a key ctrl+c wait 500; "text: $($clip::GetText() -replace "`r`n", '\r\n')"; "html: $($clip::GetText('Html') -replace "`r?`n", ' ')"
+    hands key escape click 500 600 key ctrl+a key ctrl+c; "clipboard: $([Hands]::ClipboardUsers(1500))"; "text: $($clip::GetText() -replace "`r`n", '\r\n')"; "html: $($clip::GetText('Html') -replace "`r?`n", ' ')"
     $data = New-Object System.Windows.Forms.DataObject; $data.SetText('bold'); $data.SetText("Version:0.9`r`nStartHTML:0000000105`r`nEndHTML:0000000160`r`nStartFragment:0000000105`r`nEndFragment:0000000116`r`n<b>bold</b>", 'Html'); $clip::SetDataObject($data, $true)
     hands click 100 230 key ctrl+v; title 'text with HTML'
     $clip::SetImage((New-Object System.Drawing.Bitmap 30, 20)); hands key ctrl+v wait 400; title 'a picture'
@@ -88,12 +89,13 @@ if (part Window) {
     $was = place
     hands down 500 18 drag 530 48 up 530 48 wait 500; "moved by 30, 30 from $was`: $(place)"
     hands click 600 18 2 wait 800; "double click on the bar: $(place)"; shot large; title large; hands click 600 18 2 wait 800; "and once more: $(place)"
-    $r = [Hands]::Place(); hands down ($r.Width - 3) ($r.Height - 3) drag ($r.Width - 103) ($r.Height - 83) wait 100; shot pulls; hands up ($r.Width - 103) ($r.Height - 83) wait 600; "smaller: $(place)"; title resized; shot smaller
+    # What one pulls at lies around what one sees.
+    $r = [Hands]::Place(); hands down ($r.Width + 2) ($r.Height + 2) drag ($r.Width - 98) ($r.Height - 78) wait 100; shot pulls; hands up ($r.Width - 98) ($r.Height - 78) wait 600; "smaller: $(place)"; title resized; shot smaller
     hands key f11 wait 1200; shot full; title 'full screen'; place; hands key f11 wait 1200; title 'no longer'; place
     $r = [Hands]::Place(); hands move ($r.Width - 69) 18 wait 1500; shot 'over-large-button'; hands click ($r.Width - 69) 18 wait 800; "by the button: $(place)"; $r = [Hands]::Place(); hands click ($r.Width - 69) 18 wait 800; "and back: $(place)"
     hands key alt+space wait 600; shot 'system-menu'; hands key escape right 500 18 wait 600; shot 'menu-of-bar'; hands key escape
     hands key win+left wait 1200; "Win+Left: $(place)"; shot left-half; hands key win+up wait 800 key win+down wait 800; "and Win+Up, Win+Down: $(place)"
-    $r = [Hands]::Place(); hands click ($r.Width - 115) 18 wait 1000; "put away: $([Hands]::IsIconic())"; [Hands]::Restore(); Start-Sleep 1; title 'back again'
+    $r = [Hands]::Place(); hands click ($r.Width - 115) 18 wait 1000; "put away: $([Hands]::IsIconic()) $([Hands]::State())"; [Hands]::Restore(); foreach ($ms in 50, 200, 1000) { Start-Sleep -Milliseconds $ms; "back after $ms ms: $([Hands]::State())" }; title 'back again'
 }
 if (part Tabs) {
     hands key ctrl+t wait 800 type 'example.com' wait 600; shot address; hands key escape wait 100 key ctrl+w wait 500; title 'after a tab came and went'

@@ -37,8 +37,15 @@ pub struct Exec {
     pub heir: Value
     /// How many builtins wait for a script.
     pub nesting: u32
+    /// Only the engine itself runs, which doesn't look at the page: then `turn` leaves the page of another realm where it is, and
+    /// whoever goes on with code of the page has it come first: `stay`. Two frames call each other thousands of times, and changing
+    /// places takes longer than most of these calls.
+    pub roams: bool = false
     /// Where a call that ran out of fuel goes on.
     pub paused_in: u8
+    /// A script took a break only to see the time, while another realm was at work than the one that it goes back to at its end: this one.
+    /// It goes on in a moment, so the page stays that is there.
+    pub away: Option<u8> = .None
     /// Gets what comes out of the call that the event loop started, if anyone.
     pub settles: Object
 
@@ -46,6 +53,9 @@ pub struct Exec {
     // shortcut: only the last scripts can go (`drop_scripts`), give each its own lists if pages grow where one in the middle is dead
     pub code: Vec<u64>
     pub codes: Vec<Code>
+    /// What is packed of `code`, and how many of `codes` were looked at for that.
+    pub naps: Vec<Nap> = []
+    seen_unused: u64 = 0
     pub sources: Vec<Source>
     pub positions: Vec<u8>
     pub handlers: Vec<Handler>
@@ -99,12 +109,13 @@ pub struct Frame {
     pub code: u32
     /// The same as an object, for `caller`. A generator that goes on has none.
     pub f: Object
-    /// Where the caller goes on: its next instruction, its registers, and where those end.
+    /// Where the caller goes on: its next instruction, its registers, and where those end. In `Exec` they lie in another order, or the
+    /// compiler would copy two at once back from here, where they were written one by one a moment ago, and the processor waits for that.
     pub pc: u32
-    pub base: u32
-    pub top: u32
     /// The register of the caller for the result. `NOWHERE` when Blood code waits for it.
     pub to: u32
+    pub base: u32
+    pub top: u32
     pub kind: FrameKind
     /// The realm of the caller.
     pub realm: u8
@@ -193,6 +204,8 @@ fn Exec.cut(mut x: Exec, to: Extent) {
     x.literals.truncate(to.literals)
     x.names.truncate(to.names)
     x.shared.truncate(to.shared)
+    x.naps.retain({ n => n.to <= to.code })
+    x.seen_unused = std.num.min(x.seen_unused, to.codes)
 }
 
 /// Lets go of the last scripts, which nobody uses any more: `eval` and JSONP bring one after the other. `code` and `names` are the
@@ -209,6 +222,64 @@ fn Exec.drop_scripts(mut x: Exec, code: u32, names: u32) {
     if keep == x.sources.len() { return }
     x.cut(x.sources[keep].before)
     x.sources.truncate(keep)
+}
+
+/// Less than this isn't worth the time.
+const MIN_PACKED: u64 = 32 * 1024
+/// The same for instructions, and the most that the first call of a function has to unpack.
+const MIN_NAP: u64 = 1024
+const MAX_NAP: u64 = 8192
+
+/// As short as it gets: the packer leaves room at the end.
+priv fn packed_bytes(from: [u8]) -> Vec<u8> { std.compress.zstd.compress(from).view_of().to_vec() }
+
+/// Packs the text of one script: hardly anybody asks for it once it is compiled. Whoever does gets it back for good. Answers whether there was one.
+pub fn Exec.pack(mut x: Exec) -> bool {
+    let i = x.sources.find_index({ s => !s.was_packed && s.text.len() >= MIN_PACKED }) ?? return false
+    x.sources[i].was_packed = true
+    let text = std.mem.take(mut x.sources[i].text)
+    x.sources[i].packed = packed_bytes(text)
+    true
+}
+
+/// Makes `Source.text` whole again.
+pub fn Exec.unpack(mut x: Exec, source: u64) {
+    if x.sources[source].packed.is_empty() { return }
+    let packed = std.mem.take(mut x.sources[source].packed)
+    let bytes: Vec<u8> = std.compress.zstd.decompress(packed, std.u32.MAX.to_u64()) ?? []
+    x.sources[source].text = bytes.into_str() ?? ""
+}
+
+/// Packs the instructions of some functions of one script that lie next to each other and that nobody has called: with most
+/// libraries, that is most of them. Answers whether there were any.
+pub fn Exec.pack_code(mut x: Exec) -> bool {
+    while x.seen_unused < x.codes.len() {
+        let first = x.seen_unused
+        let from = x.codes[first].start.to_u64()
+        let (next, to) = (first, from)
+        while next < x.codes.len() && x.codes[next].flags & CODE_UNUSED != 0 && x.codes[next].source == x.codes[first].source && to - from < MAX_NAP {
+            next += 1
+            to = if next < x.codes.len() { x.codes[next].start.to_u64() } else { x.code.len() }
+        }
+        x.seen_unused = std.num.max(next, first + 1)
+        if to - from < MIN_NAP { continue }
+        let bytes: Vec<u8> = Vec.with_capacity((to - from) * 8)
+        for w in x.code[from..to] { bytes.push_u64_le(w) }
+        x.naps.push(Nap { from, to, packed: packed_bytes(bytes) })
+        return true
+    }
+    false
+}
+
+/// The first call of a function.
+@inline(never)
+fn Exec.wake(mut x: Exec, code: u32) {
+    x.codes[code].flags &= ~CODE_UNUSED
+    let at = x.codes[code].start.to_u64()
+    let i = x.naps.find_index({ n => n.from <= at && at < n.to }) ?? return
+    let Nap { from, to, packed } = x.naps.swap_remove(i) ?? return
+    let bytes: Vec<u8> = std.compress.zstd.decompress(packed, (to - from) * 8) ?? []
+    for k in 0..std.num.min(to - from, bytes.len() / 8) { x.code[from + k] = std.bytes.load_u64_le(bytes, k * 8) }
 }
 
 /// How many bytes the code takes.
@@ -253,13 +324,21 @@ pub fn resume_waiter(mut p: page.Page, waiter: Object, value: Value, threw: bool
     run_start(mut p, .Waiter { waiter, value, threw })
 }
 
-/// Goes on after `.Paused`.
+/// Goes on after `.Paused`. That it answers again may leave another page at work: `Exec.away`.
 pub fn resume(mut p: page.Page) -> Outcome {
     if p.vm.exec.frames.is_empty() { return .Done(UNDEFINED) }
     p.vm.exec.fuel = std.num.max(p.vm.exec.fuel, 1)
-    let home = p.vm.realm
-    if p.vm.exec.paused_in != home { turn(mut p, p.vm.exec.paused_in) }
+    let home = std.mem.replace(mut p.vm.exec.away, .None) ?? p.vm.realm
+    p.vm.exec.roams = true
+    turn(mut p, p.vm.exec.paused_in)
     let r = try drive(mut p)
+    if r is .Ok(.Paused) && p.vm.exec.spare != 0 && p.vm.realm != home {
+        p.vm.exec.paused_in = p.vm.realm
+        p.vm.exec.roams = false
+        settle(mut p)
+        p.vm.exec.away = .Some(home)
+        return .Paused
+    }
     end_run(mut p, r, home)
 }
 
@@ -311,6 +390,7 @@ priv fn run_start(mut p: page.Page, start: Start) -> Outcome {
     }
     p.vm.exec.fuel = std.num.max(p.vm.exec.fuel, 1)
     let home = p.vm.realm
+    p.vm.exec.roams = true
     let r = try begin(mut p, start)
     end_run(mut p, r, home)
 }
@@ -318,7 +398,8 @@ priv fn run_start(mut p: page.Page, start: Start) -> Outcome {
 /// Goes back to the realm that asked, and tells the event loop what came out.
 priv fn end_run(mut p: page.Page, r: Result<Halt, Throw>, home: u8) -> Outcome {
     p.vm.exec.paused_in = p.vm.realm
-    if p.vm.realm != home { turn(mut p, home) }
+    p.vm.exec.roams = false
+    turn(mut p, home)
     let outcome: Outcome = match r {
         .Ok(.Paused) => { return .Paused }
         .Ok(_) => .Done(p.vm.exec.result)
@@ -352,7 +433,10 @@ priv fn nested(mut p: page.Page, start: Start) -> Value fails { Throw } {
     let (pc, base, top, realm) = (p.vm.exec.pc, p.vm.exec.base, p.vm.exec.top, p.vm.realm)
     let before = p.vm.fresh.wait()
     p.vm.exec.nesting += 1
+    let roams = std.mem.replace(mut p.vm.exec.roams, true)
     let r = try begin(mut p, start)
+    p.vm.exec.roams = roams
+    if !roams { settle(mut p) }
     p.vm.exec.nesting -= 1
     p.vm.fresh.go_on(before, p.vm.exec.nesting > 0)
     assert p.vm.realm == realm

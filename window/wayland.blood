@@ -57,13 +57,19 @@ struct Way {
     priv answers: Option<u32> = .None
     /// Nobody has told us a size yet, so nothing may be drawn.
     priv is_new: bool = true
-    /// The compositor will say when the next picture can come, and by when it should have. It says nothing as long as nobody can see
-    /// the window, but whoever tests a page in there still waits for its pictures.
+    /// The compositor will say when the screen begins with another picture, which it did at that time in milliseconds, and whoever draws
+    /// wants to hear of it.
     priv next: u32 = 0
+    began: Option<u32> = .None
+    wants_beat: bool = false
+    /// A picture is on its way to the screen, and by when it should be there. That takes until somebody can see the window, but whoever
+    /// tests a page in there still waits for its pictures.
+    is_coming: bool = false
     patience: u64 = 0
     priv leaves: Vec<Leaf>
-    /// The one that shows.
+    /// The one that shows, or will once all of it was drawn: these parts are new since the last time.
     priv front: u64 = 0
+    priv fresh: Vec<hemo.ui.Part> = []
     /// The desktop draws a frame around it.
     priv has_frame: bool = false
     /// The compositor says the scale itself, so nobody has to guess it from the screens.
@@ -98,6 +104,8 @@ priv struct Output {
     across: u32 = 0
     /// In whole numbers.
     scale: u32 = 1
+    /// Pictures a second, if somebody says.
+    rate: f32 = 0.0
     /// Our window is there.
     has_us: bool = false
 }
@@ -213,7 +221,11 @@ priv fn hear_object(mut d: Display, mut events: Vec<Event>, m: [u8]) {
         }
         .Registry => if what == 0 { take_global(mut d, a, words_at(m, 12), word_at(m, m.len() - 4)) } else { d.way.outputs.retain({ o => o.name != a }) }
         .Synced => d.way.waits = false
-        .Drawn => if id == d.way.next { d.way.next = 0 }
+        .Drawn => if id == d.way.next {
+            d.way.next = 0
+            d.way.is_coming = false
+            d.way.began = .Some(a)
+        }
         .Buffer => for l in mut d.way.leaves { if l.buffer == id { l.is_taken = false } }
         .Base => say(mut d, id, 3, [a]) // ping, which a pong answers
         .Shell => take_wish(mut d, mut events, a)
@@ -252,6 +264,7 @@ priv fn hear_object(mut d: Display, mut events: Vec<Event>, m: [u8]) {
                         1 => if a & 1 != 0 { // mode
                             o.width = std.num.min(b, MOST * 4)
                             o.height = std.num.min(word_at(m, 16), MOST * 4)
+                            o.rate = word_at(m, 20).to_f32() / 1000.0
                         }
                         3 => o.scale = std.num.clamp(a, 1, 10)
                         _ => {}
@@ -372,7 +385,7 @@ priv fn take_wish(mut d: Display, mut events: Vec<Event>, serial: u32) {
     }
     // The first picture of that size answers, and doesn't have to wait for the last one.
     d.way.answers = .Some(serial)
-    d.way.next = 0
+    d.way.is_coming = false
     resize(mut d, mut events, size)
 }
 
@@ -403,9 +416,11 @@ priv fn rescale(mut d: Display, mut events: Vec<Event>, scale: f32) {
 /// The screen where the window is, or will be as far as we know.
 priv fn screen_of(d: Display) -> Option<Output> { d.way.outputs.get_cloned(d.way.outputs.find_index({ o => o.has_us }) ?? 0) }
 
-/// Takes the scale from the screens, as long as the compositor doesn't say it.
+/// Takes the rate from the screen, and the scale as long as the compositor doesn't say it.
 priv fn follow_screen(mut d: Display, mut events: Vec<Event>) {
     let o = screen_of(d) ?? return
+    let rate = if o.rate > 0.0 { o.rate.clamp(20.0, 1000.0) } else { 60.0 }
+    if std.mem.replace(mut d.rate, rate) != rate { add(d, mut events, d.way.surface, .Rescaled) }
     if d.way.knows_scale { return }
     let width = if o.is_turned { o.height } else { o.width }
     let can_be_between = global(d, "wp_viewporter") != 0 && global(d, "wp_fractional_scale_manager_v1") != 0
@@ -420,7 +435,7 @@ const SEE_THROUGH: u32 = 0
 const OPAQUE: u32 = 1
 
 /// Whether the next picture has to wait.
-fn Way.is_busy(w: Way) -> bool { w.is_new || w.next != 0 || w.leaves.all({ l => l.is_taken }) }
+fn Way.is_busy(w: Way) -> bool { w.is_new || w.is_coming || w.leaves.all({ l => l.is_taken }) }
 
 /// Offers the pixels at the start of a file to the compositor. Answers our number for the picture. `closes`: the file is only for that.
 priv fn share_sheet(mut d: Display, fd: i32, closes: bool, width: u32, height: u32, format: u32) -> u32 {
@@ -432,58 +447,73 @@ priv fn share_sheet(mut d: Display, fd: i32, closes: bool, width: u32, height: u
     buffer
 }
 
-/// Finds a place for the picture that `Display.begin` wants, and has everything there that isn't in it.
+/// Finds the place for a part of the next picture, which `Display.put` fills. With the first one it has everything there that didn't change.
 priv fn begin_leaf(mut d: Display) needs { hemo.Paper, std.os.Libc, Memory } {
     let g = d.drawing
-    let last = d.way.front
-    let i = if d.way.leaves[last].is_taken { 1 - last } else { last }
+    d.drawing.rows = 0
     let k = find(d, g.window) ?? return
     let w = d.windows[k]
-    let (width, new) = (w.width.to_u64(), hemo.ui.Part.of(g.x, g.y, g.width.to_u32(), g.rows.to_u32()))
-    d.drawing.rows = 0
-    if d.way.leaves[i].is_taken { return }
-    if (d.way.leaves[i].width, d.way.leaves[i].height) != (w.width, w.height) {
-        let size = width * w.height.to_u64()
+    let new = hemo.ui.Part.of(g.x, g.y, g.width.to_u32(), g.rows.to_u32())
+    if d.way.fresh.is_empty() && !turn_leaf(mut d, w.width, w.height, new) { return }
+    let i = d.way.front
+    d.way.fresh.push(new)
+    d.way.leaves[1 - i].old = .Some(if d.way.leaves[1 - i].old is .Some(o) { o.with(new) } else { new })
+    let across = w.width.to_u64()
+    d.drawing = Drawing { from: .Some(d.way.leaves[i].sheet.address + (g.y.to_u64() * across + g.x.to_u64()) * 4), across, ..g }
+}
+
+/// Makes one that the compositor doesn't read the front, with what the last one shows. `new` is drawn right after that. Answers whether there
+/// is one.
+priv fn turn_leaf(mut d: Display, width: u32, height: u32, new: hemo.ui.Part) -> bool needs { hemo.Paper, std.os.Libc, Memory } {
+    let last = d.way.front
+    let i = if d.way.leaves[last].is_taken { 1 - last } else { last }
+    if d.way.leaves[i].is_taken { return false }
+    if (d.way.leaves[i].width, d.way.leaves[i].height) != (width, height) {
+        let size = width.to_u64() * height.to_u64()
         if d.way.leaves[i].sheet.fd < 0 { d.way.leaves[i].sheet = hemo.Sheet.new() }
         // Room to grow, so that resizing the window doesn't come back here every time.
-        if d.way.leaves[i].sheet.room < size && !d.way.leaves[i].sheet.grow(size + size / 2) { return }
+        if d.way.leaves[i].sheet.room < size && !d.way.leaves[i].sheet.grow(size + size / 2) { return false }
         if d.way.leaves[i].buffer != 0 { say(mut d, d.way.leaves[i].buffer, DESTROY, []) }
-        d.way.leaves[i].buffer = share_sheet(mut d, d.way.leaves[i].sheet.fd, false, w.width, w.height, OPAQUE)
-        d.way.leaves[i].width = w.width
-        d.way.leaves[i].height = w.height
-        d.way.leaves[i].old = .Some(hemo.ui.Part.of(0, 0, w.width, w.height))
+        d.way.leaves[i].buffer = share_sheet(mut d, d.way.leaves[i].sheet.fd, false, width, height, OPAQUE)
+        d.way.leaves[i].width = width
+        d.way.leaves[i].height = height
+        d.way.leaves[i].old = .Some(hemo.ui.Part.of(0, 0, width, height))
     }
     let (to, from) = (d.way.leaves[i].sheet.address, d.way.leaves[last].sheet.address)
-    let has_all = i != last && (d.way.leaves[last].width, d.way.leaves[last].height) == (w.width, w.height)
+    let has_all = i != last && (d.way.leaves[last].width, d.way.leaves[last].height) == (width, height)
     if has_all && d.way.leaves[i].old is .Some(o) {
         for y in o.y0..o.y1 {
             if y >= new.y0 && y < new.y1 && o.x0 >= new.x0 && o.x1 <= new.x1 { continue }
-            let at = (y.to_u64() * width + o.x0.to_u64()) * 4
+            let at = (y.to_u64() * width.to_u64() + o.x0.to_u64()) * 4
             let _ = Memory.copy(to + at, from + at, (o.x1 - o.x0).to_u64() * 4)
         }
     }
     d.way.leaves[i].old = .None
-    d.way.leaves[1 - i].old = .Some(if d.way.leaves[1 - i].old is .Some(o) { o.with(new) } else { new })
     d.way.front = i
-    d.drawing = Drawing { from: .Some(to + (g.y.to_u64() * width + g.x.to_u64()) * 4), across: width, ..g }
+    true
 }
 
-/// All rows of the picture are there: the window shows it from now on.
-priv fn show_leaf(mut d: Display) {
-    let (g, surface) = (d.drawing, d.way.surface)
-    if std.mem.replace(mut d.way.answers, .None) is .Some(serial) { say(mut d, d.way.shell, 4, [serial]) } // ack_configure
-    if d.way.viewport != 0 {
-        say(mut d, d.way.viewport, 2, [d.way.size.0, d.way.size.1]) // set_destination
-    } else {
-        say(mut d, surface, 8, [d.scale.to_u32()]) // set_buffer_scale
+/// Everything that was drawn since the last time goes to the screen as one picture. Asks when that begins with another one, if somebody wants
+/// to know.
+fn show(mut d: Display) {
+    let (parts, surface, i) = (std.mem.take(mut d.way.fresh), d.way.surface, d.way.front)
+    let asks = d.way.next == 0 && (!parts.is_empty() || d.way.wants_beat && !d.way.is_new)
+    if asks { d.way.next = get_from(mut d, surface, 3, .Drawn, []) } // frame
+    if !parts.is_empty() {
+        if std.mem.replace(mut d.way.answers, .None) is .Some(serial) { say(mut d, d.way.shell, 4, [serial]) } // ack_configure
+        if d.way.viewport != 0 {
+            say(mut d, d.way.viewport, 2, [d.way.size.0, d.way.size.1]) // set_destination
+        } else {
+            say(mut d, surface, 8, [d.scale.to_u32()]) // set_buffer_scale
+        }
+        d.way.leaves[i].is_taken = true
+        say(mut d, surface, 1, [d.way.leaves[i].buffer, 0, 0]) // attach
+        for p in parts { say(mut d, surface, 9, [p.x0, p.y0, p.x1 - p.x0, p.y1 - p.y0]) } // damage_buffer
+        d.way.is_coming = true
+        d.way.patience = 0
+        d.due = 0
     }
-    d.way.leaves[d.way.front].is_taken = true
-    say(mut d, surface, 1, [d.way.leaves[d.way.front].buffer, 0, 0]) // attach
-    say(mut d, surface, 9, [g.x, g.y, g.width.to_u32(), g.rows.to_u32()]) // damage_buffer
-    d.way.next = get_from(mut d, surface, 3, .Drawn, []) // frame
-    say(mut d, surface, COMMIT, [])
-    d.way.patience = 0
-    d.due = 0
+    if asks || !parts.is_empty() { say(mut d, surface, COMMIT, []) }
 }
 
 // --- Descriptors --------------------------------------------------------------------------------

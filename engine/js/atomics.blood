@@ -1,6 +1,15 @@
-/// `Atomics`. Nobody shares a buffer with a page, so each operation is the ordinary one, and there
-/// is nobody to wait for.
+/// `Atomics`. All scripts that share a buffer take turns in one thread, so each operation is the ordinary one.
 namespace js
+
+/// Somebody who waits for `Atomics.notify` at a place in shared memory.
+@derive(Copy)
+pub struct Waiter {
+    buffer: Object
+    /// The byte.
+    at: u64
+    /// What `waitAsync` gave.
+    promise: Object
+}
 
 @derive(Copy, Builtins)
 @js.Builtins(length: 3)
@@ -17,6 +26,7 @@ pub enum AtomicsFn {
     Store
     Sub
     @js.Builtins(length: 4) Wait
+    @js.Builtins(length: 4) WaitAsync
     Xor
 }
 
@@ -39,22 +49,34 @@ priv fn atomics_call(mut p: page.Page, f: AtomicsFn, a: Args) -> Value fails { T
         if !x.is_undefined() && !is_whole { fail type_error(mut p, "Atomics.pause argument must be undefined or an integer") }
         return UNDEFINED
     }
-    let v = atomics_view(mut p, x, f is .Notify | .Wait)?
-    if f is .Wait && !p.vm.buffers.cells[v.data].shared { fail type_error(mut p, "${value_text(mut p, x)} is not a shared typed array.") }
+    let v = atomics_view(mut p, x, f is .Notify | .Wait | .WaitAsync)?
+    if f is .Wait | .WaitAsync && !p.vm.buffers.cells[v.data].shared { fail type_error(mut p, "${value_text(mut p, x)} is not a shared typed array.") }
     let before = p.vm.view_room(v) ?? 0
     let i = to_index(mut p, p.vm.arg(a, 1), "Invalid atomic access index")?
     if i >= before { fail range_error(mut p, "Invalid atomic access index") }
+    let place = v.offset.to_u64() + (i << v.kind.shift())
     if f is .Notify {
-        let _ = to_integer(mut p, p.vm.arg(a, 2))?
-        return ZERO
+        let most = if p.vm.arg(a, 2).is_undefined() { std.f64.INFINITY } else { to_integer(mut p, p.vm.arg(a, 2))? }
+        return Value.int(if p.vm.buffers.cells[v.data].shared { notify(mut p, v.data, place, most) } else { 0 })
     }
-    if f is .Wait {
+    if f is .Wait | .WaitAsync {
         let expected = if v.kind == .I64 { to_bigint(mut p, p.vm.arg(a, 2))? } else { Value.num(to_int32(mut p, p.vm.arg(a, 2))?.to_f64()) }
         let time = to_number(mut p, p.vm.arg(a, 3))?
-        let now = p.vm.read_element(v.data, v.offset.to_u64() + (i << v.kind.shift()), v.kind)
-        // shortcut: the time is over at once, let the worker stand still for so long when somebody uses this to sleep
-        if p.opening.kind != .Worker || !(time < std.f64.INFINITY) { fail type_error(mut p, "Atomics.wait cannot be called in this context") }
-        return p.vm.new_str(if p.vm.element_bits(v.kind, now) == p.vm.element_bits(v.kind, expected) { "timed-out" } else { "not-equal" }).value()
+        let now = p.vm.read_element(v.data, place, v.kind)
+        let is_same = p.vm.element_bits(v.kind, now) == p.vm.element_bits(v.kind, expected)
+        let _ = stay(mut p)
+        if f is .Wait {
+            // shortcut: the time is over at once, let the worker stand still for so long when somebody uses this to sleep
+            if p.opening.kind != .Worker || !(time < std.f64.INFINITY) { fail type_error(mut p, "Atomics.wait cannot be called in this context") }
+            return p.vm.new_str(if is_same { "timed-out" } else { "not-equal" }).value()
+        }
+        // NaN waits for as long as it takes, too.
+        let waits = is_same && !(time <= 0.0)
+        let value = if waits { wait_async(mut p, v.buffer, place, time).value() } else { p.vm.new_str(if is_same { "timed-out" } else { "not-equal" }).value() }
+        let o = p.vm.new_object()
+        p.vm.put(o, "async", Value.bool(waits))
+        p.vm.put(o, "value", value)
+        return o.value()
     }
     let given = ZERO
     let other = ZERO
@@ -64,8 +86,7 @@ priv fn atomics_call(mut p: page.Page, f: AtomicsFn, a: Args) -> Value fails { T
     let room = p.vm.view_room(v)
     let .Some(n) = room else { fail out_of_bounds(mut p, "Atomics.${AtomicsFn.name(AtomicsFn.index(f))}") }
     if i >= n { fail range_error(mut p, "Invalid atomic access index") }
-    let at = v.offset.to_u64() + (i << v.kind.shift())
-    let result = if f is .Store { given } else { p.vm.read_element(v.data, at, v.kind) }
+    let result = if f is .Store { given } else { p.vm.read_element(v.data, place, v.kind) }
     let old = p.vm.element_bits(v.kind, result)
     let y = p.vm.element_bits(v.kind, given)
     let bits = match f {
@@ -78,8 +99,41 @@ priv fn atomics_call(mut p: page.Page, f: AtomicsFn, a: Args) -> Value fails { T
         .Load => { return result }
         _ => y
     }
-    for b in 0..(1u64 << v.kind.shift()) { p.vm.buffers.cells[v.data].bytes[at + b] = (bits >> (b * 8)).to_u8() }
+    for b in 0..(1u64 << v.kind.shift()) { p.vm.buffers.cells[v.data].bytes[place + b] = (bits >> (b * 8)).to_u8() }
     result
+}
+
+/// A promise for what comes first: a `notify` at this place, or the end of so many milliseconds.
+priv fn wait_async(mut p: page.Page, buffer: Object, at: u64, ms: f64) -> Object {
+    let promise = new_promise(mut p.vm)
+    p.vm.waiters.push(Waiter { buffer, at, promise })
+    if ms < std.f64.INFINITY {
+        let over = p.vm.new_native_with("", 0, .Data(.WaitOver), promise.value())
+        let _ = web.add_timer(mut p, over.value(), [], ms, false)
+    }
+    promise
+}
+
+priv fn end_wait(mut p: page.Page, promise: Object) {
+    let i = p.vm.waiters.find_index({ w => w.promise == promise }) ?? return
+    let _ = p.vm.waiters.try_remove(i)
+    resolve_promise(mut p, promise, p.vm.new_str("timed-out").value())
+}
+
+/// Wakes the first ones that wait at a place of a buffer, `most` at the most. Answers how many.
+fn notify(mut p: page.Page, cell: u32, at: u64, most: f64) -> u64 {
+    let count: u64 = 0
+    let _ = stay(mut p)
+    for w in std.mem.take(mut p.vm.waiters) {
+        if count.to_f64() >= most || w.at != at || !(p.vm.objs[w.buffer.id].kind is .Buffer(id) && id == cell) {
+            p.vm.waiters.push(w)
+            continue
+        }
+        count += 1
+        // Not before whatever this script still has to do.
+        p.later(.Call { f: p.vm.promise_function(w.promise, false), this: UNDEFINED, args: [p.vm.new_str("ok").value()] })
+    }
+    count
 }
 
 /// The view that `v` is, when it holds whole numbers. `waitable` leaves only the kinds one could

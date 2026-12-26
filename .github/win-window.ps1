@@ -3,12 +3,12 @@ param([string]$Only = '')
 $ErrorActionPreference = 'Continue'
 mkdir out, site -Force | Out-Null
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms
-Add-Type -Path .github\win-hands.cs -ReferencedAssemblies System.Drawing
+Add-Type -Path .github\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
 [Hands]::Sharp()
 @'
 <!doctype html><html lang=en><title>Tasks</title><style>body { font: 16px system-ui; margin: 24px } p { margin: 6px 0 } .long { height: 3000px; background: linear-gradient(#fff, #9cf) }</style>
 <h1 onclick="this.requestPointerLock()">Tasks</h1><form onsubmit="event.preventDefault(); done.textContent = n.value; n.value = ''"><input id=n aria-label=New> <button>Add</button> <b id=done></b></form>
-<textarea id=t cols=40 rows=3></textarea> <button onclick="document.documentElement.requestFullscreen()">Fill the screen</button> <a href="/second.html">A link</a> <a href="/second.html" download=second.txt>Keep it</a> <a href="mailto:me@example.com">Write</a>
+<textarea id=t cols=40 rows=3></textarea> <button onclick="document.documentElement.requestFullscreen()">Fill the screen</button> <a href="/second.html">A link</a> <a href="/second.html" download=second.txt>Keep it</a> <a href="mailto:me@example.com">Write</a> <input type=file id=pick multiple>
 <p style="font-size: 32px">&#x1F600; Gr&uuml;&szlig;e, &#x65E5;&#x672C;&#x8A9E;</p><div class=long></div>
 <script>
 // The title of the window tells what the page has heard.
@@ -17,6 +17,13 @@ const say = text => { last.push(text); last = last.slice(-6); clearTimeout(told)
 const mods = e => ['ctrl', 'alt', 'shift', 'meta'].filter(m => e[m + 'Key']).join('+')
 for (const type of ['keydown', 'keyup', 'mousedown', 'mouseup', 'contextmenu', 'compositionstart', 'compositionend', 'paste', 'copy']) addEventListener(type, e => say(`${type} ${e.key ?? e.button ?? e.data ?? ''}${e.code ? '/' + e.code : ''} ${mods(e)}`.trim()), true)
 addEventListener('wheel', e => say(`wheel ${e.deltaX},${e.deltaY} ${mods(e)}`.trim()))
+addEventListener('paste', async e => {
+  const file = e.clipboardData.files[0], picture = file && await createImageBitmap(file)
+  say([...e.clipboardData.types].join(',') + (picture ? ` ${file.name} ${picture.width}x${picture.height}` : ` <${e.clipboardData.getData('text/html')}>`))
+})
+for (const type of ['dragenter', 'drop']) addEventListener(type, async e => { e.preventDefault(); say(`${type} ${[...e.dataTransfer.types]} ${e.dataTransfer.getData('text')}${(await Promise.all([...e.dataTransfer.files].map(async f => f.name + ':' + await f.text()))).join()}`) })
+addEventListener('dragover', e => e.preventDefault())
+pick.onchange = async () => say('picked ' + (await Promise.all([...pick.files].map(async f => f.name + ':' + (await f.text()).trim()))).join())
 for (const type of ['scroll', 'resize', 'fullscreenchange', 'focus', 'blur']) addEventListener(type, () => say(type))
 document.addEventListener('visibilitychange', () => say(document.visibilityState))
 document.addEventListener('pointerlockchange', () => say(document.pointerLockElement ? 'held' : 'free'))
@@ -46,6 +53,21 @@ if (part Typing) {
     Set-Clipboard 'from elsewhere'; hands key ctrl+v; title pasted
     hands key enter type 'one two' key home type '<' key end type '>' key ctrl+left type '_'; title 'ends of lines'
     hands key num7 key shift+a key f13 key pause; title 'keys of all sorts'
+}
+if (part Clipboard) {
+    $clip = [System.Windows.Forms.Clipboard]
+    hands key escape click 500 640 key ctrl+a key ctrl+c wait 500; "text: $($clip::GetText().Substring(0, 60) -replace "`r`n", '\r\n')"; "html: $($clip::GetText('Html') -replace "`r?`n", ' ' | ForEach-Object { $_.Substring(0, 300) })"
+    $data = New-Object System.Windows.Forms.DataObject; $data.SetText('bold'); $data.SetText("Version:0.9`r`nStartHTML:0000000105`r`nEndHTML:0000000160`r`nStartFragment:0000000105`r`nEndFragment:0000000116`r`n<b>bold</b>", 'Html'); $clip::SetDataObject($data, $true)
+    hands click 100 230 key ctrl+v; title 'text with HTML'
+    $clip::SetImage((New-Object System.Drawing.Bitmap 30, 20)); hands key ctrl+v wait 400; title 'a picture'
+    hands move 500 640 right 500 640 wait 500 key escape
+}
+if (part Files) {
+    'one' | Set-Content out\one.txt -Encoding ascii; 'two' | Set-Content 'out\two words.txt' -Encoding ascii
+    hands click 720 230 wait 2000; shot 'file-dialog'; hands type "$PWD\out\one.txt" key enter wait 1000; title 'a file'
+    hands click 720 230 wait 2000 type "`"$PWD\out\one.txt`" `"$PWD\out\two words.txt`"" key enter wait 1000; title 'two files'
+    [Hands]::Drop(@("$PWD\out\one.txt", "$PWD\out\two words.txt"), $null, 400, 500); Start-Sleep 1; title 'dropped files'; shot 'after-drop'
+    [Hands]::Drop($null, 'some text', 400, 500); Start-Sleep 1; title 'a dropped text'
 }
 if (part Mouse) {
     hands move 500 500 wheel 0 -120 wait 600; title 'a notch'; hands wheel 0 360 wait 600; title 'and back'

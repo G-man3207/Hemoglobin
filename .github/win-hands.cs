@@ -11,6 +11,7 @@ using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using System.Windows.Forms;
 
 public static class Hands {
     [StructLayout(LayoutKind.Sequential)] struct Mouse { public int x, y; public uint data, flags, time; public IntPtr more; }
@@ -121,4 +122,18 @@ public static class Hands {
         }
     }
     static Rectangle held;
+    /// Drags files or a text from a window of another program to a place in ours.
+    public static void Drop(string[] files, string text, int nx, int ny) {
+        var r = Place();
+        var form = new Form { Text = "Another program", FormBorderStyle = FormBorderStyle.None, StartPosition = FormStartPosition.Manual, Bounds = new Rectangle(0, 0, 60, 60), TopMost = true };
+        var data = files == null ? new DataObject(DataFormats.UnicodeText, text) : new DataObject(DataFormats.FileDrop, files);
+        form.MouseDown += (o, e) => { Console.WriteLine("dropped with effect " + form.DoDragDrop(data, DragDropEffects.Copy | DragDropEffects.Link)); form.Close(); };
+        form.Shown += (o, e) => new Thread(() => {
+            SetCursorPos(30, 30); Thread.Sleep(300); Press(2);
+            for (int i = 1; i <= 20; i++) { SetCursorPos(30 + (r.Left + nx - 30) * i / 20, 30 + (r.Top + ny - 30) * i / 20); Press(1); Thread.Sleep(20); }
+            Thread.Sleep(300); Press(4);
+        }).Start();
+        Application.Run(form);
+        SetForegroundWindow(Ours());
+    }
 }

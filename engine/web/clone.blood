@@ -55,12 +55,12 @@ const C_WIDE_RESIZABLE: u8 = 28
 
 /// Classes of built-in scripts whose objects can be copied: the part, the class, and the functions of the part
 /// that take one to pieces and make one of them.
-priv const OURS: [(str, str, str, str); 11] = [
+priv const OURS: [(str, str, str, str); 12] = [
     ("canvas", "ImageData", "imageParts", "imageOf"), ("blob", "FileList", "filesOf", "makeFileList"), ("crypto", "CryptoKey", "keyParts", "keyOf"),
     ("geometry", "DOMPoint", "partsOf", "pointFrom"), ("geometry", "DOMPointReadOnly", "partsOf", "fixedPointFrom"), ("geometry", "DOMMatrix", "partsOf", "matrixFrom"),
     ("geometry", "DOMMatrixReadOnly", "partsOf", "fixedMatrixFrom"), ("geometry", "DOMQuad", "partsOf", "quadFrom"),
     ("files", "FileSystemFileHandle", "handleParts", "handleFrom"), ("files", "FileSystemDirectoryHandle", "handleParts", "handleFrom"),
-    ("wasm", "Module", "moduleParts", "moduleFrom"),
+    ("wasm", "Module", "moduleParts", "moduleFrom"), ("canvas", "OffscreenCanvas", "canvasParts", "canvasFrom"),
 ]
 
 /// Work that is left to do while packing.
@@ -165,6 +165,29 @@ priv fn pack_text(mut p: page.Page, s: js.Str, mut out: Vec<u8>) {
     for u in units { out.push_u16_le(u) }
 }
 
+/// Colours as bytes, and back. Workers send whole pictures, 60 a second.
+priv fn color_bytes(colors: [u32]) -> Vec<u8> {
+    let out = Vec.filled<u8>(colors.len() * 4, 0)
+    let i: u64 = 0
+    while i + 8 <= colors.len() {
+        std.simd.u32x8.store(std.simd.u32x8.load_slice(colors, i), mut out, i * 4)
+        i += 8
+    }
+    for k in i..colors.len() { std.bytes.store_u32_le_slice(mut out, k * 4, colors[k]) }
+    out
+}
+
+priv fn colors_in(bytes: [u8]) -> Vec<u32> {
+    let out = Vec.filled<u32>(bytes.len() / 4, 0)
+    let i: u64 = 0
+    while i + 8 <= out.len() {
+        std.simd.u32x8.store_slice(std.simd.u32x8.load(bytes, i * 4), mut out, i)
+        i += 8
+    }
+    for k in i..out.len() { out[k] = std.bytes.load_u32_le(bytes, k * 4) }
+    out
+}
+
 priv fn pack_number(x: f64, mut out: Vec<u8>) {
     out.push(C_NUMBER)
     out.push_u64_le(x.to_bits())
@@ -206,13 +229,14 @@ priv fn pack_object(
     }
     let whole = o.value()
     match p.vm.objs[o.id].kind {
-        .Plain | .Arguments(_) => {
+        .Plain | .Arguments(_) | .Host { class: TARGET, .. } => {
             if our_parts(mut p, o)? is .Some((i, parts)) {
                 out.bytes.push(C_OURS)
                 out.bytes.push(i.to_u8())
                 work.push(.Value(parts))
                 return
             }
+            if !(p.vm.objs[o.id].kind is .Plain | .Arguments(_)) { fail not_cloneable(mut p, whole) }
             out.bytes.push(C_OBJECT)
             work.push(.Props { o, keys: clone_keys(mut p, o)?, at: 0 })
         }
@@ -304,8 +328,7 @@ priv fn pack_object(
             // 2 is one whose colours have no alpha in them.
             let plain = p.web.api.drawing.plain.get_view(id)
             out.bytes.push(if plain is .Some(_) { 2 } else if b.opaque { 1 } else { 0 })
-            let colors: [u32] = if plain is .Some(all) { all.view_of() } else { b.pixels.view_of() }
-            for c in colors { out.bytes.push_u32_le(c) }
+            out.bytes.push_bytes(color_bytes(if plain is .Some(all) { all.view_of() } else { b.pixels.view_of() }))
         }
         .Host { class: RECT, .. } => {
             out.bytes.push(C_RECT)
@@ -522,14 +545,14 @@ priv fn unpack_object(mut p: page.Page, mut r: std.bytes.Reader, tag: u8) -> Opt
         C_SET => (new_table(mut p, false), .Set, r.u32_le()?)
         C_BUFFER => {
             let n = r.u32_le()?
-            let bytes = r.take(n.to_u64())?.to_vec()
+            let bytes = copy_bytes(r.take(n.to_u64())?)
             (p.vm.new_buffer(move bytes), .Props, 0)
         }
         C_RESIZABLE | C_WIDE_RESIZABLE => {
             let max = if tag == C_WIDE_RESIZABLE { r.u64_le()? } else { r.u32_le()?.to_u64() }
             let n = r.u32_le()?.to_u64()
             if n > max || max > (if tag == C_WIDE_RESIZABLE { wasm.MAX_PAGES * 65536 } else { js.MAX_BUFFER }) { return .None }
-            let bytes = r.take(n)?.to_vec()
+            let bytes = copy_bytes(r.take(n)?)
             let o = p.vm.new_buffer(move bytes)
             if p.vm.objs[o.id].kind is .Buffer(id) { p.vm.buffers.cells[id].max = max }
             (o, .Props, 0)
@@ -550,7 +573,7 @@ priv fn unpack_object(mut p: page.Page, mut r: std.bytes.Reader, tag: u8) -> Opt
         C_BOXED => (p.vm.new_object(), .Boxed, 1)
         C_BLOB => {
             let n = r.u32_le()?
-            let bytes = r.take(n.to_u64())?.to_vec()
+            let bytes = copy_bytes(r.take(n.to_u64())?)
             let o = p.vm.new_object()
             p.vm.objs[o.id].items = [new_bytes(mut p, move bytes)]
             (o, .Blob, 3)
@@ -560,10 +583,14 @@ priv fn unpack_object(mut p: page.Page, mut r: std.bytes.Reader, tag: u8) -> Opt
             let (width, height, kind) = (r.u32_le()?, r.u32_le()?, r.u8()?)
             if width.to_u64() * height.to_u64() > MAX_BOARD { return .None }
             let bytes = r.take(width.to_u64() * height.to_u64() * 4)?
-            let pixels = [std.bytes.load_u32_le(bytes, i * 4) for i in 0..bytes.len() / 4]
+            let pixels = colors_in(bytes)
             let proto = part_proto(mut p, "canvas", "ImageBitmap")
-            let b = if kind == 2 { multiplied(pixels, width, height) } else { paint.Bitmap { width, height, pixels: pixels.clone(), opaque: kind == 1 } }
-            (new_bitmap(mut p, proto, move b, if kind == 2 { pixels } else { [] }).as_obj(), .Props, 0)
+            let plain: Vec<u32> = []
+            let b = if kind == 2 {
+                plain = move pixels
+                multiplied(plain, width, height)
+            } else { paint.Bitmap { width, height, pixels: move pixels, opaque: kind == 1 } }
+            (new_bitmap(mut p, proto, move b, move plain).as_obj(), .Props, 0)
         }
         _ => { return .None }
     })

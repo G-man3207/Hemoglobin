@@ -161,11 +161,15 @@ priv fn read_key(mut p: page.Page, x: Value, start: Object, key: Key, to: u32) f
             }
             if p.vm.is_element_key(holder, key) { break }
         }
-        if p.vm.own_slot(holder, key) is .Some(d) {
-            give_prop(mut p, d.value, d.get, d.flags, x, to)?
+        let shape = p.vm.objs[holder.id].shape
+        let slot = p.vm.find_slot(shape, key)
+        if slot != NO_SLOT {
+            let v = p.vm.slots[p.vm.objs[holder.id].base + slot]
+            let flags = p.vm.shapes[shape].props[slot].flags
+            if flags & ACCESSOR == 0 { p.vm.exec.stack[p.vm.exec.base + to] = v } else { give_prop(mut p, UNDEFINED, p.vm.accessor_desc(v, flags).get, flags, x, to)? }
             return
         }
-        holder = p.vm.proto_of(holder)
+        holder = p.vm.shapes[shape].proto
     }
     p.vm.exec.stack[p.vm.exec.base + to] = UNDEFINED
 }
@@ -181,6 +185,7 @@ priv fn index_of(k: Value) -> Option<u32> {
 /// `x[k]` into the register `to`, when it isn't simply an element of an array.
 @inline(never)
 priv fn read_item(mut p: page.Page, x: Value, k: Value, to: u32) fails { Throw } {
+    if x.is_obj() && k.is_str() && p.vm.strs[k.as_str().id].key != NO_KEY { return read_key(mut p, x, x.as_obj(), p.vm.strs[k.as_str().id].key, to)? }
     if index_of(k) is .Some(i) {
         if x.is_str() && i < p.vm.str_len(x.as_str()) {
             let u = p.vm.unit(x.as_str(), i.to_u64())
@@ -188,7 +193,7 @@ priv fn read_item(mut p: page.Page, x: Value, k: Value, to: u32) fails { Throw }
             return
         }
         if x.is_obj() && p.vm.objs[x.index()].kind is .View(v) && v.kind != .Data {
-            let element = p.vm.view_peek(v, i.to_u64())
+            let element = peek_view(p.vm.buffers, v, i.to_u64())
             p.vm.exec.stack[p.vm.exec.base + to] = if element == EMPTY { view_get(mut p, x.as_obj(), i.to_u64()) } else { element }
             return
         }
@@ -233,21 +238,15 @@ priv fn write_prop(mut p: page.Page, x: Value, more: u64, v: Value, strict: bool
     let at = more >> 32
     if x.is_obj() {
         let o = x.as_obj()
-        let c = p.vm.exec.caches[at]
-        let flags = p.vm.objs[o.id].flags
-        // The cache knows which shape the property leads to.
-        if p.vm.objs[o.id].shape == c.shape && c.holder.is_some() && c.epoch == p.vm.epoch && flags & (EXTENSIBLE | USED_AS_PROTO | LAZY) == EXTENSIBLE {
-            p.vm.reserve_slots(o, c.slot.to_u64() + 1)
-            p.vm.objs[o.id].shape = c.holder.id
-            p.vm.slots[p.vm.objs[o.id].base + c.slot] = v
-            return
-        }
-        if write_direct(mut p, o, key, v, at) { return }
+        if p.vm.add_known(o, p.vm.exec.caches[at], v) || write_direct(mut p, o, key, v, at) { return }
     }
     write_key(mut p, x, key, v, strict)?
 }
 
-/// `o.key = v` when that is nothing but a slot, and fills the cache. Answers whether it was.
+/// For code without a cache of its own.
+const UNCACHED: u64 = std.u64.MAX
+
+/// `o.key = v` when that is nothing but a slot, and fills the cache `at`. Answers whether it was.
 priv fn write_direct(mut p: page.Page, o: Object, key: Key, v: Value, at: u64) -> bool {
     if p.vm.hides_names(o) || key == Name.Length.key() { return false }
     let shape = p.vm.objs[o.id].shape
@@ -255,7 +254,7 @@ priv fn write_direct(mut p: page.Page, o: Object, key: Key, v: Value, at: u64) -
     if slot != NO_SLOT {
         if p.vm.shapes[shape].props[slot].flags & (WRITABLE | ACCESSOR) != WRITABLE { return false }
         p.vm.slots[p.vm.objs[o.id].base + slot] = v
-        p.vm.exec.caches[at] = Cache { shape, slot, holder: NO_OBJECT, epoch: 0 }
+        if at != UNCACHED { p.vm.exec.caches[at] = Cache { shape, slot, holder: NO_OBJECT, epoch: 0 } }
         return true
     }
     if p.vm.objs[o.id].flags & (EXTENSIBLE | LAZY) != EXTENSIBLE { return false }
@@ -265,14 +264,27 @@ priv fn write_direct(mut p: page.Page, o: Object, key: Key, v: Value, at: u64) -
         if p.vm.find_slot(p.vm.objs[up.id].shape, key) != NO_SLOT { return false }
         up = p.vm.proto_of(up)
     }
-    let epoch = p.vm.epoch
-    p.vm.add_prop(o, key, v, OPEN)
-    let next = p.vm.objs[o.id].shape
-    if !p.vm.shapes[shape].owned && !p.vm.shapes[next].owned && p.vm.epoch == epoch {
-        let last = (p.vm.shapes[next].props.len() - 1).to_u32()
-        p.vm.exec.caches[at] = Cache { shape, slot: last, holder: Object { id: next }, epoch }
-    }
+    p.vm.add_remembered(o, key, v, at)
     true
+}
+
+/// Adds a property when the cache knows which shape it leads to.
+@inline(always)
+priv fn Vm.add_known(mut vm: Vm, o: Object, c: Cache, v: Value) -> bool {
+    if vm.objs[o.id].shape != c.shape || c.holder.is_none() || c.epoch != vm.epoch || vm.objs[o.id].flags & (EXTENSIBLE | USED_AS_PROTO | LAZY) != EXTENSIBLE { return false }
+    vm.reserve_slots(o, c.slot.to_u64() + 1)
+    vm.objs[o.id].shape = c.holder.id
+    vm.slots[vm.objs[o.id].base + c.slot] = v
+    true
+}
+
+/// `add_prop` for an ordinary property, and tells the cache about it.
+priv fn Vm.add_remembered(mut vm: Vm, o: Object, key: Key, v: Value, at: u64) {
+    let (shape, epoch) = (vm.objs[o.id].shape, vm.epoch)
+    vm.add_prop(o, key, v, OPEN)
+    let next = vm.objs[o.id].shape
+    if at == UNCACHED || vm.shapes[shape].owned || vm.shapes[next].owned || vm.epoch != epoch { return }
+    vm.exec.caches[at] = Cache { shape, slot: (vm.shapes[next].props.len() - 1).to_u32(), holder: Object { id: next }, epoch }
 }
 
 /// `x[key] = v` by the letter of the standard, except that setters of scripts get a frame.
@@ -334,10 +346,11 @@ priv fn write_error(mut p: page.Page, x: Value, key: Key) -> Throw {
 /// `x[k] = v` when it isn't simply an element of an array.
 @inline(never)
 priv fn write_item(mut p: page.Page, x: Value, k: Value, v: Value, strict: bool) fails { Throw } {
+    if x.is_obj() && k.is_str() && p.vm.strs[k.as_str().id].key != NO_KEY && write_direct(mut p, x.as_obj(), p.vm.strs[k.as_str().id].key, v, UNCACHED) { return }
     if x.is_obj() && index_of(k) is .Some(i) {
         if p.vm.put_element(x.as_obj(), i.to_u64(), v) { return }
         if p.vm.objs[x.index()].kind is .View(w) && w.kind != .Data {
-            if !v.is_num() || !p.vm.view_poke(w, i.to_u64(), v.as_num()) { view_set(mut p, x.as_obj(), i.to_u64(), v)? }
+            if !v.is_num() || !poke_view(mut p.vm.buffers, w, i.to_u64(), v.as_num()) { view_set(mut p, x.as_obj(), i.to_u64(), v)? }
             return
         }
     }
@@ -610,11 +623,13 @@ pub fn Vm.make_object(mut vm: Vm, literal: u64, from: u32) -> Object {
         for i in 0..n { shape = vm.step(shape, vm.exec.literals[literal].names[i], OPEN) }
         vm.exec.literals[literal].shape = shape
     }
-    let o = vm.new_object()
+    let o = vm.add_cell(shape, EXTENSIBLE)
+    vm.objs[o.id].kind = .Plain
     vm.reserve_slots(o, n)
-    vm.objs[o.id].shape = shape
     let base = vm.objs[o.id].base.to_u64()
-    for i in 0..n { vm.slots[base + i] = vm.exec.stack[from.to_u64() + i] }
+    let values: [Value] = vm.exec.stack.slice(from.to_u64(), from.to_u64() + n)
+    let slots: [Value] = vm.slots.slice_mut(base, base + n)
+    for i in 0..n { slots[i] = values[i] }
     o
 }
 
@@ -623,10 +638,11 @@ priv fn put_prop(mut p: page.Page, x: Value, more: u64, v: Value) fails { Throw 
     let key = Key { bits: more.to_u32() }
     let o = x.as_obj()
     if p.vm.objs[o.id].kind is .Plain && p.vm.objs[o.id].flags & EXTENSIBLE != 0 {
+        if p.vm.add_known(o, p.vm.exec.caches[more >> 32], v) { return }
         let shape = p.vm.objs[o.id].shape
         let slot = p.vm.find_slot(shape, key)
         if slot == NO_SLOT {
-            p.vm.add_prop(o, key, v, OPEN)
+            p.vm.add_remembered(o, key, v, more >> 32)
             return
         }
         // `{ ...state, x: 1 }`

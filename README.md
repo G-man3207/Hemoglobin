@@ -62,7 +62,7 @@ Every command prints what an agent, or a person at a terminal, wants to know nex
     ~ 3 left (was 2)
     sent: POST /api/todos 201
 
-- Answers tell what is new since the last one: `+` came, `-` went, and `~` is different now, also in frames and in the page around a frame. Of a page that you come back to, or load again, only what is different is told; `snapshot` shows all of it. Where the focus went is told when it isn't where the command was, and what showed only until an answer came as `meanwhile: Loading…`.
+- Answers tell what is new since the last one: `+` came, `-` went, and `~` is different now, also in frames and in the page around a frame. Of a page that you come back to, or load again, only what is different is told; `snapshot` shows all of it. Where the focus went is told when it isn't where the command was, and what showed only until an answer came as `meanwhile: Loading…`. Of long lists only the first lines and the last one are told.
 - `e1` is a reference. It never means another thing later, and stays when the page makes the same thing anew. Commands also take a name or a text as answers have it, such as `Add` or `'button "Add"'`, a CSS selector, or a point of a screenshot such as `120,300`. What the page doesn't have they look for in its frames.
 - What looks like the row of a table is told as one, whatever it is made of: `row: Tea | 2 € | button "Pay" e7`. So are short items of lists, and boxes of one kind: `item: Tea | 4.5 of 5`.
 - Actions go the way of a real mouse and keyboard. What a person couldn't click, because it is hidden, disabled or covered, is refused with the reason.

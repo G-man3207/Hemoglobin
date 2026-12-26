@@ -14,16 +14,10 @@ priv fn begin_call(mut p: page.Page, at: u32, count: u32, to: u32, kind: FrameKi
     begin_other(mut p, at, count, to, kind)?
 }
 
-/// The same for a function of a script, when the interpreter calls. Answers where that starts. To read `base` back
-/// from where it has just been written would take longer than the rest.
-@inline(never)
-priv fn enter(mut p: page.Page, f: Value, g: Func, at: u32, count: u32, to: u32, base: u32) -> u32 fails { Throw } {
-    push_frame(mut p, f, g, at, count, UNDEFINED, to, .Plain, base)?
-    p.vm.exec.pc
-}
-
-/// Makes the frame for a function of a script.
+/// Makes the frame for a function of a script. `base` is that of the caller: to read it back from where it has just been written would
+/// take longer than the rest.
 @inline(always)
+@overflow(wrap)
 priv fn push_frame(
     mut p: page.Page, f: Value, g: Func, at: u32, count: u32, new_target: Value, to: u32, kind: FrameKind, base: u32,
 ) fails { Throw } {
@@ -35,8 +29,9 @@ priv fn push_frame(
     let top = at + c.registers
     if top + STACK_RESERVE > STACK_SIZE.to_u32() || p.vm.exec.frames.len() >= MAX_FRAMES { fail overflow_error(mut p) }
     // Arguments that are missing, and variables.
-    for i in (at + FIRST_PARAMETER + std.num.min(count, c.params))..(at + c.filled) { p.vm.exec.stack[i] = UNDEFINED }
-    p.vm.exec.stack[at] = Value.obj(g.scope)
+    let registers: [Value] = p.vm.exec.stack.slice_mut(at.to_u64(), top.to_u64())
+    for i in (FIRST_PARAMETER + std.num.min(count, c.params))..c.filled { registers[i] = UNDEFINED }
+    registers[SCOPE_REGISTER] = Value.obj(g.scope)
     let (here, there) = (p.vm.realm, p.vm.objs[f.index()].realm)
     p.vm.exec.frames.push(Frame { code: g.code, f: f.as_obj(), pc: p.vm.exec.pc, base, top: p.vm.exec.top, to, kind, realm: here })
     p.vm.exec.callee = f
@@ -52,7 +47,10 @@ priv fn push_frame(
 @inline(always)
 priv fn call_there(mut p: page.Page, f: Value, g: NativeFunc, this: Value, a: Args) -> Value fails { Throw } {
     let (here, there) = (p.vm.realm, p.vm.objs[f.index()].realm)
-    if there != here { turn(mut p, there) }
+    if there != here {
+        if g.call is .Web(getter) && web.read_event(p, getter, this) is .Some(v) { return v }
+        turn(mut p, there)
+    }
     let r = try call_native(mut p, g.call, this, a)
     if there != here { turn(mut p, here) }
     r?
@@ -73,7 +71,16 @@ priv fn begin_other(mut p: page.Page, first: u32, n: u32, to: u32, kind: FrameKi
                 return
             }
             .Native(g) => {
-                let special = p.vm.objs[f.index()].quick == .Special
+                let quick = p.vm.objs[f.index()].quick
+                let special = quick == .Special
+                // `f.call(..)` led to one of these.
+                if at != first && quick != .None && !special {
+                    let v = quick_call(mut p.vm, quick, at.to_u64(), count.to_u64())
+                    if v != EMPTY {
+                        give(mut p, v, UNDEFINED, to, kind)?
+                        return
+                    }
+                }
                 if special && g.call is .Run(.Method(.Call)) {
                     // `f.call(this, x)`: everything is in place already, one further.
                     if count == 0 { p.vm.exec.stack[at + 2] = UNDEFINED } else { count -= 1 }
@@ -243,6 +250,7 @@ priv fn give(mut p: page.Page, v: Value, this: Value, to: u32, kind: FrameKind) 
             take_step(mut p, v, this)?
             return false
         }
+        .Each => { return take_element(mut p, v)? }
     }
     if to == NOWHERE {
         p.vm.exec.result = r
@@ -252,24 +260,85 @@ priv fn give(mut p: page.Page, v: Value, this: Value, to: u32, kind: FrameKind) 
     false
 }
 
+/// `Op.Each`: calls the function for the next element, or ends the call of the method. Answers like `give`.
+priv fn next_element(mut p: page.Page) -> bool fails { Throw } {
+    let w = p.vm.exec.code[p.vm.exec.pc - 1]
+    let how = Each.at(operand_c(w))
+    let s = p.vm.exec.base.to_u64() + operand_b(w)
+    let (f, o, i) = (p.vm.exec.stack[s + EACH_FUNCTION], p.vm.exec.stack[s + EACH_ARRAY], p.vm.exec.stack[s + EACH_INDEX])
+    if i.as_num() >= p.vm.exec.stack[s + EACH_LENGTH].as_num() {
+        return end_call(mut p, match how {
+            .ForEach | .Find => UNDEFINED
+            .FindIndex => Value.num(-1.0)
+            .Every => TRUE
+            .Some => FALSE
+            .Filter | .Map => p.vm.exec.stack[s + EACH_RESULT]
+            .Reduce => p.vm.objs[p.vm.exec.stack[s + EACH_RESULT].index()].items[0]
+        })?
+    }
+    let at = i.as_num().to_u64()
+    let x = if p.vm.objs[o.index()].kind is .Array && at < p.vm.objs[o.index()].items.len() { p.vm.objs[o.index()].items[at] } else { EMPTY }
+    // A builtin, too, is for the script behind the instruction.
+    let .Function(g) = (if x == EMPTY { Kind.Free } else { p.vm.objs[f.index()].kind }) else {
+        p.vm.exec.stack[p.vm.exec.base.to_u64() + operand_a(w)] = i
+        return false
+    }
+    p.vm.exec.stack[s + EACH_ELEMENT] = x
+    let to = p.vm.exec.top
+    p.vm.exec.stack[to] = f
+    p.vm.exec.stack[to + 1] = p.vm.exec.stack[s + EACH_THIS]
+    let first = to + FIRST_PARAMETER
+    if how == .Reduce {
+        p.vm.exec.stack[first] = p.vm.objs[p.vm.exec.stack[s + EACH_RESULT].index()].items[0]
+        first += 1
+    }
+    p.vm.exec.stack[first] = x
+    p.vm.exec.stack[first + 1] = i
+    p.vm.exec.stack[first + 2] = o
+    push_frame(mut p, f, g, to, first + 3 - to - FIRST_PARAMETER, UNDEFINED, 0, .Each, p.vm.exec.base)?
+    false
+}
+
+/// The same after the function has answered `v` for an element.
+priv fn take_element(mut p: page.Page, v: Value) -> bool fails { Throw } {
+    let w = p.vm.exec.code[p.vm.exec.pc - 1]
+    let s = p.vm.exec.base.to_u64() + operand_b(w)
+    let (i, x) = (p.vm.exec.stack[s + EACH_INDEX], p.vm.exec.stack[s + EACH_ELEMENT])
+    let how = Each.at(operand_c(w))
+    match how {
+        .ForEach => {}
+        .Map => put_item(mut p, p.vm.exec.stack[s + EACH_RESULT].as_obj(), i, v)?
+        .Reduce => { p.vm.objs[p.vm.exec.stack[s + EACH_RESULT].index()].items[0] = v }
+        _ => if p.vm.to_bool(v) != (how == .Every) {
+            if how != .Filter { return end_call(mut p, match how { .Every => FALSE, .Some => TRUE, .Find => x, _ => i })? }
+            let out = p.vm.exec.stack[s + EACH_RESULT].as_obj()
+            put_item(mut p, out, Value.int(p.vm.array_length(out)), x)?
+        }
+    }
+    p.vm.exec.stack[s + EACH_INDEX] = Value.num(i.as_num() + 1.0)
+    next_element(mut p)?
+}
+
 /// Ends the innermost call with a result. Answers whether Blood code waited for that.
 @inline(never)
 priv fn end_call(mut p: page.Page, v: Value) -> bool fails { Throw } {
     let this = p.vm.exec.stack[p.vm.exec.base + THIS_REGISTER]
-    let f = pop_frame(mut p)
-    give(mut p, v, this, f.to, f.kind)?
+    let (to, kind) = pop_frame(mut p)
+    give(mut p, v, this, to, kind)?
 }
 
-/// Goes back to the caller.
-fn pop_frame(mut p: page.Page) -> Frame {
+/// Goes back to the caller. Answers where it wants the result, and what the call was for.
+fn pop_frame(mut p: page.Page) -> (u32, FrameKind) {
     let n = p.vm.exec.frames.len() - 1
-    let f = p.vm.exec.frames[n]
+    // One by one. A copy of the whole frame reads in larger pieces than it was written in just before, and for that the processor waits
+    // longer than the rest of a call takes.
+    let (to, kind, realm) = (p.vm.exec.frames[n].to, p.vm.exec.frames[n].kind, p.vm.exec.frames[n].realm)
+    p.vm.exec.pc = p.vm.exec.frames[n].pc
+    p.vm.exec.base = p.vm.exec.frames[n].base
+    p.vm.exec.top = p.vm.exec.frames[n].top
     p.vm.exec.frames.truncate(n)
-    p.vm.exec.pc = f.pc
-    p.vm.exec.base = f.base
-    p.vm.exec.top = f.top
-    if f.realm != p.vm.realm { turn(mut p, f.realm) }
-    f
+    if realm != p.vm.realm { turn(mut p, realm) }
+    (to, kind)
 }
 
 /// Who took an exception.
@@ -308,23 +377,23 @@ priv fn unwind(mut p: page.Page, e: Value) -> Unwound {
 
 // --- What goes wrong ----------------------------------------------------------------------------
 
-@inline(never)
+@cold
 priv fn overflow_error(mut p: page.Page) -> Throw { range_error(mut p, "Maximum call stack size exceeded") }
 
-@inline(never)
+@cold
 priv fn class_call_error(mut p: page.Page, f: Value) -> Throw {
     let name = function_name(mut p, f)
     type_error(mut p, "Class constructor $name cannot be invoked without 'new'")
 }
 
 /// `to` is `NOWHERE` when Blood code calls, and then the script says nothing about it.
-@inline(never)
+@cold
 priv fn not_a_function(mut p: page.Page, f: Value, to: u32) -> Throw {
     let what = if to == NOWHERE { value_text(mut p, f) } else { called_text(mut p, f) }
     type_error(mut p, "$what is not a function")
 }
 
-@inline(never)
+@cold
 priv fn not_a_constructor(mut p: page.Page, f: Value, to: u32) -> Throw {
     let what = if to == NOWHERE { value_text(mut p, f) } else { called_text(mut p, f) }
     type_error(mut p, "$what is not a constructor")

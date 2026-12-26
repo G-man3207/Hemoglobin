@@ -56,6 +56,30 @@ priv fn call_there(mut p: page.Page, f: Value, g: NativeFunc, this: Value, a: Ar
     r?
 }
 
+/// Calls an ordinary builtin, with everything in place as for `begin_call`, and puts what it answers into the register `to`.
+@inline(never)
+@overflow(wrap)
+priv fn call_builtin(mut p: page.Page, f: Value, g: NativeFunc, at: u32, count: u32, to: u32) fails { Throw } {
+    let a = Args { base: at + FIRST_PARAMETER, len: count, new_target: UNDEFINED, data: g.data }
+    let top = p.vm.exec.top
+    p.vm.exec.top = std.num.max(top, at + FIRST_PARAMETER + count)
+    let r = try call_there(mut p, f, g, p.vm.exec.stack[at + THIS_REGISTER], a)
+    p.vm.exec.top = top
+    let v = r?
+    if v != EMPTY {
+        p.vm.exec.stack[p.vm.exec.base + to] = v
+        return
+    }
+    p.vm.exec.stack[at] = p.vm.take_heir(g)
+    begin_call(mut p, at, count, to, .Plain)?
+}
+
+/// Who goes on for a builtin that answered `EMPTY`: the script behind it, or the one it just named.
+fn Vm.take_heir(mut vm: Vm, g: NativeFunc) -> Value {
+    let heir = std.mem.replace(mut vm.exec.heir, UNDEFINED)
+    if heir.is_undefined() { g.data } else { heir }
+}
+
 /// Starts a call of anything but a script's function.
 @inline(never)
 priv fn begin_other(mut p: page.Page, first: u32, n: u32, to: u32, kind: FrameKind) fails { Throw } {
@@ -72,7 +96,7 @@ priv fn begin_other(mut p: page.Page, first: u32, n: u32, to: u32, kind: FrameKi
             }
             .Native(g) => {
                 let quick = p.vm.objs[f.index()].quick
-                let special = quick == .Special
+                let special = quick == .Special || quick == .Call
                 // `f.call(..)` led to one of these.
                 if at != first && quick != .None && !special {
                     let v = quick_call(mut p.vm, quick, at.to_u64(), count.to_u64())
@@ -89,8 +113,10 @@ priv fn begin_other(mut p: page.Page, first: u32, n: u32, to: u32, kind: FrameKi
                     continue
                 }
                 if special && g.call is .Run(.Method(.Apply)) {
-                    if !p.vm.is_callable(this) { fail type_error(mut p, "Function.prototype.apply was called on ${value_text(mut p, this)}, which is ${describe_type(p, this)} and not a function") }
+                    let realm = p.vm.objs[f.index()].realm
+                    if !p.vm.is_callable(this) { fail type_error_in(mut p, realm, "Function.prototype.apply was called on ${value_text(mut p, this)}, which is ${describe_type(p, this)} and not a function") }
                     let list = if count > 1 { p.vm.exec.stack[at + 3] } else { UNDEFINED }
+                    if !list.is_obj() && !list.is_nullish() { fail type_error_in(mut p, realm, "CreateListFromArrayLike called on non-object") }
                     if count == 0 { p.vm.exec.stack[at + 2] = UNDEFINED }
                     at += 1
                     count = spread_arguments(mut p, at, list)?
@@ -135,9 +161,7 @@ priv fn begin_other(mut p: page.Page, first: u32, n: u32, to: u32, kind: FrameKi
                 p.vm.exec.top = top
                 let v = r?
                 if v == EMPTY {
-                    // It leaves the work to the script behind it, or to the one it just named.
-                    let heir = std.mem.replace(mut p.vm.exec.heir, UNDEFINED)
-                    p.vm.exec.stack[at] = if heir.is_undefined() { g.data } else { heir }
+                    p.vm.exec.stack[at] = p.vm.take_heir(g)
                     continue
                 }
                 give(mut p, v, UNDEFINED, to, kind)?
@@ -207,7 +231,13 @@ priv fn begin_new(mut p: page.Page, at: u32, n: u32, to: u32, target: Value) fai
                 let derived = p.vm.exec.codes[g.code].flags & CODE_DERIVED != 0
                 let this = if derived { EMPTY } else {
                     let proto = proto_from(mut p, new_target, .Object)?
-                    p.vm.add_obj(proto, .Plain, EXTENSIBLE).value()
+                    let o = p.vm.add_obj(proto, .Plain, EXTENSIBLE)
+                    let room = if p.vm.objs[new_target.obj_or_none().id].kind is .Function(t) { p.vm.exec.codes[t.code].room } else { 0 }
+                    if room != 0 {
+                        p.vm.objs[o.id].base = p.vm.alloc_slots(room)
+                        p.vm.objs[o.id].class = room
+                    }
+                    o.value()
                 }
                 p.vm.exec.stack[at + 1] = this
                 push_frame(mut p, f, g, at, count, new_target, to, .Construct, p.vm.exec.base)?
@@ -238,6 +268,16 @@ priv fn begin_new(mut p: page.Page, at: u32, n: u32, to: u32, target: Value) fai
     }
 }
 
+/// Notes what room an object needed that a constructor has just made, so that the next one gets it at once.
+@inline(always)
+fn Vm.learn_room(mut vm: Vm, code: u32, made: Value) {
+    let class = vm.objs[made.obj_or_none().id].class
+    if class > vm.exec.codes[code].room && class <= MAX_LEARNT { vm.exec.codes[code].room = class }
+}
+
+/// 32 properties. One that needed more may be the only one.
+const MAX_LEARNT: u8 = 4
+
 /// Hands the result of a call to whoever wants it. `this` is what `new` made. Answers whether that
 /// is Blood code.
 priv fn give(mut p: page.Page, v: Value, this: Value, to: u32, kind: FrameKind) -> bool fails { Throw } {
@@ -260,65 +300,6 @@ priv fn give(mut p: page.Page, v: Value, this: Value, to: u32, kind: FrameKind) 
     false
 }
 
-/// `Op.Each`: calls the function for the next element, or ends the call of the method. Answers like `give`.
-priv fn next_element(mut p: page.Page) -> bool fails { Throw } {
-    let w = p.vm.exec.code[p.vm.exec.pc - 1]
-    let how = Each.at(operand_c(w))
-    let s = p.vm.exec.base.to_u64() + operand_b(w)
-    let (f, o, i) = (p.vm.exec.stack[s + EACH_FUNCTION], p.vm.exec.stack[s + EACH_ARRAY], p.vm.exec.stack[s + EACH_INDEX])
-    if i.as_num() >= p.vm.exec.stack[s + EACH_LENGTH].as_num() {
-        return end_call(mut p, match how {
-            .ForEach | .Find => UNDEFINED
-            .FindIndex => Value.num(-1.0)
-            .Every => TRUE
-            .Some => FALSE
-            .Filter | .Map => p.vm.exec.stack[s + EACH_RESULT]
-            .Reduce => p.vm.objs[p.vm.exec.stack[s + EACH_RESULT].index()].items[0]
-        })?
-    }
-    let at = i.as_num().to_u64()
-    let x = if p.vm.objs[o.index()].kind is .Array && at < p.vm.objs[o.index()].items.len() { p.vm.objs[o.index()].items[at] } else { EMPTY }
-    // A builtin, too, is for the script behind the instruction.
-    let .Function(g) = (if x == EMPTY { Kind.Free } else { p.vm.objs[f.index()].kind }) else {
-        p.vm.exec.stack[p.vm.exec.base.to_u64() + operand_a(w)] = i
-        return false
-    }
-    p.vm.exec.stack[s + EACH_ELEMENT] = x
-    let to = p.vm.exec.top
-    p.vm.exec.stack[to] = f
-    p.vm.exec.stack[to + 1] = p.vm.exec.stack[s + EACH_THIS]
-    let first = to + FIRST_PARAMETER
-    if how == .Reduce {
-        p.vm.exec.stack[first] = p.vm.objs[p.vm.exec.stack[s + EACH_RESULT].index()].items[0]
-        first += 1
-    }
-    p.vm.exec.stack[first] = x
-    p.vm.exec.stack[first + 1] = i
-    p.vm.exec.stack[first + 2] = o
-    push_frame(mut p, f, g, to, first + 3 - to - FIRST_PARAMETER, UNDEFINED, 0, .Each, p.vm.exec.base)?
-    false
-}
-
-/// The same after the function has answered `v` for an element.
-priv fn take_element(mut p: page.Page, v: Value) -> bool fails { Throw } {
-    let w = p.vm.exec.code[p.vm.exec.pc - 1]
-    let s = p.vm.exec.base.to_u64() + operand_b(w)
-    let (i, x) = (p.vm.exec.stack[s + EACH_INDEX], p.vm.exec.stack[s + EACH_ELEMENT])
-    let how = Each.at(operand_c(w))
-    match how {
-        .ForEach => {}
-        .Map => put_item(mut p, p.vm.exec.stack[s + EACH_RESULT].as_obj(), i, v)?
-        .Reduce => { p.vm.objs[p.vm.exec.stack[s + EACH_RESULT].index()].items[0] = v }
-        _ => if p.vm.to_bool(v) != (how == .Every) {
-            if how != .Filter { return end_call(mut p, match how { .Every => FALSE, .Some => TRUE, .Find => x, _ => i })? }
-            let out = p.vm.exec.stack[s + EACH_RESULT].as_obj()
-            put_item(mut p, out, Value.int(p.vm.array_length(out)), x)?
-        }
-    }
-    p.vm.exec.stack[s + EACH_INDEX] = Value.num(i.as_num() + 1.0)
-    next_element(mut p)?
-}
-
 /// Ends the innermost call with a result. Answers whether Blood code waited for that.
 @inline(never)
 priv fn end_call(mut p: page.Page, v: Value) -> bool fails { Throw } {
@@ -328,6 +309,7 @@ priv fn end_call(mut p: page.Page, v: Value) -> bool fails { Throw } {
 }
 
 /// Goes back to the caller. Answers where it wants the result, and what the call was for.
+@inline(always)
 fn pop_frame(mut p: page.Page) -> (u32, FrameKind) {
     let n = p.vm.exec.frames.len() - 1
     // One by one. A copy of the whole frame reads in larger pieces than it was written in just before, and for that the processor waits
@@ -383,7 +365,7 @@ priv fn overflow_error(mut p: page.Page) -> Throw { range_error(mut p, "Maximum 
 @cold
 priv fn class_call_error(mut p: page.Page, f: Value) -> Throw {
     let name = function_name(mut p, f)
-    type_error(mut p, "Class constructor $name cannot be invoked without 'new'")
+    type_error_in(mut p, p.vm.objs[f.index()].realm, "Class constructor $name cannot be invoked without 'new'")
 }
 
 /// `to` is `NOWHERE` when Blood code calls, and then the script says nothing about it.

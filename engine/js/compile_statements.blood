@@ -211,7 +211,9 @@ pub fn Compiler.emit_return(mut c: Compiler, r: u32) {
 priv fn Compiler.no_result(mut c: Compiler) { if c.result != NOWHERE { c.special(c.result, SPECIAL_UNDEFINED) } }
 
 pub fn gen_list(mut vm: Vm, mut c: Compiler, a: Ast, list: List) {
+    let held = c.begin_use(a, a.items(list))
     for i in 0..list.len.to_u64() { gen_statement(mut vm, mut c, a, a.items(list)[i]) }
+    if held is .Some(e) { gen_end(mut vm, mut c, a, e, NO_NODE) }
 }
 
 pub fn gen_statement(mut vm: Vm, mut c: Compiler, a: Ast, id: NodeId) {
@@ -336,12 +338,12 @@ priv fn gen_declarator(mut vm: Vm, mut c: Compiler, a: Ast, kind: DeclareKind, i
         let v = c.refs[target.i]
         if kind == .Var {
             if value.is_some() { gen_assign_name(mut vm, mut c, a, target, name, value, NOWHERE) }
-        } else if c.variables[v].captured || c.variables[v].checked {
-            let r = c.temp()
-            gen_named(mut vm, mut c, a, value, name, r)
-            c.init(v, r)
         } else {
-            gen_named(mut vm, mut c, a, value, name, c.variables[v].place)
+            let direct = !c.variables[v].captured && !c.variables[v].checked
+            let r = if direct { c.variables[v].place } else { c.temp() }
+            gen_named(mut vm, mut c, a, value, name, r)
+            if kind is .Using | .AwaitUsing { c.hold(r, kind == .AwaitUsing, a.start(id)) }
+            if !direct { c.init(v, r) }
         }
     } else {
         let r = if kind == .Var { gen_whole(mut vm, mut c, a, value) } else { gen_value(mut vm, mut c, a, value) }
@@ -366,10 +368,11 @@ priv fn gen_if(mut vm: Vm, mut c: Compiler, a: Ast, first: NodeId) {
     c.place(end)
 }
 
-/// Makes a loop the target of the labels right in front of it.
-priv fn Compiler.push_loop(mut c: Compiler, kind: ControlKind, stop: u32, next: u32, register: u32) {
+/// Makes a loop the target of the labels right in front of it, or in front of the scope of a `using` in its head.
+priv fn Compiler.push_loop(mut c: Compiler, kind: ControlKind, stop: u32, next: u32, register: u32, holds: bool = false) {
     let i = c.controls.len()
     let loop_at = i.to_u32()
+    if holds { i -= 1 }
     while i > 0 && c.controls[i - 1].kind == .Label && c.controls[i - 1].next == NOWHERE && c.controls[i - 1].register == 0 {
         i -= 1
         c.controls[i].next = loop_at
@@ -398,13 +401,14 @@ priv fn gen_for(mut vm: Vm, mut c: Compiler, a: Ast, id: NodeId) {
     c.no_result()
     let s = c.refs[id.i]
     c.enter(mut vm, s)
+    let held = c.begin_use(a, [init])
     let saved = c.next
     if a.node(init) is .Declare { .. } { gen_statement(mut vm, mut c, a, init) } else if init.is_some() { gen_effect(mut vm, mut c, a, init) }
     // Functions made in one round keep the variables of that round.
     let cell = if s != 0 && c.scopes[s].slots > 0 { c.scopes[s].register } else { 0u32 }
     if cell != 0 { c.emit(.CopyScope, cell, 0, 0) }
     let (stop, next, start, check) = (c.label(), c.label(), c.label(), c.label())
-    c.push_loop(.Loop, stop, next, 0)
+    c.push_loop(.Loop, stop, next, 0, held.is_some())
     if cond.is_some() { c.jump(check) }
     c.place(start)
     gen_statement(mut vm, mut c, a, body)
@@ -416,6 +420,7 @@ priv fn gen_for(mut vm: Vm, mut c: Compiler, a: Ast, id: NodeId) {
     c.place(stop)
     c.pop_control()
     c.next = saved
+    if held is .Some(e) { gen_end(mut vm, mut c, a, e, NO_NODE) }
     if s != 0 { c.leave() }
 }
 
@@ -466,11 +471,14 @@ priv fn gen_iteration(
     c.goes_to(finished)
     let (handler, caught) = (c.label(), c.temp())
     if kind != .Loop { c.guard(handler, caught) }
+    let held = c.begin_use(a, [left])
+    if held.is_some() { c.hold(v, a.node(left) is .Declare { kind: .AwaitUsing, .. }, a.start(target)) }
     if !direct {
         c.enter(mut vm, s)
         gen_pattern(mut vm, mut c, a, target, v, binds, NO_NODE)
     }
     gen_statement(mut vm, mut c, a, body)
+    if held is .Some(e) { gen_end(mut vm, mut c, a, e, NO_NODE) }
     if s != 0 { c.leave() }
     c.jump(next)
     c.pop_control()
@@ -572,15 +580,30 @@ priv fn gen_case(mut vm: Vm, mut c: Compiler, a: Ast, cond: NodeId, r: u32, labe
     c.next = saved
 }
 
+/// Something with an end that control always comes through: a `try` with `finally`, or the scope of a `using`.
+@derive(Copy)
+priv struct Ending {
+    /// The first of two registers that say how to go on after the end: `GO_ON` and its kin, and a value. Behind them, the scope of a
+    /// `using` has one with what it holds.
+    way: u32
+    block: u32
+    failed: u32
+    /// It waits for what it gets rid of.
+    waits: bool = false
+}
+
+/// From here on every way out leads to the end, which `gen_end` writes.
+priv fn Compiler.begin_ending(mut c: Compiler, registers: u32) -> Ending {
+    let e = Ending { way: c.temps(registers), block: c.label(), failed: c.label() }
+    c.push_control(.Finally, e.block, NOWHERE, e.way)
+    c.guard(e.failed, e.way + 1)
+    e
+}
+
 priv fn gen_try(mut vm: Vm, mut c: Compiler, a: Ast, id: NodeId) {
     let .Try { body, handler, finally } = a.node(id) else { return }
     c.no_result()
-    let way = if finally.is_some() { c.temps(2) } else { 0u32 }
-    let (block, failed) = (c.label(), c.label())
-    if finally.is_some() {
-        c.push_control(.Finally, block, NOWHERE, way)
-        c.guard(failed, way + 1)
-    }
+    let ending: Option<Ending> = if finally.is_some() { .Some(c.begin_ending(2)) } else { .None }
     if a.node(handler) is .Catch { param, body: inner } {
         let (catches, after, caught) = (c.label(), c.label(), c.temp())
         c.push_control(.Guard, NOWHERE, NOWHERE, 0)
@@ -598,16 +621,21 @@ priv fn gen_try(mut vm: Vm, mut c: Compiler, a: Ast, id: NodeId) {
     } else {
         gen_statement(mut vm, mut c, a, body)
     }
-    if finally.is_none() { return }
+    if ending is .Some(e) { gen_end(mut vm, mut c, a, e, finally) }
+}
+
+/// Writes an end: the block `finally`, or without one what gets rid of the things a `using` holds. Then the ways part again.
+priv fn gen_end(mut vm: Vm, mut c: Compiler, a: Ast, e: Ending, finally: NodeId) {
+    let way = e.way
     let control = (c.controls.len() - 1).to_u32()
     c.pop_control()
     let (done, throws) = (c.label(), c.label())
     c.emit(.Int, way, GO_ON, 0)
-    c.jump(block)
-    c.place(failed)
+    c.jump(e.block)
+    c.place(e.failed)
     c.emit(.Int, way, GO_THROW, 0)
-    c.place(block)
-    // The way out of `body` goes on behind the block, where a `try` in the block may have had the same position.
+    c.place(e.block)
+    // The way out of the body goes on behind the block, where a `try` in the block may have had the same position.
     let exits: Vec<(u32, Exit)> = []
     for i in 0..c.exits.len() {
         if c.exits[i].control == control {
@@ -615,13 +643,17 @@ priv fn gen_try(mut vm: Vm, mut c: Compiler, a: Ast, id: NodeId) {
             c.exits[i].control = NOWHERE
         }
     }
-    // The block doesn't change the value of the script unless it is left early.
-    let kept = c.temp()
-    let result = c.result
-    if result != NOWHERE { c.move_to(kept, result) }
-    c.no_result()
-    gen_statement(mut vm, mut c, a, finally)
-    if result != NOWHERE { c.move_to(result, kept) }
+    if finally.is_some() {
+        // The block doesn't change the value of the script unless it is left early.
+        let kept = c.temp()
+        let result = c.result
+        if result != NOWHERE { c.move_to(kept, result) }
+        c.no_result()
+        gen_statement(mut vm, mut c, a, finally)
+        if result != NOWHERE { c.move_to(result, kept) }
+    } else {
+        gen_dispose(mut c, way, e.waits)
+    }
     c.emit(.JumpSameInt, way, GO_ON, 1)
     c.more(0)
     c.goes_to(done)
@@ -638,5 +670,60 @@ priv fn gen_try(mut vm: Vm, mut c: Compiler, a: Ast, id: NodeId) {
     }
     c.place(throws)
     c.emit(.Throw, way + 1, 0, 0)
+    c.place(done)
+}
+
+// --- `using` ------------------------------------------------------------------------------------
+
+/// Begins the scope of what these statements declare, if one of them does it with `using`.
+priv fn Compiler.begin_use(mut c: Compiler, a: Ast, statements: [NodeId]) -> Option<Ending> {
+    let (uses, waits) = (false, false)
+    for id in statements {
+        if a.node(id) is .Declare { kind, .. } {
+            uses = uses || kind == .Using
+            waits = waits || kind == .AwaitUsing
+        }
+    }
+    if !uses && !waits { return .None }
+    let e = c.begin_ending(3)
+    c.special(e.way + 2, SPECIAL_UNDEFINED)
+    .Some(Ending { waits, ..e })
+}
+
+/// Has the scope at hand hold the value in `r`.
+priv fn Compiler.hold(mut c: Compiler, r: u32, waits: bool, at: u32) {
+    let way = c.controls[c.controls.len() - 1].register
+    c.emit(.Int, way, if waits { 0xFFFE } else { 0xFFFF }, 0)
+    c.move_to(way + 1, r)
+    c.mark(at)
+    c.emit(.Using, way + 2, way, 0)
+}
+
+/// Gets rid of what a scope holds. Without `waits` that is one call. Otherwise each comes back with something to wait for, and the next
+/// one hears how that went.
+priv fn gen_dispose(mut c: Compiler, way: u32, waits: bool) {
+    let r = c.temp()
+    if !waits {
+        c.emit(.Using, r, way, 0)
+        return
+    }
+    let t = c.temps(3)
+    for i in 0..3u32 { c.move_to(t + i, way + i) }
+    let (again, failed, done) = (c.label(), c.label(), c.label())
+    c.place(again)
+    c.emit(.Using, r, t, 0)
+    c.emit(.JumpSpecial, r, SPECIAL_UNDEFINED, 1)
+    c.more(0)
+    c.goes_to(done)
+    c.emit(.GetIndex, r, r, 0)
+    c.push_control(.Guard, NOWHERE, NOWHERE, 0)
+    c.guard(failed, t + 1)
+    c.emit(.Await, r, r, 0)
+    c.pop_control()
+    c.emit(.Int, t, GO_ON, 0)
+    c.jump(again)
+    c.place(failed)
+    c.emit(.Int, t, GO_THROW, 0)
+    c.jump(again)
     c.place(done)
 }

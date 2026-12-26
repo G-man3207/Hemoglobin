@@ -1,7 +1,7 @@
-/// `ArrayBuffer` and `DataView`, and numbers as bytes.
+/// `ArrayBuffer`, `SharedArrayBuffer` and `DataView`, and numbers as bytes.
 namespace js
 
-/// The bytes of an ArrayBuffer.
+/// The bytes of an ArrayBuffer or a SharedArrayBuffer.
 @derive(Default)
 pub struct Buffer {
     pub bytes: Vec<u8> = []
@@ -11,6 +11,10 @@ pub struct Buffer {
     pub detached: bool = false
     /// They belong to a WebAssembly memory, so scripts can't send them away.
     pub kept: bool = false
+    /// It is a SharedArrayBuffer, whose object has its length in `items`, unless that can grow. Several objects can stand for those of
+    /// a memory: one for each time that it grew.
+    // shortcut: only this page has it, since pages have no memory in common; that needs a way to map some into two of them
+    pub shared: bool = false
 }
 
 pub const FIXED_LENGTH: u64 = 0xFFFF_FFFF_FFFF_FFFF
@@ -117,6 +121,15 @@ pub fn Vm.new_buffer(mut vm: Vm, move bytes: Vec<u8>) -> Object {
     vm.new_kind(.ArrayBuffer, .Buffer(id))
 }
 
+/// A SharedArrayBuffer over a cell of `vm.buffers`. It is as long as that is now, or always, when it `grows`.
+pub fn Vm.new_shared(mut vm: Vm, cell: u32, grows: bool) -> Object {
+    vm.buffers.cells[cell].shared = true
+    let n = Value.int(vm.buffers.cells[cell].bytes.len())
+    let o = vm.new_kind(.SharedArrayBuffer, .Buffer(cell))
+    if !grows { vm.objs[o.id].items = [n] }
+    o
+}
+
 /// A Uint8Array with these bytes.
 pub fn Vm.new_bytes(mut vm: Vm, move bytes: Vec<u8>) -> Object {
     let len = bytes.len().to_u32()
@@ -164,6 +177,9 @@ pub enum BufferFn {
     IsView
     Getter(BufferGetter)
     Method(BufferMethod)
+    NewShared
+    SharedGetter(SharedGetter)
+    SharedMethod(SharedMethod)
 }
 
 @derive(Copy, Builtins)
@@ -177,6 +193,12 @@ pub enum BufferMethod {
     TransferToFixedLength
 }
 
+@derive(Copy, Builtins)
+pub enum SharedGetter { ByteLength, Growable, MaxByteLength }
+
+@derive(Copy, Builtins)
+pub enum SharedMethod { @js.Builtins(length: 1) Grow, @js.Builtins(length: 2) Slice }
+
 priv fn init_buffer(mut p: page.Page) {
     let ctor = define_class(mut p, "ArrayBuffer", 1, .ArrayBuffer, .Data(.Buffer(.New)))
     define_method(mut p, ctor, "isView", 1, .Data(.Buffer(.IsView)))
@@ -185,15 +207,24 @@ priv fn init_buffer(mut p: page.Page) {
     define_getters<BufferGetter>(mut p, proto, { f => .Data(.Buffer(.Getter(f))) })
     define_methods<BufferMethod>(mut p, proto, { f => .Data(.Buffer(.Method(f))) })
     define_tag(mut p, proto, "ArrayBuffer")
+
+    // Without a global: it is for pages that are isolated from all others.
+    let shared = make_class(mut p, "SharedArrayBuffer", 1, .SharedArrayBuffer, .Data(.Buffer(.NewShared)))
+    define_species(mut p, shared)
+    proto = p.vm.proto(.SharedArrayBuffer)
+    define_getters<SharedGetter>(mut p, proto, { f => .Data(.Buffer(.SharedGetter(f))) })
+    define_methods<SharedMethod>(mut p, proto, { f => .Data(.Buffer(.SharedMethod(f))) })
+    define_tag(mut p, proto, "SharedArrayBuffer")
 }
 
 priv fn buffer_call(mut p: page.Page, f: BufferFn, this: Value, a: Args) -> Value fails { Throw } {
     let x = p.vm.arg(a, 0)
     match f {
-        .New => buffer_construct(mut p, a)?
+        .New => buffer_construct(mut p, a, .ArrayBuffer)?
+        .NewShared => buffer_construct(mut p, a, .SharedArrayBuffer)?
         .IsView => Value.bool(p.vm.objs[x.obj_or_none().id].kind is .View(_))
         .Getter(f) => {
-            let id = this_buffer(mut p, this, "get ArrayBuffer.prototype.${BufferGetter.name(BufferGetter.index(f))}")?
+            let id = this_buffer(mut p, this, "get ArrayBuffer.prototype.${BufferGetter.name(BufferGetter.index(f))}", false)?
             let n = p.vm.buffers.cells[id].bytes.len()
             let max = p.vm.buffers.cells[id].max
             match f {
@@ -205,7 +236,7 @@ priv fn buffer_call(mut p: page.Page, f: BufferFn, this: Value, a: Args) -> Valu
         }
         .Method(f) => {
             let name = "ArrayBuffer.prototype.${BufferMethod.name(BufferMethod.index(f))}"
-            let id = this_buffer(mut p, this, name)?
+            let id = this_buffer(mut p, this, name, false)?
             match f {
                 .Resize => {
                     let max = p.vm.buffers.cells[id].max
@@ -218,7 +249,7 @@ priv fn buffer_call(mut p: page.Page, f: BufferFn, this: Value, a: Args) -> Valu
                     } else { buffer_resize(mut p, id, n, max)? }
                     UNDEFINED
                 }
-                .Slice => buffer_slice(mut p, this.as_obj(), id, x, p.vm.arg(a, 1))?
+                .Slice => buffer_slice(mut p, this.as_obj(), id, x, p.vm.arg(a, 1), .ArrayBuffer)?
                 .Transfer | .TransferToFixedLength => {
                     let n = if x.is_undefined() { p.vm.buffers.cells[id].bytes.len() } else { to_index(mut p, x, "Invalid array buffer length")? }
                     if p.vm.buffers.cells[id].detached { fail detached(mut p, name) }
@@ -237,11 +268,39 @@ priv fn buffer_call(mut p: page.Page, f: BufferFn, this: Value, a: Args) -> Valu
                 }
             }
         }
+        .SharedGetter(f) => {
+            let id = this_buffer(mut p, this, "get SharedArrayBuffer.prototype.${SharedGetter.name(SharedGetter.index(f))}", true)?
+            let grows = p.vm.objs[this.index()].items.is_empty()
+            match f {
+                .Growable => Value.bool(grows)
+                .MaxByteLength if grows => Value.int(p.vm.buffers.cells[id].max)
+                _ => Value.int(p.vm.length_of(this.as_obj(), id))
+            }
+        }
+        .SharedMethod(f) => {
+            let name = "SharedArrayBuffer.prototype.${SharedMethod.name(SharedMethod.index(f))}"
+            let id = this_buffer(mut p, this, name, true)?
+            if f is .Slice { return buffer_slice(mut p, this.as_obj(), id, x, p.vm.arg(a, 1), .SharedArrayBuffer)? }
+            if !p.vm.objs[this.index()].items.is_empty() { fail wrong_receiver(mut p, name, this) }
+            let n = to_index(mut p, x, "$name: Invalid length parameter")?
+            let max = p.vm.buffers.cells[id].max
+            if n > max || n < p.vm.buffers.cells[id].bytes.len() { fail range_error(mut p, "$name: Invalid length parameter") }
+            if p.vm.buffers.cells[id].kept {
+                if !web.resize_memory(mut p, id, n) { fail range_error(mut p, "$name: a WebAssembly.Memory only grows by whole pages") }
+            } else { buffer_resize(mut p, id, n, max)? }
+            UNDEFINED
+        }
     }
 }
 
-priv fn this_buffer(mut p: page.Page, this: Value, method: str) -> u32 fails { Throw } {
+/// How long a buffer is, by its object and its cell.
+priv fn Vm.length_of(vm: Vm, o: Object, id: u32) -> u64 {
+    if vm.buffers.cells[id].shared && !vm.objs[o.id].items.is_empty() { vm.element(o, 0).as_num().to_u64() } else { vm.buffers.cells[id].bytes.len() }
+}
+
+priv fn this_buffer(mut p: page.Page, this: Value, method: str, shared: bool) -> u32 fails { Throw } {
     let .Buffer(id) = p.vm.objs[this.obj_or_none().id].kind else { fail wrong_receiver(mut p, method, this) }
+    if p.vm.buffers.cells[id].shared != shared { fail wrong_receiver(mut p, method, this) }
     id
 }
 
@@ -249,9 +308,10 @@ priv fn detached(mut p: page.Page, method: str) -> Throw {
     type_error(mut p, "Cannot perform $method on a detached ArrayBuffer")
 }
 
-/// `new ArrayBuffer(length, { maxByteLength })`
-priv fn buffer_construct(mut p: page.Page, a: Args) -> Value fails { Throw } {
-    if a.new_target.is_undefined() { fail type_error(mut p, "Constructor ArrayBuffer requires 'new'") }
+/// `new ArrayBuffer(length, { maxByteLength })`, and the same for a SharedArrayBuffer.
+priv fn buffer_construct(mut p: page.Page, a: Args, class: Proto) -> Value fails { Throw } {
+    let shared = class == .SharedArrayBuffer
+    if a.new_target.is_undefined() { fail type_error(mut p, "Constructor ${if shared { "SharedArrayBuffer" } else { "ArrayBuffer" }} requires 'new'") }
     let n = to_index(mut p, p.vm.arg(a, 0), "Invalid array buffer length")?
     let max = FIXED_LENGTH
     let options = p.vm.arg(a, 1)
@@ -260,8 +320,8 @@ priv fn buffer_construct(mut p: page.Page, a: Args) -> Value fails { Throw } {
         if !wanted.is_undefined() { max = to_index(mut p, wanted, "Invalid array buffer max length")? }
     }
     if n > max { fail range_error(mut p, "Invalid array buffer max length") }
-    let proto = proto_from(mut p, a.new_target, .ArrayBuffer)?
-    let o = buffer_alloc(mut p, n, max)?
+    let proto = proto_from(mut p, a.new_target, class)?
+    let o = buffer_alloc(mut p, n, max, shared)?
     p.vm.replace_proto(o, proto)
     o.value()
 }
@@ -286,26 +346,34 @@ priv fn buffer_resize(mut p: page.Page, id: u32, n: u64, max: u64) fails { Throw
 }
 
 /// A new buffer full of zeros.
-priv fn buffer_alloc(mut p: page.Page, n: u64, max: u64) -> Object fails { Throw } {
+priv fn buffer_alloc(mut p: page.Page, n: u64, max: u64, shared: bool = false) -> Object fails { Throw } {
     if n > MAX_BUFFER || max != FIXED_LENGTH && max > MAX_BUFFER || p.vm.buffer_bytes + n > MAX_BUFFERS {
         fail range_error(mut p, "Array buffer allocation failed")
     }
     let o = p.vm.new_buffer(Vec.zeroed_u8(n))
-    if p.vm.objs[o.id].kind is .Buffer(id) { p.vm.buffers.cells[id].max = max }
+    if p.vm.objs[o.id].kind is .Buffer(id) {
+        p.vm.buffers.cells[id].max = max
+        if shared {
+            p.vm.buffers.cells[id].shared = true
+            p.vm.replace_proto(o, p.vm.proto(.SharedArrayBuffer))
+            if max == FIXED_LENGTH { p.vm.objs[o.id].items = [Value.int(n)] }
+        }
+    }
     o
 }
 
-priv fn buffer_slice(mut p: page.Page, o: Object, id: u32, start: Value, end: Value) -> Value fails { Throw } {
-    let name = "ArrayBuffer.prototype.slice"
+priv fn buffer_slice(mut p: page.Page, o: Object, id: u32, start: Value, end: Value, class: Proto) -> Value fails { Throw } {
+    let shared = class == .SharedArrayBuffer
+    let name = if shared { "SharedArrayBuffer.prototype.slice" } else { "ArrayBuffer.prototype.slice" }
     if p.vm.buffers.cells[id].detached { fail detached(mut p, name) }
-    let n = p.vm.buffers.cells[id].bytes.len()
+    let n = p.vm.length_of(o, id)
     let from = to_position(mut p, start, n, 0)?
     let to = to_position(mut p, end, n, n)?
     let count = if to > from { to - from } else { 0 }
-    let plain = p.vm.ctor(.ArrayBuffer).value()
+    let plain = p.vm.ctor(class).value()
     let c = species_constructor(mut p, o, plain)?
-    let made = if c == plain { buffer_alloc(mut p, count, FIXED_LENGTH)? } else { construct(mut p, c, [Value.int(count)], c)? }
-    let into = this_buffer(mut p, made.value(), name)?
+    let made = if c == plain { buffer_alloc(mut p, count, FIXED_LENGTH, shared)? } else { construct(mut p, c, [Value.int(count)], c)? }
+    let into = this_buffer(mut p, made.value(), name, shared)?
     if p.vm.buffers.cells[into].detached { fail detached(mut p, name) }
     if into == id { fail type_error(mut p, "ArrayBuffer subclass returned this from species constructor") }
     if p.vm.buffers.cells[into].bytes.len() < count { fail type_error(mut p, "Species constructor returned a too small ArrayBuffer") }

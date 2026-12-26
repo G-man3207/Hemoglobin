@@ -7,8 +7,11 @@ pub struct Waiter {
     buffer: Object
     /// The byte.
     at: u64
-    /// What `waitAsync` gave.
+    realm: u8
+    /// What `waitAsync` gave. Without one, the script of a Worker stands still.
     promise: Object
+    /// Until when at the longest.
+    until: f64
 }
 
 @derive(Copy, Builtins)
@@ -64,14 +67,18 @@ priv fn atomics_call(mut p: page.Page, f: AtomicsFn, a: Args) -> Value fails { T
         let time = to_number(mut p, p.vm.arg(a, 3))?
         let now = p.vm.read_element(v.data, place, v.kind)
         let is_same = p.vm.element_bits(v.kind, now) == p.vm.element_bits(v.kind, expected)
-        let _ = stay(mut p)
-        if f is .Wait {
-            // shortcut: the time is over at once, let the worker stand still for so long when somebody uses this to sleep
-            if p.opening.kind != .Worker || !(time < std.f64.INFINITY) { fail type_error(mut p, "Atomics.wait cannot be called in this context") }
-            return p.vm.new_str(if is_same { "timed-out" } else { "not-equal" }).value()
-        }
         // NaN waits for as long as it takes, too.
         let waits = is_same && !(time <= 0.0)
+        let _ = stay(mut p)
+        if f is .Wait {
+            let is_held = p.vm.exec.nesting > 0
+            if p.opening.kind != .Worker || p.opening.worker != 0 || waits && is_held && !(time < std.f64.INFINITY) { fail type_error(mut p, "Atomics.wait cannot be called in this context") }
+            // shortcut: the time is over at once when a builtin waits for this script, which can't stop in there
+            if !waits || is_held { return p.vm.new_str(if is_same { "timed-out" } else { "not-equal" }).value() }
+            stand_still(mut p.vm, v.buffer, place, time)
+            p.vm.exec.heir = p.web.hooks[web.Hook.index(.Stands)]
+            return EMPTY
+        }
         let value = if waits { wait_async(mut p, v.buffer, place, time).value() } else { p.vm.new_str(if is_same { "timed-out" } else { "not-equal" }).value() }
         let o = p.vm.new_object()
         p.vm.put(o, "async", Value.bool(waits))
@@ -96,17 +103,37 @@ priv fn atomics_call(mut p: page.Page, f: AtomicsFn, a: Args) -> Value fails { T
         .Or => old | y
         .Xor => old ^ y
         .CompareExchange => if old == y { p.vm.element_bits(v.kind, other) } else { old }
-        .Load => { return result }
+        .Load => old
         _ => y
     }
+    if p.vm.buffers.cells[v.data].shared && p.vm.looks_in_vain(v.data, place, old, f is .Store || bits != old, p.vm.exec.fuel) { p.vm.exec.fuel = 1 }
+    if f is .Load { return result }
     for b in 0..(1u64 << v.kind.shift()) { p.vm.buffers.cells[v.data].bytes[place + b] = (bits >> (b * 8)).to_u8() }
     result
+}
+
+/// The script of the Worker at work goes on when somebody wakes it or after so many milliseconds. Whoever says so has it pause.
+pub fn stand_still(mut vm: Vm, buffer: Object, at: u64, ms: f64) {
+    vm.waiters.push(Waiter { buffer, at, realm: vm.realm, promise: NO_OBJECT, until: if ms < std.f64.INFINITY { vm.now + ms } else { std.f64.INFINITY } })
+}
+
+/// Until when the script at work stands still at the longest, or 0.
+pub fn Vm.stands_until(vm: Vm) -> f64 {
+    if vm.waiters.find_index({ w => w.realm == vm.realm && w.promise.is_none() }) is .Some(i) { vm.waiters[i].until } else { 0.0 }
+}
+
+/// Whether a script that stood still was woken, once that is over.
+pub fn Vm.was_woken(mut vm: Vm) -> Option<bool> {
+    let i = vm.waiters.find_index({ w => w.realm == vm.realm && w.promise.is_none() }) ?? return .Some(true)
+    if vm.now < vm.waiters[i].until { return .None }
+    let _ = vm.waiters.try_remove(i)
+    .Some(false)
 }
 
 /// A promise for what comes first: a `notify` at this place, or the end of so many milliseconds.
 priv fn wait_async(mut p: page.Page, buffer: Object, at: u64, ms: f64) -> Object {
     let promise = new_promise(mut p.vm)
-    p.vm.waiters.push(Waiter { buffer, at, promise })
+    p.vm.waiters.push(Waiter { buffer, at, realm: p.vm.realm, promise, until: std.f64.INFINITY })
     if ms < std.f64.INFINITY {
         let over = p.vm.new_native_with("", 0, .Data(.WaitOver), promise.value())
         let _ = web.add_timer(mut p, over.value(), [], ms, false)
@@ -114,14 +141,16 @@ priv fn wait_async(mut p: page.Page, buffer: Object, at: u64, ms: f64) -> Object
     promise
 }
 
-priv fn end_wait(mut p: page.Page, promise: Object) {
-    let i = p.vm.waiters.find_index({ w => w.promise == promise }) ?? return
-    let _ = p.vm.waiters.try_remove(i)
-    resolve_promise(mut p, promise, p.vm.new_str("timed-out").value())
+priv fn end_wait(mut p: page.Page, promise: Object, is_woken: bool) {
+    if !is_woken {
+        let i = p.vm.waiters.find_index({ w => w.promise == promise }) ?? return
+        let _ = p.vm.waiters.try_remove(i)
+    }
+    resolve_promise(mut p, promise, p.vm.new_str(if is_woken { "ok" } else { "timed-out" }).value())
 }
 
 /// Wakes the first ones that wait at a place of a buffer, `most` at the most. Answers how many.
-fn notify(mut p: page.Page, cell: u32, at: u64, most: f64) -> u64 {
+pub fn notify(mut p: page.Page, cell: u32, at: u64, most: f64) -> u64 {
     let count: u64 = 0
     let _ = stay(mut p)
     for w in std.mem.take(mut p.vm.waiters) {
@@ -130,8 +159,11 @@ fn notify(mut p: page.Page, cell: u32, at: u64, most: f64) -> u64 {
             continue
         }
         count += 1
-        // Not before whatever this script still has to do.
-        p.later(.Call { f: p.vm.promise_function(w.promise, false), this: UNDEFINED, args: [p.vm.new_str("ok").value()] })
+        page.rouse(mut p, w.realm)
+        if w.promise.is_none() { continue }
+        let over = p.vm.new_native_with("", 0, .Data(.WaitOver), w.promise.value())
+        p.vm.objs[over.id].realm = w.realm
+        page.later_in(mut p, w.realm, .Call { f: over.value(), this: UNDEFINED, args: [TRUE] })
     }
     count
 }

@@ -1,0 +1,121 @@
+/// Scripts that take turns in one thread and one heap. Pages that can reach each other have one stack and one queue of jobs together, and
+/// each Worker that shares memory with them has its own: a strand. So one can stop in the middle of a script while others go on.
+namespace js
+
+/// What a strand has for itself. For the one at work, `Exec` and `Vm` have it, and say what it is.
+pub struct Strand {
+    /// The realm of the Worker, or 0 for the pages.
+    of: u8
+    stack: Vec<Value>
+    top: u32 = 0
+    spare: u64 = 0
+    frames: Vec<Frame> = []
+    pc: u32 = 0
+    base: u32 = 0
+    callee: Value = UNDEFINED
+    new_target: Value = UNDEFINED
+    count: u32 = 0
+    /// Little at first: nobody knows yet how long that takes.
+    ration: u64 = 10_000
+    paused_in: u8 = 0
+    away: Option<u8> = .None
+    settles: Object = NO_OBJECT
+    jobs: std.VecDeque<Job>
+    in_job: bool = false
+}
+
+/// Goes over to the strand of a Worker's realm, or to that of the pages: 0. Only when no builtin waits for a script.
+pub fn Vm.take_strand(mut vm: Vm, of: u8) {
+    if vm.strand == of { return }
+    let known = vm.strands.find_index({ s => s.of == of })
+    let new = Strand { of, stack: if known.is_some() { [] } else { new_stack(STACK_SIZE) }, jobs: std.VecDeque.new() }
+    let s = if known is .Some(i) { vm.strands.swap_remove(i) ?? new } else { new }
+    std.mem.swap(mut vm.exec.stack, mut s.stack)
+    std.mem.swap(mut vm.exec.top, mut s.top)
+    std.mem.swap(mut vm.exec.spare, mut s.spare)
+    std.mem.swap(mut vm.exec.frames, mut s.frames)
+    std.mem.swap(mut vm.exec.pc, mut s.pc)
+    std.mem.swap(mut vm.exec.base, mut s.base)
+    std.mem.swap(mut vm.exec.callee, mut s.callee)
+    std.mem.swap(mut vm.exec.new_target, mut s.new_target)
+    std.mem.swap(mut vm.exec.count, mut s.count)
+    std.mem.swap(mut vm.exec.ration, mut s.ration)
+    std.mem.swap(mut vm.exec.paused_in, mut s.paused_in)
+    std.mem.swap(mut vm.exec.away, mut s.away)
+    std.mem.swap(mut vm.exec.settles, mut s.settles)
+    std.mem.swap(mut vm.jobs, mut s.jobs)
+    std.mem.swap(mut vm.in_job, mut s.in_job)
+    s.of = vm.strand
+    vm.strand = of
+    vm.strands.push(move s)
+}
+
+/// The page of a realm is gone: nothing goes on in its strand, if it had one, and nobody there waits for a `notify`.
+pub fn Vm.drop_strand(mut vm: Vm, realm: u8) {
+    if realm != 0 { vm.strands.retain({ s => s.of != realm }) }
+    vm.waiters.retain({ w => w.realm != realm })
+}
+
+/// How many milliseconds a turn of a Worker should take.
+priv const WORKER_TURN: f64 = 2.0
+
+/// The last turn of a Worker, which used up all its fuel, took so long. The engine has no clock, and loops can be of any length.
+pub fn Vm.fit_ration(mut vm: Vm, of: u8, ms: f64) {
+    for s in mut vm.strands { if s.of == of { s.ration = (s.ration.to_f64() * (WORKER_TURN / ms.max(0.1)).min(2.0)).clamp(500.0, TURN.to_f64()).to_u64() } }
+}
+
+/// What tells that a script does nothing but wait for others, who can't go on before its turn is over.
+@derive(Copy)
+pub struct Vigil {
+    /// The place in shared memory that it looked at last, what was there, how much fuel it had, and how many looks before that were like it.
+    place: u64 = 0
+    bits: u64 = 0
+    fuel: u64 = 0
+    looks: u32 = 0
+    /// So many looks are enough. It takes more each time that nobody changed anything in between: then it may be about something else.
+    patience: u32 = PATIENCE
+    /// How much fuel it had when it asked for the time last, and how often before that it did so with hardly anything in between.
+    asked: u64 = 0
+    asks: u32 = 0
+    /// Its turn ended because of that.
+    pub is_over: bool = false
+}
+
+priv const PATIENCE: u32 = 1000
+
+/// A script found these bits at a place that others share, and maybe `changes` them. Answers whether it should give up its turn.
+pub fn Vm.looks_in_vain(mut vm: Vm, memory: u32, at: u64, bits: u64, changes: bool, fuel: u64) -> bool {
+    if vm.strands.is_empty() || vm.exec.nesting > 0 { return false }
+    let place = memory.to_u64() << 48 | at & 0xFFFF_FFFF_FFFF
+    let v = vm.vigil
+    let is_alike = !changes && v.place == place && v.bits == bits && fuel <= v.fuel && v.fuel - fuel <= 4
+    if v.place == place && v.bits != bits { v.patience = PATIENCE }
+    v.looks = if is_alike { v.looks + 1 } else { 0 }
+    let is_over = v.looks >= v.patience
+    if is_over { v.patience = std.num.min(v.patience * 2, 1 << 20) }
+    vm.vigil = Vigil { place, bits, fuel, looks: if is_over { 0 } else { v.looks }, is_over: v.is_over || is_over, ..v }
+    is_over
+}
+
+/// The same for a script that asks for the time.
+pub fn Vm.asks_in_vain(mut vm: Vm, fuel: u64) -> bool {
+    if vm.strands.is_empty() { return false }
+    let v = vm.vigil
+    let asks = if fuel <= v.asked && v.asked - fuel <= 100 { v.asks + 1 } else { 0 }
+    let is_over = asks >= 20
+    vm.vigil = Vigil { asked: fuel, asks: if is_over { 0 } else { asks }, is_over: v.is_over || is_over, ..v }
+    is_over
+}
+
+/// Marks what waits here to go on.
+fn Strand.trace(s: Strand, mut m: Marker) {
+    m.values(s.stack[..s.top.to_u64()])
+    m.values([s.callee, s.new_target])
+    m.object(s.settles)
+    for f in s.frames {
+        m.object(f.f)
+        m.reached[f.realm] = true
+        m.code = std.num.max(m.code, f.code)
+    }
+    for i in 0..s.jobs.len() { if s.jobs.get(i) is .Some(j) { j.trace(mut m) } }
+}

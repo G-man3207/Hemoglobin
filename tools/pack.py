@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Builds the browser and packs it for others: as an archive for ~/.local or /usr/local, and as an AppImage, one file that runs as it is.
 Both run on any Linux with glibc 2.34, from 2021, or later, and are for the processor that this runs on: x86-64 or arm64. On a Mac it makes
-Hemoglobin.app in a zip, for that version of macOS and later.
+Hemoglobin.app in a zip, for that version of macOS and later, and on Windows a zip with hemo.exe.
 
     tools/pack.py [FOLDER]
 
@@ -22,9 +22,10 @@ import subprocess
 import sys
 import tempfile
 import urllib.request
+import zipfile
 
 CPU = platform.machine()
-MAC = platform.system() == 'Darwin'
+MAC, WINDOWS = platform.system() == 'Darwin', platform.system() == 'Windows'
 RUNTIME = f'https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-{CPU}'
 SHA256 = {'x86_64': '2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d', 'aarch64': '00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444'}.get(CPU)
 # The first version of glibc for it, and what the loader looks for in its place.
@@ -44,8 +45,8 @@ def runtime():
 def built(folder):
     """A release build. That for Linux has its relocations unpacked, as only glibc 2.36 and later can read them otherwise, and has in it what
     it needs of libgcc, as that is from GCC 12."""
-    hemo, options = folder / 'hemo', {}
-    if not MAC:
+    hemo, options = folder / ('hemo.exe' if WINDOWS else 'hemo'), {}
+    if not MAC and not WINDOWS:
         options['BLOOD_CC'] = str(clang_for_all(folder))
     subprocess.run(['blood', 'build', 'hemo.main', '--lto', 'thin', '-o', hemo], check=True, cwd=HERE, env={**os.environ, **options})
     return hemo
@@ -172,6 +173,13 @@ def main():
         with tempfile.TemporaryDirectory() as folder:
             app = mac_app(pathlib.Path(folder), built(pathlib.Path(folder)))
             subprocess.run(['ditto', '-c', '-k', '--norsrc', '--keepParent', app, archive], check=True)
+        print(f'{archive}: {archive.stat().st_size / 1e6:.1f} MB')
+        return
+    if WINDOWS:
+        archive = out / 'hemoglobin-windows-x86_64.zip'
+        with tempfile.TemporaryDirectory() as folder, zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as packed:
+            for file in built(pathlib.Path(folder)), *(HERE / name for _, name in LICENCES):
+                packed.writestr(zipfile.ZipInfo(file.name), file.read_bytes(), zipfile.ZIP_DEFLATED, 9)
         print(f'{archive}: {archive.stat().st_size / 1e6:.1f} MB')
         return
     archive, image = out / f'hemoglobin-linux-{CPU}.tar.gz', out / f'Hemoglobin-{CPU}.AppImage'

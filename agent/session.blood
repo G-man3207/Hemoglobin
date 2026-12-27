@@ -1,6 +1,6 @@
 /// Commands from outside: command lines connect to a Unix socket that only the user can open. A browser in
-/// the background lives for them. One with a window takes addresses that way, with `--session` commands, and with `--window` those that its
-/// user agrees to: `joins.blood`.
+/// the background lives for them. One with a window takes addresses that way, with `--session` commands, with `--window` those that its
+/// user agrees to, `joins.blood`, and with `--behind` those for tabs of their own behind it, `behind.blood`.
 namespace hemo
 
 const IDLE: u64 = 30 * 60 * SECOND
@@ -21,6 +21,10 @@ priv struct Order {
     window: bool = false
 }
 
+/// The first step of an order for tabs behind the window has this name, and that of the agent as its parameters. It is no field of its own, so that
+/// a browser from before an update, which knows nothing of it, can still read the order and say no.
+const BEHIND: str = "behind"
+
 struct Host {
     /// Where guests come in; -1 without a socket.
     listener: i32 = -1
@@ -32,9 +36,11 @@ struct Host {
     joined: Joined = Joined {}
 }
 
-/// A command line that waits for its answers.
+/// A command line that waits for its answers, or an agent that stays.
 struct Guest {
     fd: i32
+    /// The agent behind the windows that its scripts are for, or 0.
+    agent: u32 = 0
     inbox: std.bytes.Bytes = std.bytes.Bytes.new()
     script: Option<Script> = .None
     /// Its script hasn't begun: another one is at work.
@@ -80,31 +86,41 @@ priv fn enter(path: str) -> std.os.Fd from {} needs { std.sys.Unix, std.os.Libc,
 
 /// Gives the steps to the background browser, and starts it if needed. Answers whether there was one to end.
 fn run_in_session(way: Way, steps: Vec<Step>, ends: bool, tell: (u64, Told) -> ()) -> bool needs { Machine, std.sys.Unix } fails { Wrong } {
+    let fd = go_to_session(way, ends)? ?? return false
+    defer std.sys.close_raw(fd)
+    order_there(fd, way, steps, ends, tell)?
+    true
+}
+
+/// Connects to the browser that is meant, and starts it if needed. Nothing if there is none to end.
+fn go_to_session(way: Way, ends: bool) -> Option<i32> needs { Machine, std.sys.Unix } fails { Wrong } {
     let path = socket_path(way.session_name()) ?? fail Wrong { why: "The folder of sessions is not private to this user" }
     let fd = enter(path) catch {
         std.sys.IoError { .. } => {
             if way.window { fail Wrong { why: "No window of Hemoglobin is open${if way.profile == "" { ". \"hemo\" opens one." } else { " with the profile \"${way.profile}\". \"hemo --profile ${way.profile}\" opens one." }}" } }
-            if ends { return false }
+            if ends { return .None }
             start_session(way)?
             wait_for_session(path)?
         }
     }
-    let raw = std.os.into_raw(move fd)
-    defer std.sys.close_raw(raw)
+    .Some(std.os.into_raw(move fd))
+}
+
+/// Gives the steps to the browser at the other end, and tells what it says to each. The next ones may go the same way.
+fn order_there(fd: i32, way: Way, steps: Vec<Step>, ends: bool, tell: (u64, Told) -> ()) needs { Machine } fails { Wrong } {
     let gone = if way.window { "The window was closed" } else { "The browser in the background went away" }
-    write_block(raw, pack(Order { steps: steps.clone(), ends, profile: way.profile.clone(), joins: way.window })) catch { std.os.Errno { .. } => fail Wrong { why: gone.clone() } }
+    let all: Vec<Step> = if way.behind { [Step { name: BEHIND, params: way.session.clone() }] } else { [] }
+    all.append_move(steps.clone())
+    write_block(fd, pack(Order { steps: all, ends, profile: way.profile.clone(), joins: way.window && !way.behind })) catch { std.os.Errno { .. } => fail Wrong { why: gone.clone() } }
     let inbox = std.bytes.Bytes.new()
     // It hangs up when it is gone.
-    if ends { let _ = read_block(raw, mut inbox) }
-    let i: u64 = 0
-    while i < steps.len() {
-        let block = read_block(raw, mut inbox) ?? fail Wrong { why: gone.clone() }
+    if ends { let _ = read_block(fd, mut inbox) }
+    for i in 0..steps.len() {
+        let block = read_block(fd, mut inbox) ?? fail Wrong { why: gone.clone() }
         let t: Told = unpack(block) ?? fail Wrong { why: "The browser in the background is another version. \"hemo quit\" ends it." }
         tell(i, t)
-        if t.failed { break }
-        i += 1
+        if t.failed { return }
     }
-    true
 }
 
 /// What the desktop gave whoever it started, so that they may come to the front, or on X11 the name of that start.
@@ -189,6 +205,7 @@ fn Browser.hear_guest(mut b: Browser, fd: i32) needs { Machine } {
     if b.host.guests[i].script.is_some() { return }
     let block = take_block(mut b.host.guests[i].inbox) ?? return
     let order: Order = unpack(block) ?? return b.lose_guest(i)
+    if b.options.only_opens && !order.steps.is_empty() && order.steps[0].name == BEHIND { return b.hear_agent(i, move order) }
     if b.options.only_opens && (order.ends || !order.joins && order.steps.any({ s => s.name != "new" })) {
         return b.refuse_guest(i, "This window is the user's: \"--window\" asks them whether you may use the tab in front of them. One started with \"--session NAME\" takes all commands.")
     }
@@ -213,11 +230,28 @@ fn Browser.hear_guest(mut b: Browser, fd: i32) needs { Machine } {
     b.begin_waiting()
 }
 
-/// Begins the next script, once none is at work. Agents send several commands at once, and with steps in turn each would hear about
-/// the page of another.
+/// An agent behind the windows says something: what its name is, and then the steps.
+fn Browser.hear_agent(mut b: Browser, i: u64, move order: Order) needs { Machine } {
+    let name = order.steps[0].params.clone()
+    let _ = order.steps.try_remove(0)
+    if order.ends {
+        if b.agents.find_index({ a => name != "" && a.name == name }) is .Some(k) { b.end_agent(b.agents[k].id) }
+        return b.lose_guest(i)
+    }
+    // A connection stays with its agent.
+    if b.agent(b.host.guests[i].agent).is_none() { b.host.guests[i].agent = b.agent_named(name) }
+    let agent = b.host.guests[i].agent
+    if agent == 0 { return b.refuse_guest(i, "There are $MOST_AGENTS agents behind this window already.") }
+    b.host.guests[i].script = .Some(Script { steps: order.steps.clone(), agent })
+    b.host.guests[i].waits = true
+    b.begin_waiting()
+}
+
+/// Begins the next script of each agent, once none of the same is at work. They send several commands at once, and with steps in turn each would
+/// hear about the page of another.
 fn Browser.begin_waiting(mut b: Browser) needs { Machine } {
-    while !b.host.guests.any({ g => g.script.is_some() && !g.waits }) {
-        let i = b.host.guests.find_index({ g => g.waits }) ?? return
+    loop {
+        let i = b.host.guests.find_index({ g => g.waits && !b.host.guests.any({ x => x.agent == g.agent && x.script.is_some() && !x.waits }) }) ?? return
         let fd = b.host.guests[i].fd
         b.host.guests[i].waits = false
         let .Some(s) = std.mem.replace(mut b.host.guests[i].script, .None) else { continue }
@@ -235,12 +269,13 @@ fn Browser.lose_guest(mut b: Browser, i: u64) needs { Machine } {
     // What it asked for goes on in the page, but nobody waits for that.
     if gone is .Some(g) && g.script is .Some(s) && !g.waits {
         b.runs.retain({ r => r.id != s.run })
-        if s.run == b.host.joined.run {
+        if b.doing(s.run) is .Some(k) {
             // Nobody waits for the user's word any more either.
-            if b.host.joined.until != 0 { b.host.joined.asks = .None }
-            b.end_step()
+            if b.agents[k].until != 0 && b.host.joined.asks is .Some((tab, _)) && tab == b.agents[k].tab { b.host.joined.asks = .None }
+            b.end_step(k)
         }
     }
+    if gone is .Some(g) && b.agent(g.agent) is .Some(k) && b.agents[k].name == "" { b.end_agent(g.agent) }
     b.begin_waiting()
 }
 
@@ -251,6 +286,7 @@ fn Browser.answer_guests(mut b: Browser) needs { Machine } {
         let .Some(.Answer(a)) = b.news.try_remove(k) else { return }
         b.host.last = std.sys.Clock.now()
         let i = b.host.guests.find_index({ g => g.script is .Some(s) && s.run == a.id }) ?? continue
+        if b.agent(b.host.guests[i].agent) is .Some(k) { b.agents[k].last = b.host.last }
         let .Some(s) = std.mem.replace(mut b.host.guests[i].script, .None) else { continue }
         write_block(b.host.guests[i].fd, pack(Told { text: a.text.clone(), data: a.data.clone(), failed: a.failed })) ?? ()
         s.at += 1

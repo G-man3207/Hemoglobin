@@ -1,0 +1,156 @@
+/// The list of files that the desktop has for all programs, with pictures of the photos, what was used last, and a search:
+/// https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.FileChooser.html
+/// Its portal looks at the process that asks, and nobody may look into that of the window, which knows the cookies. So another one asks, which
+/// knows nothing: `hemo --files`.
+namespace hemo.window
+
+/// Those that are open: who asked, by a number of theirs, whether they take several files, and the process for it.
+pub struct Choosers { open: Vec<(u32, bool, hemo.Process)> = [] }
+
+/// What came of one.
+@derive(bind.Pack)
+enum Choice {
+    /// The paths, which are none if the user changed their mind.
+    Files(Vec<str>)
+    /// This desktop has no such list.
+    NoList
+}
+
+/// Lets the user pick files for the window that the desktop knows by the name `parent`. `accept`: the kinds, as a file field has them. Answers
+/// whether that is on its way; then `hear` says what came of it. One that is still open for `of` closes.
+pub fn Choosers.ask(mut c: Choosers, of: u32, parent: str, many: bool, accept: str) -> bool needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, hemo.Sockets } {
+    if !(std.os.target() is .Linux) { return false }
+    c.leave(of)
+    let env: Vec<str> = ["HEMO_PARENT=$parent", "HEMO_MANY=${if many { "1" } else { "" }}", "HEMO_ACCEPT=${accept.replace("\0", "")}"]
+    for name in ["DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"] { if std.sys.Env.var(name) is .Some(x) { env.push("$name=$x") } }
+    c.open.push((of, many, hemo.Process.start(hemo.first_program(), "--files", env) catch { std.sys.IoError { .. } => return false }))
+    true
+}
+
+/// Whoever asked is gone, or wants something else. The portal closes a list when its process ends.
+pub fn Choosers.leave(mut c: Choosers, of: u32) needs { std.os.Libc, std.sys.ProcSys, hemo.Sockets } {
+    while c.open.find_index({ x => x.0 == of }) is .Some(i) { c.close(i) }
+}
+
+priv fn Choosers.close(mut c: Choosers, i: u64) needs { std.os.Libc, std.sys.ProcSys, hemo.Sockets } {
+    let (_, _, p) = c.open.try_remove(i) ?? return
+    p.stop()
+}
+
+/// What can be read once one of them has something to say.
+pub fn Choosers.fds(c: Choosers) -> Vec<i32> { [x.2.fd for x in c.open] }
+
+/// Who hears of the list behind `fd`, whether they take several files, and the paths, which are none if the user changed their mind. Nothing instead of
+/// those means that this desktop has no such list.
+pub fn Choosers.hear(mut c: Choosers, fd: i32) -> Option<(u32, bool, Option<Vec<str>>)> needs { std.os.Libc, std.sys.ProcSys, hemo.Sockets } {
+    let i = c.open.find_index({ x => x.2.fd == fd })?
+    let is_over = c.open[i].2.read() is .Ended(_)
+    let said: Option<Choice> = c.open[i].2.take() catch { std.Malformed { .. } => .Some(.NoList) }
+    if said.is_none() && !is_over { return .None }
+    let (of, many) = (c.open[i].0, c.open[i].1)
+    c.close(i)
+    .Some((of, many, if move said is .Some(.Files(all)) { .Some(all) } else { .None }))
+}
+
+// --- The process that asks ----------------------------------------------------------------------
+
+priv const REQUEST: str = "org.freedesktop.portal.Request"
+
+/// Says on its standard output what came of it, and ends. It also does when the window is gone, whose end of the socket is its standard input.
+pub fn choose_alone() -> u8 needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Poll } {
+    let b = Bus.open(std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") ?? "unix:path=${told("XDG_RUNTIME_DIR")}/bus")
+    let choice = if b.fd < 0 { Choice.NoList } else { ask_portal(mut b, question(told("HEMO_PARENT"), told("HEMO_MANY") != "", told("HEMO_ACCEPT"))) }
+    // As `Process.take` reads it: after its length.
+    let (out, sent) = (std.buf.new<u8>(), 0u64)
+    std.buf.push_le(mut out, 0, 4)
+    choice.pack(mut out)
+    let size = out.len() - 4
+    for i in 0..4u64 { std.buf.set(mut out, i, (size >> (8 * i) & 0xFF).to_u8()) }
+    let _ = hemo.send_rest(1, mut out, mut sent)
+    0
+}
+
+priv fn told(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
+
+priv fn ask_portal(mut b: Bus, body: [u8]) -> Choice needs { std.os.Libc, std.sys.Poll } {
+    let call = b.call(PORTAL, "/org/freedesktop/portal/desktop", "org.freedesktop.portal.FileChooser", "OpenFile", "ssa{sv}", body)
+    let poll = std.sys.Poll.open() catch { std.sys.IoError { .. } => return .NoList }
+    for fd in [0i32, b.fd] { std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: fd.to_u64() }, std.sys.Interest.of(.Readable)) catch { std.sys.IoError { .. } => return .NoList } }
+    let (events, request): (Vec<std.sys.PollEvent>, str) = ([], "")
+    loop {
+        let _ = b.flush()
+        events.clear()
+        std.sys.Poll.wait(mut poll, mut events, .None) ?? 0
+        if events.any({ e => e.token.raw == 0 }) { return .Files([]) }
+        for x in b.read() ?? return .NoList { if portal_says(x, call, mut request) is .Some(choice) { return choice } }
+    }
+}
+
+/// What `OpenFile` is asked: for which window, what stands above the list, and how it shall be.
+fn question(parent: str, many: bool, accept: str) -> std.bytes.Bytes {
+    let v = Values.new()
+    v.text(parent)
+    v.text(if many { "Choose files" } else { "Choose a file" })
+    let all = v.begin(8)
+    for (name, on) in [("modal", true), ("multiple", many)] {
+        v.group()
+        v.text(name)
+        v.of("b")
+        v.yes(on)
+    }
+    let kinds = [x.trim() for x in accept.split(",") if x.trim() != ""]
+    if !kinds.is_empty() {
+        v.group()
+        v.text("filters")
+        v.of("a(sa(us))")
+        let filters = v.begin(8)
+        let name = if kinds.all({ x => x.starts_with("image/") }) { "Pictures" } else if kinds.all({ x => x.starts_with("video/") }) { "Films" } else if kinds.all({ x => x.starts_with("audio/") }) { "Sound" } else { "Files that fit" }
+        put_filter(mut v, name, kinds)
+        put_filter(mut v, "All files", ["*/*"])
+        v.end(filters, 8)
+    }
+    v.end(all, 8)
+    v.bytes
+}
+
+/// `(sa(us))`: its name, and what fits: 0 and a pattern for the name of a file, or 1 and a media type.
+priv fn put_filter(mut v: Values, name: str, kinds: [str]) {
+    v.group()
+    v.text(name)
+    let list = v.begin(8)
+    for x in kinds {
+        let is_name = x.starts_with(".") || x == "*/*"
+        let patterns: Vec<str> = [if x == "*/*" { "*" } else if is_name { "*${x.lower()}" } else { x.lower() }]
+        // The desktop minds the case, and cameras write `.JPG`.
+        if x.starts_with(".") { patterns.push("*${x.upper()}") }
+        for pattern in patterns {
+            v.group()
+            v.word(if is_name { 0 } else { 1 })
+            v.text(pattern)
+        }
+    }
+    v.end(list, 8)
+}
+
+/// What a message from the bus means for the `call`: first the portal names the object that stands for the list, `request`, which tells the rest.
+fn portal_says(x: Letter, call: u32, mut request: str) -> Option<Choice> {
+    if x.answers == call && x.kind == FAILED { return .Some(.NoList) }
+    if x.answers == call && x.kind == ANSWERED { request = text_at(x.body, 0) }
+    if x.kind != SIGNAL || x.name != "Response" || x.interface != REQUEST || x.path != request { return .None }
+    .Some(.Files(if word_at(x.body, 0) == 0 { chosen_paths(x.body) } else { [] }))
+}
+
+/// The files in the answer: a dictionary, in which `uris` leads to a list of texts.
+priv fn chosen_paths(body: [u8]) -> Vec<str> {
+    // No text can have a zero in it, so this is the name and the type of what follows.
+    let mark = b"uris\0\x02as\0"
+    let at: u64 = 0
+    while at + mark.len <= body.len && body[at..at + mark.len] != mark { at += 1 }
+    let g = Given { body: body.to_vec(), at: at + mark.len }
+    let (end, list) = (g.list(4), std.bytes.Bytes.new())
+    while g.at < end {
+        list.push_str(g.text())
+        list.push_byte('\n')
+    }
+    paths_in(list)
+}

@@ -58,7 +58,7 @@ foreach ($start in 'first', 'again', 'last') {
     if ($start -ne 'last') { $r = [Hands]::Place(); [Hands]::Do(@('click', ($r.Width - 23), 18)); "it ended: $($hemo.WaitForExit(5000)), status $($hemo.ExitCode)" }
 }
 "There are $((Get-ChildItem C:\Windows\Fonts -Include *.ttf, *.ttc, *.otf -Recurse).Count) fonts"
-"It is at $(place)"
+"It is at $(place), and has $([Hands]::Things())"
 # A mouse that never went anywhere is none to Windows.
 hands move 500 500 by 1 1
 # The bar of the window lies over the page.
@@ -185,6 +185,7 @@ if ([Environment]::OSVersion.Version.Build -lt 26100 -and (part Japanese)) {
 }
 if (part End) {
     Get-CimInstance Win32_Process -Filter "Name='hemo.exe'" | Format-Table ProcessId, ParentProcessId, @{n='private MB';e={[int]($_.PrivatePageCount/1MB)}}, @{n='working MB';e={[int]($_.WorkingSetSize/1MB)}}, @{n='ms';e={($_.KernelModeTime + $_.UserModeTime)/1e4}}, CommandLine | Out-String -Width 200
+    "It has $([Hands]::Things())"
     $r = [Hands]::Place(); hands click ($r.Width - 23) 18
     if ($hemo.WaitForExit(5000)) { "ended by its button with status $($hemo.ExitCode)" } else { 'still there after its button'; shot 'still-there' }
     Start-Sleep 1; "so many are left: $((Get-Process hemo -ErrorAction SilentlyContinue | Measure-Object).Count)"

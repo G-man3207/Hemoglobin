@@ -54,6 +54,9 @@ public static class Hands {
     /// Without the edges that nobody sees.
     public static Rectangle Place() { Rect r; SetThreadDpiAwarenessContext((IntPtr)(-4)); if (DwmGetWindowAttribute(Ours(), 9, out r, 16) != 0) GetWindowRect(Ours(), out r); return Rectangle.FromLTRB(r.left, r.top, r.right, r.bottom); }
     public static bool IsIconic() { return IsIconic(Ours()); }
+    [DllImport("user32")] static extern int GetGuiResources(IntPtr process, int which);
+    /// Everything for drawing and all windows, menus and the like that the process of our window has. That must not grow with time.
+    public static string Things() { int id; GetWindowThreadProcessId(Ours(), out id); var p = System.Diagnostics.Process.GetProcessById(id); return string.Format("{0} for drawing, {1} others, {2} handles", GetGuiResources(p.Handle, 0), GetGuiResources(p.Handle, 1), p.HandleCount); }
     [StructLayout(LayoutKind.Sequential)] struct Placement { public int size, flags, shows, minX, minY, maxX, maxY; public Rect usual; }
     [DllImport("user32")] static extern bool GetWindowPlacement(IntPtr w, ref Placement p);
     [DllImport("user32")] static extern int GetWindowLongW(IntPtr w, int i);

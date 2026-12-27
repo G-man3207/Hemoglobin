@@ -155,8 +155,9 @@ if (part Looks) {
     foreach ($k in 1, 2) { [Hands]::Scale($k); Start-Sleep 3; title "scale $k"; place; shot "scale-$k" }
     [Hands]::Scale(0); Start-Sleep 2; title 'as before'
 }
-if (part Japanese) {
-    # The input method of Windows, which GitHub's machines have to fetch first: its draft is in the page, and its words beside that.
+if ([Environment]::OSVersion.Version.Build -lt 26100 -and (part Japanese)) {
+    # The input method of Windows, which GitHub's machines have to fetch first, Windows 2025 for longer than anybody waits. Its draft is in the page, and
+    # its words beside that.
     Add-WindowsCapability -Online -Name Language.Basic~~~ja-JP~0.0.1.0 | Out-Null
     $l = New-WinUserLanguageList ja-JP; $l.Add('en-US'); Set-WinUserLanguageList $l -Force; hands wait 3000
     hands click $at.t key ctrl+a key delete; [Hands]::Keyboard('00000411')

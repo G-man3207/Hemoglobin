@@ -469,8 +469,7 @@ if (part Names) {
     "they talk: $(js one "(async () => { await p.setRemoteDescription(JSON.parse(atob('$answer'))); await new Promise(d => setTimeout(d, 6000)); return p.iceConnectionState + ', ' + p.connectionState + ', ' + said })()")"
     foreach ($n in 'one', 'two') { $null = & .\hemo.exe --session $n quit 2>&1 }
 }
-if (part Snap) {
-    # Where a window is after Win and an arrow, and after it was put away and brought back: ours beside that of Notepad.
+if ($Only -match 'Snap|Pull') {
     Add-Type @"
 using System; using System.Runtime.InteropServices;
 public static class Spot {
@@ -482,10 +481,17 @@ public static class Spot {
   [DllImport("user32")] public static extern bool PostMessageW(IntPtr w, uint what, IntPtr a, IntPtr b);
   [DllImport("user32")] public static extern bool SetWindowPos(IntPtr w, IntPtr after, int x, int y, int cx, int cy, uint how);
   public static IntPtr Get(string kind) { return FindWindowW(kind, null); }
+  [DllImport("user32")] static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32")] static extern void mouse_event(uint how, int x, int y, uint data, IntPtr more);
+  public static void Mouse(uint how) { mouse_event(how, 0, 0, 0, IntPtr.Zero); System.Threading.Thread.Sleep(60); }
+  public static void Go(int x, int y, int toX, int toY) { for (int i = 1; i <= 20; i++) { SetCursorPos(x + (toX - x) * i / 20, y + (toY - y) * i / 20); mouse_event(1, 0, 0, 0, IntPtr.Zero); System.Threading.Thread.Sleep(15); } System.Threading.Thread.Sleep(150); }
   public static string At(string kind) { R r; GetWindowRect(Get(kind), out r); return r.a + "," + r.b + " " + (r.c - r.a) + "x" + (r.d - r.b); }
 }
 "@
     function keys { [Hands]::Do(@($args | ForEach-Object { $_ })) }
+}
+if (part Snap) {
+    # Where a window is after Win and an arrow, and after it was put away and brought back: ours beside that of Notepad.
     Start-Process notepad; Start-Sleep 2
     foreach ($place in @(60, 60, 800, 560), @(43, 75, 989, 661), @(43, 20, 989, 661)) {
         foreach ($kind in 'Notepad', 'Hemoglobin') {
@@ -493,6 +499,20 @@ public static class Spot {
             $said = "$kind`: at first $([Spot]::At($kind))"; keys key win+left wait 1500 key escape wait 700; $said += "; win+left $([Spot]::At($kind))"; shot "snap-$kind"
             $null = [Spot]::PostMessageW($w, 0x112, [IntPtr]0xF020, [IntPtr]::Zero); Start-Sleep -Milliseconds 900; $null = [Spot]::ShowWindow($w, 9); Start-Sleep -Milliseconds 900; "$said; put away and back $([Spot]::At($kind))"
         }
+    }
+    Get-Process notepad -ErrorAction SilentlyContinue | Stop-Process
+}
+if (part Pull) {
+    # A window that is snapped to the left half and pulled off by its bar gets its old size back: Notepad, ours, and ours with other ways to begin that.
+    Start-Process notepad; Start-Sleep 2
+    foreach ($how in 'Notepad', 'as it is', 'F012 with the place', 'NCLBUTTONDOWN') {
+        $kind = if ($how -eq 'Notepad') { 'Notepad' } else { 'Hemoglobin' }; $w = [Spot]::Get($kind)
+        $null = [Spot]::ShowWindow($w, 9); $null = [Spot]::SetWindowPos($w, [IntPtr]::Zero, 60, 20, 800, 560, 4); $null = [Spot]::SetForegroundWindow($w); Start-Sleep -Milliseconds 900
+        keys key win+left wait 1500 key escape wait 700; $said = "pull, $how`: snapped $([Spot]::At($kind))"
+        [Spot]::Go(320, 40, 320, 14); [Spot]::Mouse(2)
+        if ($how -like 'F012*') { $null = [Spot]::PostMessageW($w, 0x112, [IntPtr]0xF012, [IntPtr](14 * 65536 + 320)) } elseif ($how -like 'NC*') { $null = [Spot]::PostMessageW($w, 0xA1, [IntPtr]2, [IntPtr](14 * 65536 + 320)) }
+        Start-Sleep -Milliseconds 200
+        [Spot]::Go(320, 14, 420, 60); $said += "; held $([Spot]::At($kind))"; [Spot]::Go(420, 60, 600, 200); $said += "; further $([Spot]::At($kind))"; [Spot]::Mouse(4); Start-Sleep -Milliseconds 700; "$said; let go $([Spot]::At($kind))"; shot "pull-$($how -replace ' ', '-')"
     }
     Get-Process notepad -ErrorAction SilentlyContinue | Stop-Process
 }

@@ -469,7 +469,7 @@ if (part Names) {
     foreach ($n in 'one', 'two') { $null = & .\hemo.exe --session $n quit 2>&1 }
 }
 if (part Snap) {
-    # Where a window is after Win and an arrow, after it was put away and brought back: ours beside that of Notepad. On Windows 2022 ours came back as a quarter.
+    # Where a window is after Win and an arrow, and after it was put away and brought back: ours beside that of Notepad.
     Add-Type @"
 using System; using System.Runtime.InteropServices;
 public static class Spot {
@@ -486,24 +486,14 @@ public static class Spot {
 "@
     function keys { [Hands]::Do(@($args | ForEach-Object { $_ })) }
     Start-Process notepad; Start-Sleep 2
-    foreach ($kind in 'Notepad', 'Hemoglobin') {
-        foreach ($away in 'by SC_MINIMIZE', 'by ShowWindow') {
-            $w = [Spot]::Get($kind); $null = [Spot]::ShowWindow($w, 9); $null = [Spot]::SetWindowPos($w, [IntPtr]::Zero, 60, 60, 800, 560, 4); $null = [Spot]::SetForegroundWindow($w); Start-Sleep -Milliseconds 900
-            $said = "$kind, $away`: at first $([Spot]::At($kind))"
-            keys key win+left wait 1500; $said += "; win+left $([Spot]::At($kind))"; shot "snap-$kind"
-            keys key escape wait 700; $said += "; escape $([Spot]::At($kind))"
-            if ($away -eq 'by SC_MINIMIZE') { $null = [Spot]::PostMessageW($w, 0x112, [IntPtr]0xF020, [IntPtr]::Zero) } else { $null = [Spot]::ShowWindow($w, 6) }; Start-Sleep -Milliseconds 900
-            $null = [Spot]::ShowWindow($w, 9); Start-Sleep -Milliseconds 900; $said += "; back $([Spot]::At($kind))"; $said
+    foreach ($place in @(60, 60, 800, 560), @(43, 75, 989, 661), @(43, 20, 989, 661)) {
+        foreach ($kind in 'Notepad', 'Hemoglobin') {
+            $w = [Spot]::Get($kind); $null = [Spot]::ShowWindow($w, 9); $null = [Spot]::SetWindowPos($w, [IntPtr]::Zero, $place[0], $place[1], $place[2], $place[3], 4); $null = [Spot]::SetForegroundWindow($w); Start-Sleep -Milliseconds 900
+            $said = "$kind`: at first $([Spot]::At($kind))"; keys key win+left wait 1500 key escape wait 700; $said += "; win+left $([Spot]::At($kind))"; shot "snap-$kind"
+            $null = [Spot]::PostMessageW($w, 0x112, [IntPtr]0xF020, [IntPtr]::Zero); Start-Sleep -Milliseconds 900; $null = [Spot]::ShowWindow($w, 9); Start-Sleep -Milliseconds 900; "$said; put away and back $([Spot]::At($kind))"
         }
     }
     Get-Process notepad -ErrorAction SilentlyContinue | Stop-Process
-    # As win-window.ps1 does it, with the button of ours.
-    foreach ($first in 'nothing', 'double') {
-        $w = [Spot]::Get('Hemoglobin'); $null = [Spot]::ShowWindow($w, 9); $null = [Spot]::SetWindowPos($w, [IntPtr]::Zero, 43, 75, 989, 661, 4); $null = [Spot]::SetForegroundWindow($w); Start-Sleep -Milliseconds 900; $said = "Hemoglobin, by its button, after $first"
-        if ($first -eq 'double') { hands click 600 18 2 wait 800 click 600 18 2 wait 800; $said += ": $([Spot]::At('Hemoglobin'))"; $r = [Hands]::Place(); hands click ($r.Width - 115) 18 wait 1000; [Hands]::Restore(); hands wait 1000; $said += ", back $([Spot]::At('Hemoglobin'))" }
-        hands key win+left wait 1500; $said += "; win+left $([Spot]::At('Hemoglobin')), in front $([Hands]::Front())"; hands key escape wait 500; $said += "; escape $([Spot]::At('Hemoglobin')), in front $([Hands]::Front())"; shot "snap-$first"
-        $r = [Hands]::Place(); hands click ($r.Width - 115) 18 wait 1000; $said += "; away $([Hands]::State())"; [Hands]::Restore(); hands wait 1000; "$said; back $([Spot]::At('Hemoglobin'))"; shot "snap-$first-back"
-    }
 }
 if (part Devices) {
     # The microphone, which hears what the pretend sound card plays, and a camera that only pretends (github.com/smourier/VCamSample, for Windows 11 and Server 2025): the question, what comes of it, what Windows notes about who uses them, and its own no.

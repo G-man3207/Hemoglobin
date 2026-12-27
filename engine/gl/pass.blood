@@ -1,0 +1,436 @@
+/// What waits to be painted. Draw calls and clears only leave here what they go by, as it was when they came: shapes out of
+/// corners that went through the vertex shader, the numbers of uniforms, how fragments are tested and mixed. Painters do the
+/// rest, each for some rows of the images, once somebody looks at those, something else is drawn on, or enough waits.
+namespace gl
+
+/// A draw call that went through the vertex shader.
+@derive(Copy)
+struct Plan {
+    /// Places in the lists of the pass: the shader, what that sees, how its colours go in each image, and from which shape to which.
+    brush: u32
+    seen: u32
+    inks: u64
+    shapes: (u64, u64)
+    tests: Tests
+    /// The numbers from one set of planes to the next.
+    plane: u64
+    /// The rows that the shapes are in.
+    low: i32
+    high: i32
+    /// Depth and stencil are looked at before the shader runs, or only after it.
+    is_early: bool
+    /// Somebody asks for the depth of fragments.
+    needs_depth: bool
+    /// Some of the images get a colour.
+    has_colors: bool
+    /// The register whose number says how many samples are covered, or `NONE`.
+    alpha: u32
+    /// What 64 fragments take, as `Ins.cost` counts.
+    cost: u64
+    /// The query that counts those that come through, or 0.
+    query: u32
+}
+
+/// An area gets a colour, a depth and a stencil, each if there is one. `which` is the number of a colour, or `NONE` for all.
+@derive(Copy)
+struct Clear { area: [u64; 4], which: u32, color: Option<[u32; 4]>, mask: [bool; 4], depth: Option<f32>, stencil: Option<(i32, u32)> }
+
+@derive(Copy)
+enum Stroke { Plan(Plan), Clear(Clear) }
+
+/// Draws and clears that wait, all on the same images.
+struct Pass {
+    /// Counts them, from 1.
+    number: u64
+    targets: Targets
+    strokes: Vec<Stroke>
+    shapes: Vec<Patch>
+    /// For each shape: where it is, which side it shows, and for depth, 1 / w and each number that comes from the corners the
+    /// value there and what it grows by, to the right and up.
+    planes: Vec<f32>
+    inks: Vec<Ink>
+    brushes: Vec<Brush>
+    seen: Vec<Seen>
+    /// How many words those have.
+    words: u64
+    /// The textures that are read: which, and they themselves while somebody paints.
+    reads: Vec<u32>
+    textures: Vec<Texture>
+    /// The canvas starts anew before anything else.
+    wipes: bool
+    /// What painting takes, about, and how much it may take, as `Ins.cost` counts.
+    work: u64
+    fuel: u64
+}
+
+impl std.Default for Pass {
+    fn default() -> Pass {
+        Pass { number: 1, targets: Targets.default(), strokes: [], shapes: [], planes: [], inks: [], brushes: [], seen: [], words: 0, reads: [], textures: [], wipes: false, work: 0, fuel: FUEL }
+    }
+}
+
+/// With more numbers than this it doesn't wait any longer. They are four megabytes.
+priv const MANY: u64 = 1 << 20
+
+fn Pass.is_full(p: Pass) -> bool { p.planes.len() + p.words > MANY }
+
+/// An empty one for the same images.
+fn Pass.next(p: Pass) -> Pass { Pass { number: p.number + 1, targets: p.targets.clone(), fuel: p.fuel, ..Pass.default() } }
+
+/// Notes the shader for fragments and what it sees, unless that is there from the last draw. Answers their places.
+fn Pass.note(mut p: Pass, mut l: Linked) -> (u32, u32) {
+    let (number, brush, seen) = l.noted
+    let is_here = number == p.number
+    if !is_here {
+        brush = p.brushes.len().to_u32()
+        p.brushes.push(l.brush.clone())
+    }
+    // Here views go by the textures of the pass.
+    let views: Vec<View> = []
+    for v in l.seen.views {
+        if v.texture == NONE {
+            views.push(v)
+            continue
+        }
+        let k = p.reads.find_index({ t => t == v.texture }) ?? p.reads.len()
+        if k == p.reads.len() { p.reads.push(v.texture) }
+        views.push(View { texture: k.to_u32(), ..v })
+    }
+    if !is_here || l.is_fresh || p.seen[seen].views != views {
+        seen = p.seen.len().to_u32()
+        p.words += l.seen.words.len()
+        p.seen.push(Seen { words: l.seen.words.clone(), slots: l.seen.slots.clone(), views: move views })
+    }
+    l.is_fresh = false
+    l.noted = (p.number, brush, seen)
+    (brush, seen)
+}
+
+/// A pass that others paint: its number, how many have a share of it, and the images and textures that are without their pixels
+/// until it comes back.
+struct Away { number: u64, count: u64, colors: Vec<Surface>, depth: Surface, reads: Vec<u32>, fuel: u64 }
+
+/// Gets the pass ready for what the current framebuffer draws on. If that was something else, it goes to the painters first.
+fn Gl.aim(mut g: Gl) {
+    if g.state.draw_frame == 0 { g.is_drawn = true }
+    let all = g.targets()
+    if g.pass.targets != all {
+        g.start()
+        g.pass.targets = move all
+    }
+}
+
+/// What waits is painted, so that everybody can look at any image.
+fn Gl.settle(mut g: Gl) {
+    g.paint()
+    if std.mem.replace(mut g.must_wipe, false) {
+        g.screen.start(true)
+        g.screen_depth.start(true)
+    }
+}
+
+fn Gl.paint(mut g: Gl) {
+    g.start()
+    g.collect()
+}
+
+/// Before a texture changes, or is read as a whole: whatever has to do with it is painted, and it is in one piece.
+fn Gl.free_texture(mut g: Gl, t: u32) {
+    if g.pass.reads.contains(t) || g.pass.targets.colors.any({ c => c.0.is_texture(t) }) || g.pass.targets.depth.0.is_texture(t) { g.start() }
+    if g.away.any({ a => a.reads.contains(t) || a.colors.any({ s => s.of.is_texture(t) }) || a.depth.of.is_texture(t) }) { g.collect() }
+    for x in mut g.textures[t].images { x.join() }
+}
+
+priv fn Owner.is_texture(o: Owner, t: u32) -> bool { if o is .Texture(x, _) { x == t } else { false } }
+
+/// After a draw, or once a script is over: gives what waits to the painters if it is enough for them, and they have nothing to do.
+fn Gl.go_on(mut g: Gl, least: u64) {
+    if g.pass.is_full() || g.easel != 0 && g.pass.work > least && (g.away.is_empty() || is_back(g.easel, g.away[0].count)) { g.start() }
+}
+
+/// Gives what waits to the painters. What isn't worth it to wake them is painted right here.
+fn Gl.start(mut g: Gl) {
+    if g.pass.strokes.is_empty() {
+        // Draws that nobody sees anything of leave something, too.
+        if g.pass.is_full() { g.pass = g.pass.next() }
+        return
+    }
+    // One after the other.
+    g.collect()
+    let pass = std.mem.take(mut g.pass)
+    g.pass = pass.next()
+    pass.wipes = g.must_wipe && pass.targets.colors.any({ c => c.0 == .Canvas }) && (pass.targets.depth.0 == .CanvasDepth || !g.screen_depth.is_there())
+    if pass.wipes { g.must_wipe = false }
+    let (colors, depth) = g.take_surfaces(pass.targets)
+    for t in pass.reads {
+        for x in mut g.textures[t].images { x.join() }
+        pass.textures.push(g.textures[t].leave())
+    }
+    let is_worth_it = pass.work > WORTH && g.easel != 0
+    g.wants_help = g.wants_help || is_worth_it
+    let painters = share_out(mut colors, mut depth, pass.fuel, is_worth_it)
+    let a = Away { number: 0, count: painters.len(), colors: move colors, depth: move depth, reads: pass.reads.clone(), fuel: pass.fuel }
+    if is_worth_it && a.count > 1 {
+        a.number = hand_out(g.easel, mut pass, mut painters)
+        if a.number != 0 { return g.away.push(move a) }
+    }
+    for d in mut painters { d.paint(pass) }
+    g.put_back(move a, mut painters, mut pass)
+}
+
+/// Waits for what others paint, and helps them.
+fn Gl.collect(mut g: Gl) {
+    let a = g.away.try_pop() ?? return
+    let painters: Vec<Painter> = []
+    let pass = bring_back(g.easel, a.number, a.count, mut painters)
+    g.put_back(move a, mut painters, mut pass)
+}
+
+/// Everything goes back to where it was. A pass that took too long makes the context `is_tired`.
+priv fn Gl.put_back(mut g: Gl, move away: Away, mut painters: Vec<Painter>, mut pass: Pass) {
+    let a = away
+    let taken: u64 = 0
+    for d in mut painters {
+        taken += a.fuel - d.course.fuel
+        g.is_tired = g.is_tired || d.is_tired
+        for (q, n) in d.counts { g.queries.items[q].result += n }
+        let i = d.low.to_u64() / ROWS.to_u64()
+        for k in 0..a.colors.len() {
+            let x = std.mem.take(mut d.surfaces[k].image)
+            if x.is_there() { a.colors[k].image.put_part(i, move x) }
+        }
+        a.depth.image.put_part(i, std.mem.take(mut d.depth.image))
+    }
+    g.is_tired = g.is_tired || taken > a.fuel
+    g.spent += taken
+    for k in 0..a.reads.len() { g.textures[a.reads[k]].come_back(mut pass.textures[k]) }
+    g.give_back(move a.colors, move a.depth)
+}
+
+/// Takes the images of a texture along, but for those that are drawn on. Their shapes stay.
+priv fn Texture.leave(mut t: Texture) -> Texture {
+    let images: Vec<Image> = []
+    for x in mut t.images { images.push(if x.data.is_empty() { Image.default() } else { x.leave() }) }
+    Texture { target: t.target, images: move images, levels: t.levels, rules: t.rules, base: t.base, last: t.last }
+}
+
+priv fn Texture.come_back(mut t: Texture, mut from: Texture) { for i in 0..t.images.len() { if from.images[i].is_there() { t.images[i] = std.mem.take(mut from.images[i]) } } }
+
+priv fn Image.take_part(mut x: Image, i: u64) -> Image { if x.parts.is_empty() { std.mem.take(mut x) } else { std.mem.take(mut x.parts[i]) } }
+
+priv fn Image.put_part(mut x: Image, i: u64, move part: Image) { if x.parts.is_empty() { x = move part } else { x.parts[i] = move part } }
+
+/// A painter for each part of the images. They all have the same size, and so as many parts. If it is `worth_it` they are cut for that.
+priv fn share_out(mut colors: Vec<Surface>, mut depth: Surface, fuel: u64, worth_it: bool) -> Vec<Painter> {
+    let height = depth.image.height
+    for s in colors { height = std.num.max(height, s.image.height) }
+    let is_cut = worth_it && height > ROWS || !depth.image.parts.is_empty() || colors.any({ s => !s.image.parts.is_empty() })
+    // Layers of an image can't be cut.
+    let can_cut = depth.image.depth <= 1 && colors.all({ s => s.image.depth == 1 })
+    if is_cut {
+        for s in mut colors { if can_cut { s.image.cut() } else { s.image.join() } }
+        if can_cut { depth.image.cut() } else { depth.image.join() }
+    }
+    let count = if is_cut && can_cut { ((height + ROWS - 1) / ROWS).to_u64() } else { 1 }
+    let out: Vec<Painter> = []
+    for i in 0..count {
+        let surfaces: Vec<Surface> = []
+        for s in mut colors { surfaces.push(Surface { image: s.image.take_part(i), of: s.of, from: s.from }) }
+        let low = i.to_u32() * ROWS
+        out.push(Painter {
+            surfaces: move surfaces, depth: Surface { image: depth.image.take_part(i), of: depth.of, from: depth.from }, low: low.to_i32(), high: (if count == 1 { height } else { std.num.min(low + ROWS, height) }).to_i32(),
+            kits: [], regs: [], batch: Batch { count: 0, x: [0; 4], y: [0; 4], cover: [0; 4], of: [0; 4], z: EMPTY }, course: Course { killed: EMPTY, covered: EMPTY, fuel }, passed: 0, counts: [], is_tired: false,
+        })
+    }
+    out
+}
+
+/// Somebody who paints a pass, or only some rows of it. The images are as high as those then.
+struct Painter {
+    surfaces: Vec<Surface>
+    depth: Surface
+    low: i32
+    high: i32
+    /// The registers of each brush, and which of `Pass.seen` they are ready for, or `NONE`. Those of the one in use are in `regs`.
+    kits: Vec<(Vec<Reg>, u32)>
+    regs: Vec<Reg>
+    batch: Batch
+    course: Course
+    /// How many fragments came through, and for which query.
+    passed: u64
+    counts: Vec<(u32, u64)>
+    is_tired: bool
+}
+
+/// Work besides that of the shaders takes from what may be taken, too, in units of `Ins.cost`.
+fn Painter.spend(mut d: Painter, cost: u64) {
+    d.is_tired = d.is_tired || d.course.fuel < cost
+    d.course.fuel = d.course.fuel.saturating_sub(cost)
+}
+
+fn Painter.paint(mut d: Painter, pass: Pass) {
+    if pass.wipes {
+        for s in mut d.surfaces { s.image.start(true) }
+        d.depth.image.start(true)
+    }
+    for x in pass.strokes {
+        if d.is_tired { return }
+        match x {
+            .Plan(p) => if p.low < d.high && p.high > d.low { d.draw(pass, p) }
+            .Clear(c) => d.clear(pass.targets, c)
+        }
+    }
+}
+
+priv fn Painter.draw(mut d: Painter, pass: Pass, x: Plan) {
+    let i = x.brush.to_u64()
+    while d.kits.len() <= i { d.kits.push(([], NONE)) }
+    d.regs = std.mem.take(mut d.kits[i].0)
+    if d.kits[i].1 != x.seen {
+        let stage: view Stage = pass.brushes[i].stage
+        let is_first = d.regs.is_empty()
+        if is_first { d.regs = Vec.filled(stage.regs.to_u64(), EMPTY) }
+        stage.prepare(mut d.regs, pass.seen[x.seen], is_first)
+        d.kits[i].1 = x.seen
+    }
+    d.passed = 0
+    for k in x.shapes.0..x.shapes.1 {
+        d.shape(pass, x, pass.shapes[k])
+        if d.is_tired { break }
+    }
+    d.shade(pass, x)
+    d.kits[i].0 = std.mem.take(mut d.regs)
+    if x.query != 0 { d.counts.push((x.query, d.passed)) }
+}
+
+priv fn Painter.clear(mut d: Painter, all: Targets, c: Clear) {
+    let (low, high) = (d.low.to_u64(), d.high.to_u64())
+    if c.area[1] >= high || c.area[3] <= low { return }
+    let area = [c.area[0], std.num.max(c.area[1], low) - low, c.area[2], std.num.min(c.area[3], high) - low]
+    if c.color is .Some(v) {
+        for i in 0..d.surfaces.len() {
+            if c.which != NONE && all.colors[i].2 != c.which { continue }
+            hand_over(mut d.surfaces, i)
+            d.surfaces[i].clear(area, v, c.mask)
+        }
+    }
+    if d.depth.image.is_there() { d.depth.clear_depth(area, c.depth, c.stencil) }
+}
+
+// --- Together -----------------------------------------------------------------------------------
+
+/// Painting that takes less than this isn't worth it to wake anybody: about a millisecond.
+const WORTH: u64 = 100_000
+
+/// Some rows of a pass, for whoever has time.
+pub struct Share { number: u64, pass: std.sync.Shared<Pass>, painter: Painter }
+
+/// The page's end of the two channels between it and those who help it: what waits for somebody, and what is done. And what is done
+/// of passes that nobody asked for yet, since canvases share it, and the number of the last pass.
+priv struct Easel { puts: std.sync.Sink<Share>, takes: std.sync.Receiver<Share>, done: std.sync.Receiver<Share>, kept: Vec<Share>, last: u64 }
+
+/// A page can't hold on to that, only to its number, which is `Gl.easel`. 0 if there can't be one.
+pub fn new_easel(waiting: std.sync.Channel<Share>, done: std.sync.Channel<Share>) -> u64 {
+    let e = Easel { puts: waiting.sink(), takes: waiting.with_receiver({ r => r.share() }), done: done.with_receiver({ r => r.share() }), kept: Vec.new_linear(), last: 0 }
+    let made = std.hot.try_box_new_shared(move e)
+    match move made {
+        .Ok(key) => key
+        .Err(e) => {
+            e.release()
+            0
+        }
+    }
+}
+
+pub fn drop_easel(key: u64) {
+    let e = std.hot.try_box_into_inner<Easel>(key)
+    if move e is .Some(e) { e.release() }
+}
+
+priv fn Easel.release(move e: Easel) {
+    let Easel { puts, takes, done, kept, .. } = move e
+    puts.release()
+    takes.release()
+    done.release()
+    for s in move kept { s.release() }
+}
+
+priv fn Share.paint(move s: Share) -> Share {
+    let Share { number, pass, painter } = move s
+    pass.with({ p => painter.paint(p) })
+    Share { number, pass: move pass, painter: move painter }
+}
+
+pub fn Share.release(move s: Share) {
+    let Share { pass, .. } = move s
+    pass.release()
+}
+
+/// What a channel didn't take.
+priv fn unsent(move e: std.sync.SendError<Share>) -> Share { match move e { .Full { item } => item, .Closed { item } => item } }
+
+/// Helps pages to paint until nothing came for so many nanoseconds.
+pub fn help(waiting: std.sync.Channel<Share>, done: std.sync.Channel<Share>, patience: u64) {
+    loop {
+        let got = waiting.recv_timeout(patience)
+        let s = match move got { .Ok(s) => s, .Err(_) => return }
+        let sent = done.try_send(s.paint())
+        match move sent { .Ok(_) => {}, .Err(e) => unsent(move e).release() }
+    }
+}
+
+/// Gives a pass to whoever helps. Answers its number, or 0 if that can't be, and it is still here.
+priv fn hand_out(key: u64, mut pass: Pass, mut painters: Vec<Painter>) -> u64 {
+    let found = std.hot.try_box_take<Easel>(key)
+    let e = match move found { .Some(e) => e, .None => return 0 }
+    e.last += 1
+    let number = e.last
+    let shared = std.sync.Shared.new(std.mem.take(mut pass))
+    for d in move std.mem.take(mut painters) {
+        let sent = e.puts.try_send(Share { number, pass: shared.share(), painter: move d })
+        match move sent { .Ok(_) => {}, .Err(x) => unsent(move x).release() }
+    }
+    shared.release()
+    std.hot.box_put(key, move e)
+    number
+}
+
+/// Whether so many shares are done.
+priv fn is_back(key: u64, count: u64) -> bool {
+    let found = std.hot.try_box_take<Easel>(key)
+    let e = match move found { .Some(e) => e, .None => return false }
+    let is_so = e.done.len() >= count
+    std.hot.box_put(key, move e)
+    is_so
+}
+
+/// Paints until there is nothing left of a pass, and waits for what others are at. Then it is whole again.
+priv fn bring_back(key: u64, number: u64, count: u64, mut painters: Vec<Painter>) -> Pass {
+    let pass = Pass.default()
+    let found = std.hot.try_box_take<Easel>(key)
+    let e = match move found { .Some(e) => e, .None => return pass }
+    let mine: Vec<Share> = Vec.new_linear()
+    for s in move std.mem.replace(mut e.kept, Vec.new_linear()) { if s.number == number { mine.push_linear(move s) } else { e.kept.push_linear(move s) } }
+    let is_tired = false
+    while mine.len_linear() < count {
+        let got = e.takes.try_recv()
+        let s = match move got {
+            // Once it took too long nobody needs the rest.
+            .Ok(s) => if is_tired && s.number == number { s } else { s.paint() }
+            .Err(_) => e.done.recv() ?? break
+        }
+        if s.number == number {
+            is_tired = is_tired || s.painter.is_tired
+            mine.push_linear(move s)
+        } else { e.kept.push_linear(move s) }
+    }
+    std.hot.box_put(key, move e)
+    // Whoever has the last one has all of it.
+    for s in move mine {
+        let Share { pass: shared, painter, .. } = move s
+        painters.push(move painter)
+        let whole = shared.try_unwrap()
+        match move whole { .Ok(p) => { pass = move p }, .Err(s) => s.release() }
+    }
+    pass
+}

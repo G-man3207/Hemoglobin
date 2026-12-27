@@ -49,6 +49,7 @@ A web browser written from scratch in [Blood](https://blood-lang.org), for Linux
 - A `for` only lends its elements. What a struct, a pair or a list keeps of one needs `.clone()`, or a loop over something that is given away: `for x in move files()`, `for (name, n) in move std.mem.take(mut waiting)`. A list that is written out in the loop can't be.
 - A function that can run a script, and that scripts can reach, takes no default values: `pace: Pace`, not `pace: Pace = .Now`. A thousand such functions call each other, and Blood 0.0.24 begins their ownership check anew for every function that it only finds behind one with default values. With 21 of those a first `blood check` took 9 minutes instead of 2. `BLOOD_QUERY_PROFILE=1 blood check` tells: `access ring` has about three times as many `attempts` as `done`, and far more if there is a new one.
 - `priv fn Type.method` is visible in its own file only. A free `priv fn` is visible in the whole namespace of the package.
+- `second_class_closure` in a function that stores no closure: it has a whole page as a local of its own (`for a in mut pages`) and a closure as well, and the compiler looks at 4,096 types at the most. Go by index there.
 - Function pointers can't declare `fails`, and calls through them confuse the ownership checker. Use a `Copy` enum and a `match`.
 - `m.get_view(k)` gives `Option<view V>`; for small values `m.get_cloned(k) ?? fallback` is simpler.
 - In a condition, a closure needs parentheses: `if xs.any({ x => x > 0 })`.

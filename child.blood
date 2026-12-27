@@ -55,11 +55,15 @@ priv fn live(mut poll: std.sys.Poller, move bell: Option<std.sys.Waker>, sheet: 
     let unpacked: std.sync.Channel<Option<page.Unpacked>> = std.sync.Channel.new(0)
     let desk: std.sync.Channel<page.Unpacker> = std.sync.Channel.new(0)
     let _ = desk.try_send(page.Unpacker {})
+    // Rows of WebGL that wait for somebody to paint them, those that are done, and a word from whoever did that at the end.
+    let (waiting, painted): (std.sync.Channel<gl.Share>, std.sync.Channel<gl.Share>) = (std.sync.Channel.new(0), std.sync.Channel.new(0))
+    let idle: std.sync.Channel<()> = std.sync.Channel.new(0)
+    p.near.easel = gl.new_easel(waiting, painted)
     // On Windows a thread reads what the browser says and brings it here, and a piece without anything is the bell.
     let door: std.sync.Channel<Vec<u8>> = std.sync.Channel.new(4)
     let events: Vec<std.sys.PollEvent> = []
     scope {
-        let (hands, readers): (Vec<Hand>, Vec<Hand>) = (Vec.new_linear(), Vec.new_linear())
+        let (hands, painters, readers): (Vec<Hand>, Vec<Hand>, Vec<Hand>) = (Vec.new_linear(), Vec.new_linear(), Vec.new_linear())
         if std.os.target() is .Windows {
             let task: std.tasks.Task<(), std.tasks.NoError> = fork { read_browser(door) }
             readers.push_linear(Hand { task: move task })
@@ -97,16 +101,27 @@ priv fn live(mut poll: std.sys.Poller, move bell: Option<std.sys.Waker>, sheet: 
                 let task: std.tasks.Task<(), std.tasks.NoError> = fork { unpack_films(packed, unpacked, desk, bell, door, ahead) }
                 hands.push_linear(Hand { task: move task })
             }
+            if idle.try_recv().is_ok() { if move (try painters.pop_linear()).ok() is .Some(h) { h.join() } }
+            if std.mem.replace(mut p.near.wants_painters, false) && painters.len_linear() == 0 {
+                let task: std.tasks.Task<(), std.tasks.NoError> = fork { paint_scenes(waiting, painted, idle, bell, door) }
+                painters.push_linear(Hand { task: move task })
+            }
         }
+        waiting.close()
         // That thread may wait for a browser that says nonsense, and there is nothing left to do.
         if std.os.target() is .Windows { std.sys.Process.exit(0) }
         for h in move hands { h.join() }
+        for h in move painters { h.join() }
         for r in move readers { r.join() }
     }
     packed.release()
     unpacked.release()
     desk.release()
     door.release()
+    idle.release()
+    gl.drop_easel(p.near.easel)
+    waiting.close_drain({ move s => s.release() })
+    painted.close_drain({ move s => s.release() })
     if move bell is .Some(b) { b.release() }
 }
 
@@ -179,7 +194,7 @@ priv fn unpack_films(packed: std.sync.Channel<page.Packed>, unpacked: std.sync.C
                 let .Some(job) = move next else { break }
                 let plan = std.mem.replace(mut job.plan, .None)
                 if move plan is .Some(p) {
-                    for step in 0..p.steps() { make_film(mut job.makers, p, step, job.wants) }
+                    for step in 0..p.steps() { make_film(mut job.makers, p, step, job.wants, job.hurries) }
                     let _ = over.try_send((job.round, move p))
                 }
                 let x = makes.end(move job)
@@ -220,7 +235,7 @@ priv fn read_films(packed: std.sync.Channel<page.Packed>, read: std.sync.Channel
             loop {
                 let columns = f.begin()
                 if columns.is_empty() { break }
-                let (many, film): (bool, view page.FilmIn) = (columns.len() > 3, f)
+                let (many, film): (bool, view page.FilmIn) = (columns.len() > 3 && f.hurries(page_time(ahead)), f)
                 share(mut columns, 1, many, { _, one => film.read_column(mut one[0]) })
                 f.end(move columns)
             }
@@ -232,24 +247,24 @@ priv fn read_films(packed: std.sync.Channel<page.Packed>, read: std.sync.Channel
 }
 
 /// Makes a picture: see `media.FilmMaker`.
-priv fn make_film(mut makers: Vec<page.Maker>, plan: media.FilmPlan, step: u64, wants: bool) needs { std.tasks.Tasks } {
-    let many = plan.is_large()
+priv fn make_film(mut makers: Vec<page.Maker>, plan: media.FilmPlan, step: u64, wants: bool, hurries: bool) needs { std.tasks.Tasks } {
+    if !(hurries && plan.is_large()) { return share(mut makers, 1, plan.is_large(), { _, one => one[0].make(plan, step, wants) }) }
     for late in [false, true] {
         for m in 0..makers.len() { for plane in 0..3u64 {
             let strips = makers[m].lend_strips(plan, step, late, plane)
             if !strips.is_empty() {
                 let maker: view page.Maker = makers[m]
-                share(mut strips, 1, many, { _, one => maker.make_strip(plan, step, late, plane, mut one[0]) })
+                std.tasks.par_for_chunks_mut(mut strips, 1, { _, one => maker.make_strip(plan, step, late, plane, mut one[0]) })
             }
             makers[m].take_strips(plane, move strips)
             let lent = makers[m].lend(plan, step, late, plane)
             let .Some(some) = move lent else { continue }
             let media.Lent { plane: all, from, to, size } = move some
             let maker: view page.Maker = makers[m]
-            share(mut all[from..to], size, many, { k, out => maker.make_band(plan, step, late, plane, k, mut out) })
+            std.tasks.par_for_chunks_mut(mut all[from..to], size, { k, out => maker.make_band(plan, step, late, plane, k, mut out) })
             makers[m].give_back(plane, move all)
         } }
-        share(mut makers, 1, many, { _, one => one[0].finish(plan, step, late, wants) })
+        std.tasks.par_for_chunks_mut(mut makers, 1, { _, one => one[0].finish(plan, step, late, wants) })
     }
 }
 
@@ -258,6 +273,13 @@ priv fn share<T: std.Portable>(mut items: [T], size: u64, many: bool, f: |u64, m
     if many { return std.tasks.par_for_chunks_mut(mut items, size, f) }
     let n = items.len
     for k in 0..(n + size - 1) / size { f(k, mut items[k * size..std.num.min(k * size + size, n)]) }
+}
+
+/// Helps with WebGL in other threads, until nothing came for a tenth of a second.
+priv fn paint_scenes(waiting: std.sync.Channel<gl.Share>, painted: std.sync.Channel<gl.Share>, idle: std.sync.Channel<()>, bell: Option<std.sys.Waker>, door: std.sync.Channel<Vec<u8>>) needs { std.tasks.Tasks } {
+    std.tasks.parallel_for(MOST_HANDS - 2, { _ => gl.help(waiting, painted, SECOND / 10) })
+    let _ = idle.try_send(())
+    ring(bell, door)
 }
 
 /// Milliseconds since 1970.

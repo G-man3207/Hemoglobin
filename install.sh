@@ -40,7 +40,9 @@ main() {
         mv -f "$new/bin/hemo" "$to/bin/"
         cp -R "$new/share" "$to/"
         # Desktops don't show a program that they can't find, and few have this folder in the PATH that they were started with.
-        sed "s|^Exec=hemo|Exec=\"$to/bin/hemo\"|" "$new/share/applications/hemoglobin.desktop" > "$to/share/applications/hemoglobin.desktop"
+        # Quotes only where it has to have them: xdg-settings doesn't find a program in quotes, so it could never open links.
+        case $to in *[!A-Za-z0-9/._-]*) q='"' ;; *) q= ;; esac
+        sed "s|^Exec=hemo|Exec=$q$to/bin/hemo$q|" "$new/share/applications/hemoglobin.desktop" > "$to/share/applications/hemoglobin.desktop"
         ! command -v update-desktop-database > /dev/null || update-desktop-database -q "$to/share/applications" || true
         echo "$version is in $to/bin."
     fi

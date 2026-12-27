@@ -23,7 +23,8 @@ PAGE
 echo '<!doctype html><title>Second</title><h1>Second</h1>' > site/second.html
 python3 -m http.server 8765 --directory site > /dev/null 2>&1 &
 server=$!
-trap 'kill $server; pkill hemo; cp ~/Library/Logs/DiagnosticReports/*hemo* out/ 2>/dev/null' EXIT
+# The next script wants the same port.
+trap 'kill $server; wait $server; pkill hemo; cp ~/Library/Logs/DiagnosticReports/*hemo* out/ 2>/dev/null' EXIT
 sleep 1
 n=0
 shot() { n=$((n + 1)); screencapture -C -x ${2:-} "out/$(printf %02d $n)-$1.png" || echo "no picture of $1"; }

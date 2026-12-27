@@ -53,9 +53,10 @@ echo '<!doctype html><title>Drag</title><body style="margin: 20px; font: 20px/30
 out() { hands down $(at $1 $2) drag $(at $(($1 + 60)) $(($2 + 20))) wait 200 drag $3 $4 wait 700; [ -n "${5:-}" ] && shot "$5"; hands drag $(($3 + 5)) $4 wait 300 up $(($3 + 5)) $4 wait 1200; }
 rm -rf ~/Desktop/*; open out/Hemoglobin.app; sleep 4; events "set position of window 1 of $US to {20, 60}"; events "set size of window 1 of $US to {560, 480}"; go http://127.0.0.1:8765/drag.html; sleep 1
 out 60 116 800 160 'drag-link'; out 60 166 800 300 'drag-text'; out 100 260 800 440 'drag-picture'; ls -la ~/Desktop; cmp ~/Desktop/a\ cup.png 'site/a cup.png' && echo 'the picture is the same file'; xattr ~/Desktop/a\ cup.png
-echo > /tmp/taken.txt; open -a TextEdit /tmp/taken.txt; sleep 3; for what in 'position of window 1 to {620, 100}' 'size of window 1 to {380, 400}'; do events "tell process \"TextEdit\" to set $what"; done; events "set frontmost of $US to true"; sleep 1
-out 60 116 800 300 'drag-into-program'; out 60 166 800 320; echo "TextEdit has: $(events 'get value of text area 1 of scroll area 1 of window 1 of process "TextEdit"' | tr '\n' '|')"; pkill -9 TextEdit
-events "set frontmost of $US to true"; sleep 1; hands key 1 cmd wait 1500 key 38 cmd shift wait 800; shot downloads; out 260 130 800 560 'drag-file'; hands key 53; ls ~/Desktop
+# TextEdit is locked in itself: it may only read a file that somebody gives it, if whoever does so may.
+printf '{\\rtf1\\ansi }' > /tmp/taken.rtf; open -a TextEdit /tmp/taken.rtf; sleep 3; for what in 'position of window 1 to {620, 100}' 'size of window 1 to {380, 500}'; do events "tell process \"TextEdit\" to set $what"; done; events "set frontmost of $US to true"; sleep 1
+out 60 116 800 300 'drag-into-program'; out 60 166 800 320; out 100 260 800 360; echo "TextEdit has: $(events 'get value of text area 1 of scroll area 1 of window 1 of process "TextEdit"' | tr '\n' '|')"
+events "set frontmost of $US to true"; sleep 1; hands key 1 cmd wait 1500 key 38 cmd shift wait 800; shot downloads; out 260 130 800 440; shot 'files-in-program'; pkill -9 TextEdit; sleep 1; out 260 130 800 560 'drag-file'; hands key 53; ls -la ~/Desktop
 hands key 17 cmd wait 500; go http://127.0.0.1:8765/second.html; out 180 18 760 300 'drag-tab'; sleep 1.5; count 'after a tab went out'; shot 'tab-out'; place; from=$(at 150 18)
 hands down $from drag 300 80 wait 600; shot 'drag-tab-back'; hands drag 305 78 wait 200 up 305 78 wait 2500; count 'after it came back'; shot 'tab-back'
 hands key 12 cmd wait 2000; rm -rf ~/Desktop/*

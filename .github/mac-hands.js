@@ -39,12 +39,19 @@ const scroll = (dx, dy, phase = 0) => {
   $.CGEventSetFlags(e, 0)
   post(e)
 }
-const pinch = (by, phase, kind = 8) => {
-  const e = $.CGEventCreate($()), gesture = 29
+const pinch = (by, phase) => {
+  const e = $.CGEventCreate($()), gesture = 29, magnify = 8
   $.CGEventSetType(e, gesture)
-  $.CGEventSetIntegerValueField(e, 110, kind)
+  $.CGEventSetIntegerValueField(e, 110, magnify)
   $.CGEventSetDoubleValueField(e, 113, by)
   $.CGEventSetIntegerValueField(e, 132, phase)
+  post(e)
+}
+// Two fingers that tap twice.
+const taps = () => {
+  const e = $.CGEventCreate($()), gesture = 29, zoom = 22
+  $.CGEventSetType(e, gesture)
+  $.CGEventSetIntegerValueField(e, 110, zoom)
   post(e)
 }
 const writes = source => {
@@ -84,8 +91,7 @@ function run(words) {
     else if (step === 'fingers') { const dx = number(), dy = number(); scroll(0, 0, 1); for (let i = number(); i > 0; i--) scroll(dx, dy, 2) }
     else if (step === 'off') scroll(0, 0, 4)
     else if (step === 'pinch') { const by = number(); pinch(0, 1); for (let i = number(); i > 0; i--) pinch(by, 2); pinch(0, 4) }
-    // Two fingers that tap twice.
-    else if (step === 'taps') pinch(0, 0, 22)
+    else if (step === 'taps') taps()
     else if (step === 'writes') writes(words.shift())
     else if (step === 'press') { place(); const held = names(); mouse(MOVE, x, y, 1, held); mouse(DOWN, x, y, 1, held); mouse(UP, x, y, 1, held) }
     else if (step === 'key') { const code = number(); key(code, names()) }

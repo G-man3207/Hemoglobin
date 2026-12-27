@@ -17,6 +17,8 @@ struct Bools {
     end: u64
 }
 
+const START_BOOLS: Bools = Bools { value: 0, spare: 0, range: 255, at: 0, end: 0 }
+
 /// Starts to read the bytes from `at` to `end`.
 fn Bools.start(mut b: Bools, data: [u8], at: u64, end: u64) fails { Broken } {
     b = Bools { value: 0, spare: -8, range: 255, at, end }
@@ -106,9 +108,12 @@ priv struct Vp9Block {
     /// `sub_modes`, and motion for each quarter in eighths of a sample, by picture.
     modes: [u8; 4]
     moves: [[Move; 4]; 2]
+    /// Which column of tiles it is in, and where its coefficients begin among those, by plane.
+    column: u8
+    numbers: [u32; 3]
 }
 
-priv const NOBODY: Vp9Block = Vp9Block { row: 0, col: 0, is_first: false, size: 0, squares: 0, mode: 0, colour_mode: 0, filter: 3, segment: 0, level: 0, skip: false, refs: [0; 2], modes: [0; 4], moves: [[STILL; 4]; 2] }
+priv const NOBODY: Vp9Block = Vp9Block { row: 0, col: 0, is_first: false, size: 0, squares: 0, mode: 0, colour_mode: 0, filter: 3, segment: 0, level: 0, skip: false, refs: [0; 2], modes: [0; 4], moves: [[STILL; 4]; 2], column: 0, numbers: [0; 3] }
 
 /// How many blocks of 8x8 a size has next to each other, and below each other.
 @inline
@@ -137,26 +142,96 @@ priv fn most_squares(size: u64) -> u64 { std.num.min(size / 3, 3) }
 @overflow(wrap)
 fn colour_squares(size: u64, squares: u64) -> u64 { if size < 3 { 0 } else { std.num.min(squares, std.num.min(size / 3 - 1, 3)) } }
 
-/// Reads a tile, which has its own bits: clause 6.4.2. It goes from the row `top` to `bottom`, and between `Vp9.edges`.
-fn Vp9.read_tile(mut v: Vp9, top: u64, bottom: u64) fails { Broken } {
-    let row = top
+/// A column of tiles. What is beside it doesn't count for it, so that all columns of a picture can be read at the same time.
+pub struct Vp9Column {
+    /// Its first blocks of 8x8, and those behind it.
+    edges: (u64, u64)
+    /// The tiles, from the top: from where to where its bytes are, and its rows.
+    tiles: Vec<(u64, u64, u64, u64)>
+    /// Why one of them can't be read.
+    trouble: str
+    priv bools: Bools
+    // What is above and to the left.
+    priv above_partition: Vec<u8>
+    priv left_partition: [u8; 8]
+    priv above_guess: Vec<u8>
+    priv left_guess: [u8; 8]
+    priv above_filled: [Vec<u8>; 3]
+    priv left_filled: [[u8; 24]; 3]
+    // What there is in it, as in `Vp9Plan`, and in `Vp9` for all of the picture. The numbers of blocks begin with 0.
+    blocks: Vec<Vp9Block>
+    grid: Vec<u32>
+    map: Vec<u8>
+    bands: Vec<(u32, u32)>
+    numbers: [Vec<i32>; 3]
+    counts: Counts
+    priv cache: [u8; 1024]
+}
+
+fn Vp9Column.new() -> Vp9Column {
+    Vp9Column {
+        edges: (0, 0), tiles: [], trouble: "", bools: START_BOOLS, above_partition: [], left_partition: [0; 8], above_guess: [], left_guess: [0; 8], above_filled: [[], [], []],
+        left_filled: [[0; 24]; 3], blocks: [], grid: [], map: [], bands: [], numbers: [[], [], []], counts: NO_COUNTS, cache: [0; 1024],
+    }
+}
+
+/// Gets ready for the picture that `v` is at.
+fn Vp9Column.clear(mut t: Vp9Column, v: Vp9, edges: (u64, u64)) {
+    t.edges = edges
+    t.tiles.clear()
+    t.trouble = ""
+    t.blocks.clear()
+    t.bands.clear()
+    t.counts = NO_COUNTS
+    // Blocks may reach beyond the edge.
+    let (across, all) = (v.cols + 8, v.rows * v.cols)
+    if t.grid.len() != all || t.above_guess.len() != across {
+        t.grid = Vec.filled(all, 0)
+        t.map = Vec.filled(all, 0)
+        t.above_partition = Vec.filled(across, 0)
+        t.above_guess = Vec.filled(across, 0)
+        t.above_filled = [Vec.filled(across * 2, 0), Vec.filled(across * 2, 0), Vec.filled(across * 2, 0)]
+    }
+    std.slice.fill(mut t.above_partition, 0)
+    std.slice.fill(mut t.above_guess, 0)
+    for p in 0..3 {
+        std.slice.fill(mut t.above_filled[p], 0)
+        t.numbers[p].clear()
+    }
+}
+
+/// Reads its tiles for `v`.
+pub fn Vp9Column.read(mut t: Vp9Column, v: Vp9) {
+    for i in 0..t.tiles.len() {
+        if (try t.read_tile(v, t.tiles[i])) is .Err(e) {
+            t.trouble = e.why
+            return
+        }
+    }
+}
+
+/// Reads a tile, which has its own bits: clause 6.4.2.
+priv fn Vp9Column.read_tile(mut t: Vp9Column, v: Vp9, tile: (u64, u64, u64, u64)) fails { Broken } {
+    let (from, to, row, bottom) = tile
+    t.bools.start(v.bytes, from, to)?
     while row < bottom {
-        v.left_partition = [0; 8]
-        v.left_guess = [0; 8]
-        v.left_filled = [[0; 24]; 3]
-        let col = v.edges.0
-        while col < v.edges.1 {
-            v.read_partition(row, col, 12)?
+        t.bands.push(((row >> 3).to_u32(), t.blocks.len().to_u32()))
+        t.left_partition = [0; 8]
+        t.left_guess = [0; 8]
+        t.left_filled = [[0; 24]; 3]
+        let col = t.edges.0
+        while col < t.edges.1 {
+            t.read_partition(v, row, col, 12)?
             col += 8
         }
-        if v.bools.is_over() { fail Broken { why: "a picture that ends too early" } }
+        if t.bools.is_over() { fail Broken { why: "a picture that ends too early" } }
         row += 8
     }
 }
 
 /// Reads how a square is cut into blocks, and those: clause 6.4.3.
 @overflow(wrap)
-priv fn Vp9.read_partition(mut v: Vp9, row: u64, col: u64, size: u64) fails { Broken } {
+priv fn Vp9Column.read_partition(mut t: Vp9Column, v: Vp9, row: u64, col: u64, size: u64) fails { Broken } {
     if row >= v.rows || col >= v.cols { return }
     let wide = across8(size)
     let half = wide / 2
@@ -164,29 +239,29 @@ priv fn Vp9.read_partition(mut v: Vp9, row: u64, col: u64, size: u64) fails { Br
     let log = size / 3 - 1
     let (above, left) = (0u8, 0u8)
     for i in 0..wide {
-        above |= v.above_partition[col + i]
-        left |= v.left_partition[(row & 7) + i]
+        above |= t.above_partition[col + i]
+        left |= t.left_partition[(row & 7) + i]
     }
     let bit = 1u8 << (3 - log).to_u8()
     let context = log * 4 + (if left & bit != 0 { 2u64 } else { 0 }) + (if above & bit != 0 { 1u64 } else { 0 })
     let chances = if v.head.is_intra { KEY_PARTITION[context] } else { v.chances.partitions[context] }
-    let cut: u64 = if has_rows && has_cols { v.bools.tree(v.bytes, LINE_TREE[..], chances) } else if has_cols { 1 + 2 * v.bools.read(v.bytes, chances[1]) } else if has_rows { 2 + v.bools.read(v.bytes, chances[2]) } else { 3 }
-    v.counts.partitions[context][cut] += 1
+    let cut: u64 = if has_rows && has_cols { t.bools.tree(v.bytes, LINE_TREE[..], chances) } else if has_cols { 1 + 2 * t.bools.read(v.bytes, chances[1]) } else if has_rows { 2 + t.bools.read(v.bytes, chances[2]) } else { 3 }
+    t.counts.partitions[context][cut] += 1
     // Halves, one above the other or side by side, or quarters.
     let part = size - cut
-    if part < 3 || cut == 0 { v.read_block(row, col, part)? } else if cut == 1 {
-        v.read_block(row, col, part)?
-        if has_rows { v.read_block(row + half, col, part)? }
+    if part < 3 || cut == 0 { t.read_block(v, row, col, part)? } else if cut == 1 {
+        t.read_block(v, row, col, part)?
+        if has_rows { t.read_block(v, row + half, col, part)? }
     } else if cut == 2 {
-        v.read_block(row, col, part)?
-        if has_cols { v.read_block(row, col + half, part)? }
+        t.read_block(v, row, col, part)?
+        if has_cols { t.read_block(v, row, col + half, part)? }
     } else {
-        for i in 0..4 { v.read_partition(row + i / 2 * half, col + i % 2 * half, part)? }
+        for i in 0..4 { t.read_partition(v, row + i / 2 * half, col + i % 2 * half, part)? }
     }
     if size == 3 || cut != 3 {
         for i in 0..wide {
-            v.above_partition[col + i] = 15 >> wide4(part).to_u8()
-            v.left_partition[(row & 7) + i] = 15 >> tall4(part).to_u8()
+            t.above_partition[col + i] = 15 >> wide4(part).to_u8()
+            t.left_partition[(row & 7) + i] = 15 >> tall4(part).to_u8()
         }
     }
 }
@@ -202,30 +277,29 @@ priv struct Beside {
 
 /// Reads a block: clause 6.4.4.
 @overflow(wrap)
-priv fn Vp9.read_block(mut v: Vp9, row: u64, col: u64, size: u64) fails { Broken } {
+priv fn Vp9Column.read_block(mut t: Vp9Column, v: Vp9, row: u64, col: u64, size: u64) fails { Broken } {
     let at = row * v.cols + col
-    let n = Beside { has_above: row > 0, has_left: col > v.edges.0, above: NOBODY, left: NOBODY }
-    if n.has_above { n.above = v.blocks[v.grid[at - v.cols].to_u64()] }
-    if n.has_left { n.left = v.blocks[v.grid[at - 1].to_u64()] }
+    let n = Beside { has_above: row > 0, has_left: col > t.edges.0, above: NOBODY, left: NOBODY }
+    if n.has_above { n.above = t.blocks[t.grid[at - v.cols].to_u64()] }
+    if n.has_left { n.left = t.blocks[t.grid[at - 1].to_u64()] }
     let b = NOBODY
     b.row = row.to_u16()
     b.col = col.to_u16()
     b.is_first = !n.has_left
     b.size = size.to_u8()
-    b.colour_mode = if v.head.is_intra { v.read_still(row, col, mut b, n) } else { v.read_moving(row, col, mut b, n)? }
+    b.colour_mode = if v.head.is_intra { t.read_still(v, row, col, mut b, n) } else { t.read_moving(v, row, col, mut b, n)? }
     for r in b.refs { if r > 0 && !v.fits[r.to_u64() - 1] { fail Broken { why: "a picture made from one of a very different size" } } }
     b.level = v.levels[b.segment.to_u64()][b.refs[0].to_u64()][one_if(b.mode is 10 | 11 | 13)]
-    let index = v.blocks.len()
-    v.blocks.push(b)
+    for p in 0..3 { b.numbers[p] = t.numbers[p].len().to_u32() }
+    let index = t.blocks.len()
+    t.blocks.push(b)
     let (wide, tall) = (std.num.min(across8(size), v.cols - col), std.num.min(down8(size), v.rows - row))
-    for y in 0..tall { for x in 0..wide { v.grid[at + y * v.cols + x] = index.to_u32() } }
-    let before = (v.levels_y.len(), v.levels_uv.len())
-    let any = v.read_squares(row, col, b)
+    for y in 0..tall { for x in 0..wide { t.grid[at + y * v.cols + x] = index.to_u32() } }
+    let any = t.read_squares(v, row, col, b)
     // A block without any is as good as one that said so.
     if b.refs[0] > 0 && size >= 3 && !any {
-        v.blocks[index].skip = true
-        v.levels_y.truncate(before.0)
-        v.levels_uv.truncate(before.1)
+        t.blocks[index].skip = true
+        for p in 0..3 { t.numbers[p].truncate(b.numbers[p].to_u64()) }
     }
 }
 
@@ -235,16 +309,16 @@ priv fn Vp9.read_block(mut v: Vp9, row: u64, col: u64, size: u64) fails { Broken
 priv fn Vp9.has_feature(v: Vp9, segment: u8, feature: u64) -> bool { v.segments.is_on && v.segments.has[segment.to_u64()][feature] }
 
 /// `skip`
-priv fn Vp9.read_skip(mut v: Vp9, segment: u8, n: Beside) -> bool {
+priv fn Vp9Column.read_skip(mut t: Vp9Column, v: Vp9, segment: u8, n: Beside) -> bool {
     if v.has_feature(segment, 3) { return true }
     let context = (if n.above.skip { 1u64 } else { 0 }) + (if n.left.skip { 1u64 } else { 0 })
-    let x = v.bools.read(v.bytes, v.chances.skip[context])
-    v.counts.skip[context][x] += 1
+    let x = t.bools.read(v.bytes, v.chances.skip[context])
+    t.counts.skip[context][x] += 1
     x != 0
 }
 
 /// `tx_size`
-priv fn Vp9.read_size(mut v: Vp9, size: u64, may_choose: bool, n: Beside) -> u8 {
+priv fn Vp9Column.read_size(mut t: Vp9Column, v: Vp9, size: u64, may_choose: bool, n: Beside) -> u8 {
     let most = most_squares(size)
     if !may_choose || v.head.squares != 4 || size < 3 { return std.num.min(most, std.num.min(v.head.squares, 3)).to_u8() }
     let above = if n.has_above && !n.above.skip { n.above.squares.to_u64() } else { most }
@@ -258,20 +332,20 @@ priv fn Vp9.read_size(mut v: Vp9, size: u64, may_choose: bool, n: Beside) -> u8 
         _ => v.chances.squares32[context]
     }
     let x: u64 = 0
-    while x < most && v.bools.read(v.bytes, chances[x]) != 0 { x += 1 }
-    v.counts.squares[most - 1][context][x] += 1
+    while x < most && t.bools.read(v.bytes, chances[x]) != 0 { x += 1 }
+    t.counts.squares[most - 1][context][x] += 1
     x.to_u8()
 }
 
 /// What a block says in a picture that stands alone: clause 6.4.6. Answers the mode of its colours.
 @overflow(wrap)
-priv fn Vp9.read_still(mut v: Vp9, row: u64, col: u64, mut b: Vp9Block, n: Beside) -> u8 {
+priv fn Vp9Column.read_still(mut t: Vp9Column, v: Vp9, row: u64, col: u64, mut b: Vp9Block, n: Beside) -> u8 {
     if v.segments.is_on && v.segments.has_map {
-        b.segment = v.bools.tree(v.bytes, SEGMENT_TREE[..], v.segments.tree).to_u8()
-        v.keep_segment(row, col, b)
+        b.segment = t.bools.tree(v.bytes, SEGMENT_TREE[..], v.segments.tree).to_u8()
+        t.keep_segment(v, row, col, b)
     }
-    b.skip = v.read_skip(b.segment, n)
-    b.squares = v.read_size(b.size.to_u64(), true, n)
+    b.skip = t.read_skip(v, b.segment, n)
+    b.squares = t.read_size(v, b.size.to_u64(), true, n)
     let (wide, tall) = quarters(b.size)
     let y: u64 = 0
     while y < 2 {
@@ -279,13 +353,13 @@ priv fn Vp9.read_still(mut v: Vp9, row: u64, col: u64, mut b: Vp9Block, n: Besid
         while x < 2 {
             let above = if y > 0 { b.modes[x] } else { n.above.modes[2 + x] }
             let left = if x > 0 { b.modes[y * 2] } else { n.left.modes[1 + y * 2] }
-            b.mode = v.bools.tree(v.bytes, MODE_TREE[..], KEY_MODES[above.to_u64()][left.to_u64()]).to_u8()
+            b.mode = t.bools.tree(v.bytes, MODE_TREE[..], KEY_MODES[above.to_u64()][left.to_u64()]).to_u8()
             for i in y..y + tall { for k in x..x + wide { b.modes[i * 2 + k] = b.mode } }
             x += wide
         }
         y += tall
     }
-    v.bools.tree(v.bytes, MODE_TREE[..], KEY_COLOUR_MODES[b.mode.to_u64()]).to_u8()
+    t.bools.tree(v.bytes, MODE_TREE[..], KEY_COLOUR_MODES[b.mode.to_u64()]).to_u8()
 }
 
 /// How many quarters of a block of 8x8 go together: one for 4x4, and both ways for those that aren't cut.
@@ -294,14 +368,14 @@ priv fn quarters(size: u8) -> (u64, u64) { (if size < 2 { 1 } else { 2 }, if siz
 
 /// Writes down the segment of a block for the pictures that come after.
 @overflow(wrap)
-priv fn Vp9.keep_segment(mut v: Vp9, row: u64, col: u64, b: Vp9Block) {
+priv fn Vp9Column.keep_segment(mut t: Vp9Column, v: Vp9, row: u64, col: u64, b: Vp9Block) {
     let size = b.size.to_u64()
-    for y in row..std.num.min(row + down8(size), v.rows) { for x in col..std.num.min(col + across8(size), v.cols) { v.map[y * v.cols + x] = b.segment } }
+    for y in row..std.num.min(row + down8(size), v.rows) { for x in col..std.num.min(col + across8(size), v.cols) { t.map[y * v.cols + x] = b.segment } }
 }
 
 /// `inter_segment_id`: clause 6.4.12.
 @overflow(wrap)
-priv fn Vp9.read_segment(mut v: Vp9, row: u64, col: u64, mut b: Vp9Block) {
+priv fn Vp9Column.read_segment(mut t: Vp9Column, v: Vp9, row: u64, col: u64, mut b: Vp9Block) {
     if !v.segments.is_on { return }
     let size = b.size.to_u64()
     let likely: u8 = 7
@@ -310,32 +384,32 @@ priv fn Vp9.read_segment(mut v: Vp9, row: u64, col: u64, mut b: Vp9Block) {
     if !v.segments.has_map { return }
     let is_likely = false
     if v.segments.is_guessed {
-        let context = v.left_guess[row & 7].to_u64() + v.above_guess[col].to_u64()
-        let x = v.bools.read(v.bytes, v.segments.guess[context]).to_u8()
+        let context = t.left_guess[row & 7].to_u64() + t.above_guess[col].to_u64()
+        let x = t.bools.read(v.bytes, v.segments.guess[context]).to_u8()
         is_likely = x != 0
-        for i in 0..across8(size) { v.above_guess[col + i] = x }
-        for i in 0..down8(size) { v.left_guess[(row & 7) + i] = x }
+        for i in 0..across8(size) { t.above_guess[col + i] = x }
+        for i in 0..down8(size) { t.left_guess[(row & 7) + i] = x }
     }
-    if !is_likely { b.segment = v.bools.tree(v.bytes, SEGMENT_TREE[..], v.segments.tree).to_u8() }
-    v.keep_segment(row, col, b)
+    if !is_likely { b.segment = t.bools.tree(v.bytes, SEGMENT_TREE[..], v.segments.tree).to_u8() }
+    t.keep_segment(v, row, col, b)
 }
 
 /// What a block says in a picture that is made from others: clause 6.4.11. Answers the mode of its colours.
-priv fn Vp9.read_moving(mut v: Vp9, row: u64, col: u64, mut b: Vp9Block, n: Beside) -> u8 fails { Broken } {
+priv fn Vp9Column.read_moving(mut t: Vp9Column, v: Vp9, row: u64, col: u64, mut b: Vp9Block, n: Beside) -> u8 fails { Broken } {
     let size = b.size.to_u64()
-    v.read_segment(row, col, mut b)
-    b.skip = v.read_skip(b.segment, n)
+    t.read_segment(v, row, col, mut b)
+    b.skip = t.read_skip(v, b.segment, n)
     // Whether it is taken from other pictures.
     let moves = if v.has_feature(b.segment, 2) { v.segments.data[b.segment.to_u64()][2] != 0 } else {
         let (a, l) = (if n.above.refs[0] == 0 { 1u64 } else { 0 }, if n.left.refs[0] == 0 { 1u64 } else { 0 })
         let context = if n.has_above && n.has_left { if a & l != 0 { 3 } else { a | l } } else if n.has_above { a * 2 } else if n.has_left { l * 2 } else { 0 }
-        let x = v.bools.read(v.bytes, v.chances.moves[context])
-        v.counts.moves[context][x] += 1
+        let x = t.bools.read(v.bytes, v.chances.moves[context])
+        t.counts.moves[context][x] += 1
         x != 0
     }
-    b.squares = v.read_size(size, !b.skip || !moves, n)
+    b.squares = t.read_size(v, size, !b.skip || !moves, n)
     if moves {
-        v.read_motion(row, col, mut b, n)?
+        t.read_motion(v, row, col, mut b, n)?
         return 0
     }
     let (wide, tall) = quarters(b.size)
@@ -344,15 +418,15 @@ priv fn Vp9.read_moving(mut v: Vp9, row: u64, col: u64, mut b: Vp9Block, n: Besi
     while y < 2 {
         let x: u64 = 0
         while x < 2 {
-            b.mode = v.bools.tree(v.bytes, MODE_TREE[..], v.chances.modes[context]).to_u8()
-            v.counts.modes[context][b.mode.to_u64()] += 1
+            b.mode = t.bools.tree(v.bytes, MODE_TREE[..], v.chances.modes[context]).to_u8()
+            t.counts.modes[context][b.mode.to_u64()] += 1
             for i in y..y + tall { for k in x..x + wide { b.modes[i * 2 + k] = b.mode } }
             x += wide
         }
         y += tall
     }
-    let mode = v.bools.tree(v.bytes, MODE_TREE[..], v.chances.colour_modes[b.mode.to_u64()])
-    v.counts.colour_modes[b.mode.to_u64()][mode] += 1
+    let mode = t.bools.tree(v.bytes, MODE_TREE[..], v.chances.colour_modes[b.mode.to_u64()])
+    t.counts.colour_modes[b.mode.to_u64()][mode] += 1
     mode.to_u8()
 }
 
@@ -360,38 +434,38 @@ priv fn Vp9.read_moving(mut v: Vp9, row: u64, col: u64, mut b: Vp9Block, n: Besi
 
 /// What a block says that is taken from other pictures: clause 6.4.16.
 @overflow(wrap)
-priv fn Vp9.read_motion(mut v: Vp9, row: u64, col: u64, mut b: Vp9Block, n: Beside) fails { Broken } {
+priv fn Vp9Column.read_motion(mut t: Vp9Column, v: Vp9, row: u64, col: u64, mut b: Vp9Block, n: Beside) fails { Broken } {
     let size = b.size.to_u64()
-    v.read_refs(mut b, n)
+    t.read_refs(v, mut b, n)
     let both = b.refs[1] > 0
     let count: u64 = if both { 2 } else { 1 }
     // How the first two blocks around move says how this one does.
     let kinds: u64 = 0
-    for i in 0..2 { if v.near(row, col, size, i) is .Some(a) { kinds += if a.mode < 10 { 9 } else if a.mode == 12 { 3 } else if a.mode == 13 { 1 } else { 0 } } }
+    for i in 0..2 { if t.near(v, row, col, size, i) is .Some(a) { kinds += if a.mode < 10 { 9 } else if a.mode == 12 { 3 } else if a.mode == 13 { 1 } else { 0 } } }
     let context = MOTION_CONTEXTS[kinds].to_u64()
     if v.has_feature(b.segment, 3) {
         b.mode = 12
         if size < 3 { fail Broken { why: "a block that can't be" } }
-    } else if size >= 3 { b.mode = v.read_motion_mode(context) }
+    } else if size >= 3 { b.mode = t.read_motion_mode(v, context) }
     if v.head.filter == 4 {
         let (left, above) = (if n.left.refs[0] > 0 { n.left.filter.to_u64() } else { 3 }, if n.above.refs[0] > 0 { n.above.filter.to_u64() } else { 3 })
         let context = if left == above { left } else if left == 3 { above } else if above == 3 { left } else { 3 }
-        let x = v.bools.tree(v.bytes, FILTER_TREE[..], v.chances.filters[context])
-        v.counts.filters[context][x] += 1
+        let x = t.bools.tree(v.bytes, FILTER_TREE[..], v.chances.filters[context])
+        t.counts.filters[context][x] += 1
         b.filter = x.to_u8()
     } else { b.filter = v.head.filter }
     // The likely ones: the nearest, the next, and what differences are to.
     let (likely, best) = ([[STILL; 2]; 2], [STILL; 2])
     if b.mode != 12 || size < 3 {
         for i in 0..count {
-            let found = v.likely(row, col, size, b.refs[i], 4)
+            let found = t.likely(v, row, col, size, b.refs[i], 4)
             for k in 0..2 { found[k] = v.exact_or_not(found[k], row, col, size) }
             likely[i] = found
             best[i] = found[0]
         }
     }
     if size >= 3 {
-        for i in 0..count { b.moves[i] = [v.read_move(b.mode, likely[i], best[i]); 4] }
+        for i in 0..count { b.moves[i] = [t.read_move(v, b.mode, likely[i], best[i]); 4] }
         return
     }
     let (wide, tall) = quarters(b.size)
@@ -399,11 +473,11 @@ priv fn Vp9.read_motion(mut v: Vp9, row: u64, col: u64, mut b: Vp9Block, n: Besi
     while y < 2 {
         let x: u64 = 0
         while x < 2 {
-            b.mode = v.read_motion_mode(context)
+            b.mode = t.read_motion_mode(v, context)
             let part = y * 2 + x
-            if b.mode is 10 | 11 { for i in 0..count { likely[i] = v.likely_part(row, col, b, i, part) } }
+            if b.mode is 10 | 11 { for i in 0..count { likely[i] = t.likely_part(v, row, col, b, i, part) } }
             for i in 0..count {
-                let m = v.read_move(b.mode, likely[i], best[i])
+                let m = t.read_move(v, b.mode, likely[i], best[i])
                 for h in y..y + tall { for k in x..x + wide { b.moves[i][h * 2 + k] = m } }
             }
             x += wide
@@ -417,19 +491,19 @@ priv fn Vp9.read_motion(mut v: Vp9, row: u64, col: u64, mut b: Vp9Block, n: Besi
 priv const MOTION_CONTEXTS: [u8; 19] = [2, 3, 4, 1, 3, 0, 0, 0, 0, 5, 5, 0, 5, 0, 0, 0, 0, 0, 6]
 
 /// `inter_mode`: 10 for the nearest motion around, 11 for the next, 12 for none, and 13 for one of its own.
-priv fn Vp9.read_motion_mode(mut v: Vp9, context: u64) -> u8 {
-    let x = v.bools.tree(v.bytes, MOTION_TREE[..], v.chances.motions[context])
-    v.counts.motions[context][x] += 1
+priv fn Vp9Column.read_motion_mode(mut t: Vp9Column, v: Vp9, context: u64) -> u8 {
+    let x = t.bools.tree(v.bytes, MOTION_TREE[..], v.chances.motions[context])
+    t.counts.motions[context][x] += 1
     10 + x.to_u8()
 }
 
 /// The block around one that is the `i`th to be asked about motion.
 @inline
 @overflow(wrap)
-priv fn Vp9.near(v: Vp9, row: u64, col: u64, size: u64, i: u64) -> Option<Vp9Block> {
+priv fn Vp9Column.near(t: Vp9Column, v: Vp9, row: u64, col: u64, size: u64, i: u64) -> Option<Vp9Block> {
     let (r, c) = (row + NEAR[size][i][0].to_i64().to_u64(), col + NEAR[size][i][1].to_i64().to_u64())
     // What is before the picture is far behind it.
-    if r >= v.rows || c < v.edges.0 || c >= v.edges.1 { .None } else { .Some(v.blocks[v.grid[r * v.cols + c].to_u64()]) }
+    if r >= v.rows || c < t.edges.0 || c >= t.edges.1 { .None } else { .Some(t.blocks[t.grid[r * v.cols + c].to_u64()]) }
 }
 
 /// Up to two motions, of which none is there twice.
@@ -448,10 +522,10 @@ priv fn Found.add(mut f: Found, m: Move) {
 
 /// Looks for motion around a block into the picture `ref`: clause 6.5.1. `part` is the quarter that asks in small blocks, or 4.
 @overflow(wrap)
-priv fn Vp9.likely(v: Vp9, row: u64, col: u64, size: u64, ref: u8, part: u64) -> [Move; 2] {
+priv fn Vp9Column.likely(t: Vp9Column, v: Vp9, row: u64, col: u64, size: u64, ref: u8, part: u64) -> [Move; 2] {
     let f = Found { all: [STILL; 2], count: 0 }
     for i in 0..8 {
-        let .Some(a) = v.near(row, col, size, i) else { continue }
+        let .Some(a) = t.near(v, row, col, size, i) else { continue }
         // The two that are the closest answer for the quarter that is next to it.
         let q: u64 = if part == 4 || i > 1 { 3 } else if NEAR[size][i][1] == 0 { if part & 1 == 0 { 2 } else { 3 } } else if part < 2 { 1 } else { 3 }
         if a.refs[0] == ref { f.add(a.moves[0][q]) } else if a.refs[1] == ref { f.add(a.moves[1][q]) }
@@ -461,7 +535,7 @@ priv fn Vp9.likely(v: Vp9, row: u64, col: u64, size: u64, ref: u8, part: u64) ->
     if f.count < 2 && before is .Some(a) { if a.refs[0] == ref { f.add(a.moves[0][3]) } else if a.refs[1] == ref { f.add(a.moves[1][3]) } }
     // Then those into other pictures. Into one on the other side in time they go the other way.
     if f.count < 2 {
-        for i in 0..8 { if v.near(row, col, size, i) is .Some(a) { v.add_other(mut f, a, ref) } }
+        for i in 0..8 { if t.near(v, row, col, size, i) is .Some(a) { v.add_other(mut f, a, ref) } }
         if before is .Some(a) { v.add_other(mut f, a, ref) }
     }
     [v.kept_near(f.all[0], row, col, size, 128), v.kept_near(f.all[1], row, col, size, 128)]
@@ -502,8 +576,8 @@ priv fn Vp9.exact_or_not(v: Vp9, m: Move, row: u64, col: u64, size: u64) -> Move
 priv fn is_small(m: Move) -> bool { m.x.to_i32().abs() < 64 && m.y.to_i32().abs() < 64 }
 
 /// The two likely motions for a quarter of a small block: clause 6.5.14.
-priv fn Vp9.likely_part(v: Vp9, row: u64, col: u64, b: Vp9Block, i: u64, part: u64) -> [Move; 2] {
-    let around = v.likely(row, col, b.size.to_u64(), b.refs[i], part)
+priv fn Vp9Column.likely_part(t: Vp9Column, v: Vp9, row: u64, col: u64, b: Vp9Block, i: u64, part: u64) -> [Move; 2] {
+    let around = t.likely(v, row, col, b.size.to_u64(), b.refs[i], part)
     if part == 0 { return around }
     let f = Found { all: [STILL; 2], count: 0 }
     let m = b.moves[i]
@@ -519,43 +593,43 @@ priv fn Vp9.likely_part(v: Vp9, row: u64, col: u64, b: Vp9Block, i: u64, part: u
 
 /// `assign_mv`: clause 6.4.18.
 @overflow(wrap)
-priv fn Vp9.read_move(mut v: Vp9, mode: u8, likely: [Move; 2], best: Move) -> Move {
+priv fn Vp9Column.read_move(mut t: Vp9Column, v: Vp9, mode: u8, likely: [Move; 2], best: Move) -> Move {
     if mode != 13 { return if mode == 12 { STILL } else { likely[mode.to_u64() - 10] } }
     let is_exact = v.head.is_exact && is_small(best)
-    let which = v.bools.tree(v.bytes, LINE_TREE[..], v.chances.lines)
-    v.counts.lines[which] += 1
+    let which = t.bools.tree(v.bytes, LINE_TREE[..], v.chances.lines)
+    t.counts.lines[which] += 1
     let (x, y) = (best.x, best.y)
-    if which > 1 { y += v.read_change(0, is_exact) }
-    if which & 1 != 0 { x += v.read_change(1, is_exact) }
+    if which > 1 { y += t.read_change(v, 0, is_exact) }
+    if which & 1 != 0 { x += t.read_change(v, 1, is_exact) }
     Move { x, y }
 }
 
 /// How much a motion differs, down (0) or across (1): clause 6.4.20.
 @overflow(wrap)
-priv fn Vp9.read_change(mut v: Vp9, way: u64, is_exact: bool) -> i16 {
-    let sign = v.bools.read(v.bytes, v.chances.signs[way])
-    v.counts.signs[way][sign] += 1
-    let class = v.bools.tree(v.bytes, CLASS_TREE[..], v.chances.classes[way])
-    v.counts.classes[way][class] += 1
+priv fn Vp9Column.read_change(mut t: Vp9Column, v: Vp9, way: u64, is_exact: bool) -> i16 {
+    let sign = t.bools.read(v.bytes, v.chances.signs[way])
+    t.counts.signs[way][sign] += 1
+    let class = t.bools.tree(v.bytes, CLASS_TREE[..], v.chances.classes[way])
+    t.counts.classes[way][class] += 1
     let (whole, part, fine) = (0u64, 0u64, 1u64)
     if class == 0 {
-        whole = v.bools.read(v.bytes, v.chances.first_bits[way])
-        v.counts.first_bits[way][whole] += 1
-        part = v.bools.tree(v.bytes, LINE_TREE[..], v.chances.first_parts[way][whole])
-        v.counts.first_parts[way][whole][part] += 1
+        whole = t.bools.read(v.bytes, v.chances.first_bits[way])
+        t.counts.first_bits[way][whole] += 1
+        part = t.bools.tree(v.bytes, LINE_TREE[..], v.chances.first_parts[way][whole])
+        t.counts.first_parts[way][whole][part] += 1
         // What isn't there counts, too.
-        if is_exact { fine = v.bools.read(v.bytes, v.chances.first_fine[way]) }
-        v.counts.first_fine[way][fine] += 1
+        if is_exact { fine = t.bools.read(v.bytes, v.chances.first_fine[way]) }
+        t.counts.first_fine[way][fine] += 1
     } else {
         for i in 0..class {
-            let bit = v.bools.read(v.bytes, v.chances.bits[way][i])
-            v.counts.bits[way][i][bit] += 1
+            let bit = t.bools.read(v.bytes, v.chances.bits[way][i])
+            t.counts.bits[way][i][bit] += 1
             whole |= bit << i
         }
-        part = v.bools.tree(v.bytes, LINE_TREE[..], v.chances.parts[way])
-        v.counts.parts[way][part] += 1
-        if is_exact { fine = v.bools.read(v.bytes, v.chances.fine[way]) }
-        v.counts.fine[way][fine] += 1
+        part = t.bools.tree(v.bytes, LINE_TREE[..], v.chances.parts[way])
+        t.counts.parts[way][part] += 1
+        if is_exact { fine = t.bools.read(v.bytes, v.chances.fine[way]) }
+        t.counts.fine[way][fine] += 1
         whole += 1 << class
     }
     let x = (whole << 3 | part << 1 | fine).to_i64() + 1
@@ -563,7 +637,7 @@ priv fn Vp9.read_change(mut v: Vp9, way: u64, is_exact: bool) -> i16 {
 }
 
 /// Which pictures a block points into: clause 6.4.17.
-priv fn Vp9.read_refs(mut v: Vp9, mut b: Vp9Block, n: Beside) {
+priv fn Vp9Column.read_refs(mut t: Vp9Column, v: Vp9, mut b: Vp9Block, n: Beside) {
     if v.has_feature(b.segment, 2) {
         b.refs = [v.segments.data[b.segment.to_u64()][2].to_u8() & 3, 0]
         return
@@ -571,30 +645,30 @@ priv fn Vp9.read_refs(mut v: Vp9, mut b: Vp9Block, n: Beside) {
     let both = v.head.refs_kind == 1
     if v.head.refs_kind == 2 {
         let context = v.both_context(n)
-        let x = v.bools.read(v.bytes, v.chances.both[context])
-        v.counts.both[context][x] += 1
+        let x = t.bools.read(v.bytes, v.chances.both[context])
+        t.counts.both[context][x] += 1
         both = x != 0
     }
     let (fixed, others) = (v.head.fixed, v.head.others)
     if both {
         let context = v.other_context(n)
-        let x = v.bools.read(v.bytes, v.chances.others[context])
-        v.counts.others[context][x] += 1
+        let x = t.bools.read(v.bytes, v.chances.others[context])
+        t.counts.others[context][x] += 1
         let i: u64 = if v.head.after[fixed.to_u64()] { 1 } else { 0 }
         b.refs[i] = fixed
         b.refs[1 - i] = others[x]
         return
     }
     let context = first_context(n)
-    let x = v.bools.read(v.bytes, v.chances.refs[context][0])
-    v.counts.refs[context][0][x] += 1
+    let x = t.bools.read(v.bytes, v.chances.refs[context][0])
+    t.counts.refs[context][0][x] += 1
     if x == 0 {
         b.refs = [1, 0]
         return
     }
     let context = second_context(n)
-    let x = v.bools.read(v.bytes, v.chances.refs[context][1])
-    v.counts.refs[context][1][x] += 1
+    let x = t.bools.read(v.bytes, v.chances.refs[context][1])
+    t.counts.refs[context][1][x] += 1
     b.refs = [2 + x.to_u8(), 0]
 }
 
@@ -747,7 +821,7 @@ priv fn square_kind(b: Vp9Block, p: u64, squares: u64, part: u64, is_lossless: b
 
 /// Reads the coefficients of a block, square by square: clause 6.4.21. Answers whether there are any.
 @overflow(wrap)
-priv fn Vp9.read_squares(mut v: Vp9, row: u64, col: u64, b: Vp9Block) -> bool {
+priv fn Vp9Column.read_squares(mut t: Vp9Column, v: Vp9, row: u64, col: u64, b: Vp9Block) -> bool {
     let size = b.size.to_u64()
     let any = false
     for p in 0..3 {
@@ -760,8 +834,8 @@ priv fn Vp9.read_squares(mut v: Vp9, row: u64, col: u64, b: Vp9Block) -> bool {
         let step: u64 = 1 << squares
         let side = (y4 & (15 >> s))
         if b.skip {
-            for i in 0..wide { v.above_filled[p][x4 + i] = 0 }
-            for i in 0..tall { v.left_filled[p][side + i] = 0 }
+            for i in 0..wide { t.above_filled[p][x4 + i] = 0 }
+            for i in 0..tall { t.left_filled[p][side + i] = 0 }
             continue
         }
         let steps = v.steps[b.segment.to_u64()][s]
@@ -771,27 +845,25 @@ priv fn Vp9.read_squares(mut v: Vp9, row: u64, col: u64, b: Vp9Block) -> bool {
             let x: u64 = 0
             while x < std.num.min(wide, most_x) {
                 let order: view Vec<Step> = v.orders[squares * 4 + square_kind(b, p, squares, y * 2 + x, v.head.is_lossless)]
-                let filled = context_of(v.above_filled[p], x4 + x, step) + context_of(v.left_filled[p], side + y, step)
-                let has = if p == 0 {
-                    read_levels(mut v.bools, v.bytes, v.chances.levels, set, mut v.counts.more, mut v.counts.levels, order, squares, filled, steps, mut v.cache, mut v.levels_y)
-                } else { read_levels(mut v.bools, v.bytes, v.chances.levels, set, mut v.counts.more, mut v.counts.levels, order, squares, filled, steps, mut v.cache, mut v.levels_uv) }
+                let filled = context_of(t.above_filled[p], x4 + x, step) + context_of(t.left_filled[p], side + y, step)
+                let has = read_levels(mut t.bools, v.bytes, v.chances.levels, set, mut t.counts.more, mut t.counts.levels, order, squares, filled, steps, mut t.cache, mut t.numbers[p])
                 any = any || has
                 // Whether there are any, but not for those beyond the edge.
                 for i in 0..step {
-                    v.above_filled[p][x4 + x + i] = if has && x + i < most_x { 1 } else { 0 }
-                    v.left_filled[p][side + y + i] = if has && y + i < most_y { 1 } else { 0 }
+                    t.above_filled[p][x4 + x + i] = if has && x + i < most_x { 1 } else { 0 }
+                    t.left_filled[p][side + y + i] = if has && y + i < most_y { 1 } else { 0 }
                 }
                 x += step
             }
             // Squares that are outside have none.
             while x < wide {
-                for i in 0..step { v.above_filled[p][x4 + x + i] = 0 }
+                for i in 0..step { t.above_filled[p][x4 + x + i] = 0 }
                 x += step
             }
             y += step
         }
         while y < tall {
-            for i in 0..step { v.left_filled[p][side + y + i] = 0 }
+            for i in 0..step { t.left_filled[p][side + y + i] = 0 }
             y += step
         }
     }

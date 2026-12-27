@@ -142,6 +142,8 @@ struct Windows {
     pub taps: u64
     /// `taps` for each pixel, adding up to 65536.
     pub weights: Vec<u32>
+    /// The same adding up to 256, where there are more than two and not too many for that: first those for the first tap of all pixels.
+    brief: Vec<u32> = []
     /// Everything that counts for any pixel, up to but not including `high`.
     pub low: u32
     pub high: u32
@@ -185,8 +187,22 @@ fn windows(from: i32, n: u64, zero: f32, step: f32, low: f32, high: f32, crisp: 
         }
         w.first.push(first)
     }
+    if w.taps > 2 && w.taps <= FEW_TAPS {
+        w.brief = Vec.filled<u32>(n * w.taps, 0)
+        for i in 0..n {
+            let (sum, before): (u32, u32) = (0, 0)
+            for j in 0..w.taps {
+                sum += w.weights[i * w.taps + j]
+                w.brief[j * n + i] = (sum + 128) / 256 - before
+                before = (sum + 128) / 256
+            }
+        }
+    }
     w
 }
+
+/// With more pixels in one, the weights of each would be too small for 8 bits.
+const FEW_TAPS: u64 = 16
 
 priv fn resample(image: Bitmap, columns: Windows, rows: Windows) -> Bitmap {
     let (w, h) = (columns.first.len(), rows.first.len())
@@ -210,7 +226,20 @@ priv fn image_row(image: Bitmap, columns: Windows, rows: Windows, i: u64, mut su
         mix_pairs(mut out, sums.view_of()[..width], columns)
         return
     }
-    // First down: four numbers for each pixel of the image.
+    if (rows.taps <= 2 || !rows.brief.is_empty()) && (columns.taps <= 2 || !columns.brief.is_empty()) {
+        // First down, two numbers for each pixel of the image, then across.
+        let whole = (width + 7) / 8 * 16
+        make_room(mut sums, whole)
+        for k in 0..rows.taps {
+            let row = top + k * image.width.to_u64()
+            let weight = if !rows.brief.is_empty() { rows.brief[k * rows.first.len() + i] } else if rows.taps == 1 { 256 } else if k == 1 { rows.weights[i * 2 + 1] / 256 } else { 256 - rows.weights[i * 2 + 1] / 256 }
+            if weight != 0 || k == 0 { add_pairs(mut sums.slice_mut(0, whole), image.pixels.view_of()[row..row + width], weight, k == 0) }
+        }
+        join_pairs(mut sums.slice_mut(0, whole), width)
+        if columns.taps <= 2 { mix_pairs(mut out, sums.view_of()[..width], columns) } else { mix_windows(mut out, sums.view_of()[..width], columns) }
+        return
+    }
+    // The same with four numbers for each pixel.
     sums.clear()
     sums.append_copy(Vec.filled<u32>(width * 4, 0))
     for k in 0..rows.taps {
@@ -272,6 +301,79 @@ priv fn mix_pairs(mut out: [u32], row: [u32], columns: Windows) {
     while i < out.len {
         let at = (columns.first[i] - columns.low).to_u64()
         out[i] = mix(row[at], row[at + next], if next == 1 { columns.weights[i * 2 + 1] / 256 } else { 0 })
+        i += 1
+    }
+}
+
+/// Adds a row of pixels times `weight`, of 256, to `sums`. That has a number for two bytes of each: eight with the lower ones of eight pixels, then
+/// eight with the others. `anew`: they were nothing before.
+@overflow(wrap)
+priv fn add_pairs(mut sums: [u32], row: [u32], weight: u32, anew: bool) {
+    let (low, by) = (std.simd.u32x8.splat(0x00FF_00FF), std.simd.u32x8.splat(weight))
+    let nothing = std.simd.u32x8.splat(0)
+    let i: u64 = 0
+    while row.len - i >= 8 {
+        let p = std.simd.u32x8.load_slice(row, i)
+        let (a, b) = if anew { (nothing, nothing) } else { (std.simd.u32x8.load_slice(sums, i * 2), std.simd.u32x8.load_slice(sums, i * 2 + 8)) }
+        (a + (p & low) * by).store_slice(mut sums, i * 2)
+        (b + ((p >> 8) & low) * by).store_slice(mut sums, i * 2 + 8)
+        i += 8
+    }
+    while i < row.len {
+        let at = i / 8 * 16 + i % 8
+        sums[at] = (if anew { 0 } else { sums[at] }) + (row[i] & 0x00FF_00FF) * weight
+        sums[at + 8] = (if anew { 0 } else { sums[at + 8] }) + ((row[i] >> 8) & 0x00FF_00FF) * weight
+        i += 1
+    }
+}
+
+/// Makes `n` pixels of those numbers, in place: none is written before it was read.
+@overflow(wrap)
+priv fn join_pairs(mut sums: [u32], n: u64) {
+    let (low, half) = (std.simd.u32x8.splat(0x00FF_00FF), std.simd.u32x8.splat(0x0080_0080))
+    let i: u64 = 0
+    while n - i >= 8 {
+        let (rb, ag) = (std.simd.u32x8.load_slice(sums, i * 2) + half, std.simd.u32x8.load_slice(sums, i * 2 + 8) + half)
+        (((rb >> 8) & low) | (ag & ~low)).store_slice(mut sums, i)
+        i += 8
+    }
+    while i < n {
+        let at = i / 8 * 16 + i % 8
+        sums[i] = (((sums[at] + 0x0080_0080) >> 8) & 0x00FF_00FF) | ((sums[at + 8] + 0x0080_0080) & 0xFF00_FF00)
+        i += 1
+    }
+}
+
+/// For each window of several pixels, a mix of those of `row`, which starts at `columns.low`.
+@overflow(wrap)
+priv fn mix_windows(mut out: [u32], row: [u32], columns: Windows) {
+    let (low, half, n) = (std.simd.u32x8.splat(0x00FF_00FF), std.simd.u32x8.splat(0x0080_0080), columns.first.len())
+    let i: u64 = 0
+    while out.len - i >= 8 {
+        let f = columns.first.view_of()[i..i + 8]
+        let at = [0u64; 8]
+        for j in 0..8u64 { at[j] = (f[j] - columns.low).to_u64() }
+        let (rb, ag) = (half, half)
+        for k in 0..columns.taps {
+            let p = std.simd.u32x8.from_array([
+                row[at[0] + k], row[at[1] + k], row[at[2] + k], row[at[3] + k], row[at[4] + k], row[at[5] + k], row[at[6] + k], row[at[7] + k],
+            ])
+            let by = std.simd.u32x8.load_slice(columns.brief.view_of(), k * n + i)
+            rb = rb + (p & low) * by
+            ag = ag + ((p >> 8) & low) * by
+        }
+        (((rb >> 8) & low) | (ag & ~low)).store_slice(mut out, i)
+        i += 8
+    }
+    while i < out.len {
+        let at = (columns.first[i] - columns.low).to_u64()
+        let (rb, ag) = (0x0080_0080u32, 0x0080_0080u32)
+        for k in 0..columns.taps {
+            let by = columns.brief[k * n + i]
+            rb += (row[at + k] & 0x00FF_00FF) * by
+            ag += ((row[at + k] >> 8) & 0x00FF_00FF) * by
+        }
+        out[i] = ((rb >> 8) & 0x00FF_00FF) | (ag & 0xFF00_FF00)
         i += 1
     }
 }

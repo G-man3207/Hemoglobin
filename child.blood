@@ -156,34 +156,108 @@ priv fn Hand.join(move h: Hand) needs { std.tasks.Tasks } {
     std.tasks.Task.join_ok(move task)
 }
 
-/// Unpacks films in other threads, as long as something waits for that. It rings for each picture, and at the end for `None`.
+/// So many samples are read before their pictures are made. Each takes some megabytes when they are large.
+priv const READ_AHEAD: u64 = 3
+/// After so long without a sample the threads end, in nanoseconds.
+priv const IDLE_FILMS: u64 = 100_000_000
+
+/// Unpacks films in other threads, as long as something comes for that. It rings for each picture, and at the end for `None`.
 priv fn unpack_films(packed: std.sync.Channel<page.Packed>, unpacked: std.sync.Channel<Option<page.Unpacked>>, desk: std.sync.Channel<page.Unpacker>, bell: Option<std.sys.Waker>, door: std.sync.Channel<Vec<u8>>, ahead: i64) needs { std.sys.Clock, std.tasks.Tasks } {
-    let u = desk.recv() ?? return
-    loop {
-        while packed.try_recv() is .Ok(x) { u.take(move x) }
-        let next = u.begin(page_time(ahead))
-        let .Some(job) = move next else { break }
-        let (workers, plan) = (std.mem.take(mut job.workers), std.mem.replace(mut job.plan, .None))
-        std.tasks.par_for_chunks_mut(mut workers, 1, { _, one => one[0].work(plan) })
-        job.workers = move workers
-        job.plan = move plan
-        let made = u.end(move job)
-        let .Some(x) = move made else { continue }
-        let pixels = u.room_for(x)
-        let (across, rows) = x.wants()
-        if across > 0 {
-            // They share the rows.
-            let band = std.num.max(rows.to_u64() / (MOST_HANDS - 1) + 1, 32)
-            let one: view page.Unpacked = x
-            std.tasks.par_for_chunks_mut(mut pixels, band * across.to_u64(), { k, some => one.rows((k * band).to_u32(), mut some) })
-            x.finish(move pixels)
+    let page.Unpacker { reads, makes } = desk.recv() ?? return
+    // A value only gets to another thread through one of these.
+    let hand: std.sync.Channel<page.FilmIn> = std.sync.Channel.new(0)
+    let _ = hand.try_send(move reads)
+    let read: std.sync.Channel<page.Read> = std.sync.Channel.new(READ_AHEAD)
+    let over: std.sync.Channel<(u32, media.FilmPlan)> = std.sync.Channel.new(0)
+    scope {
+        let reading: std.tasks.Task<(), std.tasks.NoError> = fork { read_films(packed, read, over, hand, ahead) }
+        while (try read.recv()) is .Ok(x) {
+            makes.take(move x)
+            loop {
+                while read.try_recv() is .Ok(x) { makes.take(move x) }
+                let next = makes.begin(page_time(ahead))
+                let .Some(job) = move next else { break }
+                let plan = std.mem.replace(mut job.plan, .None)
+                if move plan is .Some(p) {
+                    for step in 0..p.steps() { make_film(mut job.makers, p, step, job.wants) }
+                    let _ = over.try_send((job.round, move p))
+                }
+                let x = makes.end(move job)
+                let pixels = makes.room_for(x)
+                let (across, rows) = x.wants()
+                if across > 0 {
+                    // They share the rows.
+                    let band = std.num.max(rows.to_u64() / MOST_HANDS + 1, 64)
+                    let one: view page.Unpacked = x
+                    std.tasks.par_for_chunks_mut(mut pixels, band * across.to_u64(), { k, some => one.rows((k * band).to_u32(), mut some) })
+                    x.finish(move pixels)
+                }
+                let _ = unpacked.try_send(.Some(move x))
+                ring(bell, door)
+            }
         }
-        let _ = unpacked.try_send(.Some(move x))
-        ring(bell, door)
+        std.tasks.Task.join_ok(move reading)
     }
-    let _ = desk.try_send(move u)
+    let reads = hand.recv() ?? page.FilmIn {}
+    hand.release()
+    read.release()
+    over.release()
+    let _ = desk.try_send(page.Unpacker { reads: move reads, makes: move makes })
     let _ = unpacked.try_send(.None)
     ring(bell, door)
+}
+
+/// Reads samples in a thread of its own until none comes any more.
+priv fn read_films(packed: std.sync.Channel<page.Packed>, read: std.sync.Channel<page.Read>, over: std.sync.Channel<(u32, media.FilmPlan)>, hand: std.sync.Channel<page.FilmIn>, ahead: i64) needs { std.sys.Clock, std.tasks.Tasks } {
+    let f = hand.recv() ?? return
+    loop {
+        while over.try_recv() is .Ok(x) {
+            let (round, plan) = move x
+            f.take_back(round, move plan)
+        }
+        while packed.try_recv() is .Ok(x) { f.take(move x) }
+        if f.open(page_time(ahead)) {
+            loop {
+                let columns = f.begin()
+                if columns.is_empty() { break }
+                let (many, film): (bool, view page.FilmIn) = (columns.len() > 3, f)
+                share(mut columns, 1, many, { _, one => film.read_column(mut one[0]) })
+                f.end(move columns)
+            }
+            if f.close() is .Some(x) { let _ = read.send(move x) }
+        } else if packed.recv_timeout(IDLE_FILMS) is .Ok(x) { f.take(move x) } else { break }
+    }
+    let _ = hand.try_send(move f)
+    read.close()
+}
+
+/// Makes a picture: see `media.FilmMaker`.
+priv fn make_film(mut makers: Vec<page.Maker>, plan: media.FilmPlan, step: u64, wants: bool) needs { std.tasks.Tasks } {
+    let many = plan.is_large()
+    for late in [false, true] {
+        for m in 0..makers.len() { for plane in 0..3u64 {
+            let strips = makers[m].lend_strips(plan, step, late, plane)
+            if !strips.is_empty() {
+                let maker: view page.Maker = makers[m]
+                share(mut strips, 1, many, { _, one => maker.make_strip(plan, step, late, plane, mut one[0]) })
+            }
+            makers[m].take_strips(plane, move strips)
+            let lent = makers[m].lend(plan, step, late, plane)
+            let .Some(some) = move lent else { continue }
+            let media.Lent { plane: all, from, to, size } = move some
+            let maker: view page.Maker = makers[m]
+            share(mut all[from..to], size, many, { k, out => maker.make_band(plan, step, late, plane, k, mut out) })
+            makers[m].give_back(plane, move all)
+        } }
+        share(mut makers, 1, many, { _, one => one[0].finish(plan, step, late, wants) })
+    }
+}
+
+/// Does something with each part of a list, by many threads or one after the other.
+priv fn share<T: std.Portable>(mut items: [T], size: u64, many: bool, f: |u64, mut [T]| -> () from {}) needs { std.tasks.Tasks } {
+    if many { return std.tasks.par_for_chunks_mut(mut items, size, f) }
+    let n = items.len
+    for k in 0..(n + size - 1) / size { f(k, mut items[k * size..std.num.min(k * size + size, n)]) }
 }
 
 /// Milliseconds since 1970.

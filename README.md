@@ -114,7 +114,7 @@ Every command prints what an agent, or a person at a terminal, wants to know nex
 - Commands wait until the page is at rest, and answers tell what is new since the last one: `+` came, `-` went, `~` is different now.
 - `e1` is a reference, which never means another thing later. Commands also take a name, a text, a CSS selector or a point of a screenshot.
 - Actions go the way of a real mouse and keyboard. What a person couldn't click, because it is hidden, disabled or covered, is refused with the reason.
-- Lines with `!` say what went wrong meanwhile: errors in the console, failed requests, a page that scrolls sideways, crashes. `hemo audit` finds what the text can't show: things that are covered, cut off, hard to read, too small, broken or without a name.
+- Lines with `!` say what went wrong meanwhile: errors in the console, failed requests, a page that scrolls sideways, crashes. `hemo audit` finds what the text can't show: things that are covered, cut off, hard to read, too small, broken or without a name. `hemo styles e5` says why something looks as it does: its box, and the CSS rules that apply to it with their files and lines.
 - `hemo mcp` offers the same over MCP: `claude mcp add hemo -- hemo mcp`, or `codex mcp add hemo -- hemo mcp`.
 - Playwright and Puppeteer start `hemo` themselves, and Selenium and WebdriverIO find a driver at `hemo driver`:
 
@@ -139,7 +139,7 @@ One to use and to learn from is `plugin/examples/blocker`: copied there, it keep
 - **No JIT**, so no memory is ever both written by a page and run as code.
 - Some servers forget to send a certificate between their own and the root. Then the browser asks the address that their certificate names for it, as Chrome does: over plain HTTP and without cookies. What comes only counts if the whole chain holds with it.
 - The interface of the window is itself a page, drawn by the engine.
-- The user agent starts like Chrome's and ends with `Hemoglobin/0.1`: many sites turn away names they don't know, or send them old fonts. `navigator.vendor` and `productSub` are what the HTML standard asks of browsers with such a name. Nothing else pretends to be Chrome.
+- The user agent is that of Chrome with `Hemoglobin/0.1` in the first brackets: many sites turn away names they don't know, or send them old fonts. `navigator.vendor` and `productSub` are what the HTML standard asks of browsers with such a name. Nothing else pretends to be Chrome.
 
 ## What it lacks
 
@@ -156,7 +156,7 @@ One to use and to learn from is `plugin/examples/blocker`: copied there, it keep
 
 ## Build
 
-Needs [Blood](https://blood-lang.org) 0.0.23; `workspace.blood` picks the version. A Mac also needs `xcode-select --install` once, and Windows Clang and the C++ workload of the Visual Studio Build Tools.
+Needs [Blood](https://blood-lang.org) 0.0.24; `workspace.blood` picks the version. A Mac also needs `xcode-select --install` once, and Windows Clang and the C++ workload of the Visual Studio Build Tools.
 
     blood pkg fetch
     blood build hemo.main --lto thin -o ./hemo

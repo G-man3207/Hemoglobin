@@ -12,6 +12,20 @@
 - `--size 390x844@3 --touch` makes it a phone: pages are as wide as their `<meta name=viewport>` asks for, clicks are taps, and `drag` swipes. `resize` changes that later.
 - Lines with `!` say what went wrong meanwhile: errors in the console, failed requests with what the server said, those that got no answer yet, a lost focus, a page that scrolls sideways, dialogs, crashes. The exit status is 1 when a step failed.
 - `hemo audit` finds what the text can't show: things that are covered, out of reach, cut off, hard to read, too small, broken or without a name. `hemo resize 390x844 --touch then audit` does it for a phone.
+- `hemo styles e5` says why something looks as it does: its box, the CSS rules that apply to it, the strongest first, each with its file, line, layer and conditions, and what it inherits from what. `(lost)` stands behind what others decide, and typing errors and custom properties that nobody sets are named. `hemo styles e5 all` adds the computed values.
+
+      e5 <button class="btn primary">
+      120 x 36 at 40,300: content 88 x 20, padding 8 16, margin 0 8 0 0; display inline-flex
+
+      .primary { background: var(--accent) } (/app.css:12:1)
+      .btn (/app.css:3:1, @layer base)
+        padding: 8px 16px
+        background: silver (lost)
+      browser: text-align: center; cursor: default
+
+      from e1 <html>
+        :root { --accent: tomato } (/theme.css:1:1)
+
 - `hemo network /api` shows what was sent there and what came back, and the messages of a WebSocket. `hemo network slow 8000 /api` has the answers from there come 8 s later, to look at the page while it waits, and `hemo network fail /api` has none come and cuts the open connections to there, until `hemo network ok`. `hemo location America/New_York then reload` shows the page as people there see it.
 - `hemo new localhost:3000 ada` opens a tab for another user, whose cookies and storage nobody else has, to see what two people do at the same time. `select 2` goes there.
 - The first command starts a browser in the background, and the next ones use it. `--once` leaves nothing running, for scripts and CI. `--session NAME` keeps several apart.

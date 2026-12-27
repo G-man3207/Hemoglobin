@@ -10,7 +10,7 @@ Add-Type -Path .github\win-hands.cs -ReferencedAssemblies System.Drawing, System
 <h1 id=lock onclick="this.requestPointerLock()">Tasks</h1><form onsubmit="event.preventDefault(); done.textContent = n.value; n.value = ''"><input id=n aria-label=New> <button>Add</button> <b id=done></b></form>
 <textarea id=t cols=40 rows=3></textarea> <button id=fill onclick="document.documentElement.requestFullscreen()">Fill the screen</button> <a id=link href="/second.html">A link</a> <a id=keep href="/second.html" download=second.txt>Keep it</a> <a id=mail href="mailto:me@example.com">Write</a> <input type=file id=pick multiple>
 <p style="font-size: 32px">&#x1F600; Gr&uuml;&szlig;e, &#x65E5;&#x672C;&#x8A9E;</p>
-<p><button id=sound onclick="const c = new AudioContext, o = c.createOscillator(); o.connect(c.destination); o.start(); o.stop(c.currentTime + 4); say('sound ' + c.state)">Sound</button> <a id=blank target=_blank href="/second.html">In a tab</a> <span id=zoom style="cursor: zoom-in">zoom</span> <span id=grab style="cursor: grab">grab</span> <span id=move style="cursor: move">move</span></p><div class=long></div>
+<p><button id=sound onclick="const c = new AudioContext, o = c.createOscillator(); o.connect(c.destination); o.start(); o.stop(c.currentTime + 4); say('sound ' + c.state)">Sound</button> <a id=blank target=_blank href="/second.html">In a tab</a> <span id=zoom style="cursor: zoom-in">zoom</span> <span id=grab style="cursor: grab">grab</span> <span id=move style="cursor: move">move</span> <button id=tell onclick="Notification.requestPermission().then(x => { say('notifications ' + x); const n = new Notification('Bread', { body: 'It is ready' }); n.onclick = () => say('clicked it'); n.onshow = () => say('it shows'); n.onerror = () => say('it failed') })">Tell me</button></p><div class=long></div>
 <script>
 // The title of the window tells what the page has heard.
 let last = [], told = 0
@@ -22,6 +22,7 @@ addEventListener('paste', async e => {
   const file = e.clipboardData.files[0], picture = file && await createImageBitmap(file)
   say([...e.clipboardData.types].join(',') + (picture ? ` ${file.name} ${picture.width}x${picture.height}` : ` <${e.clipboardData.getData('text/html')}>`))
 })
+for (const type of ['pointerdown', 'pointerup', 'pointercancel']) addEventListener(type, e => e.pointerType === 'mouse' || say(`${type} ${e.pointerType} ${Math.round(e.clientX)},${Math.round(e.clientY)}`))
 for (const type of ['dragenter', 'drop']) addEventListener(type, async e => { e.preventDefault(); say(`${type} ${[...e.dataTransfer.types]} ${e.dataTransfer.getData('text')}${(await Promise.all([...e.dataTransfer.files].map(async f => f.name + ':' + await f.text()))).join()}`) })
 addEventListener('dragover', e => e.preventDefault())
 pick.onchange = async () => say('picked ' + (await Promise.all([...pick.files].map(async f => f.name + ':' + (await f.text()).trim()))).join())
@@ -97,9 +98,7 @@ if (part Restore) {
     # What a window is like when it comes back, after all sorts of things.
     foreach ($before in 'nothing', 'f11', 'double', 'win+left') {
         switch ($before) { 'f11' { hands key f11 wait 1000 key f11 wait 1000 } 'double' { hands click 600 18 2 wait 800 click 600 18 2 wait 800 } 'win+left' { hands key win+left wait 1500 key escape wait 500 } }
-        "--- trace of ${before}: " + ((Get-Content C:\Users\Public\trace.txt) -join ' | '); Remove-Item C:\Users\Public\trace.txt
-        $r = [Hands]::Place(); hands click ($r.Width - 115) 18 wait 1000; $away = [Hands]::State(); Add-Content C:\Users\Public\trace.txt 'RESTORE'; [Hands]::Restore(); hands wait 1000; "after $before`: $([Hands]::State())  ($away)"
-        "--- trace of away and back: " + ((Get-Content C:\Users\Public\trace.txt) -join ' | '); Remove-Item C:\Users\Public\trace.txt
+        $r = [Hands]::Place(); hands click ($r.Width - 115) 18 wait 1000; $away = [Hands]::State(); [Hands]::Restore(); hands wait 1000; "after $before`: $([Hands]::State())  ($away)"
     }
     shot restored; hands key win+down wait 500; [Hands]::Restore(); hands wait 500
 }
@@ -111,6 +110,14 @@ if (part Keyboards) {
 }
 if (part Sound) {
     hands click $at.sound; "the loudest that came to the ears: $([Hands]::Peak(2500))"; title sound; shot sound; hands wait 2500
+}
+if (part Notices) {
+    hands click $at.tell wait 1000; shot 'may-it'; hands key enter wait 1500; shot notice; title 'a notification'
+}
+if (part Touch) {
+    hands fingers 1 400 500 400 300 wait 1000; title 'a finger scrolls'; hands fingers 1 400 300 400 500 wait 1000
+    hands fingers 1 $at.link $at.link wait 1000; title 'a tap on a link'; hands key alt+left wait 800
+    hands fingers 2 400 400 300 400 500 400 600 400 wait 1000; title 'two fingers apart'; shot pinched; hands fingers 2 300 400 440 400 600 400 460 400 wait 1000 key ctrl+0 wait 500; title 'and together'
 }
 if (part Emoji) {
     hands click $at.t key ctrl+a key delete key win+. wait 2500; shot emoji; hands type smile wait 1500 key enter wait 500 key escape wait 500; title emoji

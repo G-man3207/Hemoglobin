@@ -39,14 +39,16 @@ main() {
     else
         mv -f "$new/bin/hemo" "$to/bin/"
         cp -R "$new/share" "$to/"
+        # Desktops don't show a program that they can't find, and few have this folder in the PATH that they were started with.
+        sed "s|^Exec=hemo|Exec=\"$to/bin/hemo\"|" "$new/share/applications/hemoglobin.desktop" > "$to/share/applications/hemoglobin.desktop"
         ! command -v update-desktop-database > /dev/null || update-desktop-database -q "$to/share/applications" || true
         echo "$version is in $to/bin."
     fi
     case ":$PATH:" in
-        *":$to/bin:"*) ;;
-        *) echo "That folder isn't in your PATH yet: export PATH=\"$to/bin:\$PATH\"" ;;
+        *":$to/bin:"*) run=hemo ;;
+        *) run=$to/bin/hemo; echo "That folder isn't in your PATH yet: export PATH=\"$to/bin:\$PATH\"" ;;
     esac
-    echo 'Run "hemo" for the window, or "hemo help" for what agents and scripts can do.'
+    echo "Run \"$run\" for the window, or \"$run help\" for what agents and scripts can do."
 }
 
 main

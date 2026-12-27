@@ -1,5 +1,6 @@
 // The hands of somebody at a Windows, for win-window.ps1: [Hands]::Do(STEP...)
 //   move X Y   click X Y [TIMES]   right X Y   middle X Y   down X Y   drag X Y   up X Y   wheel DX DY   xbutton N   by DX DY
+//   fingers MANY (X Y X Y)...
 //   key [ctrl+][shift+][alt+][win+]NAME   type TEXT   text TEXT   wait MS
 // NAME can be the number that Windows has for the key, #DD, or that of its place on the keyboard, @0D.
 // Places count from the upper left of the window in front, in pixels. `type` presses the keys of the American keyboard, `text` types signs without
@@ -150,9 +151,30 @@ public static class Hands {
                 case "type": foreach (var c in all.Dequeue()) { int k = VkKeyScanW(c); bool shift = (k & 0x100) != 0; if (shift) Strike(0x10, false); Strike((uint)k & 0xFF, false); Strike((uint)k & 0xFF, true); if (shift) Strike(0x10, true); } break;
                 case "text": foreach (var c in all.Dequeue()) foreach (var up in new[] { 0u, 2u }) Send(new Input { kind = 1, it = new Either { key = new Key { scan = c, flags = 4 | up } } }); break;
                 case "wait": Rest(number()); break;
+                case "fingers": { int many = number(); var p = new int[many * 4]; for (int i = 0; i < p.Length; i++) p[i] = number(); Fingers(p); break; }
                 default: throw new Exception("What is " + step + "?");
             }
             if (step != "drag") held = Place();
+        }
+    }
+    [DllImport("user32")] static extern bool InitializeTouchInjection(uint most, uint shows);
+    [DllImport("user32", SetLastError = true)] static extern bool InjectTouchInput(uint count, byte[] all);
+    static bool hasFingers;
+    /// So many fingers go from X Y to X Y in a quarter of a second.
+    static void Fingers(int[] p) {
+        if (!hasFingers) hasFingers = InitializeTouchInjection(10, 1);
+        var r = Place(); int many = p.Length / 4, steps = 15;
+        for (int k = 0; k <= steps + 1; k++) {
+            var all = new byte[144 * many];
+            for (int i = 0; i < many; i++) {
+                int t = Math.Min(k, steps), x = r.Left + p[i * 4] + (p[i * 4 + 2] - p[i * 4]) * t / steps, y = r.Top + p[i * 4 + 1] + (p[i * 4 + 3] - p[i * 4 + 1]) * t / steps;
+                Action<int, int> put = (at, v) => BitConverter.GetBytes(v).CopyTo(all, 144 * i + at);
+                // POINTER_TOUCH_INFO: a finger, its number, what it does, where, and how much of the glass it covers.
+                put(0, 2); put(4, i); put(12, k == 0 ? 0x10006 : k > steps ? 0x40000 : 0x20006); put(32, x); put(36, y); put(100, 1);
+                put(104, x - 2); put(108, y - 2); put(112, x + 2); put(116, y + 2);
+            }
+            if (!InjectTouchInput((uint)many, all) && k == 0) Console.WriteLine("no fingers: " + Marshal.GetLastWin32Error());
+            Thread.Sleep(16);
         }
     }
     static Rectangle held;

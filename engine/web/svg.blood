@@ -15,6 +15,8 @@ pub enum SvgHelper {
     /// `(element)`: for each UTF-16 unit of its text where its cell is on the line, x and y, how wide it is, and how
     /// far it goes up and down.
     SvgCells
+    /// `(element, from, count)`: selects so many of these units.
+    SvgChoose
     /// `(element, name)`: what `<animate>` and its like make of an attribute, or `null`.
     SvgMoved
     /// `(element or null, text, whole)`: how many pixels a length is, with percentages of `whole`. `null` for any other text.
@@ -34,7 +36,7 @@ priv fn svg_part_of(p: page.Page, n: dom.NodeId) -> Option<(paint.Part, paint.Ma
 priv fn svg_rect(mut p: page.Page, n: dom.NodeId) -> Option<paint.Rect> {
     let (part, place) = svg_part_of(p, n)?
     if part.unseen { return .None }
-    let r = place.after(part.whole).bounds(part.extent(p.dom, p.css, mut p.fonts))
+    let r = place.after(part.whole).bounds(part.extent(p.dom, p.css, mut p.fonts, p.images.nodes))
     let (left, top) = page_scroll(p)
     .Some(paint.Rect { x: r.x + left.to_f32(), y: r.y + top.to_f32(), ..r })
 }
@@ -45,7 +47,75 @@ priv fn svg_parts_at(mut p: page.Page, root: dom.NodeId, x: f32, y: f32, all: bo
     let Some(back) = place.inverse() else { return [] }
     let (left, top) = page_scroll(p)
     let (px, py) = back.apply(x - left.to_f32(), y - top.to_f32())
-    paint.svg_hits(p.dom, p.css, mut p.fonts, root, width, height, px, py, all)
+    paint.svg_hits(p.dom, p.css, mut p.fonts, p.images.nodes, root, width, height, px, py, all)
+}
+
+/// The `<text>` of a drawing that a node is in, or `NONE`.
+priv fn text_around(d: dom.Dom, n: dom.NodeId) -> dom.NodeId {
+    let at = if d.is_element(n) { n } else { d.nodes[n.i].parent }
+    while at.is_some() && d.is_element(at) && d.nodes[at.i].space == .Svg {
+        if d.tag_name(at) == "text" { return at }
+        at = d.nodes[at.i].parent
+    }
+    dom.NONE
+}
+
+/// Whether there is text in a drawing.
+priv fn has_drawn_text(d: dom.Dom, root: dom.NodeId) -> bool {
+    let at = d.following(root, root)
+    while at.is_some() {
+        if d.is_element(at) && d.nodes[at.i].space == .Svg && d.tag_name(at) == "text" { return true }
+        at = d.following(at, root)
+    }
+    false
+}
+
+/// The texts in an element of a drawing, each with the matrix from its coordinates to those of the page.
+priv fn texts_at(mut p: page.Page, n: dom.NodeId) -> Vec<(paint.Matrix, paint.Lines)> {
+    let Some((root, width, height, place)) = p.tree.drawing_of(p.dom, p.css, n) else { return [] }
+    let (left, top) = page_scroll(p)
+    let to_page = paint.Matrix { e: left.to_f32(), f: top.to_f32(), ..paint.IDENTITY }.after(place)
+    let out: Vec<(paint.Matrix, paint.Lines)> = []
+    for (m, t) in move paint.texts_drawn(p.dom, p.css, mut p.fonts, root, width, height, n) { out.push((to_page.after(m), move t)) }
+    out
+}
+
+/// Where such parts of a `<text>` show, by the bytes of its text nodes, in page coordinates.
+priv fn drawn_rects(mut p: page.Page, text: dom.NodeId, parts: Vec<(dom.NodeId, u32, u32)>) -> Vec<paint.Rect> {
+    let out: Vec<paint.Rect> = []
+    for (m, t) in texts_at(mut p, text) {
+        for r in t.runs {
+            let .Some((_, from, to)) = parts.find({ x => x.0 == r.source }) else { continue }
+            for (place, q) in paint.cells_between(t.letters(r, p.css, mut p.fonts, m.scale()), from, to) {
+                // A caret is where the next letter begins.
+                if from == to { out.clear() }
+                out.push(m.after(place).bounds(q))
+            }
+        }
+    }
+    out
+}
+
+/// The place in the texts of an element of a drawing that is nearest to a point of the page.
+priv fn drawn_place(mut p: page.Page, n: dom.NodeId, x: f32, y: f32) -> Option<dom.Point> {
+    let best: Option<(f32, dom.NodeId, u32)> = .None
+    let text = text_around(p.dom, n)
+    for (m, t) in texts_at(mut p, if text.is_some() { text } else { n }) {
+        for r in t.runs {
+            if !r.look.visible { continue }
+            for c in t.letters(r, p.css, mut p.fonts, m.scale()) {
+                let whole = m.after(c.place)
+                let .Some(back) = whole.inverse() else { continue }
+                let (at_x, at_y) = back.apply(x, y)
+                let (dx, dy) = ((c.r.x - at_x).max(at_x - c.r.x - c.r.w).max(0.0), (c.r.y - at_y).max(at_y - c.r.y - c.r.h).max(0.0))
+                let far = (dx * dx + dy * dy).sqrt() * whole.scale()
+                if best is .Some(b) && b.0 <= far { continue }
+                best = .Some((far, r.source, if (at_x < c.r.x + c.r.w / 2.0) != c.back { c.from } else { c.to }))
+            }
+        }
+    }
+    let (_, node, at) = best?
+    .Some(point_of(p.dom, layout.Place { node, at }))
 }
 
 priv fn numbers(mut p: page.Page, all: [f32]) -> js.Value { p.vm.new_array([js.Value.num(x.to_f64()) for x in all]).value() }
@@ -75,8 +145,9 @@ priv fn svg_help(mut p: page.Page, f: SvgHelper, a: js.Args) -> js.Value fails {
     let Some((part, place)) = found else { return js.NULL }
     match f {
         .SvgBox => {
-            if part.gone { return js.NULL }
-            let r = part.extent(p.dom, p.css, mut p.fonts)
+            // A shape in a group that doesn't show is where it would be.
+            if part.gone { return if p.css.style(n).display != .None && !paint.is_left_out(p.dom, n) && part.outline(p.dom, p.css) is .Some(path) { let r = path.extent(); numbers(mut p, [r.x, r.y, r.w, r.h]) } else { js.NULL } }
+            let r = part.extent(p.dom, p.css, mut p.fonts, p.images.nodes)
             numbers(mut p, [r.x, r.y, r.w, r.h])
         }
         .SvgMatrix => {
@@ -86,8 +157,29 @@ priv fn svg_help(mut p: page.Page, f: SvgHelper, a: js.Args) -> js.Value fails {
         .SvgHolds => js.Value.bool(part.holds(p.dom, p.css, x, y, p.vm.to_bool(p.vm.arg(a, 3))))
         .SvgCells => {
             let out: Vec<f32> = []
-            for c in part.cells(p.dom, p.css, mut p.fonts) { for v in c { out.push(v) } }
+            if !part.gone { for c in part.cells(p.dom, p.css, mut p.fonts) { for v in c { out.push(v) } } }
             numbers(mut p, out)
+        }
+        .SvgChoose => {
+            // Those of a character that takes two are one place.
+            let units: Vec<(dom.NodeId, u32, u32)> = []
+            for (_, t) in texts_at(mut p, text_around(p.dom, n)) {
+                for r in t.runs {
+                    if !p.dom.is_inside(r.source, n) { continue }
+                    let i: u64 = 0
+                    while i < r.text.len() {
+                        let c = r.text.decode_char(i)
+                        for _ in 0..if c.c > 0xFFFF { 2u64 } else { 1 } { units.push((r.source, r.places[i], r.places[i + c.len])) }
+                        i += c.len
+                    }
+                }
+            }
+            let from = x.to_u64()
+            if from >= units.len() { return js.NULL }
+            let to = std.num.min(from + y.to_u64(), units.len())
+            let (a, b) = (units[from], if to > from { units[to - 1] } else { (units[from].0, 0u32, units[from].1) })
+            select_span(mut p, point_of(p.dom, layout.Place { node: a.0, at: a.1 }), point_of(p.dom, layout.Place { node: b.0, at: b.2 }))
+            js.NULL
         }
         _ => js.NULL
     }

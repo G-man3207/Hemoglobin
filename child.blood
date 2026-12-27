@@ -22,6 +22,8 @@ fn page_main(sheet: str) -> u8 needs { Jail, Seatbelt, Win32, Paper, std.Unsafe,
         live(mut poll, .None, (std.num.parse_i64(sheet) ?? -1).to_i32(), true)
         return 0
     }
+    // Whatever is opened next could be called that, too.
+    let has_trays = std.os.linux() && (try std.os.Libc.fcntl(TRAYS, 1, 0)).is_ok()
     let poll = std.sys.Poll.open() catch { std.sys.IoError { .. } => return 1 }
     std.sys.Poll.register(mut poll, 0, BROWSER, std.sys.Interest.of(.Readable)) catch { std.sys.IoError { .. } => return 1 }
     // What is unpacked rings it.
@@ -31,7 +33,7 @@ fn page_main(sheet: str) -> u8 needs { Jail, Seatbelt, Win32, Paper, std.Unsafe,
         .Ok(bell) => {
             // Before anything is read that a page can influence.
             let is_roomy = grow_stack()
-            let locked = try lock_in()
+            let locked = try lock_in(has_trays)
             if locked is .Err(e) {
                 std.sys.Stdio.eprintln("The page process can't be locked in: error ${e.code}")
                 bell.release()
@@ -45,7 +47,7 @@ priv fn live(mut poll: std.sys.Poller, move bell: Option<std.sys.Waker>, sheet: 
     let p = page.Page.new()
     p.near.has_hands = true
     if is_roomy { p.vm.parse_depth = 4500 }
-    let sheet = Sheet { fd: sheet }
+    let (sheet, trays) = (Sheet { fd: sheet }, Sheet {})
     let inbox = std.bytes.Bytes.new()
     // The clock on the wall can jump. The page's starts there and only goes forward.
     let ahead = std.sys.Clock.wall().ns - std.sys.Clock.now().to_i64()
@@ -55,6 +57,9 @@ priv fn live(mut poll: std.sys.Poller, move bell: Option<std.sys.Waker>, sheet: 
     let unpacked: std.sync.Channel<Option<page.Unpacked>> = std.sync.Channel.new(0)
     let desk: std.sync.Channel<page.Unpacker> = std.sync.Channel.new(0)
     let _ = desk.try_send(page.Unpacker {})
+    // What the film below the page is made for and where, and a word for whoever waits until that changes.
+    let aim: Vec<std.sync.Atomic<u64>> = Vec.zeroed_atomic_u64(AIM)
+    let turns: std.sync.Channel<()> = std.sync.Channel.new(1)
     // Rows of WebGL that wait for somebody to paint them, those that are done, and a word from whoever did that at the end.
     let (waiting, painted): (std.sync.Channel<gl.Share>, std.sync.Channel<gl.Share>) = (std.sync.Channel.new(0), std.sync.Channel.new(0))
     let idle: std.sync.Channel<()> = std.sync.Channel.new(0)
@@ -82,13 +87,14 @@ priv fn live(mut poll: std.sys.Poller, move bell: Option<std.sys.Waker>, sheet: 
             // What the network brings doesn't wait for scripts that take long.
             let heard_until = std.sys.Clock.now() + TURN
             while is_heard && has_news {
-                is_heard = hear_browser(mut p, mut sheet, door, mut inbox, ahead)
+                is_heard = hear_browser(mut p, mut sheet, mut trays, door, mut inbox, ahead)
                 has_news = std.sys.Clock.now() < heard_until && wait(mut poll, mut events, door, mut inbox, .Some(0))
             }
             if !is_heard { break }
             while unpacked.try_recv() is .Ok(made) {
                 if move made is .Some(x) { p.unpacked(move x) } else if move (try hands.pop_linear()).ok() is .Some(h) { h.join() }
             }
+            if trays.room > 0 { p.hear_left_out(trays.word(page.DONE_AT + page.TRAYS)) }
             let until = std.sys.Clock.now() + TURN
             loop {
                 status = p.work(page_time(ahead))
@@ -96,9 +102,15 @@ priv fn live(mut poll: std.sys.Poller, move bell: Option<std.sys.Waker>, sheet: 
                 if p.near.take_tidied() { give_back(p.vm.exec) }
                 if !is_heard || !(status is .Busy) || std.sys.Clock.now() >= until { break }
             }
+            if std.mem.replace(mut p.near.film_aim, .None) is .Some(a) {
+                put_aim(aim, a)
+                let _ = turns.try_send(())
+            }
             for x in move std.mem.take(mut p.near.packed) { let _ = packed.try_send(move x) }
             if hands.len_linear() == 0 && packed.len() > 0 {
-                let task: std.tasks.Task<(), std.tasks.NoError> = fork { unpack_films(packed, unpacked, desk, bell, door, ahead) }
+                aim[7].store(trays.address, .Release)
+                aim[8].store(trays.room, .Release)
+                let task: std.tasks.Task<(), std.tasks.NoError> = fork { unpack_films(packed, unpacked, desk, bell, door, ahead, aim, turns) }
                 hands.push_linear(Hand { task: move task })
             }
             if idle.try_recv().is_ok() { if move (try painters.pop_linear()).ok() is .Some(h) { h.join() } }
@@ -108,6 +120,8 @@ priv fn live(mut poll: std.sys.Poller, move bell: Option<std.sys.Waker>, sheet: 
             }
         }
         waiting.close()
+        put_aim(aim, page.FilmAim {})
+        let _ = turns.try_send(())
         // That thread may wait for a browser that says nonsense, and there is nothing left to do.
         if std.os.target() is .Windows { std.sys.Process.exit(0) }
         for h in move hands { h.join() }
@@ -117,6 +131,7 @@ priv fn live(mut poll: std.sys.Poller, move bell: Option<std.sys.Waker>, sheet: 
     packed.release()
     unpacked.release()
     desk.release()
+    turns.release()
     door.release()
     idle.release()
     gl.drop_easel(p.near.easel)
@@ -176,36 +191,108 @@ priv const READ_AHEAD: u64 = 3
 /// After so long without a sample the threads end, in nanoseconds.
 priv const IDLE_FILMS: u64 = 100_000_000
 
+/// A `page.FilmAim` for other threads, and `Trays`. Whoever reads it while it changes has some of both for one picture, which does no harm.
+priv const AIM: u64 = 9
+
+priv fn put_aim(to: Vec<std.sync.Atomic<u64>>, a: page.FilmAim) {
+    let words = [a.clock.round.to_u64(), a.clock.time.to_bits(), a.clock.since.to_bits(), a.clock.rate.to_bits(), if a.trays { 1 } else { 0 }, a.width.to_u64(), a.height.to_u64()]
+    for i in 0..words.len { to[i].store(words[i], .Release) }
+}
+
+priv fn aim_of(from: Vec<std.sync.Atomic<u64>>) -> page.FilmAim {
+    let w = [from[i].load(.Acquire) for i in 0..7]
+    page.FilmAim { clock: page.FilmClock { round: w[0].to_u32(), time: f64.from_bits(w[1]), since: f64.from_bits(w[2]), rate: f64.from_bits(w[3]) }, trays: w[4] != 0, width: w[5].to_u32(), height: w[6].to_u32() }
+}
+
+/// Where the memory with the trays is, and how many pixels fit into it.
+@derive(Copy)
+priv struct Trays { at: u64, room: u64 }
+
+/// Which picture of each tray the browser has done with.
+priv fn Trays.done(t: Trays) -> Vec<u32> needs { Paper } {
+    let out = Vec.filled<u32>(page.TRAYS, 0)
+    if t.room > 0 { let _ = Paper.get(mut out, t.at + page.DONE_AT * 4, page.TRAYS * 4) }
+    out
+}
+
+/// One thread makes so many pixels in the time of a few others that have to wake up.
+priv const FOR_ONE: u64 = 1_500_000
+/// So many rows are made at a time, which stay close to the processor until they go into a tray.
+priv const ROWS: u64 = 32
+
+/// Makes the pixels of a picture in its tray, with so many threads, and says so in the table.
+priv fn Trays.fill(t: Trays, x: page.Unpacked, k: u64, to: page.Tray, hands: u64) needs { Paper, std.tasks.Tasks } {
+    let made = x.sizes()
+    let .Some(sizes) = move made else { return }
+    let (across, rows) = (to.width.to_u64(), to.height.to_u64())
+    let (n, how): (u64, view media.Sizes) = ((rows + ROWS - 1) / ROWS, sizes)
+    std.tasks.parallel_for(hands, { hand =>
+        let (some, k) = (Vec.filled<u32>(ROWS * across, 0), hand)
+        while k < n {
+            let size = std.num.min(ROWS, rows - k * ROWS) * across
+            x.rows(how, (k * ROWS).to_u32(), mut some)
+            let _ = Paper.put(t.at + (to.from + k * ROWS * across) * 4, some.view_of()[..size], size * 4)
+            k += hands
+        }
+    })
+    let _ = Paper.put(t.at + k * page.TRAY_WORDS * 4, to.words(), page.TRAY_WORDS * 4)
+}
+
+/// Gives the system back all of it that is behind the table.
+priv fn give_trays(t: Trays) needs { Paper } {
+    if std.os.target() is .Windows { return }
+    let remove = 9i32
+    let _ = Paper.madvise(t.at + page.TRAYS_AT * 4, (t.room - page.TRAYS_AT) * 4, remove)
+}
+
 /// Unpacks films in other threads, as long as something comes for that. It rings for each picture, and at the end for `None`.
-priv fn unpack_films(packed: std.sync.Channel<page.Packed>, unpacked: std.sync.Channel<Option<page.Unpacked>>, desk: std.sync.Channel<page.Unpacker>, bell: Option<std.sys.Waker>, door: std.sync.Channel<Vec<u8>>, ahead: i64) needs { std.sys.Clock, std.tasks.Tasks } {
+priv fn unpack_films(packed: std.sync.Channel<page.Packed>, unpacked: std.sync.Channel<Option<page.Unpacked>>, desk: std.sync.Channel<page.Unpacker>, bell: Option<std.sys.Waker>, door: std.sync.Channel<Vec<u8>>, ahead: i64, aim: Vec<std.sync.Atomic<u64>>, turns: std.sync.Channel<()>) needs { Paper, std.sys.Clock, std.tasks.Tasks } {
     let page.Unpacker { reads, makes } = desk.recv() ?? return
+    let trays = Trays { at: aim[7].load(.Acquire), room: aim[8].load(.Acquire) }
+    makes.trays.room = trays.room
     // A value only gets to another thread through one of these.
     let hand: std.sync.Channel<page.FilmIn> = std.sync.Channel.new(0)
     let _ = hand.try_send(move reads)
     let read: std.sync.Channel<page.Read> = std.sync.Channel.new(READ_AHEAD)
     let over: std.sync.Channel<(u32, media.FilmPlan)> = std.sync.Channel.new(0)
     scope {
-        let reading: std.tasks.Task<(), std.tasks.NoError> = fork { read_films(packed, read, over, hand, ahead) }
+        let reading: std.tasks.Task<(), std.tasks.NoError> = fork { read_films(packed, read, over, hand, ahead, aim) }
         while (try read.recv()) is .Ok(x) {
             makes.take(move x)
             loop {
                 while read.try_recv() is .Ok(x) { makes.take(move x) }
-                let next = makes.begin(page_time(ahead))
+                let next = makes.begin(page_time(ahead), aim_of(aim))
                 let .Some(job) = move next else { break }
                 let plan = std.mem.replace(mut job.plan, .None)
                 if move plan is .Some(p) {
                     for step in 0..p.steps() { make_film(mut job.makers, p, step, job.wants, job.hurries) }
                     let _ = over.try_send((job.round, move p))
                 }
+                // With time to spare few of them do, which is less work.
+                let hurries = job.hurries
                 let x = makes.end(move job)
-                let pixels = makes.room_for(x)
-                let (across, rows) = x.wants()
-                if across > 0 {
-                    // They share the rows.
-                    let band = std.num.max(rows.to_u64() / MOST_HANDS + 1, 64)
-                    let one: view page.Unpacked = x
-                    std.tasks.par_for_chunks_mut(mut pixels, band * across.to_u64(), { k, some => one.rows((k * band).to_u32(), mut some) })
-                    x.finish(move pixels)
+                loop {
+                    match makes.place(mut x, page_time(ahead), aim_of(aim), trays.done()) {
+                        .Nowhere => break
+                        .Later(after) => { let _ = turns.recv_timeout((after.min(3_600_000.0) * 1.0e6).to_u64()) }
+                        .Tray(k, t) => {
+                            trays.fill(x, k, t, if hurries { MOST_HANDS } else { std.num.clamp(t.width.to_u64() * t.height.to_u64() / FOR_ONE, 1, 4) })
+                            x.lies_in(t)
+                            break
+                        }
+                        .Page => {
+                            let pixels = makes.room_for(x)
+                            let ((across, rows), made) = (x.wants(), x.sizes())
+                            if move made is .Some(sizes) && across > 0 {
+                                // They share the rows.
+                                let band = std.num.max(rows.to_u64() / MOST_HANDS + 1, 64)
+                                let (one, how): (view page.Unpacked, view media.Sizes) = (x, sizes)
+                                std.tasks.par_for_chunks_mut(mut pixels, band * across.to_u64(), { k, some => one.rows(how, (k * band).to_u32(), mut some) })
+                                x.finish(move pixels)
+                            }
+                            break
+                        }
+                    }
                 }
                 let _ = unpacked.try_send(.Some(move x))
                 ring(bell, door)
@@ -213,6 +300,8 @@ priv fn unpack_films(packed: std.sync.Channel<page.Packed>, unpacked: std.sync.C
         }
         std.tasks.Task.join_ok(move reading)
     }
+    // Until the next film nobody needs the memory.
+    if makes.trays.let_go(trays.done()) { give_trays(trays) }
     let reads = hand.recv() ?? page.FilmIn {}
     hand.release()
     read.release()
@@ -223,7 +312,7 @@ priv fn unpack_films(packed: std.sync.Channel<page.Packed>, unpacked: std.sync.C
 }
 
 /// Reads samples in a thread of its own until none comes any more.
-priv fn read_films(packed: std.sync.Channel<page.Packed>, read: std.sync.Channel<page.Read>, over: std.sync.Channel<(u32, media.FilmPlan)>, hand: std.sync.Channel<page.FilmIn>, ahead: i64) needs { std.sys.Clock, std.tasks.Tasks } {
+priv fn read_films(packed: std.sync.Channel<page.Packed>, read: std.sync.Channel<page.Read>, over: std.sync.Channel<(u32, media.FilmPlan)>, hand: std.sync.Channel<page.FilmIn>, ahead: i64, aim: Vec<std.sync.Atomic<u64>>) needs { std.sys.Clock, std.tasks.Tasks } {
     let f = hand.recv() ?? return
     loop {
         while over.try_recv() is .Ok(x) {
@@ -231,11 +320,11 @@ priv fn read_films(packed: std.sync.Channel<page.Packed>, read: std.sync.Channel
             f.take_back(round, move plan)
         }
         while packed.try_recv() is .Ok(x) { f.take(move x) }
-        if f.open(page_time(ahead)) {
+        if f.open(page_time(ahead), aim_of(aim)) {
             loop {
                 let columns = f.begin()
                 if columns.is_empty() { break }
-                let (many, film): (bool, view page.FilmIn) = (columns.len() > 3 && f.hurries(page_time(ahead)), f)
+                let (many, film): (bool, view page.FilmIn) = (columns.len() > 3 && f.hurries(page_time(ahead), aim_of(aim)), f)
                 share(mut columns, 1, many, { _, one => film.read_column(mut one[0]) })
                 f.end(move columns)
             }
@@ -286,7 +375,7 @@ priv fn paint_scenes(waiting: std.sync.Channel<gl.Share>, painted: std.sync.Chan
 priv fn page_time(ahead: i64) -> f64 needs { std.sys.Clock } { (std.sys.Clock.now().to_i64() + ahead).to_f64() / 1.0e6 }
 
 /// Reads until a message is whole, since the browser sends the rest of it while we do, and hands on every one that is. `false` when the browser is gone.
-priv fn hear_browser(mut p: page.Page, mut sheet: Sheet, door: std.sync.Channel<Vec<u8>>, mut inbox: std.bytes.Bytes, ahead: i64) -> bool needs { Paper, std.os.Libc, std.sys.Stdio, std.sys.Clock } {
+priv fn hear_browser(mut p: page.Page, mut sheet: Sheet, mut trays: Sheet, door: std.sync.Channel<Vec<u8>>, mut inbox: std.bytes.Bytes, ahead: i64) -> bool needs { Paper, std.os.Libc, std.sys.Stdio, std.sys.Clock } {
     let is_whole = std.os.windows() && is_message(inbox)
     while !is_whole {
         let n = if std.os.windows() { take_piece(door, mut inbox) } else { read_more(0, mut inbox) catch { std.os.Errno { code } => { if code == std.os.EINTR { continue } else { 0 } } } }
@@ -305,6 +394,10 @@ priv fn hear_browser(mut p: page.Page, mut sheet: Sheet, door: std.sync.Channel<
         }
         match m {
             .Room(pixels) => { let _ = sheet.map(pixels) }
+            .Trays(pixels) => {
+                trays = Sheet { fd: TRAYS }
+                if !trays.map(pixels) { m = .Trays(0) }
+            }
             .Taken(beat) => {
                 if p.near.hearing == 0 { sheet.forget_old() }
                 if beat > 0.0 { m = .Taken(beat + ahead.to_f64() / 1.0e6) }
@@ -371,6 +464,7 @@ priv fn tell_browser(mut p: page.Page, mut sheet: Sheet, ahead: i64) -> bool nee
 priv fn by_our_clock(move m: page.Out, ahead: i64) -> page.Out {
     match move m {
         .Sound { id, rate, at, haste, volume, samples } => .Sound { id, rate, at: at - ahead.to_f64() / 1.0e6, haste, volume, samples }
+        .Runs(c) => .Runs(page.FilmClock { since: c.since - ahead.to_f64() / 1.0e6, ..c })
         other => other
     }
 }

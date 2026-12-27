@@ -13,6 +13,11 @@
     New-Item $new -ItemType Directory -Force | Out-Null
     try {
         Invoke-WebRequest https://github.com/G-man3207/Hemoglobin/releases/latest/download/hemoglobin-windows-x86_64.zip -OutFile "$new\file.zip" -UseBasicParsing
+        Invoke-WebRequest https://github.com/G-man3207/Hemoglobin/releases/latest/download/SHA256SUMS -OutFile "$new\SHA256SUMS" -UseBasicParsing
+        $line = Get-Content "$new\SHA256SUMS" | Where-Object { $_.Trim() -ne '' -and ($_ -split '\s+')[1] -eq 'hemoglobin-windows-x86_64.zip' } | Select-Object -First 1
+        $want = if ($line) { ($line -split '\s+')[0] } else { '' }
+        if ($want.Length -ne 64) { throw 'The list of sums has no sum for this file.' }
+        if ((Get-FileHash "$new\file.zip" -Algorithm SHA256).Hash -ne $want) { throw 'The file is not the one that its sum says.' }
         & "$env:SystemRoot\System32\tar.exe" -xf "$new\file.zip" -C $new
         Remove-Item "$new\file.zip"
         # A page needs more of the system than the program itself.

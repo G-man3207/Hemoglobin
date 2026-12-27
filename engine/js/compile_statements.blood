@@ -150,9 +150,7 @@ pub fn gen_close(mut c: Compiler, iteration: u32, waits: bool) {
     let t = c.temp()
     let done = c.label()
     c.emit(.CloseAsync, t, iteration, 0)
-    c.emit(.JumpSpecial, t, SPECIAL_EMPTY, 1)
-    c.more(0)
-    c.goes_to(done)
+    c.jump_when(.JumpSpecial, t, SPECIAL_EMPTY, true, done)
     c.emit(.Await, t, t, 0)
     c.emit(.NeedObject, t, 0, 0)
     c.place(done)
@@ -169,9 +167,7 @@ pub fn gen_close_and_throw(mut c: Compiler, iteration: u32, caught: u32, waits: 
         c.guard(done, c.temp())
         let t = c.temp()
         c.emit(.CloseAsync, t, iteration, 0)
-        c.emit(.JumpSpecial, t, SPECIAL_EMPTY, 1)
-        c.more(0)
-        c.goes_to(done)
+        c.jump_when(.JumpSpecial, t, SPECIAL_EMPTY, true, done)
         c.emit(.Await, t, t, 0)
         c.pop_control()
         c.place(done)
@@ -199,10 +195,11 @@ pub fn Compiler.emit_return(mut c: Compiler, r: u32) {
         c.emit(.Finish, r, 0, 0)
         return
     }
-    let before = c.last
-    c.emit(.Return, r, 0, 0)
     // `return;`, and the end of a function
-    if c.code[before] == word(.Special, r, SPECIAL_UNDEFINED, 0) { c.code[before] = word(.ReturnNothing, 0, 0, 0) }
+    if c.code.len() > c.start && c.code[c.last] == word(.Special, r, SPECIAL_UNDEFINED, 0) && c.placed != c.code.len() {
+        c.code[c.last] = word(.Return, 0, 0, 0)
+        c.code[c.last].op |= NOTHING
+    } else { c.emit(.Return, r, 0, 0) }
 }
 
 // --- Statements ---------------------------------------------------------------------------------
@@ -225,6 +222,12 @@ pub fn gen_statement(mut vm: Vm, mut c: Compiler, a: Ast, id: NodeId) {
             return
         }
         .Return(value) => {
+            let is_simple = c.flags & CODE_ASYNC == 0 && !c.controls.any({ x => x.kind is .Finally | .Iteration | .AsyncIteration })
+            if value.is_some() && is_simple {
+                gen_answer(mut vm, mut c, a, id, value)
+                c.next = saved
+                return
+            }
             let r = if value.is_none() { c.temp() } else { gen_value(mut vm, mut c, a, value) }
             if value.is_none() { c.special(r, SPECIAL_UNDEFINED) }
             // An async generator waits for what it returns.
@@ -330,6 +333,22 @@ pub fn gen_statement(mut vm: Vm, mut c: Compiler, a: Ast, id: NodeId) {
     c.next = saved
 }
 
+/// `return value`, once for each way that a condition in it can go.
+priv fn gen_answer(mut vm: Vm, mut c: Compiler, a: Ast, statement: NodeId, value: NodeId) {
+    let id = gen_before(mut vm, mut c, a, value)
+    while a.node(id) is .Conditional { cond, yes, no } {
+        let (other, saved) = (c.label(), c.next)
+        gen_jump(mut vm, mut c, a, cond, other, false)
+        gen_answer(mut vm, mut c, a, statement, yes)
+        c.place(other)
+        c.next = saved
+        id = gen_before(mut vm, mut c, a, no)
+    }
+    let r = gen_value(mut vm, mut c, a, id)
+    c.mark(a.start(statement))
+    gen_return(mut c, r)
+}
+
 /// `x = value` in a declaration.
 priv fn gen_declarator(mut vm: Vm, mut c: Compiler, a: Ast, kind: DeclareKind, id: NodeId) {
     let .Declarator { target, value } = a.node(id) else { return }
@@ -346,7 +365,7 @@ priv fn gen_declarator(mut vm: Vm, mut c: Compiler, a: Ast, kind: DeclareKind, i
             if !direct { c.init(v, r) }
         }
     } else {
-        let r = if kind == .Var { gen_whole(mut vm, mut c, a, value) } else { gen_value(mut vm, mut c, a, value) }
+        let r = if c.refs[id.i] != 0 { gen_whole(mut vm, mut c, a, value) } else { gen_value(mut vm, mut c, a, value) }
         gen_pattern(mut vm, mut c, a, target, r, if kind == .Var { .Assign } else { .Declare }, value)
     }
     c.next = saved
@@ -357,15 +376,28 @@ priv fn gen_if(mut vm: Vm, mut c: Compiler, a: Ast, first: NodeId) {
     let end = c.label()
     let id = first
     while a.node(id) is .If { cond, yes, no } {
-        let other = c.label()
-        gen_jump(mut vm, mut c, a, cond, other, false)
-        gen_statement(mut vm, mut c, a, yes)
-        if no.is_some() { c.jump(end) }
-        c.place(other)
+        if c.way_out(a, yes) is .Some(way) { gen_jump(mut vm, mut c, a, cond, way, true) } else {
+            let other = c.label()
+            gen_jump(mut vm, mut c, a, cond, other, false)
+            gen_statement(mut vm, mut c, a, yes)
+            if no.is_some() { c.jump(end) }
+            c.place(other)
+        }
         id = no
     }
     if id.is_some() { gen_statement(mut vm, mut c, a, id) }
     c.place(end)
+}
+
+/// Where a statement leads that is only a `break` or `continue`, if nothing on the way there wants to know.
+priv fn Compiler.way_out(c: Compiler, a: Ast, at: NodeId) -> Option<u32> {
+    let id = if a.node(at) is .Block(list) && list.len == 1 { a.items(list)[0] } else { at }
+    let (label, goes_on) = match a.node(id) { .Break(k) => (k, false), .Continue(k) => (k, true), _ => { return .None } }
+    let to = c.find_control(label, goes_on).to_u64()
+    for i in to..c.controls.len() {
+        if c.controls[i].kind == .Finally || c.controls[i].kind is .Iteration | .AsyncIteration && (!goes_on || i != to) { return .None }
+    }
+    .Some(if goes_on { c.controls[to].next } else { c.controls[to].stop })
 }
 
 /// Makes a loop the target of the labels right in front of it, or in front of the scope of a `using` in its head.
@@ -570,13 +602,13 @@ priv fn gen_table(mut vm: Vm, mut c: Compiler, a: Ast, conds: Vec<NodeId>, at: u
 priv fn gen_case(mut vm: Vm, mut c: Compiler, a: Ast, cond: NodeId, r: u32, label: u32) {
     let saved = c.next
     if small_int(a, cond) is .Some(x) {
-        c.emit(.JumpSameInt, r, x, 1)
+        c.jump_when(.JumpSameInt, r, x, true, label)
+    } else if a.node(cond) is .String(s) {
+        c.jump_text(mut vm, r, s, true, label)
     } else {
         let y = gen_value(mut vm, mut c, a, cond)
-        c.emit(.JumpSame, r, y, 1)
+        c.jump_when(.JumpSame, r, y, true, label)
     }
-    c.more(0)
-    c.goes_to(label)
     c.next = saved
 }
 
@@ -654,17 +686,11 @@ priv fn gen_end(mut vm: Vm, mut c: Compiler, a: Ast, e: Ending, finally: NodeId)
     } else {
         gen_dispose(mut c, way, e.waits)
     }
-    c.emit(.JumpSameInt, way, GO_ON, 1)
-    c.more(0)
-    c.goes_to(done)
-    c.emit(.JumpSameInt, way, GO_THROW, 1)
-    c.more(0)
-    c.goes_to(throws)
+    c.jump_when(.JumpSameInt, way, GO_ON, true, done)
+    c.jump_when(.JumpSameInt, way, GO_THROW, true, throws)
     for (number, x) in exits {
         let skip = c.label()
-        c.emit(.JumpSameInt, way, number, 0)
-        c.more(0)
-        c.goes_to(skip)
+        c.jump_when(.JumpSameInt, way, number, false, skip)
         gen_exit(mut c, x.how, x.target, way + 1)
         c.place(skip)
     }
@@ -712,9 +738,7 @@ priv fn gen_dispose(mut c: Compiler, way: u32, waits: bool) {
     let (again, failed, done) = (c.label(), c.label(), c.label())
     c.place(again)
     c.emit(.Using, r, t, 0)
-    c.emit(.JumpSpecial, r, SPECIAL_UNDEFINED, 1)
-    c.more(0)
-    c.goes_to(done)
+    c.jump_when(.JumpSpecial, r, SPECIAL_UNDEFINED, true, done)
     c.emit(.GetIndex, r, r, 0)
     c.push_control(.Guard, NOWHERE, NOWHERE, 0)
     c.guard(failed, t + 1)

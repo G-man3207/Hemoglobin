@@ -110,3 +110,129 @@ test "a newer app takes the place of the old one on a Mac" {
         std.sys.Fs.remove_tree(folder) ?? ()
     }
 }
+
+priv const UPDATE_FILES: [str; 6] = [
+    "hemoglobin-linux-x86_64.tar.gz", "hemoglobin-linux-aarch64.tar.gz",
+    "Hemoglobin-x86_64.AppImage", "Hemoglobin-aarch64.AppImage",
+    "hemoglobin-windows-x86_64.zip", "Hemoglobin-macos-arm64.zip",
+]
+
+priv fn update_seed(name: str) -> [u8; 32] { std.crypto.sha256(std.bytes.of_str("hemo-update-test-$name")) }
+priv fn update_sign(sums: str, seed: [u8; 32]) -> Vec<u8> { std.crypto.ed25519_sign_bytes(seed, std.bytes.of_str(sums)).to_vec() }
+priv fn update_line(name: str, data: [u8]) -> str { "${std.enc.hex_str(std.crypto.sha256(data))}  $name\n" }
+priv fn update_sums(version: str, data: [u8]) -> str {
+    let out = "# version $version\n"
+    for name in UPDATE_FILES { out.push(update_line(name, data)) }
+    out
+}
+
+priv fn update_send(mut b: Browser, url: str, data: [u8]) needs { Machine } {
+    let n = b.newer.asks
+    b.hear_for(n, .Head(text_head(url, "text/plain")))
+    b.hear_for(n, .Body { id: 0, data: data.to_vec(), done: true })
+}
+
+priv fn Browser.start_update(mut b: Browser, keys: [[u8; 32]; 2]) -> bool needs { Machine } {
+    b.newer = Newer { found: "99.0.0", keys: .Some(keys) }
+    b.news = []
+    b.update()
+    b.newer.asks != 0
+}
+
+priv fn update_failed(b: Browser, why: str) -> bool {
+    b.newer.asks == 0 && b.newer.step == .None && !b.newer.is_there && b.news.any({ n => n is .Notice(text) && text == "The update didn't come: $why" })
+}
+
+test "signed sums are checked for their key, version, platform and digest" {
+    let (seed_a, seed_b, seed_x) = (update_seed("a"), update_seed("b"), update_seed("x"))
+    let keys = [std.crypto.ed25519_public(seed_a), std.crypto.ed25519_public(seed_b)]
+    let archive = std.bytes.of_str("the program")
+    let name = "hemoglobin-linux-x86_64.tar.gz"
+    let good = update_sums("99.0.0", archive)
+    let sig = update_sign(good, seed_a)
+    let r = checked_sums(std.bytes.of_str(good), sig, "99.0.0", name, keys)
+    assert r is .Ok(hash) && std.bytes.eq(hash, std.crypto.sha256(archive))
+    // The reserve key signs too.
+    assert checked_sums(std.bytes.of_str(good), update_sign(good, seed_b), "99.0.0", name, keys) is .Ok(_)
+    // Another key and a cut signature do not.
+    assert checked_sums(std.bytes.of_str(good), update_sign(good, seed_x), "99.0.0", name, keys) is .Err(why) && why == "its signature is not ours"
+    assert checked_sums(std.bytes.of_str(good), sig[..32], "99.0.0", name, keys) is .Err(why) && why == "its signature is not ours"
+    // An old version signed, or one that is not newer than ours.
+    let old = update_sums("0.0.1", archive)
+    assert checked_sums(std.bytes.of_str(old), update_sign(old, seed_a), "99.0.0", name, keys) is .Err(why) && why == "it is for version 0.0.1, not 99.0.0"
+    assert checked_sums(std.bytes.of_str(old), update_sign(old, seed_a), "0.0.1", name, keys) is .Err(why) && why.starts_with("version 0.0.1 is not newer than")
+    // Another platform's file.
+    let other = "# version 99.0.0\n${update_line("Hemoglobin-x86_64.AppImage", archive)}"
+    assert checked_sums(std.bytes.of_str(other), update_sign(other, seed_a), "99.0.0", name, keys) is .Err(why) && why == "its list of sums has no line for $name"
+    // A cut sum line.
+    let cut = "# version 99.0.0\n0123  $name\n"
+    assert checked_sums(std.bytes.of_str(cut), update_sign(cut, seed_a), "99.0.0", name, keys) is .Err(why) && why == "its list of sums has a wrong sum"
+    assert checked_sums(std.bytes.of_str("#\n"), update_sign("#\n", seed_a), "99.0.0", name, keys) is .Err(why) && why == "its list of sums doesn't say its version"
+}
+
+test "an update changes the program only after both signed files and its own sum are right" {
+    if !(std.os.target() is .Linux) { return }
+    assert std.os.target() is .Linux
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sockets, Paper, std.tasks.PoolTasks } { provide { std.sys.Env.Test } {
+        with_lab(true) { mut b =>
+            let folder = "/tmp/hemo-update-${std.sys.Clock.wall().ns}"
+            std.sys.Fs.create_dir_mode(folder, 0o700) ?? ()
+            let image = "$folder/Hemoglobin-x86_64.AppImage"
+            std.sys.Fs.write_atomic(image, std.bytes.of_str("old")) ?? ()
+            std.sys.Env.TestControl.set("APPIMAGE", image)
+            let (seed_a, seed_b) = (update_seed("a"), update_seed("b"))
+            let keys = [std.crypto.ed25519_public(seed_a), std.crypto.ed25519_public(seed_b)]
+            let script = "#!/bin/sh\n[ $1 = --version ]\n"
+            let archive = std.bytes.of_str(script)
+            // Missing list of sums.
+            assert b.start_update(keys)
+            b.hear_for(b.newer.asks, .Head(page.Head { status: 404, ..text_head("https://example/SHA256SUMS", "text/plain") }))
+            assert update_failed(b, "the server answered 404") && (std.sys.Fs.read_text(image) ?? "") == "old"
+            // Cut signature.
+            assert b.start_update(keys)
+            let good = update_sums("99.0.0", archive)
+            update_send(mut b, "https://example/SHA256SUMS", std.bytes.of_str(good))
+            let sig = update_sign(good, seed_a)
+            update_send(mut b, "https://example/SHA256SUMS.sig", sig[..32])
+            assert update_failed(b, "its signature is missing or cut off") && (std.sys.Fs.read_text(image) ?? "") == "old"
+            // Old version signed.
+            assert b.start_update(keys)
+            let old = update_sums("0.0.1", archive)
+            update_send(mut b, "https://example/SHA256SUMS", std.bytes.of_str(old))
+            update_send(mut b, "https://example/SHA256SUMS.sig", update_sign(old, seed_a))
+            assert update_failed(b, "it is for version 0.0.1, not 99.0.0") && (std.sys.Fs.read_text(image) ?? "") == "old"
+            // The file of another platform.
+            assert b.start_update(keys)
+            let name = b.newer.archive.clone()
+            let other = "# version 99.0.0\n${update_line(if name == "hemoglobin-linux-x86_64.tar.gz" { "hemoglobin-linux-aarch64.tar.gz" } else { "hemoglobin-linux-x86_64.tar.gz" }, archive)}"
+            update_send(mut b, "https://example/SHA256SUMS", std.bytes.of_str(other))
+            update_send(mut b, "https://example/SHA256SUMS.sig", update_sign(other, seed_a))
+            assert update_failed(b, "its list of sums has no line for $name") && (std.sys.Fs.read_text(image) ?? "") == "old"
+            // The sum of another release, then a cut archive.
+            assert b.start_update(keys)
+            let wrong = "# version 99.0.0\n${update_line(b.newer.archive, std.bytes.of_str("another release"))}"
+            update_send(mut b, "https://example/SHA256SUMS", std.bytes.of_str(wrong))
+            update_send(mut b, "https://example/SHA256SUMS.sig", update_sign(wrong, seed_a))
+            assert b.newer.step == .Archive && b.newer.asks != 0
+            update_send(mut b, "https://example/${b.newer.archive}", archive)
+            assert update_failed(b, "its sum is not the one in the list") && (std.sys.Fs.read_text(image) ?? "") == "old"
+            // A cut archive is not accepted either.
+            assert b.start_update(keys)
+            let good2 = update_sums("99.0.0", archive)
+            update_send(mut b, "https://example/SHA256SUMS", std.bytes.of_str(good2))
+            update_send(mut b, "https://example/SHA256SUMS.sig", update_sign(good2, seed_a))
+            update_send(mut b, "https://example/${b.newer.archive}", archive[..5])
+            assert update_failed(b, "its sum is not the one in the list") && (std.sys.Fs.read_text(image) ?? "") == "old"
+            // The reserve key is trusted, and the program takes the place of the old one.
+            assert b.start_update(keys)
+            let good3 = update_sums("99.0.0", archive)
+            update_send(mut b, "https://example/SHA256SUMS", std.bytes.of_str(good3))
+            update_send(mut b, "https://example/SHA256SUMS.sig", update_sign(good3, seed_b))
+            assert b.newer.step == .Archive && b.newer.asks != 0
+            update_send(mut b, "https://example/${b.newer.archive}", archive)
+            assert b.newer.asks == 0 && b.newer.step == .None && b.newer.is_there && (std.sys.Fs.read_text(image) ?? "") == script && runs(image)
+            std.sys.Env.TestControl.unset("APPIMAGE")
+            std.sys.Fs.remove_tree(folder) ?? ()
+        }
+    } }
+}

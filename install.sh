@@ -23,6 +23,11 @@ main() {
     new=$(mktemp -d)
     trap 'rm -rf "$new"' EXIT
     curl -fL --progress-bar -o "$new/file" "https://github.com/G-man3207/Hemoglobin/releases/latest/download/$file" || stop 'The download failed.'
+    curl -fsSL -o "$new/SHA256SUMS" "https://github.com/G-man3207/Hemoglobin/releases/latest/download/SHA256SUMS" || stop 'The list of sums failed.'
+    want=$(awk -v f="$file" '$2 == f { print $1 }' "$new/SHA256SUMS")
+    [ ${#want} -eq 64 ] || stop 'The list of sums has no sum for this file.'
+    if command -v sha256sum > /dev/null 2>&1; then have=$(sha256sum "$new/file" | awk '{ print $1 }'); else have=$(shasum -a 256 "$new/file" | awk '{ print $1 }'); fi
+    [ "$have" = "$want" ] || stop 'The file is not the one that its sum says.'
     tar -xf "$new/file" -C "$new"
     version=$("$new/${app:-bin}/hemo" --version) || stop "It does not run here. It needs $needs."
     mkdir -p "$to/bin"

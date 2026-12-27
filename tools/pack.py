@@ -33,10 +33,10 @@ SHA256 = {'x86_64': '2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47e
 # The first version of glibc for it, and what the loader looks for in its place.
 OLDEST = {'x86_64': (b'GLIBC_2.2.5\0', 0x09691A75), 'aarch64': (b'GLIBC_2.17\0', 0x06969197)}.get(CPU)
 # What tools/train.py found out about the program, so that clang can put what runs all the time together. For clang 18, which these machines have.
-PROFILE = 'https://github.com/G-man3207/Hemoglobin/releases/download/profile-1/'
+PROFILE = 'https://github.com/G-man3207/Hemoglobin/releases/download/profile-2/'
 PROFILES = {
-    'hemo-linux-x86_64.profdata.xz': '18044739a49d737500795193eb5de8acd4ac093bb5a30106b85f5a2fdb1f2ddb',
-    'hemo-linux-aarch64.profdata.xz': 'f29adcc802e885c6e620addc2dd9ca06cbe4870bb5dbba3afd755a4395e4c220',
+    'hemo-linux-x86_64.profdata.xz': '8f4aaf0ddc64c5dc9eb15da9cfdbcab7b0a3f1f96a380db95eace46ead277035',
+    'hemo-linux-aarch64.profdata.xz': '1204dab3c338a61e3aaeb505c3ac5289e7969426f3d3cdade37fb6696bf76fab',
 }
 HERE = pathlib.Path(__file__).resolve().parent.parent
 SHARE = pathlib.Path('usr/share')

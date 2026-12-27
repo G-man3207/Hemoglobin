@@ -26,15 +26,15 @@ pub struct Exec {
     pub ration: u64 = TURN
 
     // --- The calls under way
+    /// How many there are, and a place for each, always as many as `CALLS`.
+    pub depth: u64 = 0
     pub frames: Vec<Frame>
     /// Of the innermost call: the instruction behind the one that runs, and where its registers
     /// start. The interpreter keeps both to itself and writes `pc` before anyone could ask.
     pub pc: u32
     pub base: u32
-    /// What the last function was called with, for its first instructions.
-    pub callee: Value
+    /// `new.target` of the last call that has one, for its first instructions.
     pub new_target: Value
-    pub count: u32
     /// What a call gives to the Blood code that waits for it.
     pub result: Value
     /// The function that goes on with the call of a builtin that has just answered `EMPTY`.
@@ -57,7 +57,7 @@ pub struct Exec {
 
     // --- What was compiled so far
     // shortcut: only the last scripts can go (`drop_scripts`), give each its own lists if pages grow where one in the middle is dead
-    pub code: Vec<u64>
+    pub code: Vec<Word>
     /// How long `code` is with what is parked in `naps`: where code compiled later goes.
     pub code_len: u64 = 0
     pub codes: Vec<Code>
@@ -67,7 +67,11 @@ pub struct Exec {
     pub sources: Vec<Source>
     pub positions: Vec<u8>
     pub handlers: Vec<Handler>
-    pub caches: Vec<Cache>
+    /// What instructions remember, and which of them do: `cache.blood`.
+    pub sites: Vec<Site> = []
+    learnt: Vec<u32> = []
+    /// Where comparisons jump that lead too far for one word, by the place of the instruction.
+    pub far: Map<u32, u32>
     /// Strings and other heap values that instructions mention, and property names.
     pub consts: Vec<Value>
     pub keys: Vec<Key>
@@ -122,6 +126,8 @@ pub struct Frame {
     pub to: u32
     pub base: u32
     pub top: u32
+    /// How many arguments there were.
+    pub count: u32
     pub kind: FrameKind
     /// The realm of the caller.
     pub realm: u8
@@ -131,6 +137,8 @@ pub struct Frame {
 @derive(Copy, Eq)
 pub enum FrameKind {
     Plain
+    /// The same between functions of one realm, with a register for the result: `run_quick` ends these itself.
+    Near
     /// `new`: the result is the new object unless the function returns another one.
     Construct
     /// Nobody looks at the result: a setter, or field initialisers.
@@ -155,6 +163,8 @@ const WINDOW: u64 = 65536 + 8
 /// Room at the end of the stack for the arguments of builtins that report the overflow.
 priv const STACK_RESERVE: u32 = 4096
 const MAX_FRAMES: u64 = 10_000
+/// A power of two, so that the interpreter needs no check, and enough for `EXTRA` more.
+const CALLS: u64 = 16_384
 /// How deep builtins and scripts may call each other. One level takes up to 4 KB of Blood's stack, so
 /// that is half of the usual 8 MB. In a debug build it takes up to 32 KB, and running away like this ends
 /// in a crash there.
@@ -170,11 +180,13 @@ fn Exec.is_full(x: Exec, end: u64) -> bool { end + STACK_RESERVE.to_u64() > STAC
 /// `size`: `STACK_SIZE`, or 0 for one that stays empty.
 fn new_stack(size: u64) -> Vec<Value> { Vec.filled<Value>(if size == 0 { 0 } else { size + EXTRA.to_u64() + WINDOW }, ZERO) }
 
+fn new_frames(size: u64) -> Vec<Frame> { Vec.filled(if size == 0 { 0 } else { CALLS }, Frame { code: 0, f: NO_OBJECT, pc: 0, to: 0, base: 0, top: 0, count: 0, kind: .Plain, realm: 0 }) }
+
 pub fn Exec.new(stack: u64) -> Exec {
     Exec {
-        stack: new_stack(stack), top: 0, extra: 0, fuel: 0xFFFF_FFFF_FFFF, frames: [], pc: 0, base: 0,
-        callee: UNDEFINED, new_target: UNDEFINED, count: 0, result: UNDEFINED, heir: UNDEFINED, nesting: 0, paused_in: 0, settles: NO_OBJECT, code: [], code_len: 0,
-        codes: [], sources: [], positions: [], handlers: [], caches: [], consts: [], keys: [], templates: [], switches: [],
+        stack: new_stack(stack), top: 0, extra: 0, fuel: 0xFFFF_FFFF_FFFF, frames: new_frames(stack), pc: 0, base: 0,
+        new_target: UNDEFINED, result: UNDEFINED, heir: UNDEFINED, nesting: 0, paused_in: 0, settles: NO_OBJECT, code: [], code_len: 0,
+        codes: [], sources: [], positions: [], handlers: [], far: Map.new(), consts: [], keys: [], templates: [], switches: [],
         literals: [], names: [ScopeNames { names: [] }], shared: [], builtins: [], hidden: Map.new(), imports: [], lexical: Map.new(),
         fields_key: NO_KEY, nothing: NO_OBJECT, from_sync: UNDEFINED, using: UNDEFINED,
         code_kept: 0, unit: CompiledUnit { slots: 0, names: 0, setup: 0, first_import: 0 }, module_info: .None, module_turn: 0,
@@ -184,8 +196,8 @@ pub fn Exec.new(stack: u64) -> Exec {
 
 pub fn Exec.trace(x: Exec, mut m: Marker) {
     m.values(x.stack[..x.top.to_u64()])
-    m.values([x.callee, x.new_target, x.result])
-    for f in x.frames { m.object(f.f) }
+    m.values([x.new_target, x.result])
+    for f in x.running() { m.object(f.f) }
     m.object(x.settles)
     m.values(x.consts)
     m.values(x.templates)
@@ -202,9 +214,22 @@ pub fn Exec.trace(x: Exec, mut m: Marker) {
     m.object(x.nothing)
 }
 
+/// The call that runs.
+@inline(always)
+fn Exec.called(x: Exec) -> Frame { x.frames[x.depth - 1] }
+
+/// All calls under way, the outermost first.
+fn Exec.running(x: Exec) -> [Frame] { x.frames[..x.depth] }
+
+@inline(always)
+fn Exec.enter(mut x: Exec, f: Frame) {
+    x.frames[x.depth] = f
+    x.depth += 1
+}
+
 fn Exec.extent(x: Exec) -> Extent {
     Extent {
-        code: x.code_len, codes: x.codes.len(), positions: x.positions.len(), handlers: x.handlers.len(), caches: x.caches.len(), consts: x.consts.len(), keys: x.keys.len(),
+        code: x.code_len, codes: x.codes.len(), positions: x.positions.len(), handlers: x.handlers.len(), consts: x.consts.len(), keys: x.keys.len(),
         templates: x.templates.len(), switches: x.switches.len(), literals: x.literals.len(), names: x.names.len(), shared: x.shared.len(),
     }
 }
@@ -216,7 +241,8 @@ fn Exec.cut(mut x: Exec, to: Extent) {
     x.codes.truncate(to.codes)
     x.positions.truncate(to.positions)
     x.handlers.truncate(to.handlers)
-    x.caches.truncate(to.caches)
+    x.learnt.retain({ at => at < to.code })
+    if !x.far.is_empty() { x.far.retain { at, _ => at < to.code } }
     x.consts.truncate(to.consts)
     x.keys.truncate(to.keys)
     x.templates.truncate(to.templates)
@@ -232,7 +258,7 @@ fn Exec.cut(mut x: Exec, to: Extent) {
 /// highest numbers in use.
 fn Exec.drop_scripts(mut x: Exec, code: u32, names: u32) {
     let last = code
-    for f in x.frames { last = std.num.max(last, f.code) }
+    for f in x.running() { last = std.num.max(last, f.code) }
     let keep = x.sources.len()
     while keep > 0 {
         let s: view Source = x.sources[keep - 1]
@@ -285,7 +311,7 @@ pub fn Exec.pack_code(mut x: Exec) -> bool {
         x.seen_unused = std.num.max(next, first + 1)
         if to - from < MIN_NAP { continue }
         let bytes: Vec<u8> = Vec.with_capacity((to - from) * 8)
-        for w in x.code[from..to] { bytes.push_u64_le(w) }
+        for w in x.code[from..to] { bytes.push_u64_le(w.bits()) }
         x.naps.push(Nap { from, to, packed: packed_bytes(bytes) })
         return true
     }
@@ -301,18 +327,18 @@ fn Exec.wake(mut x: Exec, code: u32) {
     let Nap { from, to, packed } = x.naps.swap_remove(i) ?? return
     let bytes: Vec<u8> = std.compress.zstd.decompress(packed, (to - from) * 8) ?? []
     x.make_code_room_to(to)
-    for k in 0..std.num.min(to - from, bytes.len() / 8) { x.code[from + k] = std.bytes.load_u64_le(bytes, k * 8) }
+    for k in 0..std.num.min(to - from, bytes.len() / 8) { x.code[from + k] = Word.of(std.bytes.load_u64_le(bytes, k * 8)) }
 }
 
 /// Gives `code` room up to `to` words, with zeros in the holes.
 fn Exec.make_code_room_to(mut x: Exec, to: u64) {
-    if x.code.len() < to { x.code.append_move(Vec.filled<u64>(to - x.code.len(), 0)) }
+    if x.code.len() < to { x.code.append_move(Vec.filled(to - x.code.len(), Word.of(0))) }
 }
 
 /// Packs the range `from..to` of instructions into a nap.
 priv fn Exec.nap_range(mut x: Exec, from: u64, to: u64) {
     let bytes: Vec<u8> = Vec.with_capacity((to - from) * 8)
-    for w in x.code[from..to] { bytes.push_u64_le(w) }
+    for w in x.code[from..to] { bytes.push_u64_le(w.bits()) }
     x.naps.push(Nap { from, to, packed: packed_bytes(bytes) })
 }
 
@@ -320,12 +346,13 @@ priv fn Exec.nap_range(mut x: Exec, from: u64, to: u64) {
 pub fn Exec.park(mut x: Exec) -> bool {
     if x.codes.is_empty() { return false }
     if x.code.is_empty() && !x.naps.is_empty() { return false }
+    x.forget_shapes()
     // What was packed before has to be whole again, so that all can be packed together.
     while x.naps.len() > 0 {
         let nap = x.naps.try_remove(x.naps.len() - 1) ?? break
         let bytes: Vec<u8> = std.compress.zstd.decompress(nap.packed, (nap.to - nap.from) * 8) ?? []
         x.make_code_room_to(nap.to)
-        for k in 0..std.num.min(nap.to - nap.from, bytes.len() / 8) { x.code[nap.from + k] = std.bytes.load_u64_le(bytes, k * 8) }
+        for k in 0..std.num.min(nap.to - nap.from, bytes.len() / 8) { x.code[nap.from + k] = Word.of(std.bytes.load_u64_le(bytes, k * 8)) }
     }
     if x.code.len() > x.code_len { x.code_len = x.code.len() }
     if x.code_len == 0 { return false }
@@ -355,13 +382,7 @@ pub fn Exec.park(mut x: Exec) -> bool {
 fn Exec.code_size(x: Exec) -> u64 {
     let packed: u64 = 0
     for n in x.naps { packed += n.packed.len() }
-    x.code.len() * 8 + packed + x.positions.len() + x.caches.len() * 16 + x.consts.len() * 8
-}
-
-/// Drops every remembered lookup. The collector calls it when shape numbers get new meanings.
-pub fn Exec.forget_shapes(mut x: Exec) {
-    for c in mut x.caches { c = NO_CACHE }
-    for l in mut x.literals { l.shape = 0 }
+    x.code.len() * 8 + packed + x.positions.len() + x.sites.len() * 36 + x.consts.len() * 8
 }
 
 /// How a script ended.
@@ -397,7 +418,7 @@ pub fn resume_waiter(mut p: page.Page, waiter: Object, value: Value, threw: bool
 
 /// Goes on after `.Paused`. That it answers again may leave another page at work: `Exec.away`.
 pub fn resume(mut p: page.Page) -> Outcome {
-    if p.vm.exec.frames.is_empty() { return .Done(UNDEFINED) }
+    if p.vm.exec.depth == 0 { return .Done(UNDEFINED) }
     p.vm.exec.fuel = std.num.max(p.vm.exec.fuel, 1)
     let home = std.mem.replace(mut p.vm.exec.away, .None) ?? p.vm.realm
     p.vm.exec.roams = true
@@ -445,10 +466,10 @@ priv fn lay_out(mut p: page.Page, f: Value, this: Value, args: [Value]) fails { 
 }
 
 /// Whether nothing runs, not even something that paused.
-pub fn Exec.is_idle(x: Exec) -> bool { x.nesting == 0 && x.frames.is_empty() }
+pub fn Exec.is_idle(x: Exec) -> bool { x.nesting == 0 && x.depth == 0 }
 
 /// Whether the modules of the page at work run for the first time, and nothing that they have left behind.
-pub fn Exec.runs_modules(x: Exec) -> bool { !x.frames.is_empty() && x.frames[0].f.value() == x.run_modules }
+pub fn Exec.runs_modules(x: Exec) -> bool { x.depth > 0 && x.frames[0].f.value() == x.run_modules }
 
 /// Starts something for the event loop.
 priv fn run_start(mut p: page.Page, start: Start) -> Outcome {
@@ -477,10 +498,9 @@ priv fn end_run(mut p: page.Page, r: Result<Halt, Throw>, home: u8) -> Outcome {
         .Err(e) => .Threw(e.value)
     }
     p.vm.in_job = false
-    p.vm.exec.frames.clear()
+    p.vm.exec.depth = 0
     p.vm.exec.top = 0
-    // They would keep the last script in use.
-    p.vm.exec.callee = UNDEFINED
+    // It would keep the last script in use.
     p.vm.exec.new_target = UNDEFINED
     p.vm.exec.result = UNDEFINED
     let promise = p.vm.exec.settles
@@ -526,7 +546,7 @@ priv fn nested(mut p: page.Page, start: Start) -> Value fails { Throw } {
 
 /// Does what Blood code asked for, up to the end or until the fuel is gone.
 priv fn begin(mut p: page.Page, start: Start) -> Halt fails { Throw } {
-    let depth = p.vm.exec.frames.len()
+    let depth = p.vm.exec.depth
     let at = p.vm.exec.top
     p.vm.exec.result = UNDEFINED
     let r = try {
@@ -543,7 +563,7 @@ priv fn begin(mut p: page.Page, start: Start) -> Halt fails { Throw } {
         }
     }
     if r is .Err(e) {
-        if p.vm.exec.frames.len() == depth { fail e }
+        if p.vm.exec.depth == depth { fail e }
         // It went wrong inside a function that has just been resumed.
         match unwind(mut p, e.value) {
             .Caught => {}
@@ -551,7 +571,7 @@ priv fn begin(mut p: page.Page, start: Start) -> Halt fails { Throw } {
             .Lost => { fail e }
         }
     }
-    if p.vm.exec.frames.len() == depth { .Done } else { drive(mut p)? }
+    if p.vm.exec.depth == depth { .Done } else { drive(mut p)? }
 }
 
 /// Runs until the call that Blood code waits for has ended, or the fuel is gone.

@@ -614,7 +614,15 @@ over.onclick = () => { s.getTracks().forEach(t => t.stop()); v.srcObject = null;
 if (part Kept) {
     # win-next.sh: what a released version leaves of tabs, pins, bookmarks, history and of what websites keep, opened by builds that aren't out yet, each with a copy of its own, as after an update.
     . .github\probe\reader.ps1
-    '<!doctype html><title>kept</title><h1>Kept</h1><script>document.title = `kept ${localStorage.was ?? "nothing"} ${document.cookie}`; localStorage.was = "before"; document.cookie = "a=1; max-age=99999"</script>' | Set-Content site\kept.html -Encoding ascii
+    @'
+<!doctype html><title>kept</title><h1>Kept</h1><script>
+(async () => {
+  const was = [localStorage.was, document.cookie, (await caches.has('c')) && 'cache', await new Promise(d => { const r = indexedDB.open('d', 1); r.onupgradeneeded = () => r.result.createObjectStore('s'); r.onsuccess = () => { const g = r.result.transaction('s').objectStore('s').get('k'); g.onsuccess = () => { d(g.result); r.result.transaction('s', 'readwrite').objectStore('s').put('database', 'k') } }; r.onerror = () => d('no database') }), (await navigator.serviceWorker.getRegistration()) && 'worker'].filter(x => x)
+  localStorage.was = 'before'; document.cookie = 'a=1; max-age=99999'; await (await caches.open('c')).put('/x', new Response('y')); await navigator.serviceWorker.register('/keeps.js'); document.title = `kept ${was.join(' ') || 'nothing'}.`
+})()
+</script>
+'@ | Set-Content site\kept.html -Encoding ascii; '// nothing' | Set-Content site\keeps.js -Encoding ascii
+    '<!doctype html><title>login</title><form onsubmit="event.preventDefault(); document.body.textContent = `Welcome`; document.title = `welcome`"><input id=n name=name autocomplete=username><input id=p name=password type=password autocomplete=current-password><button>Sign in</button></form><script>setInterval(() => { if (window.n) document.title = `login ${n.value}/${p.value}` }, 300)</script>' | Set-Content site\login.html -Encoding ascii
     '<!doctype html><title>long</title><h1>Long</h1><div style="height: 5000px"></div><p>The end</p><script>const say = () => document.title = "long " + Math.round(scrollY); addEventListener("scroll", say); setTimeout(say, 1500)</script>' | Set-Content site\long.html -Encoding ascii
     foreach ($x in 'pinme', 'faveme') { "<!doctype html><title>$x</title><h1>$x</h1>" | Set-Content "site\$x.html" -Encoding ascii }
     function kinds($kind) { @((window_of).FindAll($Scope::Descendants, (New-Object System.Windows.Automation.PropertyCondition $A::ControlTypeProperty, ([System.Windows.Automation.ControlType]::$kind)))) }
@@ -630,17 +638,30 @@ if (part Kept) {
     function ends { $r = [Hands]::Place(); hands click ($r.Width - 23) 18; "it ended: $($script:hemo.WaitForExit(20000)), status $($script:hemo.ExitCode)" }
     "it is $(.\hemo.exe --version)"
     foreach ($x in 'kept', 'long', 'second', 'pinme', 'faveme') { hands key ctrl+t wait 500 type "http://127.0.0.1:8765/$x.html" key enter wait 1300; if ($x -eq 'long') { hands key end wait 900 }; if ($x -eq 'second') { hands key ctrl+d wait 900 key escape wait 300 } }
+    hands key ctrl+t wait 500 type 'http://127.0.0.1:8765/login.html' key enter wait 1500 key tab type 'ada' key tab type 'secret7' key enter wait 2500; shot 'kept-offer'
+    $e = kinds 'Button' | Where-Object { $_.Current.Name -eq 'Save' } | Select-Object -First 1; if ($e) { $e.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); hands wait 900; 'the password is saved' } else { 'nobody offers to save the password' }; hands key ctrl+w wait 700
     hands key ctrl+shift+s wait 1200; of_row 'pinme' 'Pin'; of_row 'faveme' 'Make it a favourite'; go_to 'Second'; shot 'kept-old'; "old, tabs: $(tabs_of)"; title 'old, in front'; ends
     $own = "$env:LOCALAPPDATA\Hemoglobin"; Copy-Item $own kept -Recurse; "it left: $((Get-ChildItem kept -Recurse -File | Where-Object FullName -notmatch '\\Cache\\' | ForEach-Object { "$($_.Name) $($_.Length)" }) -join ', ')"
     foreach ($next in Get-ChildItem next -Directory) {
         Remove-Item $own -Recurse -Force; Copy-Item kept $own -Recurse; Move-Item hemo.exe "was-$($next.Name).exe" -Force; & "$env:SystemRoot\System32\tar.exe" -xf (Get-ChildItem $next.FullName -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1).FullName hemo.exe
         "--- $(.\hemo.exe --version), of run $($next.Name)"
-        $env:HEMO_AGAIN = '1'; $script:hemo = Start-Process .\hemo.exe -PassThru -NoNewWindow -RedirectStandardOutput "out\$($next.Name).txt" -RedirectStandardError "out\$($next.Name)-errors.txt"; $null = $script:hemo.Handle; $env:HEMO_AGAIN = ''
-        foreach ($i in 1..1000) { if ([Hands]::Find('Hemoglobin')) { break }; Start-Sleep -Milliseconds 10 }; Start-Sleep 3; [Hands]::Restore(); hands wait 500
+        function begins { $env:HEMO_AGAIN = '1'; $script:hemo = Start-Process .\hemo.exe -PassThru -NoNewWindow -RedirectStandardOutput "out\$($next.Name).txt" -RedirectStandardError "out\$($next.Name)-errors.txt"; $null = $script:hemo.Handle; $env:HEMO_AGAIN = ''; foreach ($i in 1..1000) { if ([Hands]::Find('Hemoglobin')) { break }; Start-Sleep -Milliseconds 10 }; Start-Sleep 3; [Hands]::Restore(); hands wait 500 }
+        begins
         "tabs: $(tabs_of)"; title 'in front'; shot "kept-$($next.Name)"
         go_to 'kept'; title 'what a website keeps'; go_to 'long'; title 'where it was scrolled to'
+        hands key ctrl+t wait 500 type 'http://127.0.0.1:8765/login.html' key enter wait 2500; title 'the password'; shot "password-$($next.Name)"; hands key ctrl+w wait 700
         "messages: $(((window_of).FindAll($Scope::Descendants, [System.Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.Name -match 'Uncaught|crashed|The interface' } | ForEach-Object { $_.Current.Name } | Select-Object -Unique) -join ' | ')"
         hands key ctrl+shift+o wait 1200; shot "bookmarks-$($next.Name)"; hands key ctrl+h wait 1200; shot "history-$($next.Name)"; ends; Get-Content "out\$($next.Name)-errors.txt"
+        # "Clear history and data": the time, and what of the two.
+        foreach ($x in @('Everything', 'On', 'Off'), @('Everything', 'Off', 'On'), @('Last hour', 'On', 'On'), @('Everything', 'On', 'On')) {
+            Remove-Item $own -Recurse -Force; Copy-Item kept $own -Recurse; begins; go_to 'kept'; hands key ctrl+shift+delete wait 1200
+            $e = kinds 'RadioButton' | Where-Object { $_.Current.Name -eq $x[0] } | Select-Object -First 1; if ($e) { $e.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select() } else { "no $($x[0])" }
+            foreach ($y in @('History', $x[1]), @('What sites keep', $x[2])) { $e = kinds 'CheckBox' | Where-Object { $_.Current.Name -like "$($y[0])*" } | Select-Object -First 1; if ($e) { $t = $e.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern); if ("$($t.Current.ToggleState)" -ne $y[1]) { $t.Toggle() } } else { "no $($y[0])" } }
+            hands wait 300; shot "clear-$($x -join '-')"; $e = kinds 'Button' | Where-Object { $_.Current.Name -eq 'Clear' } | Select-Object -Last 1; $e.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); hands wait 1500; shot "cleared-$($x -join '-')"
+            hands key ctrl+h wait 1200; $n = @((window_of).FindAll($Scope::Descendants, [System.Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.Name -like '*127.0.0.1:8765/*.html*' }).Count; hands key escape wait 400 key ctrl+r wait 2500
+            title "cleared $($x[0]), history $($x[1]), sites $($x[2])`: $n rows of history left; after loading again"; ends
+            "  on the disk: $((Get-ChildItem $own -Recurse -File | Where-Object FullName -notmatch '\\Cache\\' | ForEach-Object { "$($_.FullName.Substring($own.Length + 1)) $($_.Length)" }) -join ', ')"; Get-Content "out\$($next.Name)-errors.txt"
+        }
     }
 }
 if (part Signed) {

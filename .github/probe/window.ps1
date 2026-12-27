@@ -480,7 +480,7 @@ if (part Devices) {
     }
     @'
 <!doctype html><html lang=en><meta charset=utf-8><title>Devices</title><style>body { font: 16px system-ui; margin: 24px } video { width: 480px; height: 270px; background: #ddd }</style>
-<p><button id=ear>Hear me</button> <button id=eye>See me</button> <button id=over>End it</button> <button id=both>Both, twice</button></p><video id=v autoplay muted playsinline></video><canvas id=c width=16 height=9 hidden></canvas><pre id=out></pre>
+<p><button id=ear>Hear me</button> <button id=eye>See me</button> <button id=over>End it</button> <button id=both>Both, twice</button> <button id=call>Call</button></p><video id=v autoplay muted playsinline></video><canvas id=c width=16 height=9 hidden></canvas><pre id=out></pre>
 <script>
 let s; const say = x => { out.textContent += x + '\n'; document.title = x }, wait = ms => new Promise(d => setTimeout(d, ms))
 const get = async what => { const from = performance.now(); s = await navigator.mediaDevices.getUserMedia(what); const t = s.getTracks()[0]; t.onended = () => say(t.kind + ' ended'); out.textContent += `${t.label} ${JSON.stringify(t.getSettings())} after ${Math.round(performance.now() - from)} ms\n` }
@@ -502,6 +502,20 @@ both.onclick = tries(async () => {
   const what = { audio: true, video: { width: 640, height: 480 } }, came = []
   for (const x of [1, 2, 3]) { const from = performance.now(); s = await navigator.mediaDevices.getUserMedia(what); came.push(`${s.getTracks().map(t => t.kind)} after ${Math.round(performance.now() - from)} ms`); if (x < 3) s.getTracks().forEach(t => t.stop()) }
   v.srcObject = s; await new Promise(d => v.onplaying = d); say(`both: ${came.join(', ')}; plays ${v.videoWidth}x${v.videoHeight}`)
+})
+call.onclick = tries(async () => {
+  let eye = true; const plain = { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+  try { s = await navigator.mediaDevices.getUserMedia({ audio: plain, video: { width: 640, height: 480 } }) } catch { eye = false; s = await navigator.mediaDevices.getUserMedia({ audio: plain }) }
+  const from = performance.now(), a = window.a = new RTCPeerConnection, b = window.b = new RTCPeerConnection, got = new MediaStream; let n = 0
+  a.onicecandidate = e => b.addIceCandidate(e.candidate); b.onicecandidate = e => a.addIceCandidate(e.candidate); b.ontrack = e => got.addTrack(e.track)
+  s.getTracks().forEach(t => a.addTrack(t, s))
+  await a.setLocalDescription(); await b.setRemoteDescription(a.localDescription); await b.setLocalDescription(); await a.setRemoteDescription(b.localDescription)
+  if (eye) { v.srcObject = new MediaStream(got.getVideoTracks()); await new Promise(d => v.onplaying = d); const count = () => { n++; v.requestVideoFrameCallback(count) }; v.requestVideoFrameCallback(count) } else await new Promise(d => { b.onconnectionstatechange = () => b.connectionState === 'connected' && d(); setTimeout(d, 5000) })
+  const there = Math.round(performance.now() - from), x = new AudioContext, f = x.createAnalyser(), o = x.createOscillator(); f.fftSize = 8192; x.createMediaStreamSource(new MediaStream(got.getAudioTracks())).connect(f); await x.resume(); await wait(1000)
+  o.frequency.value = 880; o.connect(x.destination); o.start(); const m = n, begin = performance.now(); await wait(4000)
+  const all = new Float32Array(f.frequencyBinCount); f.getFloatFrequencyData(all); let best = 0; all.forEach((y, i) => { if (y > all[best]) best = i }); o.stop()
+  const stats = [...(await b.getStats()).values()].filter(x => x.type === 'inbound-rtp').map(x => `${x.kind} ${x.packetsReceived} packets, ${x.packetsLost} lost`)
+  say(`call: ${a.connectionState} after ${there} ms, ${eye ? `sees ${v.videoWidth}x${v.videoHeight}, ${((n - m) * 1000 / (performance.now() - begin)).toFixed(1)} a second, ` : ''}hears ${Math.round(best * x.sampleRate / f.fftSize)} Hz at ${Math.round(all[best])} dB; ${stats.join('; ')}`)
 })
 over.onclick = () => { s.getTracks().forEach(t => t.stop()); v.srcObject = null; say('ended') }
 </script>
@@ -529,6 +543,7 @@ over.onclick = () => { s.getTracks().forEach(t => t.stop()); v.srcObject = null;
         press 'End it'; hands wait 700; press $x[0]; hands wait $x[3]; title "$($x[1]), given again"; press 'End it'; hands wait 1500; users $x[2]; shot "$($x[1])-over"
     }
     press 'Both, twice'; hands wait 9000; title 'both'; shot 'both'; press 'End it'; hands wait 1500; foreach ($x in 'microphone', 'webcam') { users $x }
+    $before = (Get-Process -Id $hemo.Id).CPU; press 'Call'; hands wait 14000; title 'a call'; shot 'call'; "it took the browser $([int](((Get-Process -Id $hemo.Id).CPU - $before) * 1000)) ms of the processor in 14 s"; press 'End it'; hands wait 1000
     "the page: $(said)"; "it has $([Hands]::Things())"; Get-Content out\hemo-errors.txt
 }
 if (part Signed) {

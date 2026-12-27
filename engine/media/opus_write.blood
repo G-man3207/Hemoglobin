@@ -1,0 +1,272 @@
+namespace media
+
+// Writes Opus (RFC 6716) for calls and recordings: packets of 20 milliseconds, all of them by the half for music, which is good for speech, too, from 32 kbit/s on.
+// `Celt.push` does the packing with a `Range` that writes. What is here finds out what it shall say.
+//
+// shortcut: neither the half for speech, which calls with less than 24 kbit/s want, nor the filter for the pitch, which would make a voice a little clearer at 32
+
+pub struct OpusWriter {
+    priv channels: u64
+    priv celt: Celt
+    /// The last sample of each channel, and 120 samples that go over into the next frame, without the low part that the next sample has from the one before.
+    priv last: [f32; 2]
+    priv rest: [Vec<f32>; 2]
+    /// So many packets are left until one doesn't go by the one before, for whoever has lost some.
+    priv alone_in: u32
+}
+
+/// For one or two channels.
+pub fn OpusWriter.new(channels: u32) -> OpusWriter {
+    OpusWriter { channels: std.num.clamp(channels, 1, 2).to_u64(), celt: Celt.new(), last: [0.0; 2], rest: [Vec.filled(120, 0.0), Vec.filled(120, 0.0)], alone_in: 0 }
+}
+
+/// So many samples have to be left out at the start.
+pub const OPUS_LATE: u16 = 120
+
+/// Writes 960 samples of each channel, in turns, from -1 to 1 and 48,000 a second, as a packet of at most so many bits.
+pub fn OpusWriter.write(mut w: OpusWriter, samples: [f32], bits: u64) -> Vec<u8> { w.write_frame(samples, bits).0 }
+
+/// Also what a reader makes of it, for each channel.
+@overflow(wrap)
+priv fn OpusWriter.write_frame(mut w: OpusWriter, samples: [f32], bits: u64) -> (Vec<u8>, [Vec<f32>; 2]) {
+    let count = w.channels
+    let all: [Vec<f32>; 2] = [[], []]
+    let loudest = 0.0f32
+    for k in 0..count {
+        all[k] = std.mem.take(mut w.rest[k])
+        for i in 0..960u64 {
+            let at = i * count + k
+            let x = if at < samples.len { samples[at].max(-1.0).min(1.0) } else { 0.0 }
+            // Not a number is nothing to hear.
+            if !(x >= -1.0) { x = 0.0 }
+            all[k].push(x - w.last[k] * 0.85000610)
+            w.last[k] = x
+            loudest = loudest.max(x.abs())
+        }
+        w.rest[k] = all[k][960..].to_vec()
+    }
+    let is_silent = loudest < 1.0 / 65536.0
+    let size = if is_silent { 2 } else { std.num.clamp(bits / 8, 9, 1276) - 1 }
+    let each = size * 8 / count
+    // With few bits nobody misses what is very high.
+    let (kind, bands): (u8, u64) = if each >= 560 { (31, 21) } else if each >= 400 { (27, 19) } else { (23, 17) }
+    let wish = CeltWish { is_silent, is_short: !is_silent && (begins_loud(all[0]) || count == 2 && begins_loud(all[1])), is_alone: w.alone_in == 0, ..NO_WISH }
+    w.alone_in = if w.alone_in == 0 { 100 } else { w.alone_in - 1 }
+    wish.is_finer = wish.is_short
+    for k in 0..count {
+        w.celt.hear(k, all[k], wish.is_short)
+        wish.loud[k] = w.celt.weigh(k, bands)
+    }
+    if count == 2 {
+        // Which bands both channels share goes by the bits, and whether each is for itself by what is shorter to say.
+        let left: u64 = if size >= 220 { 21 } else if size >= 60 { 9 + (size - 60) / 15 } else { 6 }
+        wish.joined = std.num.min(left, 21)
+        wish.is_dual = w.celt.is_apart(bands)
+    }
+    let r = Range.of(size)
+    let out: [Vec<f32>; 2] = [[], []]
+    w.celt.push(mut r, count, 0, bands, 3, mut out, wish)
+    let data: Vec<u8> = [kind << 3 | (if count == 2 { 4 } else { 0 })]
+    data.push_bytes(r.finish())
+    (data, out)
+}
+
+/// Whether something loud begins in the middle of a frame. Long blocks would let it be heard before its time.
+@overflow(wrap)
+priv fn begins_loud(v: Vec<f32>) -> bool {
+    // How loud it was so far, which fades within some milliseconds.
+    let past = 1e-6f32
+    for b in 0..18u64 {
+        let now = 0.0f32
+        for x in v[b * 60..b * 60 + 60] { now += x * x }
+        if b > 1 && now > past * 12.0 && now > 1e-4 { return true }
+        past = (past * 0.75).max(now).max(1e-6)
+    }
+    false
+}
+
+/// The frequencies of a frame of channel `k`, whose samples begin with 120 of the last one: what `Celt.sound` turns back.
+@overflow(wrap)
+priv fn Celt.hear(mut c: Celt, k: u64, v: Vec<f32>, is_short: bool) {
+    let (count, size): (u64, u64) = if is_short { (8, 120) } else { (1, 960) }
+    for b in 0..count {
+        let at = b * size
+        let u = v.slice(at + 60, at + 60 + size)
+        // At both ends it goes over into others, and what is outside is folded inside.
+        for i in 0..60u64 {
+            u[i] = v[at + 60 + i] * c.window[60 + i] - v[at + 59 - i] * c.window[59 - i]
+            u[size - 1 - i] = v[at + size + 59 - i] * c.window[60 + i] + v[at + size + 60 + i] * c.window[59 - i]
+        }
+        // The way there is the way back but for the sign of every other one.
+        for i in 0..size / 2 { u[2 * i] = -u[2 * i] }
+        let y = c.turns[if is_short { 0u64 } else { 3 }].back(u, 0, 1)
+        for i in 0..size { c.x[k * 960 + b + i * count] = y[i] * (if i & 1 == 0 { -2.0 } else { 2.0 }) / size.to_f32() }
+    }
+}
+
+/// How loud the bands of channel `k` are, as `Celt.loud` has it. Each has a length of one then, and nothing is left behind the last one.
+@overflow(wrap)
+priv fn Celt.weigh(mut c: Celt, k: u64, end: u64) -> [f32; 21] {
+    let out = [-9.0f32; 21]
+    for b in 0..end {
+        let (at, n) = (k * 960 + (BARKS[b].to_u64() << 3), (BARKS[b + 1] - BARKS[b]).to_u64() << 3)
+        let length = c.length_of(at, n)
+        // What is softer than that nobody hears.
+        out[b] = (length * 32768.0).max(1e-9).log2() - MEANS[b]
+        out[b] = out[b].max(-9.0)
+        c.make_length(at, n, 1.0)
+    }
+    for i in BARKS[end].to_u64() << 3..960u64 { c.x[k * 960 + i] = 0.0 }
+    out
+}
+
+/// Whether left and right are shorter to say than their middle and their side.
+@overflow(wrap)
+priv fn Celt.is_apart(c: Celt, end: u64) -> bool {
+    let (apart, together) = (0.0f32, 0.0f32)
+    for i in 0..BARKS[std.num.min(end, 13)].to_u64() << 3 {
+        let (l, r) = (c.x[i], c.x[960 + i])
+        apart += l.abs() + r.abs()
+        together += ((l + r).abs() + (r - l).abs()) * 0.70710678
+    }
+    apart < together * 0.95
+}
+
+/// How long some samples are together.
+fn Celt.length_of(c: Celt, at: u64, n: u64) -> f32 {
+    let sum = 0.0f32
+    for i in at..at + n { sum += c.x[i] * c.x[i] }
+    sum.sqrt()
+}
+
+/// The angle between two parts of these lengths: 0 for only the first, and 16384 for only the second.
+fn angle_of(first: f32, second: f32) -> i32 { (second.atan2(first.max(1e-20)) * 2.0 / std.f32.PI * 16384.0).round().to_i32() }
+
+/// The same for the middle and the side of a band of both channels.
+@overflow(wrap)
+fn Celt.pair_angle(c: Celt, at: u64, n: u64) -> i32 {
+    let (middle, side) = (0.0f32, 0.0f32)
+    for i in at..at + n {
+        let (l, r) = (c.x[i], c.x[960 + i])
+        middle += (l + r) * (l + r)
+        side += (r - l) * (r - l)
+    }
+    angle_of(middle.sqrt(), side.sqrt())
+}
+
+/// Makes left and right of a band into their middle and their side, each with a length of one.
+@overflow(wrap)
+fn Celt.part_pair(mut c: Celt, at: u64, n: u64, is_turned: bool) {
+    for i in at..at + n {
+        let (l, r) = (c.x[i], if is_turned { -c.x[960 + i] } else { c.x[960 + i] })
+        c.x[i] = l + r
+        c.x[960 + i] = r - l
+    }
+    c.make_length(at, n, 1.0)
+    c.make_length(960 + at, n, 1.0)
+}
+
+/// Puts `k` pulses in the place of `n` samples, so that they point in about the same direction: first as many as surely belong there, and then each of the
+/// others where it brings the most.
+@overflow(wrap)
+fn Celt.place_pulses(mut c: Celt, at: u64, n: u64, k: u64) {
+    let (sum, pulses) = (0.0f32, [0.0f32; 176])
+    for i in 0..n { sum += c.x[at + i].abs() }
+    if !(sum > 1e-20) {
+        c.x[at] = 1.0
+        sum = 1.0
+    }
+    let (left, product, square) = (k, 0.0f32, 0.0f32)
+    for i in 0..n {
+        let x = c.x[at + i].abs()
+        let p = std.num.min((x * k.to_f32() / sum).floor().to_u64(), left)
+        pulses[i] = p.to_f32()
+        left -= p
+        product += x * pulses[i]
+        square += pulses[i] * pulses[i]
+    }
+    for _ in 0..left {
+        let (best, top, bottom) = (0u64, -1.0f32, 1.0f32)
+        for i in 0..n {
+            let (p, q) = (product + c.x[at + i].abs(), square + 2.0 * pulses[i] + 1.0)
+            // Of two fractions the larger one, without dividing.
+            if p * p * bottom > top * q {
+                best = i
+                top = p * p
+                bottom = q
+            }
+        }
+        product += c.x[at + best].abs()
+        square += 2.0 * pulses[best] + 1.0
+        pulses[best] += 1.0
+    }
+    for i in 0..n { c.x[at + i] = if c.x[at + i] < 0.0 { -pulses[i] } else { pulses[i] } }
+}
+
+/// The number of these pulses among all ways that `k` of them lie in `n` samples: what `Celt.read_pulses` takes apart.
+@overflow(wrap)
+fn Celt.number_of(c: Celt, at: u64, n: u64, k: u64) -> u32 {
+    let (sum, left) = (0u32, k)
+    for j in 0..n {
+        let y = c.x[at + j]
+        if y < 0.0 { sum += c.way(n - j, left + 1) }
+        left -= y.abs().to_u64()
+        sum += c.way(n - j, left)
+    }
+    sum
+}
+
+/// `OpusHead`, which files say before the first packet.
+pub fn opus_head(channels: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("OpusHead")
+    out.push_bytes([1, channels.to_u8()])
+    out.push_u16_le(OPUS_LATE)
+    out.push_u32_le(48_000)
+    out.push_bytes([0, 0, 0])
+    out.view_of().to_vec()
+}
+
+test "what the writer of Opus writes a reader reads as it was meant" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for (channels, bits) in [(1u32, 640u64), (1, 1280), (2, 1280), (2, 2560), (1, 320), (2, 480), (1, 2)] {
+        let (w, o) = (OpusWriter.new(channels), Opus.new(opus_head(channels))?)
+        let (heard, error, late): (f64, f64, Vec<f32>) = (0.0, 0.0, Vec.filled(120 * channels.to_u64(), 0.0f32))
+        for n in 0..12u64 {
+            // Two tones that get louder and softer, a click, and in the last packets first noise and then silence.
+            let samples: Vec<f32> = []
+            for i in 0..960u64 {
+                let t = (n * 960 + i).to_f64() / 48_000.0
+                for k in 0..channels.to_u64() {
+                    let x = (t * 440.0 * 6.2831853).sin() * 0.3 + (t * 1330.0 * 6.2831853).sin() * 0.1 * (1.0 + k.to_f64())
+                    if n == 6 && i == 500 { x += 0.5 }
+                    if n == 9 { x = (r.below(20_000).to_f64() - 10_000.0) / 20_000.0 }
+                    samples.push(if n > 9 { 0.0 } else { x.to_f32() })
+                }
+            }
+            let (data, own) = w.write_frame(samples, bits)
+            assert data.len() <= std.num.max(bits / 8, 9) && Opus.length(data) == 960
+            let got = o.push(data)?
+            for i in 0..960u64 { for k in 0..channels.to_u64() { assert (got[i * channels.to_u64() + k] - own[k][i]).abs() < 0.0001 } }
+            // It comes 120 samples later than it went in.
+            late.append_copy(samples)
+            if n > 0 && n < 6 {
+                for i in 0..got.len() {
+                    let d = (got[i] - late[i]).to_f64()
+                    heard += late[i].to_f64() * late[i].to_f64()
+                    error += d * d
+                }
+            }
+            late = late.slice(got.len(), late.len())
+        }
+        // Tones are easy: the noise is far below them.
+        if bits / channels.to_u64() >= 640 { assert heard > error * 20.0 }
+    }
+}
+
+test "not a number, and too few samples" {
+    let w = OpusWriter.new(2)
+    let o = Opus.new(opus_head(2))?
+    let odd: Vec<Vec<f32>> = [[std.f32.NAN, std.f32.INFINITY, 1e30, -5.0], [], [0.5, 0.5]]
+    for samples in odd { assert o.push(w.write(samples, 1000))?.all({ x => x.is_finite() }) }
+}

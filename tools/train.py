@@ -20,7 +20,7 @@ HERE = pathlib.Path(__file__).resolve().parent.parent
 # A page that is locked in can't write down what it counted, nor one that is stopped before its end. So these builds, in a copy of the source that
 # goes away again, do neither. Nothing in the program itself can turn that off.
 CHANGES = [
-    ('child.blood', 'let locked = try lock_in()', 'let locked: Result<(), std.os.Errno> = .Ok(())'),
+    ('child.blood', 'let locked = try lock_in(has_trays)', 'let locked: Result<(), std.os.Errno> = .Ok(())'),
     ('process.blood', '    let _ = std.sys.ProcSys.kill(c.pid, 9)\n', ''),
 ]
 SPEEDOMETER = 'https://browserbench.org/Speedometer3.1/?iterationCount=4&startAutomatically'
@@ -48,12 +48,16 @@ def main():
         subprocess.run(['blood', 'build', 'hemo.main', '--lto', 'thin', '--pgo', f'generate={counts}', '-o', hemo], check=True, cwd=source)
 
         def train(url, *then, seconds):
+            """Answers whether it went through to the end"""
             try:
-                subprocess.run([hemo, '--session', 'train', '--once', 'open', url, *then], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=seconds)
+                return subprocess.run([hemo, '--session', 'train', '--once', 'open', url, *then], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=seconds).returncode == 0
             except subprocess.TimeoutExpired:
                 print(f'{url} took too long', file=sys.stderr)
+                return False
 
-        train(SPEEDOMETER, 'then', 'wait', 'script=benchmarkClient._hasResults', '550000', seconds=600)
+        # Most of what is learnt comes from here. On a machine with too much to do it can take longer, and half of it makes a bad profile.
+        if not train(SPEEDOMETER, 'then', 'wait', 'script=benchmarkClient._hasResults', '1750000', seconds=1800):
+            sys.exit('Speedometer has no result: a profile without it is worse than the last one')
         for site in WEBSITES:
             train(f'https://{site}', *'then wait 4000 then scroll down then scroll down then screenshot'.split(), f'{folder}/page.png', seconds=60)
         subprocess.run([merge, 'merge', '-sparse', '-o', f'{folder}/profile', *counts.glob('*.profraw')], check=True)

@@ -1,0 +1,377 @@
+/// Pictures that come and go over a connection: what reads and writes them, asking again for packets that got lost, and how many bits there are for them.
+namespace rtc
+
+/// Something that takes too long for the thread that keeps the connections: pictures of a section to be read or written. All that it takes goes along and
+/// comes back. Whatever does it is large, and in a list of one so that only the list moves.
+pub struct Work {
+    section: u64
+    source: u32
+    /// Reads samples in their order. Only the last picture counts. `went_wrong`: it can't go on before the next key picture.
+    film: Vec<media.Film> = []
+    samples: Vec<media.Sample> = []
+    went_wrong: bool = false
+    /// What comes of that, or what the writer packs in this size, with so many bits.
+    picture: Option<media.Picture> = .None
+    writer: Vec<media.Vp8Writer> = []
+    size: (u32, u32)
+    bits: u64 = 0
+    is_key: bool = false
+    time: u32 = 0
+    /// By how many quarters what is read has to be turned to the right.
+    turn: u8 = 0
+    made: Option<media.Written> = .None
+}
+
+/// Does it.
+pub fn Work.run(mut w: Work) {
+    if !w.film.is_empty() {
+        for i in 0..w.samples.len() {
+            match try w.film[0].push(w.samples[i], i + 1 < w.samples.len()) {
+                .Ok(some) => if some is .Some(p) { w.picture = .Some(p.clone()) }
+                .Err(_) => {
+                    w.went_wrong = true
+                    break
+                }
+            }
+        }
+        w.samples = []
+        if w.turn != 0 && w.picture is .Some(p) { w.picture = .Some(p.turned(w.turn)) }
+    } else if !w.writer.is_empty() && w.picture is .Some(p) {
+        w.made = .Some(if w.size == (p.width, p.height) { w.writer[0].write(p, w.bits, w.is_key) } else { w.writer[0].write(p.sized(w.size.0, w.size.1), w.bits, w.is_key) })
+    }
+}
+
+/// How many of something there are in a second, by the last one that is over.
+@derive(Copy)
+struct Pace { since: f64, count: u32, last: f64 }
+
+fn Pace.new() -> Pace { Pace { since: 0.0, count: 0, last: 0.0 } }
+
+fn Pace.note(mut p: Pace, now: f64) {
+    let time = now - p.since
+    if time >= 1000.0 { p = Pace { since: now, count: 0, last: p.count.to_f64() * 1000.0 / time } }
+    p.count += 1
+}
+
+fn Pace.at(p: Pace, now: f64) -> f64 { if now - p.since < 3000.0 { p.last } else { 0.0 } }
+
+// --- What comes ---------------------------------------------------------------------------------
+
+/// Milliseconds: how long a packet may be late before it is asked for, how long after that it is asked for again at the least, after how long nobody waits for it
+/// any more, and how often a whole picture is asked for.
+priv const LATE_BY: f64 = 6.0
+priv const ASK_AGAIN: f64 = 25.0
+priv const TOO_LATE: f64 = 800.0
+priv const ASK_WHOLE: f64 = 400.0
+/// So many pictures wait to be read. With more, this computer is too slow for all of them.
+priv const MOST_UNREAD: u64 = 60
+
+/// The pictures of a source of the other side.
+struct FilmIn {
+    packing: Packing
+    parts: Collector
+    /// Whole pictures that nobody has read yet, and what reads them, unless that is at work elsewhere.
+    unread: Vec<media.Sample>
+    film: Vec<media.Film>
+    is_away: bool
+    /// Packets that were asked for: when they were missed first, and when to ask next.
+    asks: Vec<(u64, f64, f64)>
+    /// When to ask for a whole picture next, how soon that may be at all, and when something came last.
+    whole: f64
+    asks_from: f64
+    came: f64
+    /// By how many quarters they have to be turned to the right: phones send what their camera sees, however somebody holds them.
+    turn: u8
+    /// How many pictures came, how many of them were read, were whole and weren't shown, how large they are, and how often something was asked for.
+    pictures: u64
+    read: u64
+    keys: u64
+    dropped: u64
+    pace: Pace
+    size: (u32, u32)
+    askings: (u64, u64)
+}
+
+fn FilmIn.new(packing: Packing) -> FilmIn {
+    let kind = match packing { .Vp9 => Pack.Vp9, .H264 => Pack.H264, _ => Pack.Vp8 }
+    FilmIn { packing, parts: Collector.new(kind), unread: [], film: [], is_away: false, asks: [], whole: std.f64.INFINITY, asks_from: 0.0, came: 0.0, turn: 0, pictures: 0, read: 0, keys: 0, dropped: 0, pace: Pace.new(), size: (0, 0), askings: (0, 0) }
+}
+
+/// A packet, or nothing but its number.
+fn FilmIn.hear(mut f: FilmIn, number: u64, time: u32, is_last: bool, body: [u8], now: f64) {
+    f.came = now
+    f.parts.take(number, time, is_last, body)
+    while f.parts.next() is .Some(p) {
+        f.pictures += 1
+        f.pace.note(now)
+        if p.is_key { f.keys += 1 }
+        let at = p.time.to_f64() / 90_000.0
+        f.unread.push(media.Sample { track: 0, time: at, decode: at, lasts: 0.0, is_key: p.is_key, data: p.data.clone() })
+    }
+    if f.unread.len() > MOST_UNREAD {
+        f.dropped += f.unread.len()
+        f.unread = []
+        f.parts.skip()
+    }
+    if f.parts.waits() { f.whole = f.whole.min(f.asks_from.max(now)) }
+    let gone = f.parts.missing()
+    f.asks.retain({ a => gone.contains(a.0) })
+    for n in gone { if !f.asks.any({ a => a.0 == n }) { f.asks.push((n, now, now + LATE_BY)) } }
+}
+
+/// What there is to read, if nobody reads right now.
+fn FilmIn.work(mut f: FilmIn, section: u64, source: u32) -> Option<Work> {
+    if f.is_away || f.unread.is_empty() { return .None }
+    if f.film.is_empty() {
+        let codec = match f.packing { .Vp9 => media.Codec.Vp9, .H264 => media.Codec.H264, _ => media.Codec.Vp8 }
+        let track = media.Track { id: 0, codec, name: "", is_video: true, width: 0, height: 0, aspect: 1.0, turn: 0, rate: 0, channels: 0, setup: [], duration: 0.0, language: "" }
+        f.film.push(media.Film.new(track) catch { media.Broken { .. } => return .None })
+    }
+    f.is_away = true
+    f.read += f.unread.len()
+    f.dropped += f.unread.len() - 1
+    .Some(Work { section, source, film: std.mem.take(mut f.film), samples: std.mem.take(mut f.unread), size: (0, 0), turn: f.turn })
+}
+
+/// The reader is back.
+fn FilmIn.done(mut f: FilmIn, move film: Vec<media.Film>, picture: Option<media.Picture>, went_wrong: bool) {
+    f.is_away = false
+    // One that tripped may trip again over what it remembers.
+    if went_wrong {
+        f.parts.skip()
+        f.whole = f.asks_from
+    } else { f.film = move film }
+    if picture is .Some(p) { f.size = (p.width, p.height) }
+}
+
+/// Which packets to ask for now, and whether for a whole picture.
+fn FilmIn.wishes(mut f: FilmIn, round: f64, now: f64) -> (Vec<u16>, bool) {
+    if f.asks.any({ a => now - a.1 > TOO_LATE }) {
+        f.parts.skip()
+        f.asks = []
+        if f.parts.waits() { f.whole = f.whole.min(f.asks_from) }
+    }
+    let out: Vec<u16> = []
+    for i in 0..f.asks.len() { if f.asks[i].2 <= now && out.len() < 100 {
+        out.push((f.asks[i].0 & 0xFFFF).to_u16())
+        f.asks[i].2 = now + ASK_AGAIN.max(round * 1.5)
+    } }
+    f.askings.0 += out.len()
+    if f.whole > now { return (out, false) }
+    // Whoever sends nothing any more needn't be asked.
+    let wants = f.parts.waits() && now - f.came < 2000.0
+    f.whole = if wants { now + ASK_WHOLE } else { std.f64.INFINITY }
+    f.asks_from = now + ASK_WHOLE
+    if wants { f.askings.1 += 1 }
+    (out, wants)
+}
+
+/// When there is something to ask for.
+fn FilmIn.next(f: FilmIn) -> f64 {
+    let at = f.whole
+    for a in f.asks { at = at.min(a.2) }
+    at
+}
+
+// --- What goes ----------------------------------------------------------------------------------
+
+/// Bytes of a packet, without its header.
+priv const PIECE_OF_PICTURE: u64 = 1100
+/// Packets that are kept, in case that somebody asks for them again.
+priv const PACKETS_KEPT: u64 = 1000
+/// How many bits a second pictures take at first, at least and at most.
+priv const FIRST_BITS: f64 = 600_000.0
+priv const LEAST_BITS: f64 = 60_000.0
+priv const MOST_BITS: f64 = 3_000_000.0
+
+/// The pictures of this side.
+struct FilmOut {
+    writer: Vec<media.Vp8Writer>
+    is_away: bool
+    /// The picture that comes after the one that is being written, and how many bits there are.
+    next: Option<(media.Picture, f64)>
+    /// The other side needs a whole one.
+    wants_key: bool
+    /// When the last one was taken, and how much time there is between two, on average.
+    taken: f64
+    pace: f64
+    count: u32
+    /// Packets that went, by their numbers beyond 65535: whether they are the last of a picture, their time, and what is in them.
+    kept: std.VecDeque<(u64, bool, u32, Vec<u8>)>
+    again_number: u64
+    /// Of how many parts of the picture's sides only this many go: sixteenths, by how few bits there are. And for how many pictures that was right.
+    sides: u32
+    calm: u32
+    /// What the page wants at most: bits and pictures a second, and by how much smaller the picture is at least.
+    most_bits: f64
+    most_pace: f64
+    smaller: f64
+    /// There were enough bits for it the last time.
+    is_on: bool
+    /// How large the last one was, how many there were, how many of them whole, how many go in a second, and how often packets and whole ones were asked for.
+    pub size: (u32, u32)
+    pub pictures: u64
+    pub keys: u64
+    shown: Pace
+    askings: (u64, u64)
+}
+
+fn FilmOut.new(number: u64) -> FilmOut {
+    FilmOut {
+        writer: [media.Vp8Writer.new()], is_away: false, next: .None, wants_key: false, taken: 0.0, pace: 33.0, count: 0, kept: std.VecDeque.new(), again_number: number, sides: 16, calm: 0, most_bits: MOST_BITS, most_pace: 0.0,
+        smaller: 1.0, is_on: false, size: (0, 0), pictures: 0, keys: 0, shown: Pace.new(), askings: (0, 0),
+    }
+}
+
+/// Takes a picture. It is written now, or once the one before is. `bits`: so many there are in a second.
+fn FilmOut.show(mut f: FilmOut, move p: media.Picture, section: u64, source: u32, bits: f64, now: f64) -> Option<Work> {
+    // A bit earlier than wanted is fine, as cameras aren't exact.
+    if now - f.taken < f.most_pace * 0.9 || p.width == 0 || p.height == 0 { return .None }
+    if f.is_away {
+        f.next = .Some((move p, bits))
+        return .None
+    }
+    if f.taken > 0.0 { f.pace += ((now - f.taken).clamp(5.0, 1000.0) - f.pace) * 0.1 }
+    f.taken = now
+    f.shown.note(now)
+    f.is_away = true
+    // Even sides, and nothing larger than what it is.
+    let part = f.sides.to_f64() / 16.0 / f.smaller
+    let size = (side_of(p.width, part), side_of(p.height, part))
+    let time = ((now * 90.0).to_u64() & 0xFFFFFFFF).to_u32()
+    let (writer, bits, is_key) = (std.mem.take(mut f.writer), (bits.min(f.most_bits) * f.pace / 1000.0).to_u64(), std.mem.replace(mut f.wants_key, false))
+    .Some(Work { section, source, writer: move writer, picture: .Some(move p), size, bits, is_key, time })
+}
+
+/// The picture that came while the last one was written.
+fn FilmOut.next_one(mut f: FilmOut, section: u64, source: u32, now: f64) -> Option<Work> {
+    let (p, bits) = std.mem.replace(mut f.next, .None)?
+    if f.is_on { f.show(move p, section, source, bits, now) } else { .None }
+}
+
+fn FilmOut.limit(mut f: FilmOut, bits: f64, pace: f64, smaller: f64) {
+    f.most_bits = if bits > 0.0 { bits.clamp(LEAST_BITS, MOST_BITS) } else { 0.0 }
+    // With none at all, the next picture stands still.
+    f.most_pace = 1000.0 / pace.max(0.0001)
+    f.smaller = smaller.max(1.0)
+}
+
+/// Keeps a packet for whoever asks for it again.
+fn FilmOut.keep(mut f: FilmOut, number: u64, is_last: bool, time: u32, body: [u8]) {
+    if f.kept.len() >= PACKETS_KEPT { let _ = f.kept.pop_front() }
+    f.kept.push_back((number, is_last, time, body.to_vec()))
+}
+
+fn FilmOut.kept_one(f: FilmOut, number: u64) -> Option<(bool, u32, Vec<u8>)> {
+    let first = f.kept.front()?.0
+    if number < first { return .None }
+    let x = f.kept.get(number - first)?
+    .Some((x.1, x.2, x.3.clone()))
+}
+
+priv fn side_of(side: u32, part: f64) -> u32 { if part >= 1.0 { side } else { std.num.max(((side.to_f64() * part / 2.0).round().to_u32()) * 2, 16) } }
+
+/// The writer is back, with a picture. Answers what goes into its packets.
+fn FilmOut.done(mut f: FilmOut, move writer: Vec<media.Vp8Writer>, made: media.Written, size: (u32, u32)) -> Vec<Vec<u8>> {
+    f.is_away = false
+    f.writer = move writer
+    f.size = size
+    f.pictures += 1
+    if made.is_key { f.keys += 1 }
+    f.count += 1
+    // Too few bits for so many samples look worse than fewer samples.
+    f.calm = if made.coarse > 100 { std.num.min(f.calm, 1000) + 1100 } else if made.coarse < 45 { if f.calm > 1000 { 0 } else { f.calm + 1 } } else { 0 }
+    if f.calm > 1000 + 8 * 1100 && f.sides > 4 {
+        f.sides -= if f.sides > 12 { 4 } else { 2 }
+        f.calm = 0
+    } else if f.calm > 90 && f.calm < 1000 && f.sides < 16 {
+        f.sides += 2
+        f.calm = 0
+    }
+    split_vp8(made.data, f.count, PIECE_OF_PICTURE)
+}
+
+// --- How many bits ------------------------------------------------------------------------------
+
+/// Finds out how much the network takes. It goes by how long packets wait on their way, before any get lost: when that grows, less is sent.
+struct Traffic {
+    /// How many bits a second go out, and the most that the other side allows.
+    goal: f64
+    most: f64
+    /// Packets on their way: their place among all, when they went, and how large they are.
+    sent: std.VecDeque<(u64, f64, u64)>
+    /// What the other side got lately: when, by its clock, and how much. And how long the quickest packets took, by both clocks, with when that was.
+    got: std.VecDeque<(f64, u64)>
+    quickest: Vec<(f64, f64)>
+    /// How long packets wait on their way, and until when nothing changes after there was too much.
+    pub waits: f64
+    until: f64
+    changed: f64
+    /// There was too much once, so from there on it goes slowly.
+    was_full: bool
+    /// There is another size of the pictures, but not enough for it.
+    waits_for_more: bool
+}
+
+/// Milliseconds that packets may wait.
+priv const MAY_WAIT: f64 = 40.0
+
+fn Traffic.new() -> Traffic { Traffic { goal: FIRST_BITS, most: std.f64.INFINITY, sent: std.VecDeque.new(), got: std.VecDeque.new(), quickest: [], waits: 0.0, until: 0.0, changed: 0.0, was_full: false, waits_for_more: false } }
+
+fn Traffic.note(mut t: Traffic, place: u64, size: u64, now: f64) {
+    if t.sent.len() > 5000 { let _ = t.sent.pop_front() }
+    t.sent.push_back((place, now, size))
+}
+
+/// The other side says when packets came.
+fn Traffic.heed(mut t: Traffic, all: [(u16, Option<i64>)], round: f64, now: f64) {
+    let (lost, count, sum, wait) = (0u64, 0u64, 0u64, 0.0f64)
+    for (low, at) in all {
+        // They are in their order, and what is before the first of them was told already.
+        while t.sent.front() is .Some(x) && ((x.0 & 0xFFFF).to_u16().wrapping_sub(low)).to_i16() < 0 { let _ = t.sent.pop_front() }
+        let went: Option<(u64, f64, u64)> = if t.sent.front() is .Some(x) && (x.0 & 0xFFFF).to_u16() == low { .Some((x.0, x.1, x.2)) } else { .None }
+        let .Some((_, sent, size)) = went else { continue }
+        let _ = t.sent.pop_front()
+        count += 1
+        let .Some(quarters) = at else {
+            lost += 1
+            continue
+        }
+        let came = quarters.to_f64() / 4.0
+        let took = came - sent
+        if t.quickest.is_empty() || now - t.quickest[t.quickest.len() - 1].0 > 1000.0 { t.quickest.push((now, took)) } else {
+            let k = t.quickest.len() - 1
+            t.quickest[k].1 = t.quickest[k].1.min(took)
+        }
+        if t.quickest.len() > 20 { let _ = t.quickest.try_remove(0) }
+        wait += took
+        sum += 1
+        t.got.push_back((came, size))
+    }
+    if count == 0 || sum == 0 { return }
+    let base = std.f64.INFINITY
+    for q in t.quickest { base = base.min(q.1) }
+    t.waits = wait / sum.to_f64() - base
+    // What came in the last half second.
+    let (last, bytes) = (if t.got.back() is .Some(x) { x.0 } else { 0.0 }, 0u64)
+    while t.got.front() is .Some(x) && x.0 < last - 500.0 { let _ = t.got.pop_front() }
+    for i in 0..t.got.len() { if t.got.get(i) is .Some(x) { bytes += x.1 } }
+    t.steer(bytes.to_f64() * 16.0, lost.to_f64() / count.to_f64(), round, now)
+}
+
+/// `flows`: so many bits a second got there. `lost`: which part of the packets didn't.
+fn Traffic.steer(mut t: Traffic, flows: f64, lost: f64, round: f64, now: f64) {
+    let time = (now - t.changed).clamp(0.0, 1000.0) / 1000.0
+    t.changed = now
+    if now < t.until { return }
+    if t.waits > MAY_WAIT || lost > 0.1 {
+        t.goal = (if t.waits > MAY_WAIT { flows * 0.85 } else { t.goal * (1.0 - lost / 2.0) }).min(t.goal)
+        t.was_full = true
+        t.until = now + round + 300.0
+    } else if t.waits < MAY_WAIT / 2.0 && lost < 0.03 {
+        // Nobody knows more about the network than what went over it. Where that isn't enough for the next size of the pictures, only trying helps.
+        let most = if t.waits_for_more { std.f64.INFINITY } else { flows * 1.6 + 100_000.0 }
+        t.goal = (t.goal * (1.0 + (if t.was_full { 0.08 } else { 0.6 }) * time)).min(most.max(t.goal))
+    }
+    t.goal = t.goal.min(t.most).clamp(LEAST_BITS, MOST_BITS)
+}

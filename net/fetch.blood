@@ -59,7 +59,10 @@ fn Net.load(n: Net, mut h: Hand, move q: Quest) needs { Outside } {
             }
         }
         let last: page.In = match again {
-            .Ok(true) => continue
+            .Ok(true) => {
+                h.steps = page.Steps { leads: q.hops, led: wall_ms() }
+                continue
+            }
             .Ok(false) => .Body { id: h.id, data: [], done: true }
             .Err(.Failed(message)) => .Failed { id: h.id, message: message.clone() }
             .Err(.Aborted) => return
@@ -99,6 +102,7 @@ priv fn Net.hop(n: Net, mut h: Hand, mut q: Quest, mut e: Entry) -> bool needs {
                 return false
             }
             .Follow => {
+                if q.mode is .Navigate { q.led_by.push((q.to.origin(), header(r.answer.headers, "timing-allow-origin") ?? "")) } else if !may_time(q, r.answer) { q.hides_time = true }
                 q.follow(address, r.answer)?
                 // A short rest is quicker to read than a new connection is to make.
                 if r.body.left < 65536 && r.answer.keeps && !(r.body.ends is .WithConnection) {
@@ -202,7 +206,7 @@ fn Net.route(n: Net, mut q: Quest) needs { std.sys.Clock } fails { Error } {
 /// Gets the answer from memory or from the server.
 priv fn Net.ask(n: Net, mut h: Hand, mut q: Quest) -> Reply from {} needs { Outside } fails { Error } {
     if q.given is .Some(s) { return s.reply() }
-    if q.seen_as is .Cors && (!is_simple_method(q.method) || !q.special_headers().is_empty()) { n.get_consent(mut h, q)? }
+    if q.seen_as is .Cors && (q.asks || !is_simple_method(q.method) || !q.special_headers().is_empty()) { n.get_consent(mut h, q)? }
     let now = wall_seconds()
     let reach = q.cookie_reach()
     let sent = q.all_headers(n.agent_of(q), n.languages, if reach is .Some(r) { n.cookie_header(q, r, now) } else { "" })
@@ -372,6 +376,7 @@ priv fn Net.exchange(n: Net, mut h: Hand, q: Quest, from: Space, sent: [(str, st
     let fresh = false
     let tries: u32 = 0
     loop {
+        h.steps = page.Steps { leads: h.steps.leads, led: h.steps.led }
         // Servers close idle connections after a few seconds. What must not arrive twice only goes
         // over one that was in use just now.
         let age: u64 = if fresh { 0 } else if repeatable { 60 * SECOND } else { 2 * SECOND }
@@ -382,10 +387,14 @@ priv fn Net.exchange(n: Net, mut h: Hand, q: Quest, from: Space, sent: [(str, st
                     c.bound(if q.body.is_empty() { OLD_CONN_TIME } else { 0 })
                     c
                 }
-                .None => n.connect(mut h, q.to, from, true)?
+                .None => {
+                    let c = n.connect(mut h, q.to, from, true)?
+                    h.steps.linked = wall_ms()
+                    c
+                }
             }
         }
-        h.linked = std.sys.Clock.wall().ns.to_f64() / 1.0e6
+        h.steps.sent = wall_ms()
         let sending: Result<(), Error> = try {
             if c.line is .Stream(s, trunk) {
                 n.send_on(h.key, s, trunk, q, sent)
@@ -397,7 +406,10 @@ priv fn Net.exchange(n: Net, mut h: Hand, q: Quest, from: Space, sent: [(str, st
         // A server may refuse a long body before it has all of it, so listen even then.
         let answer = if sending is .Err(.Aborted) { Result<Answer, Error>.Err(.Aborted) } else { try c.answer(n, mut h) }
         match answer {
-            .Ok(a) => return (c, a)
+            .Ok(a) => {
+                h.steps.came = wall_ms()
+                return (c, a)
+            }
             .Err(why) => {
                 let silent = c.rx.is_empty()
                 let again = c.used && silent && !(why is .Aborted)
@@ -427,6 +439,7 @@ fn Conn.answer(mut c: Conn, n: Net, mut h: Hand) -> Answer needs { Outside } fai
         if !is_stream && !c.rx.is_empty() && read_answer(mut c.rx, mut seen)? is .Some(a) {
             // `1xx` only announces the answer.
             if a.status >= 200 || a.status == 101 { return a }
+            if h.steps.told == 0.0 { h.steps.told = wall_ms() }
             continue
         }
         let got = try c.receive(n, mut h, until)
@@ -503,11 +516,28 @@ test "the place of a part is read from its header" {
 
 const MAX_CHECKED: u64 = 128 * 1024 * 1024
 
-/// Whether scripts may know how the answer came: `Timing-Allow-Origin` lets those of other websites.
+/// Whether scripts may know how the answer came: `Timing-Allow-Origin` lets those of other websites. So did each server that led there.
 priv fn may_time(q: Quest, a: Answer) -> bool {
-    if q.seen_as is .Basic { return true }
-    let origin = q.origin()
-    a.headers.any { h => h.0 == "timing-allow-origin" && h.1.split(",").any({ x => x.trim() == "*" || x.trim() == origin }) }
+    if q.hides_time { return false }
+    let origin = if q.lost_origin { "null" } else if q.from is .Some(d) { d.origin.clone() } else { "" }
+    q.seen_as is .Basic || lets_time(header(a.headers, "timing-allow-origin") ?? "", origin)
+}
+
+/// How `performance` calls what `Content-Encoding` says.
+priv fn coding_name(said: str) -> str {
+    let name = said.trim().ascii_lower_str()
+    if name.contains(",") { "multiple" } else if name is "" | "gzip" | "deflate" | "br" | "zstd" | "dcb" | "dcz" { name } else { "@unknown" }
+}
+
+priv fn lets_time(said: str, origin: str) -> bool { said.split(",").any { x => x.trim() == "*" || x.trim() == origin } }
+
+/// How the answer came, for the page that wanted it. A document hears of redirects only from servers that let its own website know.
+priv fn Quest.timed(q: Quest, r: Reply, steps: page.Steps) -> Option<page.Timed> {
+    if !may_time(q, r.answer) { return .None }
+    let origin = q.to.origin()
+    let knows = q.led_by.all { x => x.0 == origin || lets_time(x.1, origin) }
+    let server = std.text.join([h.1.clone() for h in r.answer.headers if h.0 == "server-timing"], ",")
+    .Some(page.Timed { protocol: r.protocol.clone(), from_cache: r.from_cache, server, is_open: knows, steps: if knows { steps } else { page.Steps { leads: 0, led: 0.0, ..steps } } })
 }
 
 /// Hands the answer to the page, as far as it may have it.
@@ -519,7 +549,7 @@ priv fn Net.deliver(n: Net, mut h: Hand, q: Quest, mut r: Reply, mut e: Entry) n
         id: h.id, url: if q.mode is .Navigate || q.is_worker { q.to.text() } else { q.to.without_fragment() }, redirected: q.hops > 0, is_direct: q.hops == 0 || q.relation is .SameOrigin, status: a.status,
         status_text: a.reason.clone(), headers: visible_headers(q, a), visibility: q.seen_as,
         part: if q.purpose is .Media && a.status == 206 { part_of(header(a.headers, "content-range") ?? "") } else { .None },
-        timed: if may_time(q, a) { .Some((r.protocol.clone(), r.from_cache, std.text.join([h.1.clone() for h in a.headers if h.0 == "server-timing"], ","))) } else { .None }, referrer: if q.mode is .Navigate { .Some(q.referer()) } else { .None },
+        coding: if q.seen_as is .Opaque { "" } else { coding_name(header(a.headers, "content-encoding") ?? "") }, timed: q.timed(r, h.steps), referrer: if q.mode is .Navigate { .Some(q.referer()) } else { .None },
     }
     let ended = false
     if q.seen_as is .Opaque {
@@ -571,7 +601,7 @@ priv fn Net.deliver(n: Net, mut h: Hand, q: Quest, mut r: Reply, mut e: Entry) n
         n.set_document(h.tab, d)
     }
     if q.is_worker && q.from is .Some(d) { n.set_document(h.tab, Document { url: q.to.clone(), first: .None, policy: policy_of(a), ..d.clone() }) }
-    if q.purpose is .Style { n.note_given(h.tab, head.url, false) }
+    if q.purpose is .Style || q.purpose is .Script && q.mode is .Cors { n.note_given(h.tab, head.url, false) }
     n.tell(mut h, .Head(move head))?
     let kept: Vec<u8> = []
     // For the log: what scripts got, and why something failed.

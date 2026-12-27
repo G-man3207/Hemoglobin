@@ -25,7 +25,7 @@ A web browser written from scratch in [Blood](https://blood-lang.org), for Linux
 | `engine/paint/` | `paint` | Drawing into memory, or onto paper as a PDF |
 | `engine/pdf/` | `pdf` | Reading PDF files: what is in them, and drawing a sheet |
 | `engine/layout/` | `layout` | Where everything goes, hit testing, painting the page |
-| `engine/rtc/` | `rtc` | Talking with another browser directly: ICE, STUN, TURN, DTLS, SCTP |
+| `engine/rtc/` | `rtc` | Talking with another browser directly: ICE, STUN, TURN, DTLS, SCTP, and SRTP with sound and pictures |
 | `engine/url/` | `url` | Web addresses |
 | `engine/web/` | `web` | What scripts see of the page: `document`, events, `fetch` |
 | `engine/page/` | `page` | One page as a whole, its event loop, and the protocol with the browser |

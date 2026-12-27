@@ -1,0 +1,332 @@
+/// RTP: packets with pieces of sound and pictures (RFC 3550, 8285). And RTCP, in which both sides say how those get there (RFC 3550, 4585, 5104).
+namespace rtc
+
+/// What is before the sound or the picture in a packet.
+struct Head {
+    /// The number that SDP gave to the way it is packed.
+    kind: u8
+    /// The last packet of a picture, or the first one after silence.
+    is_last: bool
+    number: u16
+    /// By the clock of what is in it.
+    time: u32
+    source: u32
+    /// Whose voices are mixed here.
+    others: Vec<u32>
+    /// What else is said, by the numbers that SDP gave to that.
+    marks: Vec<(u8, Vec<u8>)>
+    /// How long all of this is.
+    size: u64
+    is_padded: bool
+}
+
+/// Whether a packet is RTP or RTCP, and which of them: the same port takes both (RFC 5761, 7983).
+fn is_media(d: [u8]) -> bool { d.len >= 12 && d[0] >> 6 == 2 }
+
+fn is_control(d: [u8]) -> bool { is_media(d) && d[1] >= 192 && d[1] < 224 }
+
+fn read_head(d: [u8]) -> Option<Head> {
+    if !is_media(d) { return .None }
+    let count = (d[0] & 15).to_u64()
+    let (size, marks): (u64, Vec<(u8, Vec<u8>)>) = (12 + 4 * count, [])
+    if d.len < size { return .None }
+    let others = [std.bytes.load_u32_be(d, 12 + 4 * i) for i in 0..count]
+    if d[0] & 16 != 0 {
+        if d.len < size + 4 { return .None }
+        let end = size + 4 + 4 * std.bytes.load_u16_be(d, size + 2).to_u64()
+        if d.len < end { return .None }
+        marks = read_marks(std.bytes.load_u16_be(d, size), d[size + 4..end])
+        size = end
+    }
+    .Some(Head {
+        kind: d[1] & 127, is_last: d[1] > 127, number: std.bytes.load_u16_be(d, 2), time: std.bytes.load_u32_be(d, 4), source: std.bytes.load_u32_be(d, 8), others, marks: move marks, size, is_padded: d[0] & 32 != 0,
+    })
+}
+
+/// Each has its number and its length before it, in one byte or in two.
+priv fn read_marks(form: u16, b: [u8]) -> Vec<(u8, Vec<u8>)> {
+    let out: Vec<(u8, Vec<u8>)> = []
+    let is_wide = form >> 4 == 0x100
+    if form != 0xBEDE && !is_wide { return out }
+    let at: u64 = 0
+    while at + 1 < b.len {
+        if b[at] == 0 {
+            at += 1
+            continue
+        }
+        let (id, n, from) = if is_wide { (b[at], b[at + 1].to_u64(), at + 2) } else { (b[at] >> 4, (b[at] & 15).to_u64() + 1, at + 1) }
+        if from + n > b.len || !is_wide && id == 15 { break }
+        out.push((id, b[from..from + n].to_vec()))
+        at = from + n
+    }
+    out
+}
+
+fn Head.mark(h: Head, id: u8) -> Option<Vec<u8>> { if id != 0 && h.marks.find({ m => m.0 == id }) is .Some(m) { .Some(m.1.clone()) } else { .None } }
+
+/// The start of one of our own packets.
+fn Head.bytes(h: Head) -> Vec<u8> {
+    let out: Vec<u8> = [if h.marks.is_empty() { 0x80 } else { 0x90 }, h.kind | (if h.is_last { 128 } else { 0 })]
+    out.push_u16_be(h.number)
+    out.push_u32_be(h.time)
+    out.push_u32_be(h.source)
+    if h.marks.is_empty() { return out }
+    let (b, is_wide) = (Vec<u8>.new(), h.marks.any({ m => m.0 > 14 || m.1.is_empty() || m.1.len() > 16 }))
+    for (id, m) in h.marks {
+        if is_wide { b.push_bytes([id, m.len().to_u8()]) } else { b.push(id << 4 | (m.len() - 1).to_u8()) }
+        b.push_bytes(m)
+    }
+    while b.len() % 4 != 0 { b.push(0) }
+    out.push_u16_be(if is_wide { 0x1000 } else { 0xBEDE })
+    out.push_u16_be((b.len() / 4).to_u16())
+    out.append_move(move b)
+    out
+}
+
+// --- What both sides say ------------------------------------------------------------------------
+
+/// How a source gets to the other side.
+@derive(Copy)
+struct Got {
+    source: u32
+    /// How many of 256 got lost since the last time, and how many in all.
+    part: u8
+    lost: i32
+    highest: u32
+    /// How unevenly they come, by the clock of what is in them.
+    jitter: u32
+    /// When the last `Word.Sent` came: the middle of its `clock`, and how long ago that was, in 1/65536 of a second.
+    last: u32
+    since: u32
+}
+
+enum Word {
+    /// So much went out of a source: when, by the clock of the other side, what that was by the clock of the packets, and how many packets and bytes.
+    Sent { source: u32, clock: u64, time: u32, packets: u32, bytes: u32 }
+    Got(Got)
+    /// These packets, please, once more.
+    Again { source: u32, numbers: Vec<u16> }
+    /// A picture that needs none before it, please.
+    Whole(u32)
+    /// No more than so many bits a second, all sources together.
+    Most(u64)
+    /// When packets came, in quarters of a millisecond, by the number that all of a connection have together. Nothing for one that didn't.
+    Came(Vec<(u16, Option<i64>)>)
+    /// This source is gone.
+    Gone(u32)
+}
+
+priv const SENDER: u8 = 200
+priv const RECEIVER: u8 = 201
+priv const ABOUT: u8 = 202
+priv const BYE: u8 = 203
+priv const OF_PACKETS: u8 = 205
+priv const OF_PICTURES: u8 = 206
+
+/// The words in a packet of RTCP. What makes no sense is left out.
+fn read_words(d: [u8]) -> Vec<Word> {
+    let (out, at): (Vec<Word>, u64) = ([], 0)
+    while at + 4 <= d.len && d[at] >> 6 == 2 {
+        let size = 4 + 4 * std.bytes.load_u16_be(d, at + 2).to_u64()
+        if at + size > d.len { break }
+        let b = d[at..at + size]
+        let (count, end) = ((b[0] & 31).to_u64(), if b[0] & 32 != 0 { size - std.num.min(b[size - 1].to_u64(), size) } else { size })
+        at += size
+        match b[1] {
+            SENDER if end >= 28 => {
+                out.push(.Sent { source: std.bytes.load_u32_be(b, 4), clock: std.bytes.load_u64_be(b, 8), time: std.bytes.load_u32_be(b, 16), packets: std.bytes.load_u32_be(b, 20), bytes: std.bytes.load_u32_be(b, 24) })
+                for i in 0..count { if end >= 52 + 24 * i { out.push(.Got(read_got(b[28 + 24 * i..]))) } }
+            }
+            RECEIVER => for i in 0..count { if end >= 32 + 24 * i { out.push(.Got(read_got(b[8 + 24 * i..]))) } }
+            BYE => for i in 0..count { if end >= 8 + 4 * i { out.push(.Gone(std.bytes.load_u32_be(b, 4 + 4 * i))) } }
+            OF_PACKETS if count == 1 && end >= 12 => {
+                let (numbers, k): (Vec<u16>, u64) = ([], 12)
+                while k + 4 <= end {
+                    // One, and which of the 16 behind it.
+                    let (first, more) = (std.bytes.load_u16_be(b, k), std.bytes.load_u16_be(b, k + 2))
+                    numbers.push(first)
+                    for i in 0..16u16 { if more >> i & 1 == 1 { numbers.push(first.wrapping_add(i + 1)) } }
+                    k += 4
+                }
+                out.push(.Again { source: std.bytes.load_u32_be(b, 8), numbers: move numbers })
+            }
+            OF_PACKETS if count == 15 && end >= 20 => if read_came(b[..end]) is .Some(c) { out.push(.Came(c)) }
+            OF_PICTURES if count == 1 && end >= 12 => out.push(.Whole(std.bytes.load_u32_be(b, 8)))
+            OF_PICTURES if count == 4 => {
+                let k: u64 = 12
+                while k + 8 <= end {
+                    out.push(.Whole(std.bytes.load_u32_be(b, k)))
+                    k += 8
+                }
+            }
+            // "REMB"
+            OF_PICTURES if count == 15 && end >= 20 && std.bytes.load_u32_be(b, 12) == 0x52454D42 => {
+                let n = std.bytes.load_u32_be(b, 16) & 0xFFFFFF
+                out.push(.Most((n & 0x3FFFF).to_u64() << std.num.min(n >> 18, 40).to_u64()))
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn read_got(b: [u8]) -> Got {
+    let lost = std.bytes.load_u32_be(b, 4)
+    // The number of lost ones can be below 0, when some came twice.
+    let all = (lost << 8).to_i32() >> 8
+    Got { source: std.bytes.load_u32_be(b, 0), part: (lost >> 24).to_u8(), lost: all, highest: std.bytes.load_u32_be(b, 8), jitter: std.bytes.load_u32_be(b, 12), last: std.bytes.load_u32_be(b, 16), since: std.bytes.load_u32_be(b, 20) }
+}
+
+/// When packets came: draft-holmer-rmcat-transport-wide-cc-extensions-01.
+priv fn read_came(b: [u8]) -> Option<Vec<(u16, Option<i64>)>> {
+    let (first, count) = (std.bytes.load_u16_be(b, 12), std.bytes.load_u16_be(b, 14).to_u64())
+    let time = ((std.bytes.load_u32_be(b, 16) & 0xFFFFFF00).to_i32() >> 8).to_i64() * 256
+    let (kinds, at): (Vec<u8>, u64) = ([], 20)
+    while kinds.len() < count {
+        if at + 2 > b.len { return .None }
+        let x = std.bytes.load_u16_be(b, at)
+        at += 2
+        if x >> 15 == 0 { for _ in 0..std.num.min((x & 0x1FFF).to_u64(), count - kinds.len()) { kinds.push((x >> 13 & 3).to_u8()) } } else if x >> 14 & 1 == 0 {
+            for i in 0..14u16 { kinds.push((x >> (13 - i) & 1).to_u8()) }
+        } else { for i in 0..7u16 { kinds.push((x >> (12 - 2 * i) & 3).to_u8()) } }
+        if x == 0 { return .None }
+    }
+    let out: Vec<(u16, Option<i64>)> = []
+    for i in 0..count {
+        let number = first.wrapping_add(i.to_u16())
+        if kinds[i] == 1 {
+            if at + 1 > b.len { return .None }
+            time += b[at].to_i64()
+            at += 1
+        } else if kinds[i] == 2 {
+            if at + 2 > b.len { return .None }
+            time += std.bytes.load_i16_be(b, at).to_i64()
+            at += 2
+        }
+        out.push((number, if kinds[i] is 1 | 2 { .Some(time) } else { .None }))
+    }
+    .Some(out)
+}
+
+/// A packet of RTCP on its way out. It begins with who speaks and what they heard, and then come wishes.
+struct Say { d: Vec<u8>, source: u32 }
+
+/// `sent`: when, by both clocks, and how many packets and bytes, if this side sends something.
+fn Say.new(source: u32, sent: Option<(u64, u32, u32, u32)>, got: [Got], name: str) -> Say {
+    let s = Say { d: [], source }
+    let body: Vec<u8> = []
+    if sent is .Some((clock, time, packets, bytes)) {
+        body.push_u64_be(clock)
+        body.push_u32_be(time)
+        body.push_u32_be(packets)
+        body.push_u32_be(bytes)
+    }
+    for g in got {
+        body.push_u32_be(g.source)
+        body.push_u32_be(g.part.to_u32() << 24 | std.num.clamp(g.lost, -0x80_0000, 0x7F_FFFF).to_u32() & 0xFFFFFF)
+        for n in [g.highest, g.jitter, g.last, g.since] { body.push_u32_be(n) }
+    }
+    s.add(if sent.is_some() { SENDER } else { RECEIVER }, got.len.to_u8(), body)
+    // Everyone has a name, and it is the same for all of their sources.
+    let about: Vec<u8> = [1, name.len().to_u8()]
+    about.push_str(name)
+    about.push(0)
+    while about.len() % 4 != 0 { about.push(0) }
+    s.add(ABOUT, 1, about)
+    s
+}
+
+priv fn Say.add(mut s: Say, kind: u8, count: u8, body: [u8]) {
+    s.d.push_bytes([0x80 | count, kind])
+    s.d.push_u16_be((body.len / 4 + 1).to_u16())
+    s.d.push_u32_be(s.source)
+    s.d.push_bytes(body)
+}
+
+/// Asks for packets once more. They are in their order.
+fn Say.again(mut s: Say, source: u32, numbers: [u16]) {
+    let (body, i): (Vec<u8>, u64) = ([], 0)
+    body.push_u32_be(source)
+    while i < numbers.len {
+        let (first, more) = (numbers[i], 0u16)
+        i += 1
+        while i < numbers.len {
+            let by = numbers[i].wrapping_sub(first)
+            if by == 0 || by > 16 { break }
+            more = more | 1u16 << (by - 1)
+            i += 1
+        }
+        body.push_u16_be(first)
+        body.push_u16_be(more)
+    }
+    s.add(OF_PACKETS, 1, body)
+}
+
+/// Asks for a picture that needs none before it.
+fn Say.whole(mut s: Say, source: u32) {
+    let body: Vec<u8> = []
+    body.push_u32_be(source)
+    s.add(OF_PICTURES, 1, body)
+}
+
+/// Says when packets came: their numbers beyond 65535 and in their order, and the time in quarters of a millisecond. `source`: one of those that they are of, as
+/// others leave out what isn't about theirs. `count`: how many times this did so.
+fn Say.came(mut s: Say, source: u32, all: [(u64, i64)], count: u8) {
+    if all.is_empty() { return }
+    let (first, last) = (all[0].0, all[all.len - 1].0)
+    let base = all[0].1 / 256
+    let (kinds, times, time): (Vec<u8>, Vec<u8>, i64) = ([], [], base * 256)
+    for (number, at) in all {
+        // Twice the same one counts once.
+        if number < first + kinds.len() { continue }
+        while first + kinds.len() < number { kinds.push(0) }
+        // What is too far from the last one counts as lost.
+        let by = at - time
+        if by < -32768 || by > 32767 {
+            kinds.push(0)
+            continue
+        }
+        time = at
+        if by >= 0 && by < 256 {
+            kinds.push(1)
+            times.push(by.to_u8())
+        } else {
+            kinds.push(2)
+            times.push_u16_be(by.to_i16().to_u16())
+        }
+    }
+    let body: Vec<u8> = []
+    body.push_u32_be(source)
+    body.push_u16_be((first & 0xFFFF).to_u16())
+    body.push_u16_be((last - first + 1).to_u16())
+    body.push_u32_be((base & 0xFFFFFF).to_u32() << 8 | count.to_u32())
+    let i: u64 = 0
+    while i < kinds.len() {
+        let n: u64 = 1
+        while i + n < kinds.len() && kinds[i + n] == kinds[i] && n < 8191 { n += 1 }
+        if n >= 7 {
+            body.push_u16_be(kinds[i].to_u16() << 13 | n.to_u16())
+            i += n
+            continue
+        }
+        let x: u16 = 0xC000
+        for k in 0..7u64 { if i + k < kinds.len() { x = x | kinds[i + k].to_u16() << (12 - 2 * k).to_u16() } }
+        body.push_u16_be(x)
+        i += 7
+    }
+    body.append_move(move times)
+    while body.len() % 4 != 0 { body.push(0) }
+    s.add(OF_PACKETS, 15, body)
+}
+
+/// A source is gone.
+fn Say.bye(mut s: Say) { s.add(BYE, 1, []) }
+
+/// A time in milliseconds since 1970 as RTCP has it: seconds since 1900, and what is behind the point.
+fn clock_of(now: f64) -> u64 {
+    let whole = (now / 1000.0).floor()
+    ((whole + 2_208_988_800.0).to_u64() & 0xFFFFFFFF) << 32 | std.num.min(((now / 1000.0 - whole) * 4_294_967_296.0).to_u64(), 0xFFFFFFFF)
+}
+
+/// And back.
+fn time_of(clock: u64) -> f64 { ((clock >> 32).to_f64() - 2_208_988_800.0 + (clock & 0xFFFFFFFF).to_f64() / 4_294_967_296.0) * 1000.0 }

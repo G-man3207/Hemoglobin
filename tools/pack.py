@@ -33,10 +33,10 @@ SHA256 = {'x86_64': '2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47e
 # The first version of glibc for it, and what the loader looks for in its place.
 OLDEST = {'x86_64': (b'GLIBC_2.2.5\0', 0x09691A75), 'aarch64': (b'GLIBC_2.17\0', 0x06969197)}.get(CPU)
 # What tools/train.py found out about the program, so that clang can put what runs all the time together. For clang 18, which these machines have.
-PROFILE = 'https://github.com/G-man3207/Hemoglobin/releases/download/profile-2/'
+PROFILE = 'https://github.com/G-man3207/Hemoglobin/releases/download/profile-3/'
 PROFILES = {
-    'hemo-linux-x86_64.profdata.xz': '8f4aaf0ddc64c5dc9eb15da9cfdbcab7b0a3f1f96a380db95eace46ead277035',
-    'hemo-linux-aarch64.profdata.xz': '1204dab3c338a61e3aaeb505c3ac5289e7969426f3d3cdade37fb6696bf76fab',
+    'hemo-linux-x86_64.profdata.xz': '27e49a5253ed6f733ca2344b71cfcdba6b52a58df14a706f4e2a6db50f7de51e',
+    'hemo-linux-aarch64.profdata.xz': 'c0a7a43cc929a3dbe37246168451361e0f49d18a7806dc5b8eddfe320d737414',
 }
 HERE = pathlib.Path(__file__).resolve().parent.parent
 SHARE = pathlib.Path('usr/share')
@@ -68,7 +68,7 @@ def trained(folder):
 
 def built(folder):
     """A release build. That for Linux has its relocations unpacked, as only glibc 2.36 and later can read them otherwise, and has in it what
-    it needs of libgcc, as that is from GCC 12."""
+    it needs of libgcc, as that is from GCC 12. Its constants stay where they are used: the loop of the interpreter has no registers for them."""
     hemo, options = folder / ('hemo.exe' if WINDOWS else 'hemo'), {}
     if not MAC and not WINDOWS:
         options['BLOOD_CC'] = str(clang_for_all(folder))
@@ -81,7 +81,7 @@ def clang_for_all(folder):
     # Of two such options the linker follows the last.
     clang.write_text('''#!/bin/sh
 case " $* " in *" -c "*) exec clang "$@";; esac
-exec clang "$@" -static-libgcc -Wl,-z,nopack-relative-relocs
+exec clang "$@" -static-libgcc -Wl,-z,nopack-relative-relocs -Wl,-mllvm,-disable-constant-hoisting
 ''')
     clang.chmod(0o755)
     return clang

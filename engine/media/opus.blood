@@ -239,14 +239,17 @@ priv fn OpusStream.frame(mut s: OpusStream, first: u8, data: Vec<u8>, mut out: [
 
 // --- Range decoder ------------------------------------------------------------------------------
 
-/// Where symbols come from (section 4.1): each takes as much of a number as it is likely. Plain bits come from the end.
+/// Where symbols come from (section 4.1): each takes as much of a number as it is likely. Plain bits come from the end. Or where they go (section 5.1): then each
+/// function answers what the caller `wants` instead of what it reads, and all that depends on it is the same for both.
 struct Range {
     priv data: Vec<u8>
     /// How many bytes there are, which can become fewer.
     size: u64
     priv at: u64
     priv range: u32
-    /// How far the number is from the top of the range.
+    /// It writes.
+    writes: bool
+    /// How far the number is from the top of the range. For a writer it is the lower end of the range itself.
     priv down: u32
     /// The last byte, of which one bit is still to come.
     priv last: u32
@@ -258,11 +261,62 @@ struct Range {
 }
 
 fn Range.new(move data: Vec<u8>) -> Range {
-    let r = Range { size: data.len(), data: move data, at: 0, range: 128, down: 0, last: 0, total: 9, plain: 0, unit: 0 }
+    let r = Range { size: data.len(), data: move data, at: 0, range: 128, writes: false, down: 0, last: 0, total: 9, plain: 0, unit: 0 }
     r.last = r.byte()
     r.down = 127 - (r.last >> 1)
     r.fill()
     r
+}
+
+/// One that writes a frame of so many bytes.
+fn Range.of(size: u64) -> Range { Range { size, data: Vec.zeroed_u8(size), at: 0, range: 1 << 31, writes: true, down: 0, last: 0, total: 33, plain: 0, unit: 0 } }
+
+/// The next byte of a writer, with what is carried over to those before it.
+@overflow(wrap)
+priv fn Range.put_byte(mut r: Range, x: u32) {
+    let i = std.num.min(r.at, r.size)
+    if x > 255 {
+        while i > 0 {
+            i -= 1
+            r.data[i] += 1
+            if r.data[i] != 0 { break }
+        }
+    }
+    if r.at < r.size { r.data[r.at] = r.data[r.at] | x.to_u8() }
+    r.at += 1
+}
+
+/// All that was written: the number in the range that has the fewest bits, and the plain ones at the end.
+@overflow(wrap)
+fn Range.finish(mut r: Range) -> Vec<u8> {
+    let left = r.range.leading_zeros()
+    let rest = 0x7FFF_FFFFu32 >> left
+    let x = r.down + rest & ~rest
+    if (x | rest) >= r.down + r.range {
+        left += 1
+        rest = rest >> 1
+        x = r.down + rest & ~rest
+    }
+    for _ in 0..(left + 7) / 8 {
+        r.put_byte(x >> 23)
+        x = x << 8 & 0x7FFF_FFFF
+    }
+    std.mem.take(mut r.data)
+}
+
+/// Makes the range of a writer smaller: to the places from `from` to `to` of `count`, each of which is `unit` large.
+@overflow(wrap)
+priv fn Range.narrow(mut r: Range, unit: u32, from: u32, to: u32, count: u32) {
+    if from > 0 {
+        r.down += r.range - unit * (count - from)
+        r.range = unit * (to - from)
+    } else { r.range -= unit * (count - to) }
+    while r.range <= 1 << 23 {
+        r.put_byte(r.down >> 23)
+        r.down = r.down << 8 & 0x7FFF_FFFF
+        r.range = r.range << 8
+        r.total += 8
+    }
 }
 
 priv fn Range.byte(mut r: Range) -> u32 {
@@ -287,8 +341,14 @@ fn Range.symbol(mut r: Range, odds: [u8]) -> u64 { r.choose(odds, 8) }
 
 /// The same for odds that add up to another power of 2.
 @overflow(wrap)
-fn Range.choose(mut r: Range, odds: [u8], bits: u32) -> u64 {
+fn Range.choose(mut r: Range, odds: [u8], bits: u32, wants: u64 = 0) -> u64 {
     let unit = r.range >> bits
+    if r.writes {
+        let from: u32 = 0
+        for i in 0..wants { from += odds[i].to_u32() }
+        r.narrow(unit, from, from + odds[wants].to_u32(), 1 << bits)
+        return wants
+    }
     let (left, top, i) = (1u32 << bits, r.range, 0u64)
     loop {
         left -= odds[i].to_u32()
@@ -306,8 +366,13 @@ fn Range.choose(mut r: Range, odds: [u8], bits: u32) -> u64 {
 
 /// A bit that is only set once in `1 << rare`.
 @overflow(wrap)
-fn Range.bit(mut r: Range, rare: u32) -> bool {
+fn Range.bit(mut r: Range, rare: u32, wants: bool = false) -> bool {
     let low = r.range >> rare
+    if r.writes {
+        let all = 1u32 << rare
+        r.narrow(low, if wants { all - 1 } else { 0 }, if wants { all } else { all - 1 }, all)
+        return wants
+    }
     let is_set = r.down < low
     if is_set { r.range = low } else {
         r.down -= low
@@ -317,15 +382,17 @@ fn Range.bit(mut r: Range, rare: u32) -> bool {
     is_set
 }
 
-/// A place among `count`. `take` has to follow, with the range of places that this one belongs to.
+/// A place among `count`. `take` has to follow, with the range of places that this one belongs to. A writer knows that by itself.
 @overflow(wrap)
 fn Range.find(mut r: Range, count: u32) -> u32 {
     r.unit = r.range / count
+    if r.writes { return 0 }
     count - std.num.min(r.down / r.unit + 1, count)
 }
 
 @overflow(wrap)
 fn Range.take(mut r: Range, from: u32, to: u32, count: u32) {
+    if r.writes { return r.narrow(r.unit, from, to, count) }
     let low = r.unit * (count - to)
     r.down -= low
     r.range = if from > 0 { r.unit * (to - from) } else { r.range - low }
@@ -333,24 +400,33 @@ fn Range.take(mut r: Range, from: u32, to: u32, count: u32) {
 }
 
 /// A number below `count`, all of which are as likely.
-fn Range.uniform(mut r: Range, count: u32) -> u32 {
+fn Range.uniform(mut r: Range, count: u32, wants: u32 = 0) -> u32 {
     let most = count - 1
-    let bits = 32 - most.leading_zeros()
+    let (bits, wants) = (32 - most.leading_zeros(), std.num.min(wants, most))
     if bits <= 8 {
         let x = r.find(count)
+        if r.writes { x = wants }
         r.take(x, x + 1, count)
         return x
     }
     let low = bits - 8
     let high = (most >> low) + 1
     let x = r.find(high)
+    if r.writes { x = wants >> low }
     r.take(x, x + 1, high)
-    std.num.min(x << low | r.plain_bits(low), most)
+    std.num.min(x << low | r.plain_bits(low, wants & (1 << low) - 1), most)
 }
 
 /// Bits from the end, the lowest first.
-fn Range.plain_bits(mut r: Range, n: u32) -> u32 {
+fn Range.plain_bits(mut r: Range, n: u32, wants: u32 = 0) -> u32 {
     let first = r.plain / 8
+    if r.writes {
+        let x = wants.to_u64() << (r.plain & 7)
+        for k in 0..5u64 { if first + k < r.size { r.data[r.size - 1 - first - k] = r.data[r.size - 1 - first - k] | (x >> (8 * k)).to_u8() } }
+        r.plain += n.to_u64()
+        r.total += n.to_u64()
+        return wants
+    }
     let out: u64 = 0
     for k in 0..5u64 { if first + k < r.size { out |= r.data[r.size - 1 - first - k].to_u64() << (8 * k) } }
     out = out >> (r.plain & 7) & ((1u64 << n) - 1)

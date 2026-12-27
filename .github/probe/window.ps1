@@ -497,6 +497,13 @@ public static class Spot {
         }
     }
     Get-Process notepad -ErrorAction SilentlyContinue | Stop-Process
+    # As win-window.ps1 does it, with the button of ours.
+    foreach ($first in 'nothing', 'double') {
+        $w = [Spot]::Get('Hemoglobin'); $null = [Spot]::ShowWindow($w, 9); $null = [Spot]::SetWindowPos($w, [IntPtr]::Zero, 43, 75, 989, 661, 4); $null = [Spot]::SetForegroundWindow($w); Start-Sleep -Milliseconds 900; $said = "Hemoglobin, by its button, after $first"
+        if ($first -eq 'double') { hands click 600 18 2 wait 800 click 600 18 2 wait 800; $said += ": $([Spot]::At('Hemoglobin'))"; $r = [Hands]::Place(); hands click ($r.Width - 115) 18 wait 1000; [Hands]::Restore(); hands wait 1000; $said += ", back $([Spot]::At('Hemoglobin'))" }
+        hands key win+left wait 1500; $said += "; win+left $([Spot]::At('Hemoglobin')), in front $([Hands]::Front())"; hands key escape wait 500; $said += "; escape $([Spot]::At('Hemoglobin')), in front $([Hands]::Front())"; shot "snap-$first"
+        $r = [Hands]::Place(); hands click ($r.Width - 115) 18 wait 1000; $said += "; away $([Hands]::State())"; [Hands]::Restore(); hands wait 1000; "$said; back $([Spot]::At('Hemoglobin'))"; shot "snap-$first-back"
+    }
 }
 if (part Devices) {
     # The microphone, which hears what the pretend sound card plays, and a camera that only pretends (github.com/smourier/VCamSample, for Windows 11 and Server 2025): the question, what comes of it, what Windows notes about who uses them, and its own no.

@@ -1,7 +1,7 @@
 # Why does a window that filled the screen come back to -32000 after it was put away?
 $ErrorActionPreference = 'Continue'
 mkdir out -Force | Out-Null
-Add-Type -TypeDefinition @'
+Add-Type -IgnoreWarnings -TypeDefinition @'
 using System; using System.Collections.Generic; using System.Runtime.InteropServices; using System.Threading;
 public static class T {
     [StructLayout(LayoutKind.Sequential)] public struct R { public int l, t, r, b; public override string ToString() { return l + "," + t + " " + (r - l) + "x" + (b - t); } }
@@ -23,7 +23,7 @@ public static class T {
     [DllImport("user32")] static extern IntPtr DispatchMessageW(ref M m);
     [DllImport("user32")] static extern bool IsIconic(IntPtr w);
     [DllImport("user32")] static extern bool SetProcessDpiAwarenessContext(IntPtr c);
-    static Proc keep; static bool own, logs, own_part, activate; static List<string> log = new List<string>();
+    static Proc keep; static bool own, logs, activate; static List<string> log = new List<string>();
     static IntPtr Run(IntPtr w, uint m, IntPtr a, IntPtr b) {
         if (logs) log.Add(m.ToString("x") + (m == 0x83 ? "(" + Marshal.PtrToStructure(b, typeof(R)) + ")" : m == 0x46 || m == 0x47 ? "(" + Marshal.ReadInt32(b, 16) + "," + Marshal.ReadInt32(b, 20) + " " + Marshal.ReadInt32(b, 24) + "x" + Marshal.ReadInt32(b, 28) + " f" + Marshal.ReadInt32(b, 32).ToString("x") + ")" : ""));
         if (own && m == 0x83 && a != IntPtr.Zero) { int top = Marshal.ReadInt32(b, 4); var x = DefWindowProcW(w, m, a, b); Marshal.WriteInt32(b, 4, top); return x; }

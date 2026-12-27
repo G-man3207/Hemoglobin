@@ -25,17 +25,21 @@ public static class Ring {
 $n = 0
 function shot($name) { $script:n++; [Hands]::Shot("$PWD\out\$('{0:00}' -f $script:n)-$name.png") }
 function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }
-$sites = 'https://example.com', 'https://www.iana.org', 'https://en.wikipedia.org/wiki/Hemoglobin'
+$sites = 'https://example.com', 'https://www.iana.org', 'https://en.wikipedia.org/wiki/Hemoglobin', 'https://www.rfc-editor.org', 'https://www.gnu.org'
+# Which processes began since the last look, and how many milliseconds ago: whoever has the ring is among them.
+$seen = @{}
+function began { $now = Get-Date; $all = Get-CimInstance Win32_Process; $new = $all | Where-Object { -not $seen["$($_.ProcessId) $($_.CreationDate)"] }; foreach ($p in $new) { $seen["$($p.ProcessId) $($p.CreationDate)"] = 1 }; ($new | ForEach-Object { "$($_.Name) of $((Get-Process -Id $_.ParentProcessId -ErrorAction SilentlyContinue).Name) $([int]($now - $_.CreationDate).TotalMilliseconds) ms ago" }) -join ', ' }
 function rings($who) {
-    hands wait 3000 move 500 420 by 1 1 wait 300; "  $who, nobody does anything: $([Ring]::For(1500))"
-    hands key ctrl+t; "  $who, a new tab: $([Ring]::For(3000))"; shot "$who-tab"
-    foreach ($x in $sites) { hands key ctrl+l wait 200 type $x key enter; "  $who, $x`: $([Ring]::For(4000))" }; shot "$who-site"
+    hands wait 3000 move 500 420 by 1 1 wait 300; "  $who, nobody does anything: $([Ring]::For(1500)); began: $(began)"
+    hands key ctrl+t; "  $who, a new tab: $([Ring]::For(3000)); began: $(began)"; shot "$who-tab"
+    foreach ($x in $sites) { hands key ctrl+l wait 200 type $x key enter; "  $who, $x`: $([Ring]::For(4000)); began: $(began)" }; shot "$who-site"
 }
 function start_ours($who) {
     $link = "$([Environment]::GetFolderPath('Programs'))\Hemoglobin.lnk"; Start-Process $link; "  $who, the start: $([Ring]::For(4000))"
     rings $who; "  title: $([Hands]::Title())"; $r = [Hands]::Place(); hands click ($r.Width - 23) 18 wait 2500
     Get-Process Hemoglobin, hemo -ErrorAction SilentlyContinue | Stop-Process -Force
 }
+$null = began
 irm https://raw.githubusercontent.com/G-man3207/Hemoglobin/main/install.ps1 | iex
 [System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point 640, 460
 $to = "$env:LOCALAPPDATA\Programs\Hemoglobin"
@@ -45,7 +49,7 @@ if ($zip) {
     & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C $to hemo.exe
     # As install.ps1 does it: the same program, but one with windows for Windows.
     $program = [IO.File]::ReadAllBytes("$to\hemo.exe"); $program[[BitConverter]::ToInt32($program, 60) + 92] = 2; [IO.File]::WriteAllBytes("$to\Hemoglobin.exe", $program)
-    "--- next: $(hemo --version)"; start_ours 'next'
+    "--- next: $(hemo --version)"; $null = began; start_ours 'next'; start_ours 'next once more'
 }
 "--- Edge"
 $edge = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'

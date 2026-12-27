@@ -480,14 +480,15 @@ public static class Spot {
   [DllImport("user32")] public static extern bool SetForegroundWindow(IntPtr w);
   [DllImport("user32")] public static extern bool PostMessageW(IntPtr w, uint what, IntPtr a, IntPtr b);
   [DllImport("user32")] public static extern bool SetWindowPos(IntPtr w, IntPtr after, int x, int y, int cx, int cy, uint how);
-  public static string At(string kind) { R r; GetWindowRect(FindWindowW(kind, null), out r); return r.a + "," + r.b + " " + (r.c - r.a) + "x" + (r.d - r.b); }
+  public static IntPtr Get(string kind) { return FindWindowW(kind, null); }
+  public static string At(string kind) { R r; GetWindowRect(Get(kind), out r); return r.a + "," + r.b + " " + (r.c - r.a) + "x" + (r.d - r.b); }
 }
 "@
     function keys { [Hands]::Do(@($args | ForEach-Object { $_ })) }
     Start-Process notepad; Start-Sleep 2
     foreach ($kind in 'Notepad', 'Hemoglobin') {
         foreach ($away in 'by SC_MINIMIZE', 'by ShowWindow') {
-            $w = [Spot]::FindWindowW($kind, $null); $null = [Spot]::ShowWindow($w, 9); $null = [Spot]::SetWindowPos($w, [IntPtr]::Zero, 60, 60, 800, 560, 4); $null = [Spot]::SetForegroundWindow($w); Start-Sleep -Milliseconds 900
+            $w = [Spot]::Get($kind); $null = [Spot]::ShowWindow($w, 9); $null = [Spot]::SetWindowPos($w, [IntPtr]::Zero, 60, 60, 800, 560, 4); $null = [Spot]::SetForegroundWindow($w); Start-Sleep -Milliseconds 900
             $said = "$kind, $away`: at first $([Spot]::At($kind))"
             keys key win+left wait 1500; $said += "; win+left $([Spot]::At($kind))"; shot "snap-$kind"
             keys key escape wait 700; $said += "; escape $([Spot]::At($kind))"

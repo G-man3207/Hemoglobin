@@ -46,7 +46,7 @@ The name is set in Anton with worn edges. Text in the pictures is OpenMono. Both
 
 ## In the browser
 
-The window has the mark on empty tabs, the logo on their page and in "About", and the app icon for the desktop. All of them come from the files here; a test compares them.
+The window has the mark on empty tabs, the logo on their page and in the settings, and the app icon for the desktop. All of them come from the files here; a test compares them.
 
 Its colours are in `ui/interface.blood`: white and black from above, and warm greys between them. Red stays rare: the logo, the line that grows while a page loads, and the caret in the address bar. Focus is black or white, as a red frame would look like a mistake.
 

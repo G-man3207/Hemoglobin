@@ -24,6 +24,16 @@ ZONES = {'Europe_Central': 'Central European', 'Europe_Eastern': 'Eastern Europe
     'America_Central': 'Central', 'America_Mountain': 'Mountain', 'America_Pacific': 'Pacific', 'Atlantic': 'Atlantic', 'Newfoundland': 'Newfoundland',
     'India': 'India Standard Time', 'Japan': 'Japan', 'Brasilia': 'Brasilia', 'Amazon': 'Amazon', 'Acre': 'Acre', 'Azores': 'Azores'}
 EUROPEAN = {'Central European': 'CET/CEST', 'Eastern European': 'EET/EEST', 'Western European': 'WET/WEST'}
+# What things are called in each language, if that isn't as in English: all regions that `engine/js/display_names.blood` knows, and of the rest what pages
+# show most. Money also has the currencies of the places where a language is at home.
+SPOKEN = LANGUAGES + '''af am az be bn bs cy en eo eu ga gl gu hy ka kk km kn ku ky la lb lo mk ml mn mr mt my ne pa ps si so sq sw ta te ur uz yi yue zu fil
+en-US en-GB en-AU en-CA es-MX es-ES es-419 pt-BR pt-PT fr-CA fr-CH de-AT de-CH zh-Hans zh-Hant nl-BE ar-001 fa-AF'''.split()
+WRITTEN = 'Arab Cyrl Hans Hant Latn'.split()
+MONEY = 'AUD CAD CHF CNY DKK EUR GBP JPY NOK PLN SEK USD'.split()
+LONG_UNITS = '''acre byte celsius centimeter degree fahrenheit foot gigabyte gram hectare inch kilobyte kilogram kilometer kilometer-per-hour liter megabyte
+meter meter-per-second mile mile-per-hour milliliter millimeter ounce percent pound terabyte'''.split()
+SHORT_UNITS = LONG_UNITS + 'bit fluid-ounce gallon gigabit kilobit megabit petabyte stone terabit yard'.split()
+LONG_ZONES = {'Europe_Central': 'Central European', 'Europe_Eastern': 'Eastern European', 'Europe_Western': 'Western European', 'GMT': 'Greenwich Mean Time'}
 PLURALS = {'zero': 'z', 'one': 'o', 'two': 't', 'few': 'f', 'many': 'm', '1': '1', 'other': ''}
 
 def load(path):
@@ -269,6 +279,53 @@ def read(tag, own_calendar):
     words['calendar'] = name.replace('gregorian', 'gregory')
     return shapes, words
 
+# --- What things are called ------------------------------------------------------------------------
+def regions():
+    """Those with an English name."""
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '../engine/js/display_names.blood'), encoding='utf-8') as f: text = f.read()
+    return re.findall(r'([A-Z\d]+):', re.search(r'REGION_NAMES: str = """(.*?)"""', text, re.S)[1])
+
+def forms_of(entry, start): return {k[len(start):]: v for k, v in entry.items() if k.startswith(start) and '-case-' not in k}
+
+def called(tag):
+    """Names by what they are for, see `language.blood`."""
+    out, places = {}, main(tag, 'localenames', 'territories')['territories']
+    languages, scripts = main(tag, 'localenames', 'languages')['languages'], main(tag, 'localenames', 'scripts')['scripts']
+    # Of these Chrome takes the short name, and here the one with both.
+    for c in ('HK', 'MO', 'PS'): places[c] = places.pop(f'{c}-alt-short', places[c])
+    places['FK'] = places.get('FK-alt-variant', places['FK'])
+    for codes, table in ((regions(), places), (SPOKEN, languages), (WRITTEN, scripts)):
+        for c in codes:
+            if c in table: out[c] = ';'.join(dict.fromkeys((table[c], table.get(f'{c}-alt-short', table[c]))))
+    shape = main(tag, 'localenames', 'localeDisplayNames')['localeDisplayPattern']
+    out['()'] = re.sub('[{}]', '', shape['localePattern']) + ';' + shape['localeSeparator'][3:-3]
+    # Of the place that the tag names, or of all where the language is at home.
+    paid = supplement('currencyData')['currencyData']['region']
+    homes = {tag.split('-')[-1]} if tag.split('-')[-1] in paid else {t.split('-')[-1] for t in tags if t.split('-')[0] == tag.split('-')[0]}
+    here = {code for t in homes for entry in paid.get(t, []) for code, x in entry.items() if '_to' not in x and '_tender' not in x}
+    money = main(tag, 'numbers', 'currencies')['currencies']
+    for c in sorted({*MONEY, *here}):
+        name, counted = money.get(c, {}).get('displayName', c), forms_of(money.get(c, {}), 'displayName-count-')
+        if name == c: continue
+        forms = ','.join(shortest(counted)) if counted else name
+        # What it is called is mostly the form for one of it.
+        out[c] = forms if name == counted.get('one', counted.get('other', name)) else f'{name};{forms}'
+    x = main(tag, 'numbers', 'numbers')
+    out['¤'] = ','.join(shortest({k: re.sub('[{}]', '', v) for k, v in forms_of(x[f"currencyFormats-numberSystem-{x['defaultNumberingSystem']}"], 'unitPattern-count-').items()}))
+    units = main(tag, 'units', 'units')
+    for i, (width, names) in enumerate((('long', LONG_UNITS), ('short', SHORT_UNITS), ('narrow', SHORT_UNITS))):
+        entries = {k.partition('-')[2]: v for k, v in units[width].items()}
+        # Where it is a sign, `amount` has the pattern.
+        for u in names:
+            if i == 0 or u != 'percent': out[f'{i}{u}'] = ','.join(shortest({k: v.replace('{0}', '0') for k, v in forms_of(entries[u], 'unitPattern-count-').items()}))
+    zones = main(tag, 'dates', 'timeZoneNames')['timeZoneNames']
+    for k, name in LONG_ZONES.items():
+        long = zones.get('metazone', {}).get(k, {}).get('long')
+        if long: out[name] = ';'.join((long['standard'], long['daylight'], long.get('generic', long['standard']))) if 'daylight' in long else long['standard']
+    utc = zones['zone']['Etc'].get('UTC', {}).get('long', {}).get('standard')
+    if utc: out['Coordinated Universal Time'] = utc
+    return out
+
 # --- Leaving out what is already there -------------------------------------------------------------
 known = load('cldr-core/availableLocales.json')['availableLocales']['full']
 tags = [t for t in known if t.split('-')[0] in LANGUAGES and t not in LEFT_OUT]
@@ -344,6 +401,8 @@ def common(part):
         if n > 2: root[key] = value
     return root
 rows = {'': (common(0), common(1))}
+# What an inner row leaves out of the names is as in the one it goes on with, and at the end as in English.
+all_names, own_names = {usual(t): called(t) for t in ['en', *tags]}, {'': {}}
 for t in sorted(full, key=lambda t: (len(line(t)), t)):
     chain = line(t)
     shapes, words = full[t]
@@ -357,20 +416,23 @@ for t in sorted(full, key=lambda t: (len(line(t)), t)):
         for key in sorted(shapes, key=lambda k: (len(set(k)), len(k))):
             if [fitted({**above, **own}, w) for w in variants(key)] != want[key]: own[key] = shapes[key]
     rows[t] = own, pruned(words, [rows[c][1] for c in chain])
-    if not any(rows[t]) and parent(t) == t.split('-')[0]: del rows[t]
+    names = dict(all_names['en'])
+    for c in reversed(chain): names.update(own_names[c])
+    own_names[t] = {k: v for k, v in all_names.get(t, {}).items() if names.get(k) != v}
+    if not any(rows[t]) and not own_names[t] and parent(t) == t.split('-')[0]: del rows[t]
 
 # --- Writing --------------------------------------------------------------------------------------
 def literal(entries):
     text = ''.join(f'|{k}:{v}' for k, v in entries.items()) + '|'
-    assert not any(c in k + v for k, v in entries.items() for c in '|"\\')
+    assert not any(c in k + v for k, v in entries.items() for c in '|\\')
     text = re.sub('[\xa0\u061c\u2000-\u200f\u2028-\u202f\u2060-\u206f]', lambda m: '\\u{%X}' % ord(m[0]), text)
-    return '"' + text.replace('$', '$$') + '"'
+    return '"' + text.replace('$', '$$').replace('"', '\\"') + '"'
 
 version = load('cldr-core/package.json')['version']
 order = list(rows)
 print(f'''/// CLDR {version} from Unicode, made by tools/languages.py: don't edit. `language.blood` says how to read it.
 namespace js
 
-priv const LANGUAGES: [(str, u64, str, str); {len(rows)}] = [''')
-for tag in order: print(f'    ("{tag}", {order.index(parent(tag))}, {literal(rows[tag][0])}, {literal(rows[tag][1])}),')
+priv const LANGUAGES: [(str, u64, str, str, str); {len(rows)}] = [''')
+for tag in order: print(f'    ("{tag}", {order.index(parent(tag))}, {literal(rows[tag][0])}, {literal(rows[tag][1])}, {literal(own_names[tag])}),')
 print(']')

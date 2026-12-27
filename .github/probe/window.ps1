@@ -208,10 +208,11 @@ if (part Nvda) {
     # Without its questions at the first start.
     mkdir C:\nvda\userConfig -Force | Out-Null; "[general]`n`tshowWelcomeDialogAtStartup = False`n[update]`n`tautoCheck = False`n`taskedAllowUsageStats = True" | Set-Content C:\nvda\userConfig\nvda.ini -Encoding ascii
     Start-Process C:\nvda\nvda.exe '--log-level=12 --log-file=C:\nvda.log --minimal --disable-addons'; hands wait 12000
-    $script:read = 0
+    $script:read = 0; $script:quoted = '''((?:[^''\\]|\\.)*)''|"((?:[^"\\]|\\.)*)"'
     function says($what) {
         hands wait 900; $all = Get-Content C:\nvda.log; $new = $all[$script:read..($all.Count)]; $script:read = $all.Count
-        "$what`: $((($new | Where-Object { $_ -like 'Speaking *' } | ForEach-Object { ([regex]::Matches($_, "'((?:[^'\\]|\\.)*)'|`"((?:[^`"\\]|\\.)*)`"") | ForEach-Object { $_.Groups[1].Value + $_.Groups[2].Value } | Where-Object { $_ -notmatch '^en(_US)?$' }) -join ', ' }) -join ' | '))"
+        $words = @($new | Where-Object { $_ -like 'Speaking *' } | ForEach-Object { @([regex]::Matches($_, $script:quoted) | ForEach-Object { $_.Groups[1].Value + $_.Groups[2].Value } | Where-Object { $_ -notmatch '^en(_US)?$' }) -join ', ' })
+        "$what`: " + ($words -join ' | ')
         $new | Where-Object { $_ -match '^(ERROR|CRITICAL)' } | Select-Object -First 3 | ForEach-Object { "    $_" }
     }
     says 'at the start'

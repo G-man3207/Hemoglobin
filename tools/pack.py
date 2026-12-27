@@ -21,6 +21,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 import zipfile
 
@@ -167,12 +168,14 @@ def dress(hemo):
     words = {'FileDescription': 'Hemoglobin', 'ProductName': 'Hemoglobin', 'FileVersion': version, 'ProductVersion': version, 'OriginalFilename': 'hemo.exe'}
     said = [box(name, (text + '\0').encode('utf-16le'), is_text=True) for name, text in words.items()]
     everything = box('VS_VERSION_INFO', fixed, [box('StringFileInfo', inner=[box('040904B0', inner=said, is_text=True)], is_text=True), box('VarFileInfo', inner=[box('Translation', struct.pack('<HH', english, 1200))], is_text=True)])
-    update = kernel.BeginUpdateResourceW(str(hemo), 0)
-    for kind, number, data in *((icons, i + 1, png) for i, png in enumerate(pictures)), (group, 1, struct.pack('<HHH', 0, 1, len(sizes)) + entries), (about, 1, everything):
-        if not kernel.UpdateResourceW(update, kind, number, any_language, data, len(data)):
-            sys.exit('Windows takes no icon for the program')
-    if not kernel.EndUpdateResourceW(update, 0):
-        sys.exit('Windows writes no icon into the program')
+    parts = [*((icons, i + 1, png) for i, png in enumerate(pictures)), (group, 1, struct.pack('<HHH', 0, 1, len(sizes)) + entries), (about, 1, everything)]
+    # It has just run to draw those, and as long as that isn't quite over, or somebody looks for viruses in it, nobody can write there.
+    for _ in range(100):
+        update = kernel.BeginUpdateResourceW(str(hemo), 0)
+        if update and all(kernel.UpdateResourceW(update, kind, number, any_language, data, len(data)) for kind, number, data in parts) and kernel.EndUpdateResourceW(update, 0):
+            return
+        time.sleep(0.2)
+    sys.exit('Windows writes no icon into the program')
 
 
 def fill(app, hemo):

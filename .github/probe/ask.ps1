@@ -1,4 +1,5 @@
 # Contrast themes and "Make text bigger": what Chrome and Edge make of them, live and after a new start, and ours, if there is a build in next/.
+$env:PART = 'text'
 mkdir out -Force | Out-Null
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms, UIAutomationClient, UIAutomationTypes
 Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
@@ -28,26 +29,29 @@ function ends($b) { if ($b[0] -eq 'ours') { Get-Process hemo -ErrorAction Silent
 function away { Get-Process SystemSettings, ApplicationFrameHost -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep 1 }
 function theme($path) { Start-Process $path; Start-Sleep 6; away; "  Windows: $([L]::Says())" }
 $eases = 'C:\Windows\Resources\Ease of Access Themes'; "themes: $((Get-ChildItem $eases).Name -join ' ')"
-foreach ($b in $browsers) {
+if ($env:PART -ne 'text') { foreach ($b in $browsers) {
     "=== $($b[0]) $(if ($b[0] -eq 'ours') { & $b[1] --version } else { (Get-Item $b[1]).VersionInfo.ProductVersion })"
     "--- as usual: $([L]::Says())"; opens $b; said; shot "$($b[0])-usual"
     foreach ($t in 'hcblack', 'hcwhite', 'hc1') { "--- $t while it runs"; theme "$eases\$t.theme"; Start-Sleep 1; said; shot "$($b[0])-$t" }
     '--- none again'; theme 'C:\Windows\Resources\Themes\aero.theme'; said; shot "$($b[0])-again"
     ends $b; '--- hcblack before it starts'; theme "$eases\hcblack.theme"; opens $b; said; shot "$($b[0])-hcblack-start"; ends $b; theme 'C:\Windows\Resources\Themes\aero.theme'; said
-}
+} }
 # "Make text bigger" as people do it: the slider and the button in the settings of Windows, and what that leaves in the registry.
 $A = [System.Windows.Automation.AutomationElement]; $S = [System.Windows.Automation.TreeScope]
-function find($type, $name) { $A::RootElement.FindAll($S::Children, [System.Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.Name -match 'Settings' } | ForEach-Object { $_.FindAll($S::Descendants, (New-Object System.Windows.Automation.PropertyCondition $A::ControlTypeProperty, ([System.Windows.Automation.ControlType]::$type))) } | Where-Object { $_.Current.Name -match $name } | Select-Object -First 1 }
+function find($type, $name) {
+    $any = [System.Windows.Automation.Condition]::TrueCondition; $kind = New-Object System.Windows.Automation.PropertyCondition ($A::ControlTypeProperty, [System.Windows.Automation.ControlType]::$type)
+    foreach ($w in $A::RootElement.FindAll($S::Children, $any)) { if ($w.Current.Name -notmatch 'Settings') { continue }; foreach ($e in $w.FindAll($S::Descendants, $kind)) { if ($e.Current.Name -match $name) { return $e } } }
+}
 function bigger($percent) {
-    Start-Process 'ms-settings:easeofaccess-display'; Start-Sleep 5; if (-not (find Slider 'text|Text')) { Start-Process 'ms-settings:easeofaccess-textsize'; Start-Sleep 4 }
-    $s = find Slider 'text|Text'; if (-not $s) { '    no slider for text'; shot 'settings'; away; return }
-    $s.GetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern).SetValue($percent); Start-Sleep 1; $k = find Button '^Apply'; if ($k) { $k.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() } else { '    no Apply' }
+    Start-Process 'ms-settings:easeofaccess-display'; Start-Sleep 5; if (-not (find 'Slider' 'text|Text')) { Start-Process 'ms-settings:easeofaccess-textsize'; Start-Sleep 4 }
+    $it = find 'Slider' 'text|Text'; if (-not $it) { '    no slider for text'; shot 'settings'; away; return }
+    $it.GetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern).SetValue($percent); Start-Sleep 1; $k = find 'Button' '^Apply'; if ($k) { $k.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() } else { '    no Apply' }
     Start-Sleep 5; shot "settings-$percent"; away
     "  Windows: TextScaleFactor $((Get-ItemProperty 'HKCU:\Software\Microsoft\Accessibility' -ErrorAction SilentlyContinue).TextScaleFactor)"
 }
-foreach ($b in $browsers) {
+if ($env:PART -ne 'contrast') { foreach ($b in $browsers) {
     "=== $($b[0]): text"; opens $b; shot "$($b[0])-text-100"; said; '--- 150 % while it runs'; bigger 150; $w = [L]::FindWindowW($b[2], $null); "  dpi of its window: $([L]::GetDpiForWindow($w))"; [L]::SetForegroundWindow($w) | Out-Null; [Hands]::Do(@('wait', '500')); said; shot "$($b[0])-text-150"
     ends $b; '--- 150 % before it starts'; opens $b; said; shot "$($b[0])-text-150-start"; ends $b; '--- 100 % again'; bigger 100; said
-}
+} }
 Stop-Process $server -Force
 exit 0

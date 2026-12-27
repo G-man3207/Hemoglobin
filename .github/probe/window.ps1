@@ -666,7 +666,7 @@ if (part Kept) {
         }
     }
 }
-if (part Switch) {
+if ($Only -match 'Switch') {
     # Issue 13: Ctrl+Tab and Ctrl+Shift+Tab from wherever the keyboard is, on around both ends. It says the number of the page that is in front, by the window's title, by the tab that is lit and by the colour of the page itself, all three if they don't agree.
     . .github\probe\reader.ps1
     $colours = @{ 'fff8d0d0' = 1; 'ffd0f8d0' = 2; 'ffd0d0f8' = 3 }
@@ -681,6 +681,8 @@ if (part Switch) {
     # From the first tab on, each time with the keyboard where `$before` puts it.
     function walk($what, $before, $key = 'ctrl+tab', $times = 4) { hands key ctrl+1 wait 400; $all = @(now); foreach ($i in 1..$times) { & $before; hands key $key; $all += now }; "  $what, $key`: $($all -join ' > ')" }
     function click_tab { $e = (window_of).FindAll($Scope::Descendants, (New-Object System.Windows.Automation.PropertyCondition $A::ControlTypeProperty, ([System.Windows.Automation.ControlType]::TabItem))) | Where-Object { $_.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected } | Select-Object -First 1; $q = $e.Current.BoundingRectangle; $r = [Hands]::Place(); hands click ([int]($q.X + 40 - $r.X)) ([int]($q.Y + $q.Height / 2 - $r.Y)) wait 200 }
+}
+if (part 'Switch$') {
     foreach ($where in 'on top', 'at the side') {
         "tabs $where"; $x = if ($where -eq 'on top') { 100 } else { 400 }
         walk 'nothing before' { }; walk 'nothing before' { } 'ctrl+shift+tab'
@@ -696,6 +698,26 @@ if (part Switch) {
         hands key ctrl+t wait 800; $all = @([Hands]::Title() -replace ' \S+ Hemoglobin$'); foreach ($i in 1..4) { hands key ctrl+tab; $all += "$([Hands]::Title() -replace ' \S+ Hemoglobin$')"; hands wait 450 }; "  from an empty tab: $($all -join ' > ')"; hands key ctrl+9 wait 400 key ctrl+w wait 600
         shot "switch-$x"; hands key ctrl+shift+s wait 1500
     }
+}
+if (part SwitchLater) {
+    # The same with tabs that sleep since the last time, a pinned one and a favourite, and while something is open over the page.
+    function row_of($name) { (window_of).FindAll($Scope::Descendants, (New-Object System.Windows.Automation.PropertyCondition $A::ControlTypeProperty, ([System.Windows.Automation.ControlType]::TabItem))) | Where-Object { $_.Current.Name -like "$name*" } | Select-Object -First 1 }
+    function of_row($name, $item) {
+        $q = (row_of $name).Current.BoundingRectangle; $r = [Hands]::Place(); hands right ([int]($q.X + 40 - $r.X)) ([int]($q.Y + $q.Height / 2 - $r.Y)) wait 700
+        $i = (window_of).FindAll($Scope::Descendants, (New-Object System.Windows.Automation.PropertyCondition $A::ControlTypeProperty, ([System.Windows.Automation.ControlType]::MenuItem))) | Where-Object { $_.Current.Name -eq $item } | Select-Object -First 1
+        if ($i) { $i.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); hands wait 700 } else { "$name has no $item"; hands key escape }
+    }
+    function restarts { $r = [Hands]::Place(); hands click ($r.Width - 23) 18; "  it ended: $($script:hemo.WaitForExit(20000))"; $env:HEMO_AGAIN = '1'; $script:hemo = Start-Process .\hemo.exe -PassThru -NoNewWindow -RedirectStandardOutput out\hemo.txt -RedirectStandardError out\hemo-errors.txt; $null = $script:hemo.Handle; $env:HEMO_AGAIN = ''; foreach ($i in 1..1000) { if ([Hands]::Find('Hemoglobin')) { break }; Start-Sleep -Milliseconds 10 }; Start-Sleep 2; [Hands]::Restore(); hands wait 400 }
+    function steps($what, $key, $times) { $all = @(now); foreach ($i in 1..$times) { hands key $key; $all += now }; "  $what, $key`: $($all -join ' > ')" }
+    foreach ($where in 'on top', 'at the side') {
+        "after a new start, tabs $where"; hands key ctrl+1 wait 300; restarts; steps 'tabs that sleep' 'ctrl+tab' 5; shot 'switch-slept'
+        hands key ctrl+1 wait 300; restarts; steps 'tabs that sleep' 'ctrl+shift+tab' 4
+        hands key ctrl+1 wait 300 key alt+f wait 700; steps 'the menu is open' 'ctrl+tab' 3; hands key ctrl+1 wait 300 right 700 500 wait 600; steps 'the menu of the page is open' 'ctrl+tab' 3; hands key ctrl+1 wait 300 key ctrl+h wait 1000; steps 'the history is open' 'ctrl+tab' 3; hands key escape wait 300
+        hands key ctrl+shift+s wait 1500
+    }
+    hands key ctrl+shift+s wait 1500; of_row 'Page 2' 'Pin'; of_row 'Page 3' 'Make it a favourite'; hands key ctrl+1 wait 400; shot 'switch-pinned'; steps 'one pinned, one a favourite, at the side' 'ctrl+tab' 4; steps 'and back' 'ctrl+shift+tab' 4
+    foreach ($n in 'Page 1', 'Page 2', 'Page 3') { $q = (row_of $n).Current.BoundingRectangle; $r = [Hands]::Place(); hands click ([int]($q.X + $q.Width / 2 - $r.X)) ([int]($q.Y + $q.Height / 2 - $r.Y)) wait 500; steps "a click on $n" 'ctrl+tab' 3 }
+    restarts; steps 'the same after a new start' 'ctrl+tab' 4; steps 'and back' 'ctrl+shift+tab' 4; shot 'switch-later'
 }
 if ($Only -match 'Signed|Shuts') {
     function pick($like, $rest = 800) {

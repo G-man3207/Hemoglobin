@@ -1,0 +1,212 @@
+/// Virtual authenticators, so that suites can try how people sign in with passkeys and security keys: https://w3c.github.io/webauthn/#sctn-automation
+namespace hemo.driver
+
+struct Authenticator {
+    id: str
+    /// One from before CTAP2, or one that says whether a key stays on it.
+    is_u2f: bool
+    is_newer: bool
+    transport: str
+    /// It has room for keys that are found without their id.
+    stores: bool
+    /// It can find out whether that is its user, and whether it is.
+    verifies: bool
+    is_verified: bool
+    /// The user touches it.
+    consents: bool
+    /// What it says of its new keys: `hemo.COPYABLE` and `hemo.COPIED`.
+    flags: u8
+    keys: Vec<hemo.Passkey> = []
+}
+
+fn Authenticator.is_inside(a: Authenticator) -> bool { a.transport == "internal" }
+
+fn Authenticator.attachment(a: Authenticator) -> str { if a.is_inside() { "platform" } else { "cross-platform" } }
+
+/// Answers all pages that wait, as far as an authenticator does.
+fn answer_pages(mut b: hemo.Browser) needs { hemo.Machine } {
+    let k: u64 = 0
+    while k < b.ceremonies.len() { if answer_to(mut b, b.ceremonies[k].clone()) is .Some(x) { b.end_ceremony(k, x) } else { k += 1 } }
+}
+
+/// What the authenticators say, or nothing while the page has to wait.
+priv fn answer_to(mut b: hemo.Browser, c: hemo.Ceremony) -> Option<page.CredentialAnswer> needs { hemo.Machine } {
+    // Nobody waits for a user who does nothing if all that is wanted is what is there.
+    let refuses = c.wish.is_immediate
+    for i in 0..b.authenticators.len() {
+        if !b.authenticators[i].consents { continue }
+        if b.authenticators[i].knows(c) && c.wish.new.is_some() { return .Some(.Failed { name: "InvalidStateError", why: "The user attempted to register an authenticator that contains one of the credentials already registered with the relying party." }) }
+        if b.authenticators[i].proof(c) is .Some(x) { return .Some(.Given(x)) }
+        refuses = true
+    }
+    if refuses && !(c.wish.mediation is .Conditional) { .Some(.Failed { name: "NotAllowedError", why: hemo.NOT_NOW }) } else { .None }
+}
+
+/// Whether one of the keys that the page named is here.
+priv fn Authenticator.knows(a: Authenticator, c: hemo.Ceremony) -> bool { a.keys.any({ k => a.fits(k, c) && c.wish.list.any({ x => x.0 == k.id }) }) }
+
+/// Whether a key is for the website that asks, by either name.
+priv fn Authenticator.fits(a: Authenticator, k: hemo.Passkey, c: hemo.Ceremony) -> bool { k.rp == c.rp || a.is_u2f && c.wish.app is .Some(app) && app == k.rp }
+
+/// Does what a page wants, unless this one can't.
+priv fn Authenticator.proof(mut a: Authenticator, c: hemo.Ceremony) -> Option<page.Proof> needs { std.sys.Random } {
+    let w = c.wish
+    if w.verify is .Required && (a.is_u2f || !a.verifies) { return .None }
+    let verified = !(w.verify is .Discouraged) && a.verifies && !a.is_u2f
+    // It asks for the PIN, and that is wrong.
+    if verified && !a.is_verified { return .None }
+    let flags = hemo.PRESENT | if verified { hemo.VERIFIED } else { 0 }
+    if w.new is .Some(n) {
+        let stays = match n.stays { .Required => true, .Preferred => a.stores, .Discouraged => false }
+        if n.attachment != "" && n.attachment != a.attachment() || stays && !a.stores { return .None }
+        // Without a wish it is ES256, which all have.
+        let algs: Vec<i32> = if n.has_algs { n.algs.clone() } else { [hemo.ES256] }
+        if a.is_u2f { algs.retain({ x => x == hemo.ES256 }) }
+        let (alg, secret) = hemo.new_pair(algs)?
+        let k = hemo.Passkey { id: std.sys.Random.bytes(32) ?? [], rp: c.rp.clone(), user: n.user.clone(), name: n.name.clone(), shown: n.shown.clone(), alg, secret, count: .Some(0), stays, flags: a.flags }
+        a.keys.push(k.clone())
+        // Before CTAP 2.1 nobody knows whether a key that need not stay does so.
+        let known: Option<bool> = if stays || a.is_u2f || a.is_newer || !a.stores { .Some(stays) } else { .None }
+        return .Some(k.shown_new(c.client, flags, [0u8; 16], a.attachment(), [a.transport.clone()], known))
+    }
+    // The last one is the one that the user would take.
+    let found: Option<u64> = .None
+    for i in 0..a.keys.len() {
+        let k: view hemo.Passkey = a.keys[i]
+        let is_named = w.list.any({ x => x.0 == k.id })
+        // What fills a field has to be found without its id, and may be named besides.
+        if a.fits(k, c) && (is_named || w.list.is_empty()) && (k.stays || is_named && !(w.mediation is .Conditional)) { found = .Some(i) }
+    }
+    let i = found?
+    if a.keys[i].count is .Some(n) { a.keys[i].count = .Some(n.saturating_add(1)) }
+    .Some(page.Proof { by_app: a.keys[i].rp != c.rp, ..a.keys[i].signed(c.client, flags, a.attachment()) })
+}
+
+// --- The commands -------------------------------------------------------------------------------
+
+/// What the commands for them do. `j.path`: `session ID webauthn authenticator ID credentials ID props`.
+fn Driver.with_authenticators(mut d: Driver, mut b: hemo.Browser, j: Job) -> str needs { hemo.Machine } fails { Failure } {
+    if j.verb is .AddAuthenticator {
+        let a = wanted_authenticator(j)?
+        let id = a.id.clone()
+        b.authenticators.push(a)
+        answer_pages(mut b)
+        return hemo.quoted(id)
+    }
+    let i = b.authenticators.find_index({ a => a.id == j.path[4] }) ?? fail bad("There is no authenticator ${j.path[4]}")
+    let k: Option<u64> = if j.path.len() > 6 {
+        let id = std.enc.base64_decode_vec(std.bytes.of_str(j.path[6]), .UrlNoPad) ?? []
+        .Some(b.authenticators[i].keys.find_index({ k => k.id == id }) ?? fail bad("That authenticator has no credential ${j.path[6]}"))
+    } else { .None }
+    match j.verb {
+        .RemoveAuthenticator => { let _ = b.authenticators.try_remove(i) }
+        .AddPasskey => {
+            let key = wanted_key(j, b.authenticators[i])?
+            b.authenticators[i].keys.push(key)
+            answer_pages(mut b)
+        }
+        .GetPasskeys => return "[${std.text.join([key_text(k) for k in b.authenticators[i].keys], ",")}]"
+        .RemovePasskey => if k is .Some(k) { let _ = b.authenticators[i].keys.try_remove(k) }
+        .RemovePasskeys => { b.authenticators[i].keys = [] }
+        .SetVerified => { b.authenticators[i].is_verified = flag_of(j, "isUserVerified", .None)? }
+        _ => if k is .Some(k) {
+            let was = b.authenticators[i].keys[k].flags
+            b.authenticators[i].keys[k].flags = flags_of(j, "backupEligibility", "backupState", was)?
+            if j.params.get_view("signCount").is_some() { b.authenticators[i].keys[k].count = count_of(j)? }
+        }
+    }
+    "null"
+}
+
+priv fn wanted_authenticator(j: Job) -> Authenticator needs { std.sys.Random } fails { Failure } {
+    let known: Vec<str> = ["protocol", "transport", "hasResidentKey", "hasUserVerification", "isUserConsenting", "isUserVerified", "extensions", "defaultBackupEligibility", "defaultBackupState"]
+    if members(j.params).any({ m => !known.contains(m.0) }) { fail bad("An authenticator has only these: ${std.text.join(known, ", ")}") }
+    let (protocol, transport) = (text_of(j, "protocol")?, text_of(j, "transport")?)
+    if !(protocol is "ctap1/u2f" | "ctap2" | "ctap2_1") { fail bad("\"protocol\" is \"ctap1/u2f\", \"ctap2\" or \"ctap2_1\"") }
+    if !(transport is "usb" | "nfc" | "ble" | "smart-card" | "hybrid" | "internal") { fail bad("There is no transport \"$transport\"") }
+    if j.params.get_view("extensions") is .Some(v) {
+        if !v.is_array() { fail bad("\"extensions\" has to be a list") }
+        if v.len() > 0 { fail Failure { code: "unsupported operation", message: "Authenticators have no extensions here" } }
+    }
+    Authenticator {
+        id: hemo.hex(std.sys.Random.bytes(16) ?? []), is_u2f: protocol == "ctap1/u2f", is_newer: protocol == "ctap2_1", transport, stores: flag_of(j, "hasResidentKey", .Some(false))?, verifies: flag_of(j, "hasUserVerification", .Some(false))?,
+        is_verified: flag_of(j, "isUserVerified", .Some(false))?, consents: flag_of(j, "isUserConsenting", .Some(true))?, flags: flags_of(j, "defaultBackupEligibility", "defaultBackupState", 0)?,
+    }
+}
+
+/// A key that the suite made itself.
+priv fn wanted_key(j: Job, a: Authenticator) -> hemo.Passkey fails { Failure } {
+    let (id, rp, stays) = (decoded_of(j, "credentialId")?, text_of(j, "rpId")?, flag_of(j, "isResidentCredential", .None)?)
+    if hemo.website_for("https://$rp", .Some(rp.clone())).is_none() { fail bad("\"$rp\" is no \"rpId\"") }
+    let secret = secret_in(decoded_of(j, "privateKey")?) ?? fail bad("\"privateKey\" is no key for P-256")
+    if stays && (j.params.get_view("userHandle").is_none() || !a.stores) { fail bad("A key that is found without its id needs a \"userHandle\", and an authenticator with \"hasResidentKey\"") }
+    let user = if j.params.get_view("userHandle").is_some() { decoded_of(j, "userHandle")? } else { [] }
+    let (name, shown) = (if j.params.get_view("userName").is_some() { text_of(j, "userName")? } else { "" }, if j.params.get_view("userDisplayName").is_some() { text_of(j, "userDisplayName")? } else { "" })
+    hemo.Passkey { id, rp, user, name, shown, alg: hemo.ES256, secret, count: count_of(j)?, stays, flags: flags_of(j, "backupEligibility", "backupState", a.flags)? }
+}
+
+priv fn encoded(x: Vec<u8>) -> str { std.enc.base64_str(x, .UrlNoPad) }
+
+priv fn key_text(k: hemo.Passkey) -> str {
+    let count = if k.count is .Some(n) { "$n" } else { "null" }
+    "{\"credentialId\":\"${encoded(k.id)}\",\"isResidentCredential\":${k.stays},\"rpId\":${hemo.quoted(k.rp)},\"privateKey\":\"${encoded(package_of(k))}\",\"userHandle\":\"${encoded(k.user)}\",\"signCount\":$count,\"backupEligibility\":${k.flags & hemo.COPYABLE != 0},\"backupState\":${k.flags & hemo.COPIED != 0},\"userName\":${hemo.quoted(k.name)},\"userDisplayName\":${hemo.quoted(k.shown)}}"
+}
+
+/// How packages with a key for P-256 begin (RFC 5958), and what is before the number in them (RFC 5915).
+priv const FOR_P256: str = "301306072a8648ce3d020106082a8648ce3d030107"
+priv const NUMBER: str = "0201010420"
+
+/// The number in such a package.
+priv fn secret_in(package: Vec<u8>) -> Option<Vec<u8>> {
+    let text = hemo.hex(package)
+    let kind = text.find(FOR_P256) ?? return .None
+    let at = text[kind..].find(NUMBER) ?? return .None
+    let from = (kind + at + NUMBER.len()) / 2
+    if package.len() < from + 32 { return .None }
+    let secret = package[from..from + 32].to_vec()
+    if hemo.public_of(hemo.ES256, secret).is_some() { .Some(secret) } else { .None }
+}
+
+priv fn package_of(k: hemo.Passkey) -> Vec<u8> {
+    let secret = hemo.hex(k.secret)
+    std.enc.hex_decode_vec(if k.alg == hemo.EDDSA { "302e020100300506032b657004220420$secret" } else { "3041020100${FOR_P256}04273025$NUMBER$secret" }) ?? []
+}
+
+/// A parameter that is true or false. Without `otherwise` it has to be there.
+priv fn flag_of(j: Job, name: str, otherwise: Option<bool>) -> bool fails { Failure } {
+    let v = j.params.get_view(name) ?? return otherwise ?? fail bad("\"$name\" is missing")
+    v.as_bool() ?? fail bad("\"$name\" has to be true or false")
+}
+
+priv fn flags_of(j: Job, eligible: str, copied: str, was: u8) -> u8 fails { Failure } {
+    let may = flag_of(j, eligible, .Some(was & hemo.COPYABLE != 0))?
+    (if may { hemo.COPYABLE } else { 0 }) | if flag_of(j, copied, .Some(was & hemo.COPIED != 0))? { hemo.COPIED } else { 0 }
+}
+
+priv fn count_of(j: Job) -> Option<u32> fails { Failure } {
+    let v = j.params.get_view("signCount") ?? fail bad("\"signCount\" is missing")
+    if v.is_null() { return .None }
+    let n = v.as_f64() ?? -1.0
+    if !v.is_number() || n < 0.0 || n > 4294967295.0 || n != n.floor() { fail bad("\"signCount\" is null or a whole number of 32 bits") }
+    .Some(n.to_u32())
+}
+
+/// A parameter in base64url. Suites also send what `btoa()` makes.
+priv fn decoded_of(j: Job, name: str) -> Vec<u8> fails { Failure } {
+    let text = text_of(j, name)?.replace("+", "-").replace("/", "_").replace("=", "")
+    std.enc.base64_decode_vec(std.bytes.of_str(text), .UrlNoPad) catch { std.Malformed { .. } => fail bad("\"$name\" is not base64url") }
+}
+
+test "keys in the packages of suites" {
+    provide { std.sys.Host } {
+        for alg in [hemo.ES256, hemo.EDDSA] {
+            let (_, secret) = hemo.new_pair([alg]) ?? (0, [])
+            let package = package_of(hemo.Passkey { id: [1], rp: "a.example", user: [], name: "", shown: "", alg, secret: secret.clone() })
+            // The length in it fits, and what other programs put behind the number doesn't matter.
+            assert package.len() == package[1].to_u64() + 2 && secret_in(package) == if alg == hemo.ES256 { .Some(secret.clone()) } else { .None }
+            package.append_move([0xA1, 1, 2])
+            assert secret_in(package).is_some() == (alg == hemo.ES256) && secret_in(package[..package.len() - 4].to_vec()).is_none()
+        }
+    }
+    assert secret_in([]).is_none() && secret_in(std.enc.hex_decode_vec("${FOR_P256}$NUMBER${"00".repeat(32)}")?).is_none()
+}

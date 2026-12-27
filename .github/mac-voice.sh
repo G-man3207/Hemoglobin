@@ -44,13 +44,15 @@ go http://127.0.0.1:8765/second.html; things tree | tail -4
 echo '--- When nobody asked for a while'; go http://127.0.0.1:8765/voice.html; sleep 32; costs
 
 echo '--- VoiceOver itself'
+# Or Control, pressed twice, asks whether the user wants to dictate.
+defaults write com.apple.symbolichotkeys AppleSymbolicHotKeys -dict-add 164 '{ enabled = 0; }'; defaults write com.apple.HIToolbox AppleDictationAutoEnable -int 0
 defaults write com.apple.VoiceOver4/default SCREnableAppleScript -bool YES
 for d in com.apple.VoiceOverTraining com.apple.VoiceOver4/default; do defaults write $d doNotShowSplashScreen -bool true; done
 sudo -n bash -c 'mkdir -p /private/var/db/Accessibility; printf a > /private/var/db/Accessibility/.VoiceOverAppleScriptEnabled'
 vo() { limit 10 osascript -e "tell application \"VoiceOver\" to $1" 2>&1; }
 /System/Library/CoreServices/VoiceOver.app/Contents/MacOS/VoiceOverStarter > /dev/null 2>&1 || osascript -e 'tell application "VoiceOver" to activate' &
-# macOS asks whether this script may do that, and macOS 27 also whether the website above may be on the network.
-sleep 8; vo 'get content of last phrase' & sleep 4; shot 'may-it'; hands click 600 373 wait 1000 click 571 340 wait 1500; wait $!; vo 'get content of last phrase'
+# macOS asks whether this script may do that.
+sleep 8; vo 'get content of last phrase' & sleep 4; shot 'may-it'; hands click 600 373 wait 2500; wait $!; vo 'get content of last phrase'
 events "set frontmost of $US to true"; sleep 1; hands click $(at 300 20) wait 1500; shot voice
 # VoiceOver takes keys of its own only from System Events.
 said() {
@@ -62,10 +64,9 @@ said() {
   done
 }
 echo 'into the page and on from thing to thing'; hands click $(at 700 300) wait 800; echo "  $(vo 'get content of last phrase')"
-said '125 ctrl alt shift'; said '124 ctrl alt' 14; shot 'voice-text'
-echo 'the same by its own script'; for step in 'move into item' 'move right' 'move right' 'move right' 'move right'; do echo "  $step: $(vo "tell vo cursor to $step") $(vo 'get content of last phrase') | $(vo 'tell vo cursor to get text under cursor')"; done
-echo 'from heading to heading, link to link, to the table and on in there'; said '4 ctrl alt cmd' 2; said '37 ctrl alt cmd' 2; said '17 ctrl alt cmd'; said '125 ctrl alt shift'; said '124 ctrl alt' 3; said '125 ctrl alt'; shot 'voice-table'; said '126 ctrl alt shift'
-echo 'a paragraph, a line, a sentence and a word of it'; said '4 ctrl alt cmd shift' 2; said '124 ctrl alt' 2; for code in 35 37 1 13; do said "$code ctrl alt"; done
+said '125 ctrl alt shift'; said '124 ctrl alt' 14; shot 'voice-text'; echo 'to the top, and from there by what things are'; said '115 ctrl alt'; said '4 ctrl alt cmd' 2; said '37 ctrl alt cmd' 2; said '17 ctrl alt cmd'
+echo 'on in the table'; said '125 ctrl alt shift'; said '124 ctrl alt' 3; said '125 ctrl alt'; shot 'voice-table'; said '126 ctrl alt shift'
+echo 'a paragraph, a line, a sentence and a word of it'; said '115 ctrl alt'; said '4 ctrl alt cmd'; said '124 ctrl alt'; for code in 35 37 1 13; do said "$code ctrl alt"; done
 echo 'Tab through the fields, and what is typed'; hands click $(at 145 460) wait 700; echo "  $(vo 'get content of last phrase')"; for word in t e 'a '; do hands type "$word" wait 600; echo "  $(vo 'get content of last phrase')"; done
 said 123 2; said '123 alt'; said 48 5; shot 'voice-field'; said 49; said 125; said 53
 hands click $(at 200 484) wait 700; said 126; said 124 2; said '125 cmd'

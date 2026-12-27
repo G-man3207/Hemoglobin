@@ -21,7 +21,7 @@ addEventListener('mousemove', e => { if (document.pointerLockElement) say(`${e.m
 </script>
 PAGE
 echo '<!doctype html><title>Second</title><h1>Second</h1>' > site/second.html
-python3 -m http.server 8765 --directory site > /dev/null 2>&1 &
+python3 -m http.server 8765 --bind 127.0.0.1 --directory site > /dev/null 2>&1 &
 server=$!
 # The next script wants the same port.
 trap 'kill $server; wait $server; pkill hemo; cp ~/Library/Logs/DiagnosticReports/*hemo* out/ 2>/dev/null' EXIT

@@ -66,8 +66,35 @@ echo '--- What the system does with a text, and the menu of the right button'
 swiftc -o /tmp/things .github/mac-things.swift 2>&1 | grep error
 through() { hands right $(at 60 166) wait 700; [ -n "${3:-}" ] && shot "$3"; echo "$1: $(/tmp/things press AXMenuItem "$1" | tail -1)"; sleep 2; shot "$2"; hands key 53 wait 400 key 53 wait 400; }
 open out/Hemoglobin.app; sleep 4; go http://127.0.0.1:8765/drag.html; sleep 1; through 'Look up' look-up text-menu; through Services services; through Share share
+# The keys for what three fingers do on a word: https://support.apple.com/102650
+hands click $(at 300 400) move $(at 98 166) wait 300 key 2 cmd ctrl wait 2500; shot 'look-up-by-fingers'; hands key 53 wait 400
 events "click menu bar item \"File\" of menu bar 1 of $US" > /dev/null & sleep 1; shot 'menu-of-the-system'; hands key 53; wait $!; sleep 0.5
 go http://127.0.0.1:8765/; title 'a page'; hands move $(at 300 500) taps wait 900; title 'two fingers tapped twice'; hands taps wait 900; title 'and again'; hands key 12 cmd wait 2500
+
+echo '--- Writing, what plays, files, and the languages of the user'
+defaults write -g AppleLanguages -array sv-SE en-SE; echo 'some notes' > site/notes.txt
+python3 -c '
+import math, struct, wave
+with wave.open("site/tone.wav", "wb") as w:
+    w.setparams((1, 2, 22050, 0, "NONE", "")); w.writeframes(b"".join(struct.pack("<h", int(3000 * math.sin(i / 8))) for i in range(22050 * 30)))'
+cat > site/habits.html <<'PAGE'
+<!doctype html><title>Habits</title><style>* { font: 20px/30px system-ui } body > * { position: absolute; left: 20px; margin: 0 }</style>
+<p style="top: 20px">Some words about tea</p><textarea id=t lang=en style="top: 60px; width: 400px; height: 60px"></textarea>
+<input type=file accept="image/*,.txt" style="top: 150px"><button onclick="a.paused ? a.play() : a.pause()" style="top: 200px">Play</button><audio id=a src=tone.wav loop></audio>
+<script>
+const heard = [], m = navigator.mediaSession
+m.metadata = new MediaMetadata({ title: 'A long tone', artist: 'Ada', album: 'Tones' })
+m.setActionHandler('nexttrack', () => heard.push('next'))
+setInterval(() => { document.title = `${navigator.languages}: [${t.value}] “${getSelection()}” ${a.paused ? 'still' : 'plays'} ${heard}` }, 200)
+</script>
+PAGE
+open out/Hemoglobin.app; sleep 4; go http://127.0.0.1:8765/habits.html; title 'the languages'
+hands click $(at 200 160) type 'teh wrold of tea ' wait 1500; shot misspelled; hands right $(at 84 160) wait 800; shot 'better-words'; /tmp/things press AXMenuItem world | tail -1; title 'the word that was meant'
+hands right $(at 98 116) wait 800; title 'the right button on a word'; shot 'word-menu'; hands key 53 wait 300
+hands click $(at 60 243) wait 2500 key 5 cmd shift wait 1500 type "$PWD/site/" wait 1000 key 36 wait 2000; shot 'files-of-a-kind'; hands key 53 wait 800
+hands click $(at 40 296) wait 1500; title 'it plays'; hands media 16 wait 1000; title 'after the key for that'; hands media 16 wait 1000; title 'and once more'; hands media 17 wait 1000; title 'the next one'
+echo "so many of Apple's Music: $(pgrep -x Music | wc -l)"; events 'tell process "ControlCenter" to click (first menu bar item of menu bar 1 whose description contains "Control")' > /dev/null; sleep 1.5; shot 'what-plays'; hands key 53 wait 500
+hands key 13 cmd wait 1500 media 16 wait 1500; echo "and once nothing plays: $(pgrep -x Music | wc -l)"; pkill -x Music; hands key 12 cmd wait 2500; defaults write -g AppleLanguages -array en-US
 
 echo '--- The bars of the system on a whole screen'
 # They come over the window as soon as the mouse is at the upper edge, and our tabs go down with them. Where the menu bar always shows, nothing else comes.

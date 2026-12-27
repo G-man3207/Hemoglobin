@@ -1,8 +1,10 @@
 // The hands of somebody at a Mac, for mac-window.sh: osascript -l JavaScript .github/mac-hands.js STEP...
 //   move X Y   by DX DY   click X Y [TIMES]   press X Y [cmd] [shift] [alt] [ctrl]   down X Y   drag X Y   up X Y   right X Y   wheel DX DY
 //   fingers DX DY TIMES   off   pinch BY TIMES   taps   key CODE [cmd] [shift] [alt] [ctrl]   hold CODE MS   type TEXT   writes SOURCE   wait MS
+//   media CODE
 // Places count from the top left of the screen, in points. CODE is the number of a key on Apple's keyboards. `fingers` scroll on a touchpad until
-// they are `off`, and `taps` are two of them twice. SOURCE is the beginning of what the system calls an input method.
+// they are `off`, and `taps` are two of them twice. SOURCE is the beginning of what the system calls an input method. The keys for what plays have
+// numbers of their own: 16 to play and to pause, 17 for the next and 18 for the one before.
 ObjC.import('Cocoa')
 ObjC.import('Carbon')
 ObjC.bindFunction('TISCreateInputSourceList', ['id', ['id', 'bool']])
@@ -54,6 +56,12 @@ const taps = () => {
   $.CGEventSetIntegerValueField(e, 110, zoom)
   post(e)
 }
+const media = code => {
+  const system = 14, keys = 8
+  for (const state of [10, 11]) {
+    post($.NSEvent.otherEventWithTypeLocationModifierFlagsTimestampWindowNumberContextSubtypeData1Data2(system, { x: 0, y: 0 }, state << 8, 0, 0, $(), keys, code << 16 | state << 8, -1).CGEvent)
+  }
+}
 const writes = source => {
   const all = $.TISCreateInputSourceList($(), true), name = s => ObjC.unwrap($.TISGetInputSourceProperty(s, $('TISPropertyInputSourceID'))) ?? ''
   const found = []
@@ -92,6 +100,7 @@ function run(words) {
     else if (step === 'off') scroll(0, 0, 4)
     else if (step === 'pinch') { const by = number(); pinch(0, 1); for (let i = number(); i > 0; i--) pinch(by, 2); pinch(0, 4) }
     else if (step === 'taps') taps()
+    else if (step === 'media') media(number())
     else if (step === 'writes') writes(words.shift())
     else if (step === 'press') { place(); const held = names(); mouse(MOVE, x, y, 1, held); mouse(DOWN, x, y, 1, held); mouse(UP, x, y, 1, held) }
     else if (step === 'key') { const code = number(); key(code, names()) }

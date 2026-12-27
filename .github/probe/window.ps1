@@ -355,7 +355,7 @@ if (part Media) {
     hands key '#B3' wait 800; title 'the key to play'; plays 'then'; hands key '#B0' wait 500; title 'the key for the next one'; hands key '#B3' wait 800; title 'the key again'; plays 'at last'
     # The computer goes to sleep and is back, as Windows says it to each window: WM_POWERBROADCAST. One that was paused before stays so.
     function sleeps { $null = [Spot]::PostMessageW([Spot]::Get('Hemoglobin'), 0x218, [IntPtr]4, [IntPtr]::Zero); hands wait 900 }; function wakes { $null = [Spot]::PostMessageW([Spot]::Get('Hemoglobin'), 0x218, [IntPtr]0x12, [IntPtr]::Zero); hands wait 900 }
-    plays 'before it sleeps'; sleeps; title 'asleep'; plays 'asleep'; wakes; title 'awake'; plays 'awake'; hands key '#B3' wait 800; plays 'paused by hand'; sleeps; wakes; plays 'after another sleep'; hands key '#B3' wait 800
+    hands key '#B3' wait 800; plays 'before it sleeps'; sleeps; title 'asleep'; plays 'asleep'; wakes; title 'awake'; plays 'awake'; hands key '#B3' wait 800; plays 'paused by hand'; sleeps; wakes; plays 'after another sleep'
     hands key ctrl+t wait 500; hands key ctrl+shift+tab wait 500; hands key ctrl+w wait 1200; plays 'after its tab closed'; open_more
 }
 if (part Dialog) {

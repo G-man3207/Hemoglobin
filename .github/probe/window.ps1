@@ -608,6 +608,37 @@ over.onclick = () => { s.getTracks().forEach(t => t.stop()); v.srcObject = null;
     press 'Echo'; hands wait 33000; title 'the echo'
     "the page: $(said)"; "it has $([Hands]::Things())"; Get-Content out\hemo-errors.txt
 }
+if (part Kept) {
+    # win-next.sh: what a released version leaves of tabs, pins, bookmarks, history and of what websites keep, opened by builds that aren't out yet, each with a copy of its own, as after an update.
+    . .github\probe\reader.ps1
+    '<!doctype html><title>kept</title><h1>Kept</h1><script>document.title = `kept ${localStorage.was ?? "nothing"} ${document.cookie}`; localStorage.was = "before"; document.cookie = "a=1; max-age=99999"</script>' | Set-Content site\kept.html -Encoding ascii
+    '<!doctype html><title>long</title><h1>Long</h1><div style="height: 5000px"></div><p>The end</p><script>const say = () => document.title = "long " + Math.round(scrollY); addEventListener("scroll", say); setTimeout(say, 1500)</script>' | Set-Content site\long.html -Encoding ascii
+    foreach ($x in 'pinme', 'faveme') { "<!doctype html><title>$x</title><h1>$x</h1>" | Set-Content "site\$x.html" -Encoding ascii }
+    function kinds($kind) { @((window_of).FindAll($Scope::Descendants, (New-Object System.Windows.Automation.PropertyCondition $A::ControlTypeProperty, ([System.Windows.Automation.ControlType]::$kind)))) }
+    function tabs_of { (kinds 'TabItem' | ForEach-Object { $_.Current.Name }) -join ' | ' }
+    function row($name) { kinds 'TabItem' | Where-Object { $_.Current.Name -like "*$name*" } | Select-Object -First 1 }
+    function of_row($name, $item) {
+        $e = row $name; if (-not $e) { return "no row $name" }
+        $r = $e.Current.BoundingRectangle; $p = [Hands]::Place(); hands right ([int]($r.X + 40 - $p.X)) ([int]($r.Y + $r.Height / 2 - $p.Y)) wait 700
+        $i = kinds 'MenuItem' | Where-Object { $_.Current.Name -eq $item } | Select-Object -First 1
+        if ($i) { $i.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); hands wait 700; "$name`: $item" } else { "$name has no $item but $((kinds 'MenuItem' | ForEach-Object { $_.Current.Name }) -join ', ')"; hands key escape }
+    }
+    function go_to($name) { $e = row $name; if ($e) { $r = $e.Current.BoundingRectangle; $p = [Hands]::Place(); hands click ([int]($r.X + 40 - $p.X)) ([int]($r.Y + $r.Height / 2 - $p.Y)) wait 2200 } else { "no row $name" } }
+    function ends { $r = [Hands]::Place(); hands click ($r.Width - 23) 18; "it ended: $($script:hemo.WaitForExit(20000)), status $($script:hemo.ExitCode)" }
+    "it is $(.\hemo.exe --version)"
+    foreach ($x in 'kept', 'long', 'second', 'pinme', 'faveme') { hands key ctrl+t wait 500 type "http://127.0.0.1:8765/$x.html" key enter wait 1300; if ($x -eq 'long') { hands key end wait 900 }; if ($x -eq 'second') { hands key ctrl+d wait 900 key escape wait 300 } }
+    hands key ctrl+shift+s wait 1200; of_row 'pinme' 'Pin'; of_row 'faveme' 'Make it a favourite'; go_to 'Second'; shot 'kept-old'; "old, tabs: $(tabs_of)"; title 'old, in front'; ends
+    $own = "$env:LOCALAPPDATA\Hemoglobin"; Copy-Item $own kept -Recurse; "it left: $((Get-ChildItem kept -Recurse -File | Where-Object FullName -notmatch '\\Cache\\' | ForEach-Object { "$($_.Name) $($_.Length)" }) -join ', ')"
+    foreach ($next in Get-ChildItem next -Directory) {
+        Remove-Item $own -Recurse -Force; Copy-Item kept $own -Recurse; Move-Item hemo.exe "was-$($next.Name).exe" -Force; & "$env:SystemRoot\System32\tar.exe" -xf (Get-ChildItem $next.FullName -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1).FullName hemo.exe
+        "--- $(.\hemo.exe --version), of run $($next.Name)"
+        $env:HEMO_AGAIN = '1'; $script:hemo = Start-Process .\hemo.exe -PassThru -NoNewWindow -RedirectStandardOutput "out\$($next.Name).txt" -RedirectStandardError "out\$($next.Name)-errors.txt"; $null = $script:hemo.Handle; $env:HEMO_AGAIN = ''
+        foreach ($i in 1..1000) { if ([Hands]::Find('Hemoglobin')) { break }; Start-Sleep -Milliseconds 10 }; Start-Sleep 3; [Hands]::Restore(); hands wait 500
+        "tabs: $(tabs_of)"; title 'in front'; shot "kept-$($next.Name)"
+        go_to 'kept'; title 'what a website keeps'; go_to 'long'; title 'where it was scrolled to'
+        hands key ctrl+shift+o wait 1200; shot "bookmarks-$($next.Name)"; hands key ctrl+h wait 1200; shot "history-$($next.Name)"; ends; Get-Content "out\$($next.Name)-errors.txt"
+    }
+}
 if (part Signed) {
     # For a build that calls itself older than the newest release (AS=0.3.2 win-push.sh window): it gets that from GitHub, checks its signature and goes on with it. Last of all, since hemo.exe is another one then.
     . .github\probe\reader.ps1

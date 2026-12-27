@@ -1,73 +1,67 @@
-# Installs the real 0.3.0 by its own install.ps1, saves a password in its window, starts it again, opens tabs, and has it update itself to what lies in
-# new.zip beside this file, or without that to itself once more. A server on this machine stands for github.com meanwhile.
-$ErrorActionPreference = 'Continue'
-$ProgressPreference = 'SilentlyContinue'
+$ErrorActionPreference = 'Continue'; $ProgressPreference = 'SilentlyContinue'
 mkdir out -Force | Out-Null
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms
 Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
 [Hands]::Sharp()
 $n = 0
 function shot($name) { $script:n++; [Hands]::Shot("$PWD\out\$('{0:00}' -f $script:n)-$name.png") }
-function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }
-function title($what) { hands wait 300; "$what`: $([Hands]::Title())" }
-$probe, $at, $to, $kept = "$PWD\.github\probe", 'C:\fake', "$env:LOCALAPPDATA\Programs\Hemoglobin", "$env:LOCALAPPDATA\Hemoglobin"
-mkdir $at -Force | Out-Null
-$old, $new = '0.3.0', '0.9.0'
-Invoke-WebRequest "https://github.com/G-man3207/Hemoglobin/releases/download/v$old/hemoglobin-windows-x86_64.zip" -OutFile "$at\$old.zip" -UseBasicParsing
-Invoke-WebRequest "https://raw.githubusercontent.com/G-man3207/Hemoglobin/v$old/install.ps1" -OutFile "$at\install.ps1" -UseBasicParsing
-Copy-Item $(if (Test-Path hemoglobin-windows-x86_64.zip) { 'hemoglobin-windows-x86_64.zip' } else { "$at\$old.zip" }) "$at\$new.zip"
-Set-Content "$at\newest" $old -Encoding ascii
-# A certificate for both names, from somebody whom this machine trusts from now on.
-$ssl = 'C:\Program Files\Git\usr\bin\openssl.exe'
-Set-Content "$at\names" "subjectAltName=DNS:github.com,DNS:shop.example`nextendedKeyUsage=serverAuth" -Encoding ascii
-Push-Location $at
-& $ssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.pem -days 30 -subj '/CN=Only for this try' -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign' 2>&1 | Out-Null
-& $ssl req -newkey rsa:2048 -nodes -keyout own.key -out own.csr -subj '/CN=github.com' 2>&1 | Out-Null
-& $ssl x509 -req -in own.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out own.pem -days 20 -sha256 -extfile names 2>&1 | Out-Null
-Pop-Location
-Import-Certificate "$at\ca.pem" -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
-$hosts = 'C:\Windows\System32\drivers\etc\hosts'; $was = Get-Content $hosts -Raw
-Add-Content $hosts "`r`n127.0.0.1 github.com`r`n127.0.0.1 shop.example"
-ipconfig /flushdns | Out-Null
-$server = Start-Process python "$probe\server.py $at" -PassThru -WindowStyle Hidden -RedirectStandardError out\server.txt
-Start-Sleep 2
-$link = "$([Environment]::GetFolderPath('Programs'))\Hemoglobin.lnk"
-function start_it { Start-Process $link; foreach ($i in 1..500) { if ([Hands]::Find('Hemoglobin')) { break }; Start-Sleep -Milliseconds 20 }; Start-Sleep 3 }
-function close_it { $r = [Hands]::Place(); hands click ($r.Width - 23) 18; foreach ($i in 1..100) { if (-not (Get-Process Hemoglobin -ErrorAction SilentlyContinue)) { break }; Start-Sleep -Milliseconds 100 }; "closed, left: $(@(Get-Process Hemoglobin -ErrorAction SilentlyContinue).Count)" }
-function state($when) {
-    "--- $when"
-    Get-ChildItem $to | Format-Table Name, Length, LastWriteTime | Out-String
-    "hemo says: $(& "$to\hemo.exe" --version)"
-    "start menu: $((New-Object -ComObject WScript.Shell).CreateShortcut($link).TargetPath)"
-    Get-ChildItem $kept -Recurse -File -ErrorAction SilentlyContinue | Where-Object Name -match 'login|newer|tabs|last|window' | ForEach-Object { "$($_.FullName) $($_.Length)" }
-    Get-Process Hemoglobin, hemo -ErrorAction SilentlyContinue | Format-Table Id, Path, StartTime | Out-String -Width 200
+function part($name, $do) { "=== $name"; try { & $do 2>&1 | Out-String -Width 220 } catch { "FAILED: $_" } }
+part 'who comes to the front' {
+    $p = Start-Process notepad -PassThru; Start-Sleep 3
+    Start-Process powershell "-NoProfile -ExecutionPolicy Bypass -File $PWD\.github\probe\front.ps1 $PWD\out\front.txt" -Wait
+    Get-Content out\front.txt
+    Get-Process notepad -ErrorAction SilentlyContinue | Stop-Process
 }
-try {
-    & powershell -NoProfile -ExecutionPolicy Bypass -File "$at\install.ps1"
-    state 'installed'
-    start_it; hands by 1 1
-    hands type 'https://shop.example/' key enter wait 2500; shot sign-in; title 'the page to sign in'
-    # Tab goes from the page to its first field.
-    hands key tab type 'ada' key tab type 'geheim-1' wait 300; title 'filled in by hand'; hands key enter wait 2500; shot offer; title 'signed in'
-    . "$probe\places.ps1"
-    hands click $save[0] $save[1] wait 1000; shot saved
-    close_it; state 'after the first time'
-    start_it; hands type 'https://shop.example/' key enter wait 2500; $f = $field; hands click $f[0] $f[1] wait 1000; shot names; hands key down key enter wait 800; title 'after a new start, from the list'; shot filled
-    # More tabs, and one with what somebody wrote.
-    hands key ctrl+t wait 500 type 'https://shop.example/two' key enter wait 1200 key ctrl+t wait 500 type 'https://shop.example/three' key enter wait 1200; shot tabs
-    Set-Content "$at\newest" $new -Encoding ascii
-    # It asks when a window begins and every few hours, and when somebody opens "About".
-    $r = [Hands]::Place(); hands click ($r.Width - 25) 58 wait 600; shot menu; hands key end key up key enter wait 2500; shot about
-    hands key escape wait 300 click ($r.Width - 25) 58 wait 600; shot 'menu-with-update'; hands key end key up key up key enter wait 1000; shot comes
-    foreach ($i in 1..60) { if (Get-ChildItem $to -Filter *.old) { break }; Start-Sleep -Milliseconds 500 }; hands wait 2000
-    state 'the new one lies there'
-    hands click ($r.Width - 25) 58 wait 600; shot 'menu-restart'; hands key end key up key up key enter; foreach ($ms in 300, 1000, 2000, 3000) { Start-Sleep -Milliseconds $ms; shot "again-after-$ms" }; title 'after the restart'
-    state 'after the update'
-    hands key ctrl+1 wait 800; title 'the first tab'; shot first-tab; hands key f5 wait 1500 click $f[0] $f[1] wait 1000; shot 'names-after'; hands key down key enter wait 800; title 'filled in after the update'; shot 'filled-after'
-    hands key ctrl+2 wait 600; title 'the second tab'; hands key ctrl+3 wait 600; title 'the third tab'
-    close_it; start_it; shot 'from-the-menu'; title 'once more from the start menu'; state 'at the end'; close_it
-    Get-Content "$at\log.txt"
-} finally {
-    [IO.File]::WriteAllText($hosts, $was); Stop-Process $server; Get-Content out\server.txt | Select-Object -Last 5
+part 'spelling' {
+    Add-Type -TypeDefinition @'
+using System; using System.Runtime.InteropServices; using System.Collections.Generic; using System.Runtime.InteropServices.ComTypes;
+public static class Spell {
+    [ComImport, Guid("7AB36653-1796-484B-BDFA-E74F1DB7C1DC")] class Factory { }
+    [ComImport, Guid("8E018A9D-2415-4677-BF08-794EA61F94BB"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)] interface IFactory { IEnumString Languages(); [return: MarshalAs(UnmanagedType.Bool)] bool Has([MarshalAs(UnmanagedType.LPWStr)] string l); IChecker Make([MarshalAs(UnmanagedType.LPWStr)] string l); }
+    [ComImport, Guid("B6FD0B71-E2BC-4653-8D05-F197E412770B"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)] interface IChecker { [return: MarshalAs(UnmanagedType.LPWStr)] string Language(); IErrors Check([MarshalAs(UnmanagedType.LPWStr)] string t); IEnumString Suggest([MarshalAs(UnmanagedType.LPWStr)] string w); }
+    [ComImport, Guid("803E3BD4-2828-4410-8290-418D1D73C762"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)] interface IErrors { [PreserveSig] int Next([MarshalAs(UnmanagedType.IUnknown)] out object e); }
+    static List<string> All(IEnumString e) { var o = new List<string>(); var one = new string[1]; while (e.Next(1, one, IntPtr.Zero) == 0) o.Add(one[0]); return o; }
+    public static string Try() {
+        var f = (IFactory)new Factory(); var said = string.Join(" ", All(f.Languages()));
+        foreach (var l in new[] { "en-US", "sv-SE", "de-DE" }) if (f.Has(l)) { var from = DateTime.Now; var c = f.Make(l); object e; said += "\n" + l + ": hosue " + (c.Check("hosue").Next(out e) == 0 ? "wrong, " + string.Join(" ", All(c.Suggest("hosue"))) : "right") + ", " + (DateTime.Now - from).TotalMilliseconds + " ms"; }
+        return said;
+    }
+}
+'@
+    [Spell]::Try()
+}
+part 'ClearType' {
+    Add-Type -TypeDefinition 'using System.Runtime.InteropServices; public static class Smooth { [DllImport("user32")] static extern bool SystemParametersInfoW(uint what, int a, out uint b, uint how); public static string Try() { string s = ""; foreach (uint w in new uint[] { 0x4A, 0x200A, 0x200C, 0x2012, 0x1048 }) { uint v; SystemParametersInfoW(w, 0, out v, 0); s += w.ToString("x") + "=" + v + " "; } return s; } }'
+    [Smooth]::Try()
+    Get-ItemProperty 'HKCU:\Control Panel\Desktop' | Format-List FontSmoothing*
+    Get-ChildItem HKCU:\Software\Microsoft\Avalon.Graphics -ErrorAction SilentlyContinue | Get-ItemProperty
+}
+part 'media display' {
+    [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager, Windows.Media.Control, ContentType = WindowsRuntime] | Out-String
+}
+part 'notifications' {
+    [void][Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]; [void][Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom, ContentType = WindowsRuntime]
+    $key = 'HKCU:\Software\Classes\AppUserModelId\Hemoglobin'; New-Item $key -Force | Out-Null; Set-ItemProperty $key DisplayName Hemoglobin
+    foreach ($i in 1, 2) {
+        $x = [Windows.Data.Xml.Dom.XmlDocument]::new(); $x.LoadXml("<toast launch='t$i'><visual><binding template='ToastGeneric'><text>Bread $i</text><text>It is ready</text></binding></visual><actions><action content='Eat it' arguments='a$i'/><action content='Later' arguments='b$i'/></actions></toast>")
+        $t = [Windows.UI.Notifications.ToastNotification]::new($x); $t.Tag = "$i"
+        $notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Hemoglobin'); "setting: $($notifier.Setting)"; $notifier.Show($t); Start-Sleep -Milliseconds 700
+    }
+    shot toasts; Start-Sleep 2; shot toasts-later
+    "in the center: $([Windows.UI.Notifications.ToastNotificationManager]::History.GetHistory('Hemoglobin').Count)"
+}
+part 'voices and Narrator' {
+    Get-ChildItem C:\Windows\System32\Narrator.exe, C:\Windows\System32\Speech_OneCore -ErrorAction SilentlyContinue | Format-Table Name, Length
+    Get-ChildItem HKLM:\SOFTWARE\Microsoft\Speech_OneCore\Voices\Tokens, HKLM:\SOFTWARE\Microsoft\Speech\Voices\Tokens | Select-Object -ExpandProperty PSChildName
+    Start-Process narrator; Start-Sleep 8; shot narrator; Get-Process *narr* | Format-Table Name, Id, StartTime
+    Get-Process *narr* | Stop-Process -Force
+}
+part 'NVDA' {
+    $r = Invoke-RestMethod https://api.github.com/repos/nvaccess/nvda/releases/latest; $a = $r.assets | Where-Object name -like 'nvda_*.exe' | Select-Object -First 1; "$($r.tag_name) $($a.name) $($a.size)"
+    Invoke-WebRequest $a.browser_download_url -OutFile C:\nvda.exe -UseBasicParsing
+    $from = Get-Date; Start-Process C:\nvda.exe '--create-portable-silent --portable-path=C:\nvda --minimal' -Wait; "$([int]((Get-Date) - $from).TotalSeconds) s"; (Get-ChildItem C:\nvda | Select-Object -First 8 -ExpandProperty Name) -join ' '
+    Start-Process notepad; Start-Sleep 2; Start-Process C:\nvda\nvda.exe '--log-level=12 --log-file=C:\nvda.log --minimal --disable-addons'; Start-Sleep 12; [Hands]::Do(@('type', 'hello', 'key', 'home', 'key', 'right', 'wait', 1500)); shot nvda
+    Get-Process nvda | Format-Table Name, Id; Get-Content C:\nvda.log | Select-Object -Last 60
+    Start-Process C:\nvda\nvda.exe '--quit' -Wait; Get-Process notepad | Stop-Process
 }
 exit 0

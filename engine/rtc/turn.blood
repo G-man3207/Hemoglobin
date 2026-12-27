@@ -1,0 +1,163 @@
+/// TURN: a server that hands packets on, for two sides that can't reach each other (RFC 8656).
+namespace rtc
+
+/// A place at such a server.
+pub struct Relay {
+    at: Place
+    line: u32
+    url: str
+    user: str
+    word: str
+    /// What it says about itself, which goes into every signature after that.
+    realm: str
+    nonce: Vec<u8>
+    /// Where the other side can reach us there.
+    pub place: Option<Place>
+    pub is_four: bool
+    /// It has just become ready.
+    is_new: bool
+    is_failed: bool
+    /// The question that waits for an answer: its number, what it is, whom it is about, when it goes again and how often it went.
+    asks: Vec<Ask>
+    /// When the place has to be asked for again.
+    renews: f64
+    /// Whose packets it lets through, until when.
+    allowed: Vec<(Place, f64)>
+}
+
+priv struct Ask { id: [u8; 12], kind: u16, about: Place, next: f64, tries: u32 }
+
+/// Milliseconds: a server lets somebody through for five minutes, and keeps a place for ten.
+priv const ALLOWED: f64 = 240_000.0
+priv const KEPT: f64 = 300_000.0
+/// Bytes of what a server says about itself.
+priv const MOST_WORDS: u64 = 1000
+
+fn Relay.new(s: Server) -> Relay {
+    Relay {
+        at: s.at, line: s.line, url: s.url.clone(), user: s.user.clone(), word: s.word.clone(), realm: "", nonce: [], place: .None, is_four: true, is_new: false, is_failed: false,
+        asks: [Ask { id: [0; 12], kind: ALLOCATE, about: NOWHERE, next: 0.0, tries: 0 }], renews: std.f64.INFINITY, allowed: [],
+    }
+}
+
+fn Relay.is_ready(r: Relay) -> bool { r.place.is_some() && !r.is_failed }
+
+/// Whether it is clear what comes of it.
+fn Relay.is_settled(r: Relay) -> bool { r.place.is_some() || r.is_failed }
+
+fn Relay.next(r: Relay) -> f64 {
+    if r.is_failed { return std.f64.INFINITY }
+    let at = r.renews
+    for a in r.asks { at = at.min(a.next) }
+    for a in r.allowed { at = at.min(a.1) }
+    at
+}
+
+/// Packets from there, and to there, may pass.
+fn Relay.allow(mut r: Relay, p: Place) {
+    if r.allowed.any({ a => a.0.net == p.net && a.0.host == p.host }) { return }
+    r.allowed.push((p, 0.0))
+}
+
+/// Sends what is due.
+fn Relay.tick(mut r: Relay, now: f64, mut dice: Dice, mut out: Vec<Parcel>) -> Option<Found> {
+    if r.is_failed { return .None }
+    if r.renews <= now {
+        r.renews = std.f64.INFINITY
+        r.asks.push(Ask { id: [0; 12], kind: REFRESH, about: NOWHERE, next: now, tries: 0 })
+    }
+    if r.place.is_some() { for k in 0..r.allowed.len() { if r.allowed[k].1 <= now {
+        r.allowed[k].1 = now + ALLOWED
+        r.asks.push(Ask { id: [0; 12], kind: PERMIT, about: r.allowed[k].0, next: now, tries: 0 })
+    } } }
+    for k in 0..r.asks.len() {
+        if r.asks[k].next > now { continue }
+        // A line loses nothing, but the server may never answer.
+        if r.asks[k].tries >= 6 {
+            if r.asks[k].kind != PERMIT { r.is_failed = true }
+            r.asks[k].next = std.f64.INFINITY
+            continue
+        }
+        r.ask(k, now, mut dice, mut out)
+    }
+    r.asks.retain({ a => a.next != std.f64.INFINITY })
+    if !r.is_new { return .None }
+    let p = r.place?
+    .Some(Found { kind: "relay", address: p.name(), port: p.port, priority: (if r.line == 0 { 2u32 } else { 1 }) << 24 | 65535 << 8 | 255, is_six: !p.is_four(), server: r.url.clone() })
+}
+
+priv fn Relay.ask(mut r: Relay, k: u64, now: f64, mut dice: Dice, mut out: Vec<Parcel>) {
+    r.asks[k].id = dice.id()
+    let l = Letter.new(r.asks[k].kind, r.asks[k].id)
+    if r.asks[k].kind == ALLOCATE { l.add(TRANSPORT, [17, 0, 0, 0]) } else if r.asks[k].kind == PERMIT { l.add_place(PEER, Place { port: 0, ..r.asks[k].about }) }
+    if r.asks[k].kind != PERMIT { l.add_number(LIFETIME, 600) }
+    if !r.nonce.is_empty() {
+        l.add(USERNAME, r.user)
+        l.add(REALM, r.realm)
+        l.add(NONCE, r.nonce)
+        l.sign(std.crypto.md5("${r.user}:${r.realm}:${r.word}"))
+    }
+    r.asks[k].next = now + 400.0 * (1u32 << r.asks[k].tries).to_f64()
+    r.asks[k].tries += 1
+    out.push(Parcel { line: r.line, to: r.at, data: l.done() })
+}
+
+/// An answer of the server, or a packet that it hands on: from whom, and what is in it.
+fn Relay.hear(mut r: Relay, s: Stun, d: [u8], now: f64, mut dice: Dice, mut out: Vec<Parcel>) -> Option<(Place, Vec<u8>)> {
+    if s.kind == COMES { return .Some((s.place(d, PEER)?, s.part(d, DATA)?)) }
+    let k = r.asks.find_index({ a => a.id == s.id })?
+    let kind = r.asks[k].kind
+    if s.kind == kind | NO {
+        let e = s.part(d, ERROR_CODE)?
+        let code = if e.len() < 4 { 0 } else { e[2].to_u32() * 100 + e[3].to_u32() }
+        // The first question only finds out who asks for a password, and what it is good for changes now and then.
+        if code == 401 && r.nonce.is_empty() || code == 438 {
+            r.nonce = s.part(d, NONCE)?
+            if s.part(d, REALM) is .Some(x) { r.realm = std.text.from_utf8_lossy(x) }
+            // They go along with every question.
+            if r.nonce.len() > MOST_WORDS || r.realm.len() > MOST_WORDS { r.is_failed = true }
+            r.asks[k].tries = 0
+            r.ask(k, now, mut dice, mut out)
+            return .None
+        }
+        if kind != PERMIT { r.is_failed = true }
+        let _ = r.asks.try_remove(k)
+        return .None
+    }
+    if s.kind != kind | YES { return .None }
+    let _ = r.asks.try_remove(k)
+    if kind == PERMIT { return .None }
+    r.renews = now + KEPT.min(std.num.max(s.number(d, LIFETIME) ?? 600, 20).to_f64() * 500.0)
+    if kind == ALLOCATE {
+        let p = s.place(d, RELAYED) ?? {
+            r.is_failed = true
+            return .None
+        }
+        r.place = .Some(p)
+        r.is_four = p.is_four()
+        r.is_new = true
+    }
+    .None
+}
+
+/// Has a packet handed on.
+// shortcut: each carries 36 bytes more than it had to with channels, add those once calls go this way often
+fn Relay.send(r: Relay, to: Place, data: [u8], mut dice: Dice, mut out: Vec<Parcel>) {
+    let l = Letter.new(SEND, dice.id())
+    l.add_place(PEER, to)
+    l.add(DATA, data)
+    out.push(Parcel { line: r.line, to: r.at, data: move l.d })
+}
+
+/// The place isn't needed any more.
+fn Relay.leave(mut r: Relay, mut dice: Dice, mut out: Vec<Parcel>) {
+    if !r.is_ready() { return }
+    let l = Letter.new(REFRESH, dice.id())
+    l.add_number(LIFETIME, 0)
+    l.add(USERNAME, r.user)
+    l.add(REALM, r.realm)
+    l.add(NONCE, r.nonce)
+    l.sign(std.crypto.md5("${r.user}:${r.realm}:${r.word}"))
+    out.push(Parcel { line: r.line, to: r.at, data: l.done() })
+    r.is_failed = true
+}

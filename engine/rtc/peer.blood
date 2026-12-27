@@ -1,0 +1,342 @@
+/// The connection between two pages, whose browsers talk with each other without a server in between: ICE finds a way, DTLS makes it a secret, and
+/// SCTP carries the messages of data channels. The scripts of both pages tell each other what they need to know for that, in SDP: `web/script/rtc.blood`.
+namespace rtc
+
+/// What the scripts hear.
+pub enum News {
+    /// A place where this side can be reached, and that those were all.
+    Found(Found)
+    Gathered
+    Ice(IceState)
+    /// Packets go this way from now on: by a server that hands them on or not, over IPv6 or not, and to which of the other side's places. That is 0 for
+    /// one that only showed up, at this port and with this priority.
+    Way { is_relayed: bool, is_six: bool, number: u32, port: u16, priority: u32 }
+    Dtls(DtlsState)
+    /// A channel that the other side made, by the number of its stream.
+    Channel { stream: u16, label: str, protocol: str, is_loose: bool, more: u32, life: u32 }
+    /// Both sides can use channels now.
+    Joined
+    Opened(u16)
+    Message { stream: u16, is_text: bool, data: Vec<u8> }
+    /// So many bytes of a channel went off.
+    Went { stream: u16, size: u64 }
+    /// The other side closes it, and then nobody uses its number any more.
+    Ending(u16)
+    Ended(u16)
+    /// There are no channels any more, for this reason if it wasn't meant to be so.
+    Over(str)
+}
+
+/// How a channel sends: `more` tries, or `life` milliseconds. `std.u32.MAX` stands for as many as it takes.
+priv struct Channel {
+    stream: u16
+    label: str
+    protocol: str
+    is_loose: bool
+    more: u32
+    life: u32
+    /// The scripts of both sides made it, so nobody has to tell the other one.
+    is_agreed: bool
+    is_open: bool
+    /// The other side knows of it.
+    is_known: bool
+    /// Who doesn't send any more: this side, and the other one.
+    ends: (bool, bool)
+}
+
+pub struct Peer {
+    cert: Cert
+    dice: Dice
+    pub ice: Ice
+    pub dtls: Dtls
+    sctp: Sctp
+    channels: Vec<Channel>
+    /// What DTLS needs to begin: whether this side is the client, and the digests of the other one's certificate.
+    role: Option<(bool, Vec<(str, Vec<u8>)>)>
+    /// What the other side said first. Often that is here before the scripts have told who it is.
+    early: Vec<u8>
+    /// Both sides want channels.
+    has_channels: bool
+    /// There is something to send that hasn't been looked at yet.
+    stirs: bool
+    /// What came of a connection to a server, up to the end of a message.
+    lines: Vec<(u32, Vec<u8>)>
+    news: Vec<News>
+    /// What the scripts heard last, and the way that they know.
+    told: (IceState, DtlsState)
+    way: Option<(Via, Place, u32)>
+    /// How many packets and bytes went out, and came in.
+    pub sent: (u64, u64)
+    pub got: (u64, u64)
+}
+
+/// What a message of a channel is.
+priv const CONTROL: u32 = 50
+priv const TEXT_IS: u32 = 51
+priv const BYTES_ARE: u32 = 53
+priv const NO_TEXT: u32 = 56
+priv const NO_BYTES: u32 = 57
+priv const FOREVER: u32 = std.u32.MAX
+
+pub fn Peer.new(cert: Cert, move dice: Dice) -> Peer {
+    let d = dice
+    let (a, b) = (Dice.new(d.bytes(32)), Dice.new(d.bytes(32)))
+    let sctp = Sctp.new(5000, 5000, mut d)
+    Peer { cert: cert.clone(), dice: move d, ice: Ice.new(move a), dtls: Dtls.new(cert, move b), sctp: move sctp, channels: [], role: .None, early: [], has_channels: false, stirs: false, lines: [], news: [], told: (.New, .New), way: .None, sent: (0, 0), got: (0, 0) }
+}
+
+/// The other side has introduced itself. If it is another one than before, everything starts again.
+pub fn Peer.meet(mut p: Peer, is_client: bool, wants: Vec<(str, Vec<u8>)>, now: f64) {
+    if p.role is .Some((_, old)) && old != wants {
+        p.sctp.stop("Somebody else answered")
+        for n in p.sctp.take_news() { p.hear_sctp(n, now) }
+        p.dtls = Dtls.new(p.cert, Dice.new(p.dice.bytes(32)))
+        p.sctp = Sctp.new(5000, 5000, mut p.dice)
+        p.role = .None
+    }
+    if p.role is .None { p.role = .Some((is_client, wants.clone())) }
+    p.flow(now)
+}
+
+/// Both sides want channels. The other one expects them at this port.
+pub fn Peer.begin_channels(mut p: Peer, port: u16, now: f64) {
+    p.has_channels = true
+    p.sctp.port = port
+    p.flow(now)
+}
+
+pub fn Peer.close(mut p: Peer, now: f64) {
+    p.sctp.close()
+    p.flow(now)
+    p.dtls.close()
+    p.flow(now)
+    p.ice.close()
+}
+
+pub fn Peer.tick(mut p: Peer, now: f64) {
+    p.stirs = false
+    p.ice.tick(now)
+    p.dtls.tick(now)
+    p.sctp.tick(now)
+    p.flow(now)
+}
+
+/// When there is something to do again.
+pub fn Peer.next(p: Peer) -> f64 { if p.stirs { 0.0 } else { p.ice.next().min(p.dtls.next()).min(p.sctp.next()) } }
+
+pub fn Peer.take_out(mut p: Peer) -> Vec<Parcel> { p.ice.take_out() }
+
+pub fn Peer.take_news(mut p: Peer) -> Vec<News> { std.mem.take(mut p.news) }
+
+// --- Packets ------------------------------------------------------------------------------------
+
+/// A packet from somewhere, by one of our sockets.
+pub fn Peer.hear(mut p: Peer, from: Place, d: [u8], now: f64) {
+    p.sort(0, from, d, now)
+    p.flow(now)
+}
+
+/// Bytes on a connection to a server. Messages come one behind the other there, and each says how long it is.
+pub fn Peer.hear_line(mut p: Peer, line: u32, d: [u8], now: f64) {
+    let k = p.lines.find_index({ l => l.0 == line }) ?? {
+        p.lines.push((line, []))
+        p.lines.len() - 1
+    }
+    p.lines[k].1.push_bytes(d)
+    let (at, all) = (0u64, std.mem.take(mut p.lines[k].1))
+    while all.len() - at >= 20 {
+        let size = 20 + std.bytes.load_u16_be(all, at + 2).to_u64()
+        if all.len() - at < size { break }
+        p.sort(line, NOWHERE, all[at..at + size], now)
+        at += size
+    }
+    p.lines[k].1 = all[at..].to_vec()
+    p.flow(now)
+}
+
+priv fn Peer.sort(mut p: Peer, line: u32, from: Place, d: [u8], now: f64) {
+    if is_stun(d) {
+        // A server may have handed on something.
+        let inside = p.ice.hear(line, from, d, now)
+        if inside is .Some((via, whose, d)) { if is_stun(d) { p.ice.hear_from(via, whose, d, now) } else { return p.secret(via, whose, d, now) } }
+        // It may be the last that was waited for.
+        p.ice.tick(now)
+    } else if line == 0 { p.secret(.Socket, from, d, now) }
+}
+
+/// What only somebody says who is known already.
+priv fn Peer.secret(mut p: Peer, via: Via, from: Place, d: [u8], now: f64) {
+    if d.is_empty() || d[0] < 20 || d[0] > 63 || !p.ice.is_alive(via, from, now) { return }
+    p.got = (p.got.0 + 1, p.got.1 + d.len)
+    p.start(now)
+    if p.dtls.state == .New { p.early = d.to_vec() } else { p.dtls.hear(d, now) }
+}
+
+/// DTLS begins once the other side is known and there is a way to it.
+priv fn Peer.start(mut p: Peer, now: f64) {
+    if p.dtls.state != .New { return }
+    let (is_client, wants) = p.role.clone() ?? return
+    if is_client && !p.ice.has_way() { return }
+    p.dtls.start(is_client, wants, now)
+    let d = std.mem.take(mut p.early)
+    p.dtls.hear(d, now)
+}
+
+/// Hands on what one part has for the next one, until nothing moves any more.
+priv fn Peer.flow(mut p: Peer, now: f64) {
+    p.start(now)
+    loop {
+        for d in p.dtls.take_came() { p.sctp.hear(d, now) }
+        if p.has_channels && p.dtls.state == .Connected { p.sctp.connect(now) }
+        p.sctp.pump(now)
+        for n in p.sctp.take_news() { p.hear_sctp(n, now) }
+        let out = p.sctp.take_out()
+        for d in out { p.dtls.send(d) }
+        if out.is_empty() { break }
+    }
+    // The other side may greet before we know a way back. The answer waits for that.
+    if p.ice.has_way() || p.dtls.state != .Connecting { for d in move p.dtls.take_out() {
+        p.sent = (p.sent.0 + 1, p.sent.1 + d.len())
+        let _ = p.ice.carry(move d)
+    } }
+    if p.dtls.state is .Closed | .Failed { p.sctp.stop(p.dtls.why) }
+    for n in p.sctp.take_news() { p.hear_sctp(n, now) }
+    for f in move std.mem.take(mut p.ice.found) {
+        p.ice.known.push(f.clone())
+        p.news.push(.Found(f))
+    }
+    if std.mem.replace(mut p.ice.has_gathered, false) { p.news.push(.Gathered) }
+    let now_is = (p.ice.state, p.dtls.state)
+    if p.ice.chosen is .Some(k) {
+        let way = (p.ice.ways[k].via, p.ice.ways[k].to, p.ice.ways[k].number)
+        if p.way != .Some(way) {
+            p.way = .Some(way)
+            p.news.push(.Way { is_relayed: way.0 != .Socket, is_six: !way.1.is_four(), number: way.2, port: way.1.port, priority: p.ice.ways[k].priority })
+        }
+    }
+    if p.told.0 != now_is.0 { p.news.push(.Ice(now_is.0)) }
+    if p.told.1 != now_is.1 { p.news.push(.Dtls(now_is.1)) }
+    p.told = now_is
+}
+
+// --- Channels -----------------------------------------------------------------------------------
+
+/// A channel of this side, on a stream that nobody uses. Even numbers are the client's, and odd ones the server's. `is_agreed`: the other side makes it, too.
+pub fn Peer.add_channel(mut p: Peer, stream: u16, label: str, protocol: str, is_loose: bool, more: u32, life: u32, is_agreed: bool, now: f64) {
+    if p.channel(stream) is .Some(_) { return }
+    p.channels.push(Channel { stream, label: label.clone(), protocol: protocol.clone(), is_loose, more, life, is_agreed, is_open: false, is_known: is_agreed, ends: (false, false) })
+    if p.sctp.is_open() { p.open_channel(p.channels.len() - 1) }
+    p.flow(now)
+}
+
+priv fn Peer.channel(p: Peer, stream: u16) -> Option<u64> { p.channels.find_index({ c => c.stream == stream }) }
+
+priv fn Peer.open_channel(mut p: Peer, k: u64) {
+    if p.channels[k].is_open { return }
+    p.channels[k].is_open = true
+    let (stream, more, life) = (p.channels[k].stream, p.channels[k].more, p.channels[k].life)
+    if !p.channels[k].is_agreed {
+        let (label, protocol, m): (Vec<u8>, Vec<u8>, Vec<u8>) = ([], [], [3])
+        label.push_str(p.channels[k].label)
+        protocol.push_str(p.channels[k].protocol)
+        m.push((if p.channels[k].is_loose { 0x80u8 } else { 0 }) | if more != FOREVER { 1 } else if life != FOREVER { 2 } else { 0 })
+        // How much it matters: like all others.
+        m.push_u16_be(256)
+        m.push_u32_be(if more != FOREVER { more } else if life != FOREVER { life } else { 0 })
+        m.push_u16_be(label.len().to_u16())
+        m.push_u16_be(protocol.len().to_u16())
+        m.push_bytes(label)
+        m.push_bytes(protocol)
+        p.sctp.send(stream, CONTROL, move m, false, FOREVER, std.f64.INFINITY)
+    }
+    p.news.push(.Opened(stream))
+}
+
+/// Sends a message. Scripts take care that it isn't larger than the other side wants.
+pub fn Peer.send(mut p: Peer, stream: u16, is_text: bool, move data: Vec<u8>, now: f64) {
+    let data = data
+    let k = p.channel(stream) ?? return
+    let is_empty = data.is_empty()
+    // An empty message can't be sent, so it is one of another kind.
+    if is_empty { data = [0] }
+    let kind = if is_text { if is_empty { NO_TEXT } else { TEXT_IS } } else if is_empty { NO_BYTES } else { BYTES_ARE }
+    // As long as the other side doesn't know the channel, nothing may overtake what tells of it.
+    let (is_loose, more, life) = (p.channels[k].is_loose && p.channels[k].is_known, p.channels[k].more, p.channels[k].life)
+    p.sctp.send(stream, kind, move data, is_loose, more, if life == FOREVER { std.f64.INFINITY } else { now + life.to_f64() })
+    p.stirs = true
+}
+
+/// Closes a channel, once everything that waits is out.
+pub fn Peer.end_channel(mut p: Peer, stream: u16, now: f64) {
+    let k = p.channel(stream) ?? return
+    if !p.sctp.is_open() {
+        let _ = p.channels.try_remove(k)
+        return p.news.push(.Ended(stream))
+    }
+    if !p.channels[k].ends.0 {
+        p.channels[k].ends.0 = true
+        p.sctp.end(stream)
+    }
+    p.flow(now)
+}
+
+priv fn Peer.hear_sctp(mut p: Peer, n: SctpNews, now: f64) {
+    match n {
+        .Open => {
+            p.news.push(.Joined)
+            for k in 0..p.channels.len() { p.open_channel(k) }
+        }
+        .Message { stream, kind, data } => {
+            if kind == CONTROL { return p.control(stream, data) }
+            let k = p.channel(stream) ?? return
+            p.channels[k].is_known = true
+            if kind is TEXT_IS | BYTES_ARE | NO_TEXT | NO_BYTES { p.news.push(.Message { stream, is_text: kind is TEXT_IS | NO_TEXT, data: if kind is NO_TEXT | NO_BYTES { [] } else { data.clone() } }) }
+        }
+        .Went { stream, size } => p.news.push(.Went { stream, size })
+        // Whoever hears that the other side is through ends its own side, too.
+        .Ended(stream) => {
+            let k = p.channel(stream) ?? return
+            p.channels[k].ends.1 = true
+            if !p.channels[k].ends.0 {
+                p.channels[k].ends.0 = true
+                p.news.push(.Ending(stream))
+                p.sctp.end(stream)
+            }
+            p.forget(k)
+        }
+        .Stopped(stream) => if p.channels.find_index({ c => c.stream == stream && c.ends.0 }) is .Some(k) {
+            p.channels[k].ends = (true, p.channels[k].ends.1)
+            p.channels[k].is_open = false
+            p.forget(k)
+        }
+        .Closed(why) => {
+            p.channels = []
+            p.news.push(.Over(why.clone()))
+        }
+    }
+}
+
+/// Both sides are through with a channel.
+priv fn Peer.forget(mut p: Peer, k: u64) {
+    if !p.channels[k].ends.1 || p.channels[k].is_open { return }
+    p.news.push(.Ended(p.channels[k].stream))
+    let _ = p.channels.try_remove(k)
+}
+
+/// What the other side says about a channel: that it made one, or that it knows of ours.
+priv fn Peer.control(mut p: Peer, stream: u16, m: [u8]) {
+    if m.len == 1 && m[0] == 2 {
+        if p.channel(stream) is .Some(k) { p.channels[k].is_known = true }
+        return
+    }
+    if m.len < 12 || m[0] != 3 || p.channel(stream) is .Some(_) { return }
+    let (kind, how) = (m[1] & 0x7F, std.bytes.load_u32_be(m, 4))
+    let label_end = 12 + std.bytes.load_u16_be(m, 8).to_u64()
+    let end = label_end + std.bytes.load_u16_be(m, 10).to_u64()
+    if end > m.len { return }
+    let (label, protocol) = (std.text.from_utf8_lossy(m[12..label_end]), std.text.from_utf8_lossy(m[label_end..end]))
+    let (is_loose, more, life) = (m[1] & 0x80 != 0, if kind == 1 { how } else { FOREVER }, if kind == 2 { how } else { FOREVER })
+    p.channels.push(Channel { stream, label: label.clone(), protocol: protocol.clone(), is_loose, more, life, is_agreed: false, is_open: true, is_known: true, ends: (false, false) })
+    p.sctp.send(stream, CONTROL, [2], false, FOREVER, std.f64.INFINITY)
+    p.news.push(.Channel { stream, label, protocol, is_loose, more, life })
+}

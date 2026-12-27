@@ -1,0 +1,899 @@
+/// SCTP as data channels use it inside of DTLS (RFC 9260, 8261, 3758, 6525): messages on many streams, each of which gets there whole, in its
+/// order or not, or is given up after so many tries or so much time if its sender wants that.
+namespace rtc
+
+/// What the channels hear of it.
+pub enum SctpNews {
+    Open
+    Message { stream: u16, kind: u32, data: Vec<u8> }
+    /// The other side sends nothing more on this stream.
+    Ended(u16)
+    /// The other side knows that we don't.
+    Stopped(u16)
+    /// So many bytes of what waited went off.
+    Went { stream: u16, size: u64 }
+    Closed(str)
+}
+
+@derive(Copy, Eq)
+priv enum SctpState { New, Asks, Echoes, Open, Closed }
+
+/// A message that waits, and how much of it went.
+priv struct Letters { kind: u32, data: Vec<u8>, at: u64, is_loose: bool, most: u32, until: f64, number: u64 }
+
+/// What goes out on one stream.
+priv struct Lane { stream: u16, ssn: u16, queue: std.VecDeque<Letters>, went: u64, ends: bool }
+
+@derive(Copy, Eq)
+priv enum Fate { Away, There, Lost, Dropped }
+
+/// A piece on its way, as it is in a packet. Its number is `Sctp.first` and its place among those in `Sctp.sent`.
+priv struct Sent {
+    d: Vec<u8>
+    stream: u16
+    ssn: u16
+    is_loose: bool
+    /// The message that it is of.
+    number: u64
+    fate: Fate
+    /// When it went last, how often it did, and as the how manyth of all.
+    at: f64
+    tries: u32
+    turn: u64
+    /// How often the other side said that it got later ones and not this.
+    missed: u32
+    /// After that many tries, or then, nobody wants it any more.
+    most: u32
+    until: f64
+}
+
+/// A piece that came.
+priv struct Came { tsn: u32, flags: u8, stream: u16, ssn: u16, kind: u32, data: Vec<u8>, is_given: bool }
+
+/// Streams that the other side is asked to forget, by which question, and when that goes out again.
+priv struct Reset { number: u32, last: u32, streams: Vec<u16>, again: f64 }
+
+pub struct Sctp {
+    /// The number of the port over there. It stands for nothing, but has to be right.
+    port: u16
+    here_port: u16
+    state: SctpState
+    here: u32
+    there: u32
+    /// What comes back with the answer to the first question.
+    cookie: Vec<u8>
+    /// Whether the other side knows how to give up messages.
+    forgets: bool
+    /// When the question of the handshake, or everything that nobody confirmed, goes again.
+    again: f64
+
+    // --- Out
+    lanes: Vec<Lane>
+    /// The lane that is next, and the one whose message isn't out as a whole yet.
+    turn: u64
+    begun: Option<u16>
+    letters: u64
+    sent: Vec<Sent>
+    /// So many in front of `sent` are done with.
+    gone: u64
+    /// The number of the first after those.
+    first: u32
+    sends: u64
+    /// Bytes on their way, how many there may be, and how many the other side has room for.
+    flight: u64
+    window: u64
+    calm: u64
+    partial: u64
+    room: u64
+    /// Until this one is confirmed, one loss is as good as many.
+    mends: Option<u32>
+    trip: Option<(f64, f64)>
+    rto: f64
+    /// When to say again what was given up.
+    skips: f64
+    /// Resets: our number of the next question, the one that is out, and the last of the other side with its answer.
+    reset: Option<Reset>
+    resets: u32
+    asked: Option<(u32, u32)>
+    /// A reset of the other side for which something has to come first.
+    waits: Option<(u32, u32, Vec<u16>)>
+
+    // --- In
+    /// Everything up to this number came, and these beyond it.
+    came: u32
+    islands: Vec<(u32, u32)>
+    parts: Vec<Came>
+    held: u64
+    /// How many of `parts` are handed out already.
+    given: u64
+    /// The next message of each stream.
+    turns: Map<u16, u16>
+    /// Packets that nobody confirmed, and until when that can wait.
+    unsaid: u32
+    ack: f64
+    /// Those that came twice.
+    twice: Vec<u32>
+
+    /// Chunks that go with the next packet.
+    asides: Vec<Vec<u8>>
+    out: Vec<Vec<u8>>
+    news: Vec<SctpNews>
+}
+
+priv const DATA_IS: u8 = 0
+priv const INIT: u8 = 1
+priv const INIT_ACK: u8 = 2
+priv const SACK: u8 = 3
+priv const HEARTBEAT: u8 = 4
+priv const HEARTBEAT_ACK: u8 = 5
+priv const ABORT: u8 = 6
+priv const SHUTDOWN: u8 = 7
+priv const SHUTDOWN_ACK: u8 = 8
+priv const COOKIE_ECHO: u8 = 10
+priv const COOKIE_ACK: u8 = 11
+priv const SHUTDOWN_COMPLETE: u8 = 14
+priv const RE_CONFIG: u8 = 130
+priv const FORWARD_TSN: u8 = 192
+
+/// The flags of a piece: the last of its message, the first, and that no order counts.
+priv const ENDS: u8 = 1
+priv const BEGINS: u8 = 2
+priv const LOOSE: u8 = 4
+
+/// A packet with everything around it still fits through every network, TURN servers included. So much of a message goes in one.
+priv const PACKET: u64 = 1191
+priv const PIECE: u64 = 1160
+/// What is kept until the rest of it is there, and what each piece counts for besides its bytes.
+priv const HOLDS: u64 = 4_194_304
+priv const COUNTS: u64 = 96
+/// More packets than that in a row don't fit into what systems keep for a program that is busy.
+priv const MOST_AT_ONCE: u32 = 64
+/// Holes in what came.
+priv const MOST_ISLANDS: u64 = 500
+priv const ACK_LATER: f64 = 40.0
+priv const RTO_FIRST: f64 = 500.0
+priv const RTO_LEAST: f64 = 400.0
+priv const RTO_MOST: f64 = 8000.0
+
+pub fn Sctp.new(here_port: u16, port: u16, mut dice: Dice) -> Sctp {
+    let first = dice.number()
+    Sctp {
+        port, here_port, state: .New, here: std.num.max(dice.number(), 1), there: 0, cookie: [], forgets: false, again: std.f64.INFINITY, lanes: [], turn: 0, begun: .None, letters: 0, sent: [], gone: 0, first,
+        sends: 0, flight: 0, window: 10 * PACKET, calm: std.u64.MAX, partial: 0, room: 0, mends: .None, trip: .None, rto: RTO_FIRST, skips: 0.0, reset: .None, resets: first, asked: .None, waits: .None, came: 0,
+        islands: [], parts: [], held: 0, given: 0, turns: Map.new(), unsaid: 0, ack: std.f64.INFINITY, twice: [], asides: [], out: [], news: [],
+    }
+}
+
+/// Whether a number comes after another one. They go around.
+priv fn is_after(a: u32, b: u32) -> bool { a != b && a.wrapping_sub(b) < 0x8000_0000 }
+
+// --- Packets ------------------------------------------------------------------------------------
+
+priv fn chunk(kind: u8, flags: u8, body: [u8]) -> Vec<u8> {
+    let c: Vec<u8> = Vec.with_capacity(body.len + 8)
+    c.push(kind)
+    c.push(flags)
+    c.push_u16_be((body.len + 4).to_u16())
+    c.push_bytes(body)
+    while c.len() % 4 != 0 { c.push(0) }
+    c
+}
+
+priv fn Sctp.packet(s: Sctp, tag: u32) -> Vec<u8> {
+    let p: Vec<u8> = Vec.with_capacity(PACKET)
+    p.push_u16_be(s.here_port)
+    p.push_u16_be(s.port)
+    p.push_u32_be(tag)
+    p.push_u32_be(0)
+    p
+}
+
+priv fn Sctp.post(mut s: Sctp, move p: Vec<u8>) {
+    let p = p
+    let sum = std.hash.crc32c(p)
+    std.bytes.store_u32_le_slice(mut p, 8, sum)
+    s.out.push(move p)
+}
+
+/// How this side introduces itself. The answer has the cookie as well.
+priv fn Sctp.about(s: Sctp, cookie: [u8]) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_u32_be(s.here)
+    b.push_u32_be(HOLDS.to_u32())
+    b.push_u16_be(65535)
+    b.push_u16_be(65535)
+    b.push_u32_be(s.first)
+    // It can give up messages and reset streams.
+    b.push_bytes([0xC0, 0, 0, 4, 0x80, 8, 0, 6, RE_CONFIG, FORWARD_TSN, 0, 0])
+    if cookie.len > 0 {
+        b.push_u16_be(7)
+        b.push_u16_be((cookie.len + 4).to_u16())
+        b.push_bytes(cookie)
+    }
+    b
+}
+
+/// Begins. Both sides do.
+pub fn Sctp.connect(mut s: Sctp, now: f64) {
+    if s.state != .New { return }
+    s.state = .Asks
+    s.greet(now)
+}
+
+priv fn Sctp.greet(mut s: Sctp, now: f64) {
+    let is_first = s.state == .Asks
+    let p = s.packet(if is_first { 0 } else { s.there })
+    p.append_move(if is_first { chunk(INIT, 0, s.about([])) } else { chunk(COOKIE_ECHO, 0, s.cookie) })
+    s.post(move p)
+    s.again = now + s.rto
+}
+
+/// Ends it, and says so.
+pub fn Sctp.close(mut s: Sctp) {
+    if s.state is .Echoes | .Open {
+        let p = s.packet(s.there)
+        // The one who uses it wanted that.
+        p.append_move(chunk(ABORT, 0, [0, 12, 0, 16, 'C', 'l', 'o', 's', 'e', ' ', 'c', 'a', 'l', 'l', 'e', 'd']))
+        s.post(move p)
+    }
+    s.stop("")
+}
+
+fn Sctp.stop(mut s: Sctp, why: str) {
+    if s.state == .Closed { return }
+    s.state = .Closed
+    s.news.push(.Closed(why.clone()))
+    s.sent = []
+    s.lanes = []
+    s.parts = []
+}
+
+pub fn Sctp.take_out(mut s: Sctp) -> Vec<Vec<u8>> { std.mem.take(mut s.out) }
+
+pub fn Sctp.take_news(mut s: Sctp) -> Vec<SctpNews> { std.mem.take(mut s.news) }
+
+pub fn Sctp.is_open(s: Sctp) -> bool { s.state == .Open }
+
+// --- Out ----------------------------------------------------------------------------------------
+
+/// Sends a message: after so many tries more (`std.u32.MAX`: as many as it takes), or then, nobody wants it any more.
+pub fn Sctp.send(mut s: Sctp, stream: u16, kind: u32, move data: Vec<u8>, is_loose: bool, more: u32, until: f64) {
+    if s.state == .Closed || data.is_empty() { return }
+    let k = s.lanes.find_index({ l => l.stream == stream }) ?? {
+        s.lanes.push(Lane { stream, ssn: 0, queue: std.VecDeque.new(), went: 0, ends: false })
+        s.lanes.len() - 1
+    }
+    if s.lanes[k].ends { return }
+    s.letters += 1
+    s.lanes[k].queue.push_back(Letters { kind, data: move data, at: 0, is_loose, most: more.saturating_add(1), until, number: s.letters })
+}
+
+/// Nothing more comes on this stream, once everything that waits is out.
+pub fn Sctp.end(mut s: Sctp, stream: u16) {
+    if s.state == .Closed { return }
+    if s.lanes.find_index({ l => l.stream == stream }) is .Some(k) { s.lanes[k].ends = true } else { s.lanes.push(Lane { stream, ssn: 0, queue: std.VecDeque.new(), went: 0, ends: true }) }
+}
+
+/// The next piece of a message, if there is one. Messages of several streams take turns, but the pieces of one stay together.
+priv fn Sctp.cut(mut s: Sctp, now: f64) -> Option<Sent> {
+    for _ in 0..s.lanes.len() {
+        if s.turn >= s.lanes.len() { s.turn = 0 }
+        let k = if s.begun is .Some(x) { s.lanes.find_index({ l => l.stream == x }) ?? s.turn } else { s.turn }
+        // Too late for those.
+        while s.lanes[k].queue.front() is .Some(m) && m.at == 0 && m.until < now && s.forgets { if s.lanes[k].queue.pop_front() is .Some(x) { s.lanes[k].went += x.data.len() } }
+        let m = s.lanes[k].queue.pop_front() ?? {
+            s.turn += 1
+            continue
+        }
+        let n = std.num.min(m.data.len() - m.at, PIECE)
+        let (begins, ends) = (m.at == 0, m.at + n == m.data.len())
+        let (stream, ssn) = (s.lanes[k].stream, s.lanes[k].ssn)
+        let b: Vec<u8> = Vec.with_capacity(n + 16)
+        b.push_u32_be(s.first.wrapping_add((s.sent.len() - s.gone).to_u32()))
+        b.push_u16_be(stream)
+        b.push_u16_be(if m.is_loose { 0 } else { ssn })
+        b.push_u32_be(m.kind)
+        b.push_bytes(m.data[m.at..m.at + n])
+        let flags = (if begins { BEGINS } else { 0 }) | (if ends { ENDS } else { 0 }) | (if m.is_loose { LOOSE } else { 0 })
+        let x = Sent {
+            d: chunk(DATA_IS, flags, b), stream, ssn, is_loose: m.is_loose, number: m.number, fate: .Away, at: now, tries: 0, turn: 0, missed: 0, most: if s.forgets { m.most } else { std.u32.MAX },
+            until: if s.forgets { m.until } else { std.f64.INFINITY },
+        }
+        s.lanes[k].went += n
+        s.begun = if ends { .None } else { .Some(stream) }
+        if ends {
+            if !m.is_loose { s.lanes[k].ssn = ssn.wrapping_add(1) }
+            s.turn = k + 1
+        } else {
+            m.at += n
+            s.lanes[k].queue.push_front(move m)
+        }
+        return .Some(x)
+    }
+    .None
+}
+
+/// How much a piece counts for: many small ones are a lot, too.
+priv fn Sent.size(x: Sent) -> u64 { x.d.len() }
+
+/// Notes that a piece goes out.
+priv fn Sctp.goes(mut s: Sctp, i: u64, now: f64) {
+    s.sends += 1
+    s.sent[i].fate = .Away
+    s.sent[i].at = now
+    s.sent[i].tries += 1
+    s.sent[i].turn = s.sends
+    s.sent[i].missed = 0
+    let size = s.sent[i].size()
+    s.flight += size
+    s.room = s.room.saturating_sub(size)
+    if s.again == std.f64.INFINITY { s.again = now + s.rto }
+}
+
+/// Nobody wants the message any more that this piece is of.
+priv fn Sctp.drop_letter(mut s: Sctp, i: u64) {
+    let number = s.sent[i].number
+    let (a, b) = (i, i)
+    while a > s.gone && s.sent[a - 1].number == number { a -= 1 }
+    while b < s.sent.len() && s.sent[b].number == number { b += 1 }
+    for k in a..b {
+        if s.sent[k].fate == .Away { s.flight -= s.sent[k].size() }
+        if s.sent[k].fate != .There { s.sent[k].fate = .Dropped }
+    }
+    // The rest of it may still wait.
+    for l in mut s.lanes { if l.queue.front() is .Some(m) && m.number == number { if l.queue.pop_front() is .Some(x) {
+        l.went += x.data.len() - x.at
+        if !x.is_loose { l.ssn = l.ssn.wrapping_add(1) }
+        s.begun = .None
+    } } }
+    s.skips = 0.0
+}
+
+/// Tells the other side not to wait for what was given up.
+priv fn Sctp.skip(mut s: Sctp, now: f64) {
+    if s.gone == s.sent.len() || s.sent[s.gone].fate != .Dropped || s.skips > now { return }
+    s.skips = now + s.rto
+    let (n, last): (u64, Vec<(u16, u16)>) = (0, [])
+    while s.gone + n < s.sent.len() && s.sent[s.gone + n].fate is .Dropped | .There {
+        let x = s.sent[s.gone + n].stream
+        let ssn = s.sent[s.gone + n].ssn
+        if s.sent[s.gone + n].fate == .Dropped && !s.sent[s.gone + n].is_loose {
+            if last.find_index({ l => l.0 == x }) is .Some(k) { last[k].1 = ssn } else if last.len() < 200 { last.push((x, ssn)) } else { break }
+        }
+        n += 1
+    }
+    let b: Vec<u8> = []
+    b.push_u32_be(s.first.wrapping_add((n - 1).to_u32()))
+    for (stream, ssn) in last {
+        b.push_u16_be(stream)
+        b.push_u16_be(ssn)
+    }
+    s.asides.push(chunk(FORWARD_TSN, 0, b))
+}
+
+/// Asks the other side to forget the streams that have ended.
+priv fn Sctp.ask_reset(mut s: Sctp, now: f64) {
+    if s.reset is .None {
+        let streams = [l.stream for l in s.lanes if l.ends && l.queue.is_empty()]
+        if streams.is_empty() { return }
+        // One question takes no more than fits in a packet.
+        streams.truncate(400)
+        s.reset = .Some(Reset { number: s.resets, last: s.first.wrapping_add((s.sent.len() - s.gone).to_u32()).wrapping_sub(1), streams: move streams, again: now })
+        s.resets = s.resets.wrapping_add(1)
+    }
+    if s.reset is .Some(r) && r.again <= now {
+        let b: Vec<u8> = []
+        b.push_u16_be(13)
+        b.push_u16_be((16 + 2 * r.streams.len()).to_u16())
+        b.push_u32_be(r.number)
+        b.push_u32_be(if s.asked is .Some(a) { a.0 } else { 0 })
+        b.push_u32_be(r.last)
+        for x in r.streams { b.push_u16_be(x) }
+        s.asides.push(chunk(RE_CONFIG, 0, b))
+        s.reset = .Some(Reset { again: now + s.rto, ..r.clone() })
+    }
+}
+
+/// What came, for the other side.
+priv fn Sctp.report(mut s: Sctp) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_u32_be(s.came)
+    b.push_u32_be((HOLDS - std.num.min(s.held, HOLDS)).to_u32())
+    let (n, twice) = (std.num.min(s.islands.len(), 250), std.num.min(s.twice.len(), 20))
+    b.push_u16_be(n.to_u16())
+    b.push_u16_be(twice.to_u16())
+    for i in 0..n {
+        b.push_u16_be(s.islands[i].0.wrapping_sub(s.came).to_u16())
+        b.push_u16_be(s.islands[i].1.wrapping_sub(s.came).to_u16())
+    }
+    for i in 0..twice { b.push_u32_be(s.twice[i]) }
+    s.twice = []
+    s.unsaid = 0
+    s.ack = std.f64.INFINITY
+    chunk(SACK, 0, b)
+}
+
+/// Sends what there is, as far as the network and the other side take it.
+pub fn Sctp.pump(mut s: Sctp, now: f64) {
+    if s.state != .Open { return }
+    let next = s.gone
+    // What the other side confirms of these makes it go on.
+    for _ in 0..MOST_AT_ONCE {
+        s.skip(now)
+        // For the streams that have just run dry.
+        s.ask_reset(now)
+        let p = s.packet(s.there)
+        let is_due = s.unsaid >= 2 || s.ack <= now
+        if is_due { p.append_move(s.report()) }
+        while !s.asides.is_empty() && p.len() + s.asides[0].len() <= PACKET { if s.asides.try_remove(0) is .Some(c) { p.append_move(c.clone()) } }
+        // First what got lost, then what is new.
+        while next < s.sent.len() {
+            if s.sent[next].fate == .Lost {
+                if s.sent[next].tries >= s.sent[next].most || s.sent[next].until < now {
+                    s.drop_letter(next)
+                    s.skip(now)
+                    continue
+                }
+                if p.len() + s.sent[next].d.len() > PACKET || s.flight > 0 && s.flight + s.sent[next].size() > s.window { break }
+                p.push_bytes(s.sent[next].d)
+                s.goes(next, now)
+            }
+            next += 1
+        }
+        if next == s.sent.len() {
+            // Something always is on its way, or nobody would hear that there is room again.
+            while s.next_size() is .Some(n) && p.len() + n <= PACKET && (s.flight == 0 || s.flight + n <= s.window && s.room >= n) {
+                let x = s.cut(now) ?? break
+                p.push_bytes(x.d)
+                s.sent.push(move x)
+                s.goes(s.sent.len() - 1, now)
+                next = s.sent.len()
+            }
+        }
+        if p.len() == 12 { break }
+        // What came can be confirmed along with it.
+        if !is_due && s.unsaid > 0 && p.len() + 200 <= PACKET { p.append_move(s.report()) }
+        s.post(move p)
+    }
+    for i in 0..s.lanes.len() {
+        let size = std.mem.replace(mut s.lanes[i].went, 0)
+        if size > 0 { s.news.push(.Went { stream: s.lanes[i].stream, size }) }
+    }
+}
+
+/// How much room the next piece takes.
+priv fn Sctp.next_size(s: Sctp) -> Option<u64> {
+    for i in 0..s.lanes.len() {
+        let k = (s.turn + i) % s.lanes.len()
+        if s.begun is .Some(x) && s.lanes[k].stream != x { continue }
+        if s.lanes[k].queue.front() is .Some(m) { return .Some((std.num.min(m.data.len() - m.at, PIECE) + 19) / 4 * 4) }
+    }
+    .None
+}
+
+/// What is due by now.
+pub fn Sctp.tick(mut s: Sctp, now: f64) {
+    if s.again <= now {
+        s.rto = (s.rto * 2.0).min(RTO_MOST)
+        s.again = std.f64.INFINITY
+        if s.state is .Asks | .Echoes { return s.greet(now) }
+        if s.state != .Open { return }
+        // Nobody confirmed anything for a while. Everything counts as lost, and it begins slowly again.
+        s.calm = std.num.max(s.window / 2, 4 * PACKET)
+        s.window = PACKET
+        s.partial = 0
+        s.mends = .None
+        s.flight = 0
+        // The other side may forget what it had when all the rest is there.
+        let is_stuck = true
+        for i in s.gone..s.sent.len() { if s.sent[i].fate != .There { is_stuck = false } }
+        for i in s.gone..s.sent.len() { if s.sent[i].fate == .Away || is_stuck { s.sent[i].fate = .Lost } }
+    }
+    s.pump(now)
+}
+
+pub fn Sctp.next(s: Sctp) -> f64 {
+    if s.state is .New | .Closed { return std.f64.INFINITY }
+    let at = s.again.min(s.ack)
+    if s.reset is .Some(r) { at = at.min(r.again) }
+    if s.gone < s.sent.len() && s.sent[s.gone].fate == .Dropped { at = at.min(s.skips) }
+    at
+}
+
+// --- In -----------------------------------------------------------------------------------------
+
+/// A packet. DTLS has checked already that nobody changed it.
+pub fn Sctp.hear(mut s: Sctp, d: [u8], now: f64) {
+    if d.len < 16 || s.state == .Closed { return }
+    let tag = std.bytes.load_u32_be(d, 4)
+    // The first question has none yet.
+    if tag != s.here && !(d[12] == INIT && tag == 0) && !(d[12] == ABORT && d[13] & 1 != 0) { return }
+    let (at, brings): (u64, bool) = (12, false)
+    while at + 4 <= d.len && s.state != .Closed {
+        let (kind, flags, size) = (d[at], d[at + 1], std.bytes.load_u16_be(d, at + 2).to_u64())
+        if size < 4 || at + size > d.len { break }
+        if kind == DATA_IS { brings = true }
+        s.chunk_in(kind, flags, d[at + 4..at + size], now)
+        at += (size + 3) / 4 * 4
+    }
+    if brings && s.state == .Open {
+        s.unsaid += 1
+        if s.ack == std.f64.INFINITY { s.ack = now + ACK_LATER }
+    }
+    s.settle_waits()
+    s.pump(now)
+}
+
+priv fn Sctp.chunk_in(mut s: Sctp, kind: u8, flags: u8, b: [u8], now: f64) {
+    match kind {
+        INIT => if b.len >= 16 {
+            let (tag, forgets) = (std.bytes.load_u32_be(b, 0), knows_forgetting(b))
+            if tag == 0 { return }
+            // All that has to be known later goes there and back.
+            let cookie: Vec<u8> = []
+            cookie.push_bytes(b[..8])
+            cookie.push_bytes(b[12..16])
+            cookie.push(if forgets { 1 } else { 0 })
+            let p = s.packet(tag)
+            p.append_move(chunk(INIT_ACK, 0, s.about(cookie)))
+            s.post(move p)
+        }
+        INIT_ACK => if s.state == .Asks && b.len >= 16 {
+            let at: u64 = 16
+            while at + 4 <= b.len {
+                let (what, size) = (std.bytes.load_u16_be(b, at), std.bytes.load_u16_be(b, at + 2).to_u64())
+                if size < 4 || at + size > b.len { break }
+                // It has to go back in one packet.
+                if what == 7 && size < 4096 { s.cookie = b[at + 4..at + size].to_vec() }
+                at += (size + 3) / 4 * 4
+            }
+            if s.cookie.is_empty() { return }
+            s.meet(b, std.bytes.load_u32_be(b, 12), knows_forgetting(b))
+            s.state = .Echoes
+            s.rto = RTO_FIRST
+            s.greet(now)
+        }
+        COOKIE_ECHO => if b.len == 13 && std.bytes.load_u32_be(b, 0) != 0 {
+            if s.state != .Open {
+                s.meet(b, std.bytes.load_u32_be(b, 8), b[12] == 1)
+                s.open()
+            }
+            if std.bytes.load_u32_be(b, 0) == s.there { s.asides.push(chunk(COOKIE_ACK, 0, [])) }
+        }
+        COOKIE_ACK => if s.state == .Echoes { s.open() }
+        DATA_IS => if s.state == .Open && b.len > 12 { s.take(flags, b) }
+        SACK => if s.state == .Open && b.len >= 12 { s.confirm(b, now) }
+        FORWARD_TSN => if s.state == .Open && b.len >= 4 { s.pass_over(b) }
+        RE_CONFIG => if s.state == .Open { s.config(b, now) }
+        HEARTBEAT => if s.asides.len() < 20 { s.asides.push(chunk(HEARTBEAT_ACK, 0, b)) }
+        ABORT => s.stop(if b.len >= 4 { reason_of(b) } else { "the other side gave up" })
+        SHUTDOWN => {
+            let p = s.packet(s.there)
+            p.append_move(chunk(SHUTDOWN_ACK, 0, []))
+            s.post(move p)
+        }
+        SHUTDOWN_COMPLETE => s.stop("")
+        _ => {}
+    }
+}
+
+/// Why the other side ended it.
+priv fn reason_of(b: [u8]) -> str {
+    let (cause, size) = (std.bytes.load_u16_be(b, 0), std.bytes.load_u16_be(b, 2).to_u64())
+    let said = if size > 4 && size <= b.len { std.text.from_utf8_lossy(b[4..size]) } else { "" }
+    if cause == 12 { "User-Initiated Abort, reason=$said" } else { "Abort with cause $cause" }
+}
+
+/// Whether the parameters of an introduction say that messages can be given up.
+priv fn knows_forgetting(b: [u8]) -> bool {
+    let at: u64 = 16
+    while at + 4 <= b.len {
+        let size = std.bytes.load_u16_be(b, at + 2).to_u64()
+        if std.bytes.load_u16_be(b, at) == 0xC000 { return true }
+        if size < 4 { return false }
+        at += (size + 3) / 4 * 4
+    }
+    false
+}
+
+/// Notes who the other side is.
+priv fn Sctp.meet(mut s: Sctp, b: [u8], tsn: u32, forgets: bool) {
+    s.there = std.bytes.load_u32_be(b, 0)
+    s.room = std.bytes.load_u32_be(b, 4).to_u64()
+    s.calm = std.num.max(s.room, 4 * PACKET)
+    s.came = tsn.wrapping_sub(1)
+    s.asked = .None
+    s.forgets = forgets
+}
+
+priv fn Sctp.open(mut s: Sctp) {
+    s.state = .Open
+    s.again = std.f64.INFINITY
+    s.rto = RTO_FIRST
+    s.news.push(.Open)
+}
+
+/// Measures how long the way there and back takes.
+priv fn Sctp.measure(mut s: Sctp, took: f64) {
+    let (mean, off) = s.trip ?? (took, took / 2.0)
+    if s.trip is .Some(_) {
+        off = off * 0.75 + (mean - took).abs() * 0.25
+        mean = mean * 0.875 + took * 0.125
+    }
+    s.trip = .Some((mean, off))
+    s.rto = (mean + 4.0 * off).max(RTO_LEAST).min(RTO_MOST)
+}
+
+/// The other side says what it has.
+priv fn Sctp.confirm(mut s: Sctp, b: [u8], now: f64) {
+    let (upto, room, n) = (std.bytes.load_u32_be(b, 0), std.bytes.load_u32_be(b, 4).to_u64(), std.bytes.load_u16_be(b, 8).to_u64())
+    let done = upto.wrapping_sub(s.first).wrapping_add(1).to_u64()
+    // An older one that came late, or one about something that never went.
+    if done > s.sent.len() - s.gone || 12 + n * 4 > b.len { return }
+    let (was, got, latest, took) = (s.flight, 0u64, 0u64, -1.0f64)
+    let base = s.gone
+    // What is there: all up to a number, and islands behind that.
+    let spans: Vec<(u64, u64)> = [(base, base + done)]
+    for k in 0..n {
+        let (from, to) = (std.bytes.load_u16_be(b, 12 + k * 4).to_u64(), std.bytes.load_u16_be(b, 14 + k * 4).to_u64())
+        if from == 0 || to < from || base + done + to > s.sent.len() + 1 { break }
+        spans.push((base + done + from - 1, std.num.min(base + done + to, s.sent.len())))
+    }
+    for (from, to) in spans { for i in from..to {
+        if s.sent[i].fate is .Away | .Lost {
+            if s.sent[i].fate == .Away { s.flight -= s.sent[i].size() }
+            got += s.sent[i].size()
+            if s.sent[i].tries == 1 {
+                if s.sent[i].turn > latest { took = now - s.sent[i].at }
+                latest = std.num.max(latest, s.sent[i].turn)
+            }
+        }
+        s.sent[i].fate = .There
+    } }
+    if took >= 0.0 { s.measure(took) }
+    for i in base..base + done { s.sent[i].d = [] }
+    s.gone += done
+    s.first = upto.wrapping_add(1)
+    if s.gone > 64 && s.gone * 2 > s.sent.len() {
+        s.sent.retain({ x => !x.d.is_empty() })
+        s.gone = 0
+    }
+    // What went before something that is there now, and isn't there itself.
+    let is_lost = false
+    for i in s.gone..s.sent.len() {
+        if s.sent[i].fate != .Away || s.sent[i].turn >= latest { continue }
+        s.sent[i].missed += 1
+        if s.sent[i].missed < 3 { continue }
+        s.sent[i].fate = .Lost
+        s.flight -= s.sent[i].size()
+        is_lost = true
+    }
+    if s.mends is .Some(m) && !is_after(m, upto) { s.mends = .None }
+    if is_lost && s.mends is .None {
+        s.calm = std.num.max(s.window / 2, 4 * PACKET)
+        s.window = s.calm
+        s.partial = 0
+        s.mends = .Some(s.first.wrapping_add((s.sent.len() - s.gone).to_u32()).wrapping_sub(1))
+    } else if done > 0 && s.mends is .None && was + 2 * PACKET > s.window {
+        // All of the window was in use, and it wasn't too much.
+        if s.window <= s.calm { s.window += std.num.min(got, 2 * PACKET) } else {
+            s.partial += got
+            if s.partial >= s.window {
+                s.partial -= s.window
+                s.window += PACKET
+            }
+        }
+    }
+    s.room = room.saturating_sub(s.flight)
+    if s.gone == s.sent.len() { s.again = std.f64.INFINITY } else if done > 0 { s.again = now + s.rto }
+}
+
+/// A piece of a message.
+priv fn Sctp.take(mut s: Sctp, flags: u8, b: [u8]) {
+    let (tsn, size) = (std.bytes.load_u32_be(b, 0), b.len - 12)
+    if !s.note(tsn, size) { return }
+    let x = Came { tsn, flags, stream: std.bytes.load_u16_be(b, 4), ssn: std.bytes.load_u16_be(b, 6), kind: std.bytes.load_u32_be(b, 8), data: b[12..].to_vec(), is_given: false }
+    s.held += size + COUNTS
+    let k = s.parts.len()
+    while k > 0 && is_after(s.parts[k - 1].tsn, tsn) { k -= 1 }
+    if k == s.parts.len() { s.parts.push(move x) } else { s.parts.insert(k, move x) ?? () }
+    s.join(k)
+    s.tidy()
+}
+
+/// Whether a piece is new, and there is room for it.
+priv fn Sctp.note(mut s: Sctp, tsn: u32, size: u64) -> bool {
+    let is_next = tsn == s.came.wrapping_add(1)
+    if !is_after(tsn, s.came) || s.islands.any({ i => !is_after(i.0, tsn) && !is_after(tsn, i.1) }) {
+        if s.twice.len() < 20 { s.twice.push(tsn) }
+        s.unsaid += 2
+        return false
+    }
+    // Nothing is confirmed that isn't kept. The one that everything waits for always has room.
+    if s.held + size > (if is_next { HOLDS * 2 } else { HOLDS }) || tsn.wrapping_sub(s.came) > 65535 { return false }
+    if !is_next {
+        // The other side should know at once that something is missing.
+        s.unsaid += 2
+        let k = s.islands.len()
+        while k > 0 && is_after(s.islands[k - 1].0, tsn) { k -= 1 }
+        let after = k < s.islands.len() && s.islands[k].0 == tsn.wrapping_add(1)
+        if k > 0 && s.islands[k - 1].1.wrapping_add(1) == tsn {
+            s.islands[k - 1].1 = tsn
+            if after {
+                s.islands[k - 1].1 = s.islands[k].1
+                let _ = s.islands.try_remove(k)
+            }
+        } else if after { s.islands[k].0 = tsn } else {
+            if s.islands.len() >= MOST_ISLANDS { return false }
+            s.islands.insert(k, (tsn, tsn)) ?? ()
+        }
+        return true
+    }
+    s.reach(tsn)
+    true
+}
+
+/// Everything up to this number is there now, or never comes.
+priv fn Sctp.reach(mut s: Sctp, tsn: u32) {
+    s.came = tsn
+    let n: u64 = 0
+    while n < s.islands.len() && !is_after(s.islands[n].0, s.came.wrapping_add(1)) {
+        if is_after(s.islands[n].1, s.came) { s.came = s.islands[n].1 }
+        n += 1
+    }
+    if n > 0 { s.islands = s.islands[n..].to_vec() }
+}
+
+/// Where the message ends that a piece is of, if all is there from this piece on.
+priv fn Sctp.end_of(s: Sctp, k: u64) -> Option<u64> {
+    let i = k
+    while s.parts[i].flags & ENDS == 0 {
+        if i + 1 == s.parts.len() || s.parts[i + 1].tsn != s.parts[i].tsn.wrapping_add(1) || s.parts[i + 1].flags & BEGINS != 0 { return .None }
+        i += 1
+    }
+    .Some(i)
+}
+
+/// Hands out the message that a piece completes, and those of its stream that waited for that.
+priv fn Sctp.join(mut s: Sctp, k: u64) {
+    let b = s.end_of(k) ?? return
+    let a = k
+    while s.parts[a].flags & BEGINS == 0 {
+        if a == 0 || s.parts[a - 1].tsn != s.parts[a].tsn.wrapping_sub(1) || s.parts[a - 1].flags & ENDS != 0 { return }
+        a -= 1
+    }
+    if s.parts[a].flags & LOOSE != 0 { return s.give(a, b) }
+    let stream = s.parts[a].stream
+    if s.parts[a].ssn == (s.turns.get_cloned(stream) ?? 0) {
+        s.give(a, b)
+        s.go_on(stream, b + 1)
+    }
+}
+
+/// Hands out the messages of a stream whose turn it is. They are where they were sent, one behind the other.
+priv fn Sctp.go_on(mut s: Sctp, stream: u16, from: u64) {
+    let i = from
+    while i < s.parts.len() {
+        if s.parts[i].stream == stream && !s.parts[i].is_given && s.parts[i].flags & (BEGINS | LOOSE) == BEGINS && s.parts[i].ssn == (s.turns.get_cloned(stream) ?? 0) {
+            let b = s.end_of(i) ?? return
+            s.give(i, b)
+            i = b
+        }
+        i += 1
+    }
+}
+
+priv fn Sctp.give(mut s: Sctp, a: u64, b: u64) {
+    let (data, stream, kind) = (std.mem.take(mut s.parts[a].data), s.parts[a].stream, s.parts[a].kind)
+    s.held -= data.len() + COUNTS
+    s.parts[a].is_given = true
+    s.given += b + 1 - a
+    for i in a + 1..b + 1 {
+        s.held -= s.parts[i].data.len() + COUNTS
+        data.append_move(std.mem.take(mut s.parts[i].data))
+        s.parts[i].is_given = true
+    }
+    if s.parts[a].flags & LOOSE == 0 { let _ = s.turns.insert(stream, s.parts[a].ssn.wrapping_add(1)) }
+    s.news.push(.Message { stream, kind, data: move data })
+}
+
+/// Forgets the pieces that are handed out.
+priv fn Sctp.tidy(mut s: Sctp) {
+    while !s.parts.is_empty() && s.parts[s.parts.len() - 1].is_given {
+        let _ = s.parts.try_pop()
+        s.given -= 1
+    }
+    if s.given > 0 { s.parts.retain({ x => !x.is_given }) }
+    s.given = 0
+}
+
+/// The other side gave up some messages: nothing up to a number comes any more.
+priv fn Sctp.pass_over(mut s: Sctp, b: [u8]) {
+    s.unsaid += 2
+    let upto = std.bytes.load_u32_be(b, 0)
+    if !is_after(upto, s.came) || upto.wrapping_sub(s.came) > 65535 { return }
+    let k: u64 = 0
+    while k < s.islands.len() && !is_after(s.islands[k].0, upto) { k += 1 }
+    s.reach(if k > 0 && is_after(s.islands[k - 1].1, upto) { s.islands[k - 1].1 } else { upto })
+    let at: u64 = 4
+    while at + 4 <= b.len {
+        let (stream, ssn) = (std.bytes.load_u16_be(b, at), std.bytes.load_u16_be(b, at + 2))
+        at += 4
+        if ssn.wrapping_sub(s.turns.get_cloned(stream) ?? 0) >= 0x8000 { continue }
+        // Some before that one may be there as a whole, though.
+        for i in 0..s.parts.len() {
+            if s.parts[i].stream != stream || s.parts[i].is_given || s.parts[i].flags & (BEGINS | LOOSE) != BEGINS || ssn.wrapping_sub(s.parts[i].ssn) >= 0x8000 { continue }
+            if s.end_of(i) is .Some(e) { s.give(i, e) }
+        }
+        let _ = s.turns.insert(stream, ssn.wrapping_add(1))
+        s.go_on(stream, 0)
+    }
+    // Pieces of messages of which something is missing for good.
+    let i: u64 = 0
+    while i < s.parts.len() {
+        let e = i
+        while e + 1 < s.parts.len() && s.parts[e].flags & ENDS == 0 && s.parts[e + 1].tsn == s.parts[e].tsn.wrapping_add(1) && s.parts[e + 1].flags & BEGINS == 0 { e += 1 }
+        let (begins, ends) = (s.parts[i].flags & BEGINS != 0, s.parts[e].flags & ENDS != 0)
+        if !s.parts[i].is_given && (!begins && !is_after(s.parts[i].tsn.wrapping_sub(1), s.came) || !ends && !is_after(s.parts[e].tsn.wrapping_add(1), s.came)) { for x in i..e + 1 {
+            s.held -= s.parts[x].data.len() + COUNTS
+            s.parts[x].is_given = true
+            s.given += 1
+        } }
+        i = e + 1
+    }
+    s.tidy()
+}
+
+// --- Resets -------------------------------------------------------------------------------------
+
+/// Streams that end, and answers to what we said about ours.
+priv fn Sctp.config(mut s: Sctp, b: [u8], now: f64) {
+    let at: u64 = 0
+    while at + 8 <= b.len {
+        let (what, size) = (std.bytes.load_u16_be(b, at), std.bytes.load_u16_be(b, at + 2).to_u64())
+        if size < 8 || at + size > b.len { return }
+        let number = std.bytes.load_u32_be(b, at + 4)
+        if what == 16 && size >= 12 {
+            let result = std.bytes.load_u32_be(b, at + 8)
+            if s.reset is .Some(r) && r.number == number && result != 6 {
+                for x in r.streams {
+                    s.lanes.retain({ l => l.stream != x })
+                    s.news.push(.Stopped(x))
+                }
+                s.reset = .None
+            }
+        } else if what == 13 && size >= 16 {
+            if s.asked is .Some(a) && a.0 == number { s.answer(number, a.1) } else {
+                let streams = [std.bytes.load_u16_be(b, at + 16 + i * 2) for i in 0..(size - 16) / 2]
+                s.waits = .Some((number, std.bytes.load_u32_be(b, at + 12), move streams))
+                s.settle_waits()
+                // In progress.
+                if s.waits is .Some(_) { s.answer(number, 6) }
+            }
+        } else if what > 13 && what < 19 {
+            // Denied.
+            s.answer(number, 2)
+        }
+        at += (size + 3) / 4 * 4
+    }
+}
+
+priv fn Sctp.answer(mut s: Sctp, number: u32, result: u32) {
+    let b: Vec<u8> = [0, 16, 0, 12]
+    b.push_u32_be(number)
+    b.push_u32_be(result)
+    if s.asides.len() < 20 { s.asides.push(chunk(RE_CONFIG, 0, b)) }
+}
+
+/// Streams of the other side end once everything on them is there.
+priv fn Sctp.settle_waits(mut s: Sctp) {
+    let .Some((number, last, streams)) = s.waits.clone() else { return }
+    if is_after(last, s.came) { return }
+    s.waits = .None
+    s.asked = .Some((number, 1))
+    for x in streams {
+        let _ = s.turns.remove(x)
+        s.news.push(.Ended(x))
+    }
+    s.answer(number, 1)
+}

@@ -1,0 +1,232 @@
+/// Multicast DNS (RFC 6762): others in the same network ask where a name of `peers.blood` is, and pages here want to know where those of others are.
+/// As long as no page wants to talk with another browser, nobody listens here.
+namespace hemo
+
+struct Finder {
+    /// The socket, or -1.
+    fd: i32 = -1
+    asks: Vec<NameAsk> = []
+    /// What others have said without being asked: they do so when a name is new, and may take a second before they say it again.
+    heard: Vec<(str, rtc.Place)> = []
+}
+
+/// A page that waits for an address: `page.CallWish.Find`.
+struct NameAsk { page: u32, id: u32, ask: u32, name: str, port: u16, tries: u32, again: u64 }
+
+/// Where everybody listens: 224.0.0.251.
+priv const GROUP: std.sys.Ipv4Addr = std.sys.Ipv4Addr { addr: 0xE000_00FB }
+priv const NAMES_PORT: u16 = 5353
+/// Kinds of answers: an address of IPv4, one of IPv6, or whatever there is.
+priv const FOUR_AT: u16 = 1
+priv const SIX_AT: u16 = 28
+priv const ANY_KIND: u16 = 255
+priv const TRIES: u32 = 4
+
+/// Listens from now on, if nobody does yet.
+fn Browser.listen_names(mut b: Browser) needs { Machine } {
+    if b.finder.fd >= 0 { return }
+    let fd = std.sys.Net.socket(.V4, .Datagram) catch { _ => return }
+    let raw = std.os.into_raw(move fd)
+    // The system may have a service that listens there, too.
+    for what in [std.os.SO_REUSEADDR, std.os.SO_REUSEPORT] { if what != 0 { let _ = try std.os.Libc.setsockopt(raw, std.os.SOL_SOCKET, what, std.os.SockOpt { value: 1 }, 4) } }
+    // Who is farther away than this network must not get in: 255 steps, as others check.
+    let _ = try std.os.Libc.setsockopt(raw, 0, if std.os.linux() { 33 } else { 10 }, std.os.SockOpt { value: 255 }, 4)
+    let fd = std.os.from_raw(raw)
+    if (try std.sys.Net.bind(fd, std.sys.SocketAddr.v4(std.sys.Ipv4Addr { addr: 0 }, NAMES_PORT))) is .Err(_) { return std.sys.Net.close(move fd) ?? () }
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    for a in std.sys.Net.local_addrs() ?? [] { let _ = try std.sys.Net.join_multicast_v4(fd, GROUP, a) }
+    b.finder.fd = std.os.into_raw(move fd)
+}
+
+/// Nobody needs it any more.
+fn Browser.rest_names(mut b: Browser) needs { Machine } {
+    if b.finder.fd < 0 || !b.peers.sockets.is_empty() || !b.finder.asks.is_empty() { return }
+    b.unwatch(b.finder.fd)
+    std.sys.Net.close(std.os.from_raw(b.finder.fd)) ?? ()
+    b.finder.fd = -1
+    b.finder.heard = []
+}
+
+/// Looks for a name that isn't ours.
+fn Browser.ask_name(mut b: Browser, number: u32, id: u32, ask: u32, name: str, port: u16) needs { Machine } {
+    b.listen_names()
+    if b.finder.heard.find({ x => x.0 == std.text.lower(name) }) is .Some((_, at)) { return b.tell_place(number, id, ask, [rtc.Place { port, ..at }]) }
+    if b.finder.asks.len() < 100 { b.finder.asks.push(NameAsk { page: number, id, ask, name: std.text.lower(name), port, tries: 0, again: 0 }) }
+    b.tick_names()
+}
+
+fn Browser.names_due(b: Browser) -> u64 {
+    let at = std.u64.MAX
+    for a in b.finder.asks { at = std.num.min(at, a.again) }
+    at
+}
+
+/// Asks again, as packets get lost. After a while nobody has that name.
+fn Browser.tick_names(mut b: Browser) needs { Machine } {
+    let now = std.sys.Clock.now()
+    for k in 0..b.finder.asks.len() {
+        if b.finder.asks[k].again > now || b.finder.asks[k].tries >= TRIES { continue }
+        b.finder.asks[k].tries += 1
+        b.finder.asks[k].again = now + 200_000_000 * (1u64 << b.finder.asks[k].tries.to_u64())
+        send_to_all(b.finder.fd, question_for(b.finder.asks[k].name))
+    }
+    for a in [a.clone() for a in b.finder.asks if a.tries >= TRIES && a.again <= now] { b.found_name(a.name, []) }
+}
+
+priv fn Browser.found_name(mut b: Browser, name: str, all: Vec<rtc.Place>) {
+    for a in b.finder.asks.clone() { if a.name == name { b.tell_place(a.page, a.id, a.ask, [rtc.Place { port: a.port, ..p } for p in all]) } }
+    b.finder.asks.retain({ a => a.name != name })
+}
+
+/// Sends something out of each network that this computer is in.
+priv fn send_to_all(raw: i32, d: Vec<u8>) needs { Machine } {
+    if raw < 0 { return }
+    for a in std.sys.Net.local_addrs() ?? [] {
+        if a.addr >> 24 == 127 { continue }
+        let _ = try std.os.Libc.setsockopt(raw, 0, if std.os.linux() { 32 } else { 9 }, std.os.SockOpt { value: a.addr.swap_bytes().cast_signed() }, 4)
+        send_names(raw, std.sys.SocketAddr.v4(GROUP, NAMES_PORT), d)
+    }
+}
+
+priv fn send_names(raw: i32, to: std.sys.SocketAddr, d: Vec<u8>) needs { Machine } {
+    let fd = std.os.from_raw(raw)
+    let _ = try std.sys.Net.send_to(fd, to, d)
+    let _ = std.os.into_raw(move fd)
+}
+
+/// Questions and answers of others.
+fn Browser.hear_names(mut b: Browser) needs { Machine } {
+    for _ in 0..32u32 {
+        let d = std.bytes.Bytes.with_capacity(1500)
+        let fd = std.os.from_raw(b.finder.fd)
+        let got = try std.sys.Net.recv_from(fd, mut d, 9000)
+        let _ = std.os.into_raw(move fd)
+        let .Ok(info) = got else { return }
+        let .V4 { ip, port } = info.addr else { continue }
+        let said = read_names(d.view_of()) ?? continue
+        for (name, place) in said.answers {
+            if !is_near(place, std.sys.Net.local_addrs() ?? []) { continue }
+            if b.finder.heard.len() >= 100 { let _ = b.finder.heard.try_remove(0) }
+            b.finder.heard.retain({ x => x.0 != name })
+            b.finder.heard.push((name.clone(), place))
+            if b.finder.asks.any({ a => a.name == name }) { b.found_name(name, [place]) }
+        }
+        for (name, kind, alone) in said.questions {
+            // shortcut: only for sockets of IPv4, as every network that has these questions has that
+            if kind != FOUR_AT && kind != ANY_KIND || !b.peers.sockets.any({ s => s.name == name && !s.is_six }) { continue }
+            let answer = answer_for(name, nearest(std.sys.Net.local_addrs() ?? [], ip.addr) ?? continue, said.id)
+            if alone || port != NAMES_PORT { send_names(b.finder.fd, info.addr, answer) } else { send_to_all(b.finder.fd, answer) }
+        }
+    }
+}
+
+/// Whether an address is one in a network that this computer is in, as far as that shows. Somebody there could answer with any address, and pages
+/// would send questions to that.
+priv fn is_near(p: rtc.Place, ours: Vec<std.sys.Ipv4Addr>) -> bool {
+    // Global ones, and those for a home. Nobody has the other ones for themselves.
+    if !p.is_four() { return p.net >> 61 == 1 || p.net >> 57 == 0x7E }
+    let a = (p.host & 0xFFFF_FFFF).to_u32()
+    a >> 24 != 127 && a >> 16 != 0xA9FE && ours.any({ x => (x.addr ^ a).leading_zeros() >= 16 })
+}
+
+/// The address of this computer in the network of that one.
+priv fn nearest(all: Vec<std.sys.Ipv4Addr>, to: u32) -> Option<u32> {
+    let best: Option<u32> = .None
+    for a in all { if best is .None || best is .Some(x) && (a.addr ^ to).leading_zeros() > (x ^ to).leading_zeros() { best = .Some(a.addr) } }
+    best
+}
+
+/// What a packet says: its number, names with what somebody wants to know of them and whether they alone want to hear it, and addresses by name.
+priv struct NameNews { id: u16, questions: Vec<(str, u16, bool)>, answers: Vec<(str, rtc.Place)> }
+
+priv fn read_names(d: [u8]) -> Option<NameNews> {
+    if d.len < 12 { return .None }
+    let said = NameNews { id: std.bytes.load_u16_be(d, 0), questions: [], answers: [] }
+    let (at, is_answer) = (12u64, d[2] & 0x80 != 0)
+    for _ in 0..std.num.min(std.bytes.load_u16_be(d, 4), 50) {
+        let (name, next) = read_name(d, at)?
+        if next + 4 > d.len { return .None }
+        if !is_answer { said.questions.push((name, std.bytes.load_u16_be(d, next), d[next + 2] & 0x80 != 0)) }
+        at = next + 4
+    }
+    if !is_answer { return .Some(said) }
+    for _ in 0..std.num.min(std.bytes.load_u16_be(d, 6), 50) {
+        let (name, next) = read_name(d, at)?
+        if next + 10 > d.len { return .None }
+        let (kind, from) = (std.bytes.load_u16_be(d, next), next + 10)
+        at = from + std.bytes.load_u16_be(d, next + 8).to_u64()
+        if at > d.len { return .None }
+        if kind == FOUR_AT && at - from == 4 { said.answers.push((name, rtc.Place.four(std.bytes.load_u32_be(d, from), 0))) } else if kind == SIX_AT && at - from == 16 { said.answers.push((name, rtc.Place { net: std.bytes.load_u64_be(d, from), host: std.bytes.load_u64_be(d, from + 8), port: 0 })) }
+    }
+    .Some(said)
+}
+
+/// A name, and where the rest begins. The end of a name can be that of another one before it.
+priv fn read_name(d: [u8], start: u64) -> Option<(str, u64)> {
+    let (out, at, end, turns) = ("", start, 0u64, 0u32)
+    loop {
+        if at >= d.len || out.len() > 255 { return .None }
+        let n = d[at].to_u64()
+        if n == 0 { return .Some((std.text.lower(out), if end == 0 { at + 1 } else { end })) }
+        if n >= 192 {
+            turns += 1
+            if at + 1 >= d.len || turns > 10 { return .None }
+            if end == 0 { end = at + 2 }
+            at = (n & 63) << 8 | d[at + 1].to_u64()
+            continue
+        }
+        if n > 63 || at + 1 + n > d.len { return .None }
+        out = "$out${if out == "" { "" } else { "." }}${std.text.from_utf8_lossy(d[at + 1..at + 1 + n])}"
+        at += 1 + n
+    }
+}
+
+priv fn push_name(mut d: Vec<u8>, name: str) {
+    for part in name.split(".") {
+        d.push(std.num.min(part.len(), 63).to_u8())
+        d.push_str(part[..std.num.min(part.len(), 63)])
+    }
+    d.push(0)
+}
+
+priv fn question_for(name: str) -> Vec<u8> {
+    let d: Vec<u8> = [0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0]
+    for kind in [FOUR_AT, SIX_AT] {
+        push_name(mut d, name)
+        d.push_u16_be(kind)
+        d.push_u16_be(1)
+    }
+    d
+}
+
+priv fn answer_for(name: str, address: u32, id: u16) -> Vec<u8> {
+    let d: Vec<u8> = []
+    d.push_u16_be(id)
+    d.push_bytes([0x84, 0, 0, 0, 0, 1, 0, 0, 0, 0])
+    push_name(mut d, name)
+    d.push_u16_be(FOUR_AT)
+    // This is all there is by that name, for two minutes.
+    d.push_u16_be(0x8001)
+    d.push_u32_be(120)
+    d.push_u16_be(4)
+    d.push_u32_be(address)
+    d
+}
+
+test "names of this network are asked for and answered" {
+    let q = read_names(question_for("Ab-1.local")) ?? NameNews { id: 9, questions: [], answers: [] }
+    assert (q.id, q.questions.len()) == (0, 2) && q.questions[0] == ("ab-1.local", FOUR_AT, false) && q.questions[1].1 == SIX_AT
+    let a = read_names(answer_for("ab-1.local", 0xC0A8_0107, 7)) ?? NameNews { id: 9, questions: [], answers: [] }
+    assert a.id == 7 && a.answers.len() == 1 && a.answers[0].0 == "ab-1.local" && a.answers[0].1.name() == "192.168.1.7"
+    // The name of the second answer is the end of the question.
+    let d: Vec<u8> = [0, 0, 0x84, 0, 0, 1, 0, 1, 0, 0, 0, 0, 1, 'x', 5, 'l', 'o', 'c', 'a', 'l', 0, 0, 1, 0, 1, 1, 'y', 0xC0, 14, 0, 1, 0, 1, 0, 0, 0, 9, 0, 4, 10, 0, 0, 1]
+    assert (read_names(d) ?? q).answers[0].0 == "y.local"
+    // Nonsense, and a name that leads back to itself.
+    d[28] = 26
+    assert read_names(d) is .None
+    for n in 0..d.len() { let _ = read_names(d[..n]) }
+    let ours: Vec<std.sys.Ipv4Addr> = [std.sys.Ipv4Addr { addr: 0x7F00_0001 }, std.sys.Ipv4Addr { addr: 0xC0A8_0107 }, std.sys.Ipv4Addr { addr: 0xA9FE_0001 }]
+    assert nearest(ours, 0xC0A8_0142) == .Some(0xC0A8_0107) && is_near(rtc.Place.four(0xC0A8_0142, 0), ours)
+    for a in [0x7F00_0001u32, 0xA9FE_A9FE, 0x0A00_0001, 0x5DB8_D822] { assert !is_near(rtc.Place.four(a, 0), ours) }
+    for (net, is_fine) in [(0x2001_0DB8_0000_0000u64, true), (0xFD00_0000_0000_0001, true), (0xFE80_0000_0000_0000, false), (0, false)] { assert is_near(rtc.Place { net, host: 1, port: 0 }, ours) == is_fine }
+}

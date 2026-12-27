@@ -480,7 +480,7 @@ if (part Devices) {
     }
     @'
 <!doctype html><html lang=en><meta charset=utf-8><title>Devices</title><style>body { font: 16px system-ui; margin: 24px } video { width: 480px; height: 270px; background: #ddd }</style>
-<p><button id=ear>Hear me</button> <button id=eye>See me</button> <button id=over>End it</button> <button id=both>Both, twice</button> <button id=call>Call</button></p><video id=v autoplay muted playsinline></video><canvas id=c width=16 height=9 hidden></canvas><pre id=out></pre>
+<p><button id=ear>Hear me</button> <button id=eye>See me</button> <button id=over>End it</button> <button id=both>Both, twice</button> <button id=call>Call</button> <button id=echo>Echo</button></p><video id=v autoplay muted playsinline></video><canvas id=c width=16 height=9 hidden></canvas><pre id=out></pre>
 <script>
 let s; const say = x => { out.textContent += x + '\n'; document.title = x }, wait = ms => new Promise(d => setTimeout(d, ms))
 const get = async what => { const from = performance.now(); s = await navigator.mediaDevices.getUserMedia(what); const t = s.getTracks()[0]; t.onended = () => say(t.kind + ' ended'); out.textContent += `${t.label} ${JSON.stringify(t.getSettings())} after ${Math.round(performance.now() - from)} ms\n` }
@@ -517,6 +517,18 @@ call.onclick = tries(async () => {
   const stats = [...(await b.getStats()).values()].filter(x => x.type === 'inbound-rtp').map(x => `${x.kind} ${x.packetsReceived} packets, ${x.packetsLost} lost`)
   say(`call: ${a.connectionState} after ${there} ms, ${eye ? `sees ${v.videoWidth}x${v.videoHeight}, ${((n - m) * 1000 / (performance.now() - begin)).toFixed(1)} a second, ` : ''}hears ${Math.round(best * x.sampleRate / f.fftSize)} Hz at ${Math.round(all[best])} dB; ${stats.join('; ')}`)
 })
+echo.onclick = tries(async () => {
+  // Noise that swells as speech does comes out of the loudspeakers. How much of it is in what the page hears of the microphone, in the last of ten seconds?
+  const level = async what => {
+    s = await navigator.mediaDevices.getUserMedia({ audio: what })
+    const x = new AudioContext, f = x.createAnalyser(), from = x.createBufferSource(), sound = x.createBuffer(1, 48000 * 11, 48000), all = sound.getChannelData(0); let low = 0
+    for (let i = 0; i < all.length; i++) { low += 0.2 * (Math.random() * 2 - 1 - low); all[i] = 0.5 * low * Math.max(0, Math.sin(i / 48000 * Math.PI * 3.1)) }
+    f.fftSize = 32768; x.createMediaStreamSource(s).connect(f); from.buffer = sound; from.connect(x.destination); await x.resume(); from.start(); await wait(10000)
+    const heard = new Float32Array(f.fftSize); f.getFloatTimeDomainData(heard); let sum = 0; for (const y of heard) sum += y * y
+    s.getTracks().forEach(t => t.stop()); x.close(); return `${(10 * Math.log10(sum / heard.length + 1e-12)).toFixed(1)} dB`
+  }
+  say(`echo: ${await level({ echoCancellation: false, noiseSuppression: false, autoGainControl: false })} as it is, ${await level({ echoCancellation: true, noiseSuppression: false, autoGainControl: false })} without echo, ${await level(true)} without echo and noise`)
+})
 over.onclick = () => { s.getTracks().forEach(t => t.stop()); v.srcObject = null; say('ended') }
 </script>
 '@ | Set-Content site\devices.html -Encoding utf8
@@ -543,7 +555,11 @@ over.onclick = () => { s.getTracks().forEach(t => t.stop()); v.srcObject = null;
         press 'End it'; hands wait 700; press $x[0]; hands wait $x[3]; title "$($x[1]), given again"; press 'End it'; hands wait 1500; users $x[2]; shot "$($x[1])-over"
     }
     press 'Both, twice'; hands wait 9000; title 'both'; shot 'both'; press 'End it'; hands wait 1500; foreach ($x in 'microphone', 'webcam') { users $x }
-    $before = (Get-Process -Id $hemo.Id).CPU; press 'Call'; hands wait 14000; title 'a call'; shot 'call'; "it took the browser $([int](((Get-Process -Id $hemo.Id).CPU - $before) * 1000)) ms of the processor in 14 s"; press 'End it'; hands wait 1000
+    # The pretend camera draws its pictures in our process, on the thread that has it. What we do ourselves is on the others.
+    function threads { $all = @{}; (Get-Process -Id $hemo.Id).Threads | ForEach-Object { $all[$_.Id] = $_.TotalProcessorTime.TotalMilliseconds }; $all }
+    $first = ((Get-Process -Id $hemo.Id).Threads | Sort-Object StartTime | Select-Object -First 1).Id; $before = threads; press 'Call'; hands wait 14000; title 'a call'; shot 'call'; $after = threads
+    "ms of the processor in 14 s: $(($after.Keys | ForEach-Object { [pscustomobject]@{ Id = $_; Ms = $after[$_] - [double]$before[$_] } } | Where-Object Ms -gt 50 | Sort-Object Ms -Descending | ForEach-Object { "$([int]$_.Ms)$(if ($_.Id -eq $first) { ' (the browser itself)' })" }) -join ', ')"; press 'End it'; hands wait 1000
+    press 'Echo'; hands wait 33000; title 'the echo'
     "the page: $(said)"; "it has $([Hands]::Things())"; Get-Content out\hemo-errors.txt
 }
 if (part Signed) {

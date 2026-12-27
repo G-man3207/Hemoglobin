@@ -435,9 +435,9 @@ if (part Jumps) {
         $bar = $A::RootElement.FindFirst($Scope::Children, (New-Object System.Windows.Automation.PropertyCondition $A::ClassNameProperty, 'Shell_TrayWnd'))
         # Other names on Windows 2022, where the button lies deeper.
         $own = $bar.FindAll($Scope::Descendants, (New-Object System.Windows.Automation.PropertyCondition $A::ControlTypeProperty, ([System.Windows.Automation.ControlType]::Button))) | Where-Object { $_.Current.Name -like '*Hemoglobin*' } | Select-Object -First 1
-        if (-not $own) { "no button in the task bar, only $(($bar.FindAll($Scope::Descendants, [System.Windows.Automation.Condition]::TrueCondition) | ForEach-Object { $_.Current.Name } | Where-Object { $_ }) -join ', ')"; shot 'no-button'; break }
+        if (-not $own) { $r = [Hands]::Place(); "by its place on Windows 2022"; $m = @((637 - $r.X), (748 - $r.Y)) } else { "our button: '$($own.Current.Name)'"; $m = at_middle $own }
         # Its first entry has the keyboard on Windows 2025, and on 2022 the last one.
-        "our button: '$($own.Current.Name)'"; $m = at_middle $own; hands right $m[0] $m[1] wait 1800; shot "task-bar-$($what -replace ' ', '-')"
+        hands right $m[0] $m[1] wait 1800; shot "task-bar-$($what -replace ' ', '-')"
         if ([Environment]::OSVersion.Version.Build -lt 26100) { hands key home wait 200 }; if ($what -like '*private*') { hands key down wait 200 }; hands key enter wait 3000; shot "after-$($what -replace ' ', '-')"
         "windows: $(($A::RootElement.FindAll($Scope::Children, (New-Object System.Windows.Automation.PropertyCondition $A::ClassNameProperty, 'Hemoglobin')) | ForEach-Object { $_.Current.Name }) -join ' | ')"; "in front: $([Hands]::Front())"
         hands key ctrl+shift+w wait 900
@@ -451,7 +451,8 @@ if (part Signed) {
         $all = (window_of).FindAll($Scope::Descendants, (New-Object System.Windows.Automation.PropertyCondition $A::ControlTypeProperty, ([System.Windows.Automation.ControlType]::MenuItem))); $it = $all | Where-Object { $_.Current.Name -like $like } | Select-Object -First 1
         "$like`: $(if ($it) { $it.Current.Name } else { "none of $(($all | ForEach-Object { $_.Current.Name }) -join ', ')" })"; if ($it) { $it.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() } else { hands key escape }; hands wait 800
     }
-    "it is $(.\hemo.exe --version)"; hands key ctrl+t wait 500 type 'http://127.0.0.1:8765/second.html' key enter wait 1200
+    # It only touches a folder that install.ps1 has made.
+    Copy-Item packaging\remove.ps1 .; "it is $(.\hemo.exe --version)"; hands key ctrl+t wait 500 type 'http://127.0.0.1:8765/second.html' key enter wait 1200
     pick 'About Hemoglobin*'; hands wait 2500; shot 'about'; hands key escape wait 400; pick 'Update to*'; shot 'update-comes'
     $took = Measure-Command { foreach ($i in 1..120) { if (Get-ChildItem . -Filter *.old) { break }; Start-Sleep -Milliseconds 500 } }; hands wait 1500; "there after $([int]$took.TotalSeconds) s: $((Get-ChildItem . -Filter hemo* | ForEach-Object { "$($_.Name) $($_.Length)" }) -join ', '); it says $(.\hemo.exe --version)"; shot 'update-there'
     pick 'Restart with*'; hands wait 4000; [Hands]::Restore(); hands wait 1000; shot 'update-after'; title 'after the restart'; Get-CimInstance Win32_Process -Filter "Name='hemo.exe'" | Format-Table ProcessId, ParentProcessId, CommandLine | Out-String -Width 200

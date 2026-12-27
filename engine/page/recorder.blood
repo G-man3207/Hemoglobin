@@ -1,0 +1,229 @@
+/// What `MediaRecorder` makes: a WebM file with pictures in VP8 and sound in Opus. That takes too long for the thread of the scripts, so whoever runs the
+/// process keeps the `Recordings` in another one. They do what they are told in its order, and what they hand out goes back with `Page.hear_tapes`.
+namespace page
+
+/// What a page tells one of its recordings. Times are in milliseconds since its start, without the pauses.
+pub enum Taped {
+    /// It begins, with so many bits a second for pictures and for sound, or 0 if it goes without those. `every`: after so many milliseconds, or `count`
+    /// pictures, one comes that needs none before it. 0: as usual.
+    Begin { pictures: f64, sound: f64, every: f64 = 0.0, count: u32 = 0 }
+    Seen(f64, media.Picture)
+    /// Sound that was over at this time, with its channels in turns.
+    Heard { time: f64, rate: u32, channels: u32, samples: Vec<f32> }
+    /// It wants what there is since the last time, and whether that was all.
+    Hand(f64, bool)
+    /// Nobody needs it any more.
+    Drop
+}
+
+/// What a recording hands out. Without `data` it has become too large, and its page should end it.
+pub struct Handed { pub id: u32, pub data: Option<Vec<u8>>, pub is_last: bool }
+
+/// Each by its number.
+pub struct Recordings { all: Vec<(u32, Recording)> = [] }
+
+struct Recording {
+    /// Bits a second for pictures and for sound.
+    bits: (f64, f64)
+    file: media.WebmWriter
+    every: f64
+    count: u32
+    /// Its head went to the page.
+    is_begun: bool = false
+    film: media.Vp8Writer
+    /// How large the first picture is, and the last one, when that came, and the last one that needs none before it.
+    size: Option<(u32, u32)> = .None
+    last: Option<media.Picture> = .None
+    shown: f64 = 0.0
+    key: f64 = 0.0
+    since: u32 = 0
+    /// Nothing before the first sound.
+    voice: Vec<rtc.SoundOut> = []
+    channels: u32 = 2
+    /// So much sound was packed, in milliseconds.
+    heard: f64 = 0.0
+    /// Sound that came late, since when that waits, and its rate.
+    held: Vec<f32> = []
+    held_at: f64 = 0.0
+    rate: u32 = 48_000
+}
+
+/// In milliseconds: after so long players find a picture where they can begin, the longest time that one picture has bits for, and how many a first one has.
+priv const KEY_EVERY: f64 = 3000.0
+priv const LONGEST_SHOWN: f64 = 200.0
+priv const FIRST_SHOWN: f64 = 33.0
+/// Sound that comes later than this had a pause, unless what is missing comes at once: then only the page had something else to do.
+priv const LATE_SOUND: f64 = 100.0
+priv const WAITS_FOR_SOUND: f64 = 300.0
+/// The longest pause that is filled.
+priv const LONGEST_SILENCE: f64 = 3_600_000.0
+/// So many bytes are kept for a page that doesn't want any before the end.
+// shortcut: they stay in memory, which is almost an hour with the usual number of bits; put them into a file when longer recordings are wanted
+priv const MOST_RECORDED: u64 = 1_000_000_000
+
+/// Does what pages tell their recordings, and answers what those hand out.
+pub fn Recordings.take(mut r: Recordings, move told: Vec<(u32, Taped)>) -> Vec<Handed> {
+    // If several pictures wait, this computer is too slow for all of them, and the last one is enough.
+    let last: Vec<(u32, u64)> = []
+    for i in 0..told.len() { if told[i].1 is .Seen(_, _) {
+        last.retain({ x => x.0 != told[i].0 })
+        last.push((told[i].0, i))
+    } }
+    let (out, n) = (Vec<Handed>.new(), 0u64)
+    for (id, x) in move told {
+        n += 1
+        if x is .Begin { pictures, sound, every, count } {
+            r.all.push((id, Recording { bits: (pictures, sound), every: if every > 0.0 { every } else if count > 0 { std.f64.INFINITY } else { KEY_EVERY }, count, file: media.WebmWriter.new(), film: media.Vp8Writer.new() }))
+            continue
+        }
+        let i = r.all.find_index({ a => a.0 == id }) ?? continue
+        let was = r.all[i].1.file.len()
+        match move x {
+            .Begin { .. } => {}
+            .Seen(time, picture) => if last.any({ l => l.1 + 1 == n }) {
+                r.all[i].1.see(time, picture)
+                r.all[i].1.last = .Some(move picture)
+            }
+            .Heard { time, rate, channels, samples } => r.all[i].1.hear(time, rate, channels, move samples)
+            .Hand(time, is_last) => {
+                out.push(Handed { id, data: .Some(r.all[i].1.hand(time, is_last)), is_last })
+                if is_last { let _ = r.all.try_remove(i) }
+                continue
+            }
+            .Drop => {
+                let _ = r.all.try_remove(i)
+                continue
+            }
+        }
+        if was <= MOST_RECORDED && r.all[i].1.file.len() > MOST_RECORDED { out.push(Handed { id, data: .None, is_last: false }) }
+    }
+    out
+}
+
+fn Recording.see(mut r: Recording, time: f64, p: media.Picture) {
+    let (at, lasted) = if r.size.is_none() { (time, FIRST_SHOWN) } else { (time.max(r.shown + 1.0), (time - r.shown).clamp(1.0, LONGEST_SHOWN)) }
+    let made = r.film.write(p, (r.bits.0 * lasted / 1000.0).to_u64(), at - r.key >= r.every || r.count > 0 && r.since >= r.count)
+    if made.is_key {
+        r.key = at
+        r.since = 0
+    }
+    r.since += 1
+    r.shown = at
+    if r.size.is_none() { r.size = .Some((p.width, p.height)) }
+    r.file.add(media.WEBM_PICTURES, at, made.is_key, made.data)
+}
+
+/// Sound goes on where the last bit ended, whenever it comes. Pauses are filled with silence, or it would be ahead of the pictures from then on.
+fn Recording.hear(mut r: Recording, time: f64, rate: u32, channels: u32, move samples: Vec<f32>) {
+    if rate < 3000 || rate > 768_000 || !(channels is 1 | 2) || samples.is_empty() { return }
+    let is_first = r.voice.is_empty()
+    if is_first {
+        // Its head may have said how many there are.
+        if !r.is_begun { r.channels = channels }
+        r.voice.push(rtc.SoundOut.new(.Opus, r.channels, 0))
+    } else if rate != r.rate { r.release(r.held_at) }
+    r.rate = rate
+    if r.held.is_empty() { r.held_at = time }
+    if channels == r.channels { r.held.append_copy(samples) } else if channels == 1 { for x in samples { r.held.append_copy([x, x]) } } else {
+        for i in 0..samples.len() / 2 { r.held.push((samples[i * 2] + samples[i * 2 + 1]) / 2.0) }
+    }
+    if !is_first && time - r.held_at < WAITS_FOR_SOUND && time - r.heard - r.length(r.held.len()) > LATE_SOUND { return }
+    r.release(time)
+}
+
+/// Milliseconds that so many samples take.
+fn Recording.length(r: Recording, count: u64) -> f64 { (count / r.channels.to_u64()).to_f64() * 1000.0 / r.rate.to_f64() }
+
+/// Packs the sound that waits, which was over at this time.
+fn Recording.release(mut r: Recording, time: f64) {
+    let held = std.mem.take(mut r.held)
+    if held.is_empty() { return }
+    let gap = (time - r.heard - r.length(held.len())).min(LONGEST_SILENCE)
+    if r.heard > 0.0 && gap <= LATE_SOUND { gap = 0.0 }
+    while gap > 0.0 {
+        r.say(Vec.filled((gap.min(1000.0) * r.rate.to_f64() / 1000.0).to_u64() * r.channels.to_u64(), 0.0f32))
+        gap -= 1000.0
+    }
+    r.say(move held)
+}
+
+fn Recording.say(mut r: Recording, move some: Vec<f32>) {
+    r.heard += r.length(some.len())
+    for (at, data) in r.voice[0].push(some, r.rate, r.bits.1.to_u64()) { r.file.add(media.WEBM_SOUND, at.to_f64() / 48.0, true, data) }
+}
+
+/// What there is since the last time, at the start with the head of the file. Only a page that never asked before the end gets one that says how long it is.
+fn Recording.hand(mut r: Recording, time: f64, is_last: bool) -> Vec<u8> {
+    if is_last {
+        r.release(time)
+        // What stood still until now shows once more, or the film would end when it began.
+        if time - r.shown > LONGEST_SHOWN && std.mem.replace(mut r.last, .None) is .Some(p) { r.see(time, p) }
+    }
+    if r.is_begun { return r.file.take() }
+    // How large pictures are, has to be in there.
+    if r.file.len() == 0 || !is_last && r.bits.0 > 0.0 && r.size.is_none() { return [] }
+    r.is_begun = true
+    let has_sound = !r.voice.is_empty() || !is_last && r.bits.1 > 0.0
+    let out = media.webm_head(r.size, if has_sound { .Some(r.channels) } else { .None }, if is_last { time } else { 0.0 })
+    out.append_move(r.file.take())
+    out
+}
+
+/// For the test: what comes of all this.
+priv fn handed_out(mut r: Recordings, move told: Vec<(u32, Taped)>) -> Vec<u8> {
+    let made = r.take(move told)
+    if made.is_empty() { [] } else { made[0].data.clone() ?? [] }
+}
+
+test "recordings keep pictures and sound in step, whatever comes late" {
+    let grey: fn(u32, u32) -> media.Picture = { width, height => media.Picture.of_pixels([0xFF80_8080u32 for _ in 0..(width * height).to_u64()], width, height, 0.0) }
+    let read: fn(Vec<u8>) -> (f64, Vec<(u32, i64, u64)>) = { bytes =>
+        let f = media.Webm.new()
+        let samples = f.feed(0, bytes) catch { media.Broken { .. } => return (-1.0, []) }
+        (f.duration, [(s.track, (s.time * 1000.0).round().to_i64(), if s.is_key { 1u64 } else { 0 }) for s in samples])
+    }
+    let r = Recordings {}
+    let tone: fn(u64) -> Vec<f32> = { n => [(i.to_f32() * 0.05).sin() * 0.3 for i in 0..n] }
+    // The microphone begins after 30 ms. Then the page has something else to do for 450 ms, after which all comes at once, and from 1000 to 3000 there is no sound.
+    let told: Vec<(u32, Taped)> = [(7, .Begin { pictures: 500_000.0, sound: 64_000.0 }), (7, .Seen(0.0, grey(64, 48)))]
+    for k in 4..100u64 {
+        let time = (k * 10 + 10).to_f64()
+        told.push((7, .Heard { time: if k >= 50 && k < 95 { 960.0 } else { time }, rate: 48_000, channels: 1, samples: tone(480) }))
+    }
+    for k in 300..400u64 { told.push((7, .Heard { time: (k * 10 + 10).to_f64(), rate: 48_000, channels: 1, samples: tone(480) })) }
+    // This computer is too slow for the first of these two.
+    told.push((7, .Seen(3500.0, grey(64, 48))))
+    told.push((7, .Seen(3990.0, grey(64, 48))))
+    told.push((7, .Hand(4010.0, true)))
+    told.push((7, .Hand(4020.0, true)))
+    let made = r.take(move told)
+    assert made.len() == 1 && made[0].id == 7 && made[0].is_last && r.all.is_empty()
+    let (duration, all) = read(made[0].data.clone() ?? [])
+    assert duration == 4.01
+    assert [a for a in all if a.0 == 0] == [(0u32, 3990i64, 1u64)]
+    let sounds = [a.1 for a in all if a.0 == 1]
+    // One packet every 20 ms from the start to the end, for the pauses, too.
+    assert sounds.len() == 200 && sounds[199] is 3977 | 3978
+
+    // In pieces, of which the first one says what the others need to be read.
+    assert handed_out(mut r, [(8, .Begin { pictures: 500_000.0, sound: 64_000.0 }), (8, .Heard { time: 20.0, rate: 44_100, channels: 2, samples: tone(1764) }), (8, .Hand(20.0, false))]).is_empty()
+    let whole = handed_out(mut r, [(8, .Seen(40.0, grey(33, 21))), (8, .Hand(40.0, false))])
+    assert !whole.is_empty()
+    for k in 0..5u64 { whole.append_copy(handed_out(mut r, [(8, .Seen(60.0 + k.to_f64() * 1000.0, grey(33, 21))), (8, .Hand(60.0, k == 4))])) }
+    let (duration, all) = read(whole)
+    assert duration == 0.0 && [a for a in all if a.0 == 0] == [(0u32, 40i64, 1u64), (0, 60, 0), (0, 1060, 0), (0, 2060, 0), (0, 3060, 1), (0, 4060, 0)]
+    // A page can say how often players shall find a place to begin.
+    for (every, count) in [(100.0f64, 0u32), (0.0, 2)] {
+        let told: Vec<(u32, Taped)> = [(11, .Begin { pictures: 500_000.0, sound: 0.0, every, count })]
+        let _ = r.take(move told)
+        for k in 0..5u64 { let _ = r.take([(11, .Seen(k.to_f64() * 50.0, grey(33, 21)))]) }
+        let (_, all) = read(handed_out(mut r, [(11, .Hand(250.0, true))]))
+        assert [a.2 for a in all] == [1u64, 0, 1, 0, 1]
+    }
+    // What stands still is there up to the end.
+    let (_, all) = read(handed_out(mut r, [(10, .Begin { pictures: 500_000.0, sound: 0.0 }), (10, .Seen(0.0, grey(64, 48))), (10, .Hand(1500.0, true))]))
+    assert all == [(0u32, 0i64, 1u64), (0, 1500, 0)]
+    // Nothing came, or nobody wants it.
+    assert handed_out(mut r, [(9, .Begin { pictures: 1.0, sound: 1.0 }), (9, .Hand(5.0, true))]).is_empty() && r.all.is_empty()
+    assert r.take([(9, .Begin { pictures: 1.0, sound: 1.0 }), (9, .Drop), (9, .Hand(5.0, true))]).is_empty() && r.all.is_empty()
+}

@@ -55,5 +55,7 @@ allow() {
 # out/Hemoglobin.app, much as tools/pack.py makes it.
 make_app() {
   local app=out/Hemoglobin.app/Contents; mkdir -p $app/MacOS; cp hemo $app/MacOS/hemo
-  printf '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>io.hemoglobin.hemo</string><key>CFBundleName</key><string>Hemoglobin</string><key>CFBundleExecutable</key><string>hemo</string><key>CFBundlePackageType</key><string>APPL</string><key>NSHighResolutionCapable</key><true/><key>CFBundleURLTypes</key><array><dict><key>CFBundleURLName</key><string>Website</string><key>CFBundleURLSchemes</key><array><string>http</string><string>https</string></array></dict></array></dict></plist>' > $app/Info.plist
+  printf '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>io.hemoglobin.hemo</string><key>CFBundleName</key><string>Hemoglobin</string><key>CFBundleExecutable</key><string>hemo</string><key>CFBundlePackageType</key><string>APPL</string><key>NSHighResolutionCapable</key><true/><key>NSCameraUsageDescription</key><string>For websites that you let use it.</string><key>NSMicrophoneUsageDescription</key><string>For websites that you let use it.</string><key>CFBundleURLTypes</key><array><dict><key>CFBundleURLName</key><string>Website</string><key>CFBundleURLSchemes</key><array><string>http</string><string>https</string></array></dict></array></dict></plist>' > $app/Info.plist
+  printf '<?xml version="1.0"?><plist version="1.0"><dict><key>com.apple.security.device.camera</key><true/><key>com.apple.security.device.audio-input</key><true/></dict></plist>' > /tmp/rights.plist
+  codesign --force --sign - --options runtime --entitlements /tmp/rights.plist out/Hemoglobin.app
 }

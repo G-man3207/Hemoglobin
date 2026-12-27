@@ -48,6 +48,10 @@ pub struct Section {
     /// The page wants to know who is heard or seen in there, and when it was told last.
     pub is_watched: bool
     told: f64
+    /// Scripts work on what goes out, and on what comes in. How many there were, and those that aren't back yet.
+    codes: (bool, bool)
+    coded: u64
+    away: std.VecDeque<Coded>
 }
 
 /// A source of the other side.
@@ -116,6 +120,30 @@ pub enum StreamNews {
     Picture(u32, media.Picture)
     /// Who is in a section.
     Voices(u64, Vec<Voice>)
+    /// Something that scripts work on before it goes on: `Streams.coded`.
+    Coded(Coded)
+}
+
+/// A picture or 20 ms of sound as it goes over the network, on its way out or in. Pages encrypt that once more, so that servers in between can't read it.
+pub struct Coded {
+    pub section: u64
+    pub is_out: bool
+    /// The how manyth it is there, and in which size.
+    pub id: u64
+    pub size: u64
+    /// Its time, source and number, as packets have them. Whether it needs no picture before it.
+    pub time: u32
+    pub source: u32
+    pub kind: u8
+    pub is_key: bool
+    /// How wide and high it is, as far as that is known. Of sound, the number of its packet.
+    pub width: u32
+    pub height: u32
+    pub number: u16
+    pub loud: Option<f32>
+    /// Whose sound a server mixed.
+    pub others: Vec<u32>
+    pub data: Vec<u8>
 }
 
 pub struct Streams {
@@ -153,6 +181,8 @@ priv const TELLS: f64 = 60.0
 priv const PACES: f64 = 5.0
 /// And how often a page hears who is in there.
 priv const VOICES: f64 = 100.0
+/// So much may be with scripts at a time. Whoever takes longer isn't waited for.
+priv const MOST_AWAY: u64 = 200
 /// Sound takes so many bits a second.
 priv const SOUND_BITS: u64 = 48_000
 /// What pictures can use that go in several sizes: so many bits a second for each of their pixels, and so many more.
@@ -175,7 +205,7 @@ pub fn Streams.set_plans(mut t: Streams, move plans: Vec<Plan>) {
     let before = std.mem.take(mut t.sections)
     for plan in move plans {
         let old = before.try_remove(0)
-        let s = Section { plan: plan.clone(), comes: [], goes: [], rests: [], players: [], is_followed: false, feed: 0, is_watched: false, told: 0.0 }
+        let s = Section { plan: plan.clone(), comes: [], goes: [], rests: [], players: [], is_followed: false, feed: 0, is_watched: false, told: 0.0, codes: (false, false), coded: 0, away: std.VecDeque.new() }
         if move old is .Some(o) && o.plan.mid == plan.mid && o.plan.is_sound == plan.is_sound { s = o }
         if plan.takes.is_empty() { s.comes = [] }
         let was = std.mem.take(mut s.goes)
@@ -253,7 +283,8 @@ fn Streams.hear(mut t: Streams, d: [u8], now: f64) {
         // Another packet once more, with its own number in front. It is of whatever is there already.
         if body.len() < 3 || t.sections[k].comes.is_empty() || t.sections[k].comes[0].films.is_empty() { return }
         let number = beyond(t.sections[k].comes[0].highest, std.bytes.load_u16_be(body, 0))
-        t.sections[k].comes[0].films[0].hear(number, h.time, h.is_last, body[2..], now)
+        t.sections[k].comes[0].films[0].hear(number, h.time, h.is_last, body[2..], t.sections[k].codes.1, now)
+        t.lend_films(k, h)
         return t.look(k, now)
     }
     if t.sections[k].comes.is_empty() || t.sections[k].comes[0].source != h.source || t.sections[k].comes[0].packing != c.packing {
@@ -275,13 +306,75 @@ fn Streams.hear(mut t: Streams, d: [u8], now: f64) {
     }
     t.reports = t.reports.min(now + REPORTS)
     if t.sections[k].plan.is_sound {
-        if c.packing.sound().is_some() && !body.is_empty() { t.sections[k].comes[0].sound.hear(h.time, move body, now) }
-        return
+        if c.packing.sound().is_none() || body.is_empty() { return }
+        if !t.sections[k].codes.1 { return t.sections[k].comes[0].sound.hear(h.time, move body, now) }
+        let volume: Option<f32> = if loud is .Some(n) { .Some(10.0f32.pow(-n.to_f32() / 20.0)) } else { .None }
+        return t.lend(Coded { section: k, is_out: false, id: 0, size: 0, time: h.time, source: h.source, kind: h.kind, is_key: true, width: 0, height: 0, number: h.number, loud: volume, others: h.others.clone(), data: move body })
     }
     if t.sections[k].comes[0].films.is_empty() { return }
     if h.mark(t.sections[k].plan.marks.turn) is .Some(m) && m.len() == 1 { t.sections[k].comes[0].films[0].turn = m[0] & 3 }
-    t.sections[k].comes[0].films[0].hear(number, h.time, h.is_last, body, now)
+    t.sections[k].comes[0].films[0].hear(number, h.time, h.is_last, body, t.sections[k].codes.1, now)
+    t.lend_films(k, h)
     t.look(k, now)
+}
+
+/// Gives pictures that came to scripts, if they are to see them first.
+priv fn Streams.lend_films(mut t: Streams, k: u64, h: Head) {
+    // One that was asked for again has the number of what repeats packets.
+    let kind = if t.sections[k].plan.takes.find({ c => c.number == h.kind }) is .Some(c) && c.packing == .Again { c.of } else { h.kind }
+    for x in move std.mem.take(mut t.sections[k].comes[0].films[0].fresh) {
+        let source = t.sections[k].comes[0].source
+        // The first one of VP8 says how large it is, unless that is encrypted, too.
+        let (width, height) = if x.is_key && x.data.len() > 9 && x.data[3] == 0x9D && x.data[4] == 1 && x.data[5] == 0x2A && t.sections[k].comes[0].packing == .Vp8 {
+            ((std.bytes.load_u16_le(x.data, 6) & 0x3FFF).to_u32(), (std.bytes.load_u16_le(x.data, 8) & 0x3FFF).to_u32())
+        } else { t.sections[k].comes[0].films[0].size }
+        t.lend(Coded { section: k, is_out: false, id: 0, size: 0, time: x.time, source, kind, is_key: x.is_key, width, height, number: 0, loud: .None, others: h.others.clone(), data: x.data.clone() })
+    }
+}
+
+/// Scripts do something with what goes out of a section or comes in there, from now on or no more.
+pub fn Streams.code(mut t: Streams, k: u64, is_out: bool, on: bool) {
+    if k >= t.sections.len() { return }
+    if is_out { t.sections[k].codes.0 = on } else { t.sections[k].codes.1 = on }
+}
+
+/// Gives something to scripts. It is back with `coded`.
+priv fn Streams.lend(mut t: Streams, move x: Coded) {
+    let (k, x) = (x.section, move x)
+    t.sections[k].coded += 1
+    x.id = t.sections[k].coded
+    if t.sections[k].away.len() >= MOST_AWAY { let _ = t.sections[k].away.pop_front() }
+    t.sections[k].away.push_back(Coded { data: [], others: [], ..x })
+    t.news.push(.Coded(move x))
+}
+
+/// What scripts made of it goes on. Those before it that aren't back yet were left out.
+pub fn Streams.coded(mut t: Streams, k: u64, id: u64, move data: Vec<u8>, now: f64) {
+    if k >= t.sections.len() { return }
+    let is_out = false
+    for i in 0..t.sections[k].away.len() { if t.sections[k].away.get(i) is .Some(x) && x.id == id { is_out = x.is_out } }
+    let (rest, found): (std.VecDeque<Coded>, Option<Coded>) = (std.VecDeque.new(), .None)
+    while move t.sections[k].away.pop_front() is .Some(x) { if x.id == id { found = .Some(move x) } else if x.is_out != is_out || x.id > id { rest.push_back(move x) } }
+    t.sections[k].away = move rest
+    let .Some(x) = move found else { return }
+    if x.is_out {
+        let j = t.sections[k].goes.find_index({ g => g.size.source == x.source }) ?? return
+        if t.sections[k].plan.is_sound { return t.send((k, j), x.time, false, data, x.loud, .None, now) }
+        t.wrap((k, j), x.time, data, now)
+    } else if t.sections[k].plan.is_sound {
+        if !t.sections[k].comes.is_empty() { t.sections[k].comes[0].sound.hear(x.time, move data, now) }
+    } else if !t.sections[k].comes.is_empty() && !t.sections[k].comes[0].films.is_empty() {
+        t.sections[k].comes[0].films[0].take_back(x.time, x.is_key, move data, now)
+        t.look(k, now)
+    }
+}
+
+/// Scripts want a picture that needs none before it: from this side, in one of its sizes or in all, or from the other one.
+pub fn Streams.whole(mut t: Streams, k: u64, is_out: bool, size: Option<u64>, now: f64) {
+    if k >= t.sections.len() { return }
+    if !is_out { for c in mut t.sections[k].comes { for f in mut c.films { f.ask_whole(now) } } } else {
+        for j in 0..t.sections[k].goes.len() { if size is .None || size == .Some(j) { for f in mut t.sections[k].goes[j].films { f.wants_key = true } } }
+    }
 }
 
 /// The section of a packet: it says so itself, the descriptions do, or only one has this number (RFC 8843, 9.2).
@@ -399,7 +492,14 @@ pub fn Streams.say(mut t: Streams, k: u64, samples: Vec<f32>, channels: u32, rat
     let loud = t.sections[k].goes[0].sound[0].loud
     // Nobody is heard while a key is pressed.
     if t.sections[k].goes[0].pressed.is_some() { return }
-    for (time, d) in packets { t.send((k, 0), time, false, d, .Some(loud), .None, now) }
+    for (time, d) in packets {
+        if !t.sections[k].codes.0 {
+            t.send((k, 0), time, false, d, .Some(loud), .None, now)
+            continue
+        }
+        let (source, kind) = (t.sections[k].goes[0].size.source, t.sections[k].goes[0].coding.number)
+        t.lend(Coded { section: k, is_out: true, id: 0, size: 0, time, source, kind, is_key: true, width: 0, height: 0, number: (t.sections[k].goes[0].number & 0xFFFF).to_u16(), loud: .Some(loud), others: [], data: d.clone() })
+    }
 }
 
 /// Presses a key of a telephone: 0 to 9, * and #, or A to D, for so many milliseconds.
@@ -493,11 +593,19 @@ pub fn Streams.done(mut t: Streams, move w: Work, now: f64) {
     }
     let j = t.sections[k].goes.find_index({ g => g.size.source == w.source && !g.films.is_empty() }) ?? return
     let .Some(m) = w.made else { return }
-    let parts = t.sections[k].goes[j].films[0].done(std.mem.take(mut w.writer), m, w.size)
-    let n = parts.len()
-    for i in 0..n { t.queue.push_back(((k, j), i + 1 == n, w.time, parts[i].clone())) }
-    t.pace(now)
+    t.sections[k].goes[j].films[0].done(std.mem.take(mut w.writer), m, w.size)
+    if t.sections[k].codes.0 {
+        t.lend(Coded { section: k, is_out: true, id: 0, size: j, time: w.time, source: w.source, kind: t.sections[k].goes[j].coding.number, is_key: m.is_key, width: w.size.0, height: w.size.1, number: 0, loud: .None, others: [], data: m.data.clone() })
+    } else { t.wrap((k, j), w.time, m.data, now) }
     if move t.sections[k].goes[j].films[0].next_one(k, w.source, now) is .Some(w) { t.work.push(move w) }
+}
+
+/// Puts a picture into packets, which go in their turn.
+priv fn Streams.wrap(mut t: Streams, at: (u64, u64), time: u32, data: [u8], now: f64) {
+    let parts = t.sections[at.0].goes[at.1].films[0].split(data)
+    let n = parts.len()
+    for i in 0..n { t.queue.push_back((at, i + 1 == n, time, parts[i].clone())) }
+    t.pace(now)
 }
 
 /// Sends what waits, as much as there is time for by now.

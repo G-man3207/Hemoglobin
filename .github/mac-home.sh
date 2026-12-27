@@ -97,8 +97,8 @@ echo "so many of Apple's Music: $(pgrep -x Music | wc -l)"; events 'tell process
 hands key 13 cmd wait 1500 media 16 wait 1500; echo "and once nothing plays: $(pgrep -x Music | wc -l)"; pkill -x Music; hands key 12 cmd wait 2500; defaults write -g AppleLanguages -array en-US
 
 echo '--- The bars of the system on a whole screen'
-# They come over the window as soon as the mouse is at the upper edge, and our tabs go down with them. Where the menu bar always shows, nothing else comes.
-# How high our tabs are with the bars, and without them.
+# The menu bar comes over the window as soon as the mouse is at the upper edge, and our tabs go down with it. Nothing else comes.
+# How high our tabs are with it, and without it.
 whole() {
   open out/Hemoglobin.app; sleep 4; go http://127.0.0.1:8765/second.html; hands key 17 cmd wait 500; go http://127.0.0.1:8765/cookie.html
   hands key 3 cmd ctrl wait 2500; title "$1: the second tab"; shot "$1"; hands move 500 60 move 500 6 move 500 1 move 500 0 wait 1500; shot "$1-bars"
@@ -107,7 +107,7 @@ whole() {
   hands key 3 cmd ctrl wait 2500; title 'back'; shot "$1-back"; place; hands key 12 cmd wait 2500
 }
 old=$(( $(sw_vers -productVersion | cut -d. -f1) < 26 ))
-whole full $((old ? 70 : 80)) 18
+whole full $((old ? 42 : 48)) 18
 defaults write NSGlobalDomain AppleMenuBarVisibleInFullscreen -bool true; whole always $((old ? 42 : 48)) $((old ? 42 : 48)); defaults delete NSGlobalDomain AppleMenuBarVisibleInFullscreen
 
 echo '--- The end'

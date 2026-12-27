@@ -158,10 +158,16 @@ def mac_app(folder, hemo):
         'CFBundleInfoDictionaryVersion': '6.0', 'CFBundleName': 'Hemoglobin', 'CFBundlePackageType': 'APPL', 'CFBundleShortVersionString': version, 'CFBundleVersion': version,
         'LSMinimumSystemVersion': platform.mac_ver()[0].split('.')[0] + '.0', 'NSHighResolutionCapable': True, 'NSRequiresAquaSystemAppearance': False,
         'NSLocalNetworkUsageDescription': 'Without it no website on your own network opens, such as that of your router.',
+        # macOS shows these when it asks. Without them it ends whoever wants to see or hear something.
+        'NSCameraUsageDescription': 'It goes to websites that you let use your camera, and to no others.',
+        'NSMicrophoneUsageDescription': 'It goes to websites that you let use your microphone, and to no others.',
         'CFBundleURLTypes': [{'CFBundleURLName': 'Website', 'CFBundleTypeRole': 'Viewer', 'CFBundleURLSchemes': ['http', 'https']}],
         'CFBundleDocumentTypes': [{'CFBundleTypeName': name, 'CFBundleTypeRole': 'Viewer', 'LSHandlerRank': rank, 'LSItemContentTypes': types} for name, rank, types in kinds],
     }))
-    subprocess.run(['codesign', '--force', '--sign', '-', '--options', 'runtime', app], check=True)
+    # Without these macOS doesn't even ask the user.
+    rights = folder / 'rights.plist'
+    rights.write_bytes(plistlib.dumps({'com.apple.security.device.camera': True, 'com.apple.security.device.audio-input': True}))
+    subprocess.run(['codesign', '--force', '--sign', '-', '--options', 'runtime', '--entitlements', rights, app], check=True)
     return app
 
 

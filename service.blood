@@ -90,6 +90,8 @@ struct Serving {
     begun: bool = false
     /// How often service workers sent this request elsewhere.
     hops: u32
+    /// Who asks, as far as the worker may know.
+    referrer: str = ""
     /// For test suites: its number, the answer so far, and what is in that.
     seen: u64
     told: Option<net.Told> = .None
@@ -813,7 +815,7 @@ priv fn Browser.serve_start(mut b: Browser, number: u32, r: Route, hops: u32) ->
             if to.content_type != "" { headers.push(("content-type", to.content_type.clone())) }
             let request = page.Request {
                 url: to.url.clone(), method: to.method.clone(), headers, body: to.body.clone(), purpose: .Document, mode: .Navigate, redirect: .Manual,
-                cache: if to.reload { .NoCache } else { .Default }, referrer: to.referrer.clone(), rules: to.rules.clone(), ..blank
+                cache: if to.reload { .NoCache } else { .Default }, referrer: to.referrer.clone(), referrer_policy: to.policy.clone(), rules: to.rules.clone(), ..blank
             }
             if b.is_opaque(number) { return false }
             (request, frame)
@@ -847,12 +849,16 @@ priv fn Browser.send_serving(mut b: Browser, s: u64) needs { Machine } {
     // Service workers ask what a request is good for by this.
     if !request.headers.any({ h => std.text.eq_ignore_ascii_case(h.0, "accept") }) { request.headers.push(("accept", net.accepted(request.purpose))) }
     let own = b.client_id(number)
-    let (client, resulting, kind) = match b.servings[s].route {
-        .None => (own, "", "")
-        .Some(.Document { frame, .. }) => ("", own, if frame.is_some() { "iframe" } else { "" })
-        .Some(.Script { by, shared, .. }) => (b.client_id(by), own, if shared { "sharedworker" } else { "worker" })
+    let (client, resulting, kind, from): (str, str, str, Option<u32>) = match b.servings[s].route {
+        .None => (own, "", "", .Some(number))
+        .Some(.Document { from, frame, .. }) => ("", own, if frame.is_some() { "iframe" } else { "" }, if from.is_some() { from } else { frame })
+        .Some(.Script { by, shared, .. }) => (b.client_id(by), own, if shared { "sharedworker" } else { "worker" }, .Some(by))
     }
+    b.net.shorten(from, mut request)
+    let referrer = request.referrer.clone()
+    b.servings[s].referrer = referrer.clone()
     let call = b.call_service(worker, .Other, .Fetch { request, client, resulting, kind: kind.clone() })
+    if b.service_page(worker) is .Some(n) { b.net.lead_from(n, referrer) }
     if s < b.servings.len() { if call == 0 { b.end_serving(s, .Pass) } else { b.servings[s].call = call } }
 }
 
@@ -887,11 +893,13 @@ priv fn Browser.end_serving(mut b: Browser, s: u64, part: page.Served) needs { M
         .Head(h) => {
             if http.is_redirect(h.status) && h.headers.find_index({ x => x.0 == "location" }) is .Some(i) {
                 let to = if (try url.parse(h.url, .None)) is .Ok(base) { try url.parse(h.headers[i].1, .Some(base)) } else { try url.parse(h.headers[i].1, .None) }
-                return b.lead_on(s, h.status, if to is .Ok(u) { u.text() } else { "" })
+                return b.lead_on(s, h.status, if to is .Ok(u) { u.text() } else { "" }, net.known_policy(net.header(h.headers, "referrer-policy") ?? ""))
             }
             b.servings[s].begun = true
             let head = page.Head { id, redirected: h.redirected || b.servings[s].hops > 0, ..h.clone() }
             if h.url == "" { head.url = b.servings[s].request.url.clone() }
+            // Who led there isn't for the worker to say. When a page is loaded again that stays as it was.
+            head.referrer = if b.servings[s].route is .Some(.Document { from: .Some(_), to, .. }) && !to.reload { .Some(b.servings[s].referrer.clone()) } else { .None }
             if b.servings[s].route is .Some(r) {
                 // A document has the address that was asked for, wherever the worker got it from. That of a Worker says whose it is, too.
                 if r is .Document { .. } || origin_of(head.url) != origin_of(b.servings[s].request.url) { head.url = b.servings[s].request.url.clone() }
@@ -930,7 +938,7 @@ priv fn Browser.end_serving(mut b: Browser, s: u64, part: page.Served) needs { M
             if move route is .Some(r) { b.travel(number, r) } else { b.net.fetch(number, move request, false, hops) }
         }
         .Unseen { id: theirs, url: address } => {
-            if b.net.lead(runner, theirs) is .Some((status, to)) { return b.lead_on(s, status, to) }
+            if b.net.lead(runner, theirs) is .Some((status, to, policy)) { return b.lead_on(s, status, to, policy) }
             if !(b.servings[s].request.mode is .NoCors) { return b.end_serving(s, .Failed) }
             let Serving { request, .. } = move b.servings.try_remove(s) ?? return
             if request.purpose is .Fetch | .Other { return b.answer_unseen(number, request, .Opaque) }
@@ -945,12 +953,15 @@ priv fn Browser.answer_unseen(mut b: Browser, number: u32, r: page.Request, visi
     b.hear_for(number, .Body { id: r.id, data: [], done: true })
 }
 
-/// The answer of a service worker leads elsewhere.
-priv fn Browser.lead_on(mut b: Browser, s: u64, status: u16, to: str) needs { Machine } {
+/// The answer of a service worker leads elsewhere. `policy`: its `Referrer-Policy`, or nothing.
+priv fn Browser.lead_on(mut b: Browser, s: u64, status: u16, to: str, policy: str) needs { Machine } {
     let (hops, mode) = (b.servings[s].hops + 1, b.servings[s].request.redirect)
     let u = url.parse(to, .None) catch { url.BadUrl { .. } => return b.end_serving(s, .Failed) }
     if hops > 20 || !(u.scheme is "http" | "https") || mode is .Error || !b.servings[s].request.rules.all({ r => r.allows(u) }) { return b.end_serving(s, .Failed) }
-    let Serving { page: number, request, route, .. } = move b.servings.try_remove(s) ?? return
+    let Serving { page: number, request, route, referrer, .. } = move b.servings.try_remove(s) ?? return
+    // As in `Quest.follow`: whoever is next hears no more than the worker did.
+    request.referrer = referrer
+    if policy != "" { request.referrer_policy = policy.clone() }
     if status == 303 && request.method != "GET" && request.method != "HEAD" || (status == 301 || status == 302) && request.method == "POST" {
         request.method = "GET"
         request.body = []
@@ -959,7 +970,8 @@ priv fn Browser.lead_on(mut b: Browser, s: u64, status: u16, to: str) needs { Ma
     match move route {
         .Some(.Document { from, frame, to: n }) => {
             let kind = if request.method == "GET" { "" } else { n.content_type.clone() }
-            b.set_off(number, .Document { from, frame, to: page.Navigation { url: to.clone(), method: request.method.clone(), body: request.body.clone(), content_type: kind, ..n } }, hops)
+            let there = page.Navigation { url: to.clone(), method: request.method.clone(), body: request.body.clone(), content_type: kind, referrer: request.referrer.clone(), policy: request.referrer_policy.clone(), ..n }
+            b.set_off(number, .Document { from, frame, to: there }, hops)
         }
         .Some(.Script { by, credentials, shared, .. }) => {
             // The last service worker that was asked is that of the Worker.

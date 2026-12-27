@@ -12,7 +12,8 @@ ObjC.bindFunction('TISSelectInputSource', ['int', ['id']])
 const FLAGS = { shift: 1 << 17, ctrl: 1 << 18, alt: 1 << 19, cmd: 1 << 20 }
 const [DOWN, UP, RIGHT_DOWN, RIGHT_UP, MOVE, DRAG] = [1, 2, 3, 4, 5, 6]
 // The keys of an American keyboard, and which of them need shift for that.
-const CODES = { ' ': [49], '.': [47], '/': [44], '<': [43, 1], '>': [47, 1], '(': [25, 1], ')': [29, 1], _: [27, 1] }
+const CODES = { ' ': [49], '.': [47], '/': [44], '<': [43, 1], '>': [47, 1], '(': [25, 1], ')': [29, 1], _: [27, 1], '-': [27], ',': [43], ':': [41, 1], '?': [44, 1], '=': [24] }
+;[29, 18, 19, 20, 21, 23, 22, 26, 28, 25].forEach((code, i) => { CODES[i] = [code] })
 ;[...'asdfhgzxcv bqweryt'].forEach((c, i) => { if (c !== ' ') CODES[c] = [i] })
 Object.assign(CODES, { o: [31], u: [32], i: [34], p: [35], l: [37], j: [38], k: [40], n: [45], m: [46] })
 const post = e => { $.CGEventPost(0, e); delay(0.02) }

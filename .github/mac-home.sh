@@ -25,6 +25,55 @@ out/Hemoglobin.app/Contents/MacOS/hemo http://127.0.0.1:8765/second.html; sleep 
 hands click $(at 20 18) wait 1500 key 12 cmd wait 2500; echo "so many are left after Command+Q without a window: $(pgrep hemo | wc -l)"
 open out/Hemoglobin.app; sleep 5; count 'and once more'; shot 'last-time'
 
+echo '--- Private windows are one app with the others'
+echo '<!doctype html><script>document.title = document.cookie || "no cookie"; document.cookie = "seen=1"</script>' > site/cookie.html
+apps() { echo "in the Dock: $(events 'get name of every process whose background only is false')"; }
+go() { hands key 37 cmd wait 300 type "$1" key 36 wait 1200; }
+go http://127.0.0.1:8765/cookie.html; hands key 15 cmd wait 800; title 'the cookie of a page'
+hands key 45 cmd shift wait 3500; count 'after Shift+Command+N'; shot private; apps; ps -axo pid,ppid,command | grep '[h]emo'
+go http://127.0.0.1:8765/cookie.html; title 'the same page in private'; for menu in File Window; do echo "$menu: $(offers $menu)"; done
+hands key 50 cmd wait 600; title 'the other window'; hands key 50 cmd wait 600; title 'and back'
+hands key 45 cmd wait 2500; count 'after Command+N in a private window'; shot three; hands key 13 cmd wait 1200
+open -b io.hemoglobin.hemo http://127.0.0.1:8765/second.html; sleep 2; count 'after a link from elsewhere'
+hands key 45 cmd shift wait 3500; count 'with one more private window'; pkill -9 -n -f -- --guest; sleep 1; count 'after that crashed'
+out/Hemoglobin.app/Contents/MacOS/hemo --private http://127.0.0.1:8765/cookie.html; sleep 3; count 'after hemo --private'; title 'a third browser'; ps -axo pid,ppid,etime,command | grep '[g]uest'
+costs; hands key 12 cmd wait 3000; echo "so many are left after Command+Q: $(pgrep hemo | wc -l)"; ps -axo pid,ppid,command | grep '[h]emo'
+out/Hemoglobin.app/Contents/MacOS/hemo --private http://127.0.0.1:8765/cookie.html & sleep 5; count 'hemo --private alone'; apps; shot 'private-alone'; ps -axo pid,ppid,etime,command | grep '[g]uest'
+hands key 45 cmd wait 2500; count 'and Command+N'; apps
+pkill -9 -f 'running/[0-9]*/hemo --private'; sleep 1; count 'when the browser of the app crashed'; hands key 45 cmd wait 5000; count 'and Command+N'; apps; shot 'after-a-crash'
+pkill hemo; sleep 1
+
+echo '--- Out of the window with the mouse'
+python3 -c '
+import struct, zlib
+row = lambda y: b"\0" + b"".join(bytes((40 + x, 200 - y, 90)) for x in range(160))
+part = lambda kind, data: struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+open("site/a cup.png", "wb").write(b"\x89PNG\r\n\x1a\n" + part(b"IHDR", struct.pack(">2I5B", 160, 100, 8, 2, 0, 0, 0)) + part(b"IDAT", zlib.compress(b"".join(row(y) for y in range(100)))) + part(b"IEND", b""))'
+echo '<!doctype html><title>Drag</title><body style="margin: 20px; font: 20px/30px system-ui"><a href="/second.html">A link to take</a><p id=p>Some text to take along</p><img src="a%20cup.png"><script>onload = () => getSelection().selectAllChildren(p)</script>' > site/drag.html
+out() { hands down $(at $1 $2) drag $(at $(($1 + 60)) $(($2 + 20))) wait 200 drag $3 $4 wait 700; [ -n "${5:-}" ] && shot "$5"; hands drag $(($3 + 5)) $4 wait 300 up $(($3 + 5)) $4 wait 1200; }
+rm -rf ~/Desktop/*; open out/Hemoglobin.app; sleep 4; events "set position of window 1 of $US to {20, 60}"; events "set size of window 1 of $US to {560, 480}"; go http://127.0.0.1:8765/drag.html; sleep 1
+out 60 116 800 160 'drag-link'; out 60 166 800 300 'drag-text'; out 100 260 800 440 'drag-picture'; ls -la ~/Desktop; cmp ~/Desktop/a\ cup.png 'site/a cup.png' && echo 'the picture is the same file'; xattr ~/Desktop/a\ cup.png
+open -a TextEdit; sleep 2; osascript -e 'tell application "TextEdit"' -e 'make new document' -e 'set bounds of window 1 to {620, 100, 1000, 500}' -e 'end tell' > /dev/null; sleep 1; events "set frontmost of $US to true"; sleep 1
+out 60 116 800 300 'drag-into-program'; out 60 166 800 320; echo "TextEdit has: $(osascript -e 'tell application "TextEdit" to get text of document 1' | tr '\n' '|')"; osascript -e 'tell application "TextEdit" to quit saving no'
+events "set frontmost of $US to true"; sleep 1; hands key 1 cmd wait 1500 key 38 cmd shift wait 800; shot downloads; out 260 130 800 560 'drag-file'; hands key 53; ls ~/Desktop
+hands key 17 cmd wait 500; go http://127.0.0.1:8765/second.html; out 180 18 760 300 'drag-tab'; count 'after a tab went out'; shot 'tab-out'; place; from=$(at 150 18)
+hands down $from drag 300 80 wait 600; shot 'drag-tab-back'; hands drag 305 78 wait 200 up 305 78 wait 1200; count 'after it came back'; shot 'tab-back'
+hands key 12 cmd wait 2000; rm -rf ~/Desktop/*
+
+echo '--- The bars of the system on a whole screen'
+# They come over the window as soon as the mouse is at the upper edge, and our tabs go down with them.
+whole() {
+  open out/Hemoglobin.app; sleep 4; go http://127.0.0.1:8765/second.html; hands key 17 cmd wait 500; go http://127.0.0.1:8765/cookie.html
+  hands key 3 cmd ctrl wait 2500; title "$1: the second tab"; shot "$1"; hands move 500 6 move 500 1 move 500 0 wait 1500; shot "$1-bars"
+  hands click 120 $2 wait 700; title 'the first tab, clicked where it is now'; hands move 500 $(($2 + 44)) wait 1500; shot "$1-address"
+  hands move 500 400 wait 1500; shot "$1-after"; hands click 120 18 wait 700; title 'the same place without them'; hands click 330 18 wait 700; title 'the second tab again'
+  hands key 3 cmd ctrl wait 2500; title 'back'; place; hands key 12 cmd wait 2500
+}
+low=$(( $(sw_vers -productVersion | cut -d. -f1) > 15 ? 80 : 70 ))
+whole full $low
+defaults write NSGlobalDomain AppleMenuBarVisibleInFullscreen -bool true; whole always $low; defaults delete NSGlobalDomain AppleMenuBarVisibleInFullscreen
+
 echo '--- The end'
+open out/Hemoglobin.app; sleep 4
 hands key 12 cmd wait 2500; echo "so many are left: $(pgrep hemo | wc -l)"
 rm -r out/Hemoglobin.app

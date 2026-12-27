@@ -5,7 +5,9 @@ function want($is, $what) { if (-not $is) { throw "wrong: $what" }; "ok: $what" 
 function path { (Get-Item HKCU:\Environment).GetValue('Path', '', 'DoNotExpandEnvironmentNames') }
 mkdir web -Force | Out-Null
 (Get-Content install.ps1 -Raw).Replace('https://github.com/G-man3207/Hemoglobin/releases/latest/download', $at) | Set-Content web\install.ps1
-Copy-Item hemoglobin-windows-x86_64.zip web
+# With the list of sums that each release has.
+function offer { "$((Get-FileHash web\hemoglobin-windows-x86_64.zip).Hash.ToLower())  hemoglobin-windows-x86_64.zip" | Set-Content web\SHA256SUMS -Encoding ascii }
+Copy-Item hemoglobin-windows-x86_64.zip web; offer
 $server = Start-Process python "-m http.server 8766 --bind 127.0.0.1 --directory web" -PassThru -WindowStyle Hidden
 Start-Sleep 2
 try {
@@ -25,7 +27,7 @@ try {
     # Another one by its size, so that nobody takes the one for the other.
     Expand-Archive web\hemoglobin-windows-x86_64.zip next
     $f = [IO.File]::Open("$PWD\next\hemo.exe", 'Append'); $f.WriteByte(0); $f.Close()
-    Compress-Archive next\* web\hemoglobin-windows-x86_64.zip -Force
+    Compress-Archive next\* web\hemoglobin-windows-x86_64.zip -Force; offer
     $said = pwsh -NoProfile -Command "irm $at/install.ps1 | iex" | Out-String
     $said
     want ((Get-Item "$to\hemo.exe").Length -eq (Get-Item next\hemo.exe).Length -and $said -notmatch 'PATH') 'another one takes its place while it runs, with PowerShell 7'
@@ -39,14 +41,17 @@ try {
     Get-ChildItem $to | Format-Table Name, Length
     want (-not (Get-ChildItem $to | Where-Object Name -notin hemo.exe, Hemoglobin.exe, remove.ps1, LICENSE, UNICODE-LICENSE.txt, HYPHENS-LICENSE.txt)) 'nothing old stays behind'
 
-    # Some program that opens no page: the one that is there stays.
+    # A file that its sum isn't for, and then some program that opens no page: the one that is there stays.
     Copy-Item C:\Windows\System32\where.exe next\hemo.exe -Force
     Compress-Archive next\* web\hemoglobin-windows-x86_64.zip -Force
     $ErrorActionPreference = 'Continue'
     $said = powershell -NoProfile -Command "irm $at/install.ps1 | iex" 2>&1 | Out-String
+    want ($LASTEXITCODE -ne 0 -and $said -match 'not the one that its sum says' -and (Get-ChildItem $to).Count -eq 6) 'nothing comes that its sum is not for'
+    offer
+    $said = powershell -NoProfile -Command "irm $at/install.ps1 | iex" 2>&1 | Out-String
     $said
     want ($LASTEXITCODE -ne 0 -and $said -match 'does not run here' -and (Get-ChildItem $to).Count -eq 6 -and (& "$to\hemo.exe" --version) -match '^hemo') "what doesn't run doesn't come"
-    Copy-Item hemoglobin-windows-x86_64.zip web -Force
+    Copy-Item hemoglobin-windows-x86_64.zip web -Force; offer
     $remove = (Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Hemoglobin).UninstallString
     & "$to\hemo.exe" open 'data:text/html,<p>still there' | Out-Null
     cmd /c $remove

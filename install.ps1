@@ -19,7 +19,7 @@
         if ($want.Length -ne 64) { throw 'The list of sums has no sum for this file.' }
         if ((Get-FileHash "$new\file.zip" -Algorithm SHA256).Hash -ne $want) { throw 'The file is not the one that its sum says.' }
         & "$env:SystemRoot\System32\tar.exe" -xf "$new\file.zip" -C $new
-        Remove-Item "$new\file.zip"
+        Remove-Item "$new\file.zip", "$new\SHA256SUMS"
         # A page needs more of the system than the program itself.
         if (-not (& "$new\hemo.exe" --once open 'data:text/html,hello' | Select-String hello -Quiet)) { throw 'Hemoglobin does not run here. It needs Windows 10 or 11, and a processor of Intel or AMD with AVX2.' }
         # The same for the start menu and for links, where nobody wants a terminal. One byte tells Windows which of the two a program is.

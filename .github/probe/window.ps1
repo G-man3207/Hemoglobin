@@ -218,7 +218,7 @@ if (part Nvda) {
     says 'at the start'
     hands key ctrl+l; says 'the address'; hands key escape; says 'back in the page'
     hands key ctrl+home; says 'to the start'; foreach ($i in 1..8) { hands key down; says "down $i" }
-    hands key h; says 'next heading'; hands key k; says 'next link'; hands key k; says 'and the next'; hands key b; says 'next button'; hands key e; says 'next field'; hands key d; says 'next landmark'
+    hands key ctrl+home; says 'to the start again'; hands key h; says 'next heading'; hands key k; says 'next link'; hands key k; says 'and the next'; hands key b; says 'next button'; hands key e; says 'next field'; hands key d; says 'next landmark'
     hands key ctrl+home key ctrl+right; says 'a word'; hands key ctrl+right; says 'and one more'; hands key right; says 'a letter'
     hands click $at.n; says 'a click into the field'; hands type 'Tea'; says 'typed'; hands key tab; says 'tab'; hands key enter; says 'enter'
     Start-Process notepad; hands wait 1500; [Hands]::Restore(); says 'back from another program'; Get-Process notepad -ErrorAction SilentlyContinue | Stop-Process; [Hands]::Restore()
@@ -236,7 +236,7 @@ if (part Narrator) {
     hands key ctrl+l; tells 'the address'; hands key escape; tells 'back in the page'
     hands key ctrl+home; tells 'to the start'; hands key caps+space; tells 'scan mode'
     foreach ($i in 1..6) { hands key down; tells "down $i" }
-    hands key h; tells 'next heading'; hands key k; tells 'next link'; hands key b; tells 'next button'; hands key f; tells 'next field'; hands key d; tells 'next landmark'
+    hands key ctrl+home; tells 'to the start again'; hands key h; tells 'next heading'; hands key k; tells 'next link'; hands key b; tells 'next button'; hands key f; tells 'next field'; hands key d; tells 'next landmark'
     hands key caps+space; hands click $at.n; tells 'a click into the field'; hands type 'Tea'; tells 'typed'; hands key tab; tells 'tab'; shot 'narrator-tab'
     hands click ([Hands]::Place().Width - 25) 58; tells 'our menu'; hands key down; tells 'down'; hands key down; tells 'down'; hands key escape; tells 'escape'
     Get-Process Narrator -ErrorAction SilentlyContinue | Stop-Process -Force
@@ -253,8 +253,8 @@ if (part Large) {
     Get-CimInstance Win32_Process -Filter "Name='hemo.exe'" | Format-Table ProcessId, @{n='private MB';e={[int]($_.PrivatePageCount/1MB)}}, @{n='ms';e={($_.KernelModeTime + $_.UserModeTime)/1e4}}, CommandLine | Out-String -Width 200
     hands key alt+left wait 800
 }
+if ($Only -match 'Toasts|Media|Dialog|Drags|Spelling|Links|Contrast|Sheets|Letters') { . .github\probe\more.ps1 }
 if ($Only -match 'Toasts|Media|Dialog|Drags|Spelling|Links|Contrast') {
-    . .github\probe\more.ps1
     @'
 <!doctype html><html lang=en><meta charset=utf-8><title>More</title><style>body { font: 16px system-ui; margin: 24px } p { margin: 10px 0 } img { width: 60px; height: 40px }</style>
 <p><a id=link href="/second.html?a=1&b=2">The second page</a> <img id=pic src="/pic.png" alt="A picture"> <span id=words>These words go along</span></p>
@@ -275,7 +275,7 @@ addEventListener('keydown', e => e.key === 'F9' && setTimeout(() => document.tit
 '@ | Set-Content site\more.html -Encoding utf8
     'addEventListener("install", () => skipWaiting()); addEventListener("activate", e => e.waitUntil(clients.claim())); const tell = async what => { for (const c of await clients.matchAll()) c.postMessage(what) }; addEventListener("notificationclick", e => { e.notification.close(); e.waitUntil(tell(`clicked ${e.notification.title} ${e.action}`)) }); addEventListener("notificationclose", e => e.waitUntil(tell(`closed ${e.notification.title}`)))' | Set-Content site\sw.js -Encoding ascii
     $b = New-Object System.Drawing.Bitmap 120, 80; $g = [System.Drawing.Graphics]::FromImage($b); $g.Clear([System.Drawing.Color]::Tomato); $g.FillEllipse([System.Drawing.Brushes]::Gold, 30, 10, 60, 60); $g.Dispose(); $b.Save("$PWD\site\pic.png"); $b.Dispose()
-    function open_more { hands key ctrl+l type 'http://127.0.0.1:8765/more.html' key enter wait 1500 click 700 700 key f9 wait 800; $said = [Hands]::Title() -split ' '; $script:in = @{}; for ($i = 1; $i + 2 -lt $said.Count; $i += 3) { $script:in[$said[$i]] = @([int]$said[$i + 1], ([int]$said[$i + 2] + 81)) } }
+    function open_more { hands key ctrl+l type 'http://127.0.0.1:8765/more.html' key enter wait 1500 click 700 500 key f9 wait 800; $said = [Hands]::Title() -split ' '; $script:in = @{}; for ($i = 1; $i + 2 -lt $said.Count; $i += 3) { $script:in[$said[$i]] = @([int]$said[$i + 1], ([int]$said[$i + 2] + 81)) } }
     open_more; "$(($in.Keys | Sort-Object | ForEach-Object { "$_ $($in[$_])" }) -join ', ')"
 }
 if (part Toasts) {
@@ -342,17 +342,17 @@ if (part Contrast) {
     Start-Process 'C:\Windows\Resources\Themes\aero.theme'; hands wait 5000; Get-Process SystemSettings -ErrorAction SilentlyContinue | Stop-Process; [Taker]::Front('Hemoglobin'); hands wait 1000
 }
 if (part Letters) {
-    Copy-Item .github\probe\letters.html site\letters.html
+    Copy-Item .github\probe\letters.html site\letters.html; "screens: $([Glass]::All()); now: $([Glass]::Set(1920, 1080))"; hands wait 2500
     foreach ($k in 0, 2) {
         [Hands]::Scale($k); hands wait 2500
         $edge = "$env:TEMP\edge$k"; Start-Process 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' "--user-data-dir=$edge --no-first-run --no-default-browser-check --disable-features=msEdgeWelcomePage --kiosk http://127.0.0.1:8765/letters.html --edge-kiosk-type=fullscreen"; hands wait 9000; shot "letters-edge-$k"
         Get-Process msedge -ErrorAction SilentlyContinue | Stop-Process -Force; hands wait 800; [Taker]::Front('Hemoglobin')
         hands key ctrl+l type 'http://127.0.0.1:8765/letters.html' key enter wait 1200 key f11 wait 1800; shot "letters-ours-$k"; title "ours at $k"; hands key f11 wait 1000
     }
-    [Hands]::Scale(0); hands wait 2000
+    [Hands]::Scale(0); hands wait 1500; "back: $([Glass]::Set(1024, 768))"; hands wait 2000
 }
 if (part Sheets) {
-    . .github\probe\reader.ps1
+    . .github\probe\reader.ps1; "now: $([Glass]::Set(1920, 1080))"; hands wait 2500
     '<!doctype html><html lang=en><meta charset=utf-8><title>Fields</title><style>body { font: 16px system-ui; margin: 24px } p { margin: 12px 0 }</style><p><input type=date id=date value=2026-12-27> <input type=time id=time value=05:00> <input type=color id=color value="#cc3355"> <select id=pick><option>Monday<option>Tuesday<option>Wednesday</select></p><p><button id=alert onclick="alert(`Something happened`)">Alert</button> <button id=prompt onclick="prompt(`What is your name?`, `Ada`)">Prompt</button> <button id=where onclick="navigator.geolocation.getCurrentPosition(() => {}, () => {})">Where</button> <input list=l id=list><datalist id=l><option>Apple<option>Banana</datalist></p><form action="/second.html"><input id=user name=user autocomplete=username value=ada> <input id=word type=password autocomplete=current-password value=secret123> <button id=sign>Sign in</button></form><script>addEventListener("keydown", e => e.key === "F9" && setTimeout(() => document.title = "at " + [...document.querySelectorAll("[id]")].map(e => { const r = e.getBoundingClientRect(); return `${e.id} ${Math.round((r.x + Math.min(r.width / 2, 40)) * devicePixelRatio)} ${Math.round((r.y + r.height / 2) * devicePixelRatio)}` }).join(" "), 200))</script>' | Set-Content site\fields.html -Encoding utf8
 
     foreach ($k in 0, 1, 2) {
@@ -370,7 +370,13 @@ if (part Sheets) {
         if ($f.sign) { hands click $f.sign wait 1300; shot "save-password-$size"; hands key escape wait 300 }
         hands key ctrl+l type 'nobody.invalid' key enter wait 2500; shot "no-server-$size"; hands key alt+left wait 800; hands right 300 400 wait 600; shot "page-menu-$size"; hands key escape wait 300; hands right 150 18 wait 600; shot "tab-menu-$size"; hands key escape wait 300
     }
-    [Hands]::Scale(0); hands wait 2500
+    [Hands]::Scale(0); hands wait 1500; $null = [Glass]::Set(1024, 768); hands wait 2000
+}
+if (part Place) {
+    function again { $r = [Hands]::Place(); hands click ($r.Width - 23) 18; $ended = $hemo.WaitForExit(5000); $script:hemo = Start-Process .\hemo.exe 'http://127.0.0.1:8765/' -PassThru -NoNewWindow -RedirectStandardOutput out\hemo.txt -RedirectStandardError out\hemo-errors.txt; $null = $hemo.Handle; hands wait 2500; "ended: $ended, and it is at $(place)" }
+    "it is at $(place)"; hands down 500 18 drag 380 90 up 380 90 wait 500; "moved: $(place)"; again
+    hands click 600 18 2 wait 800; "large: $(place)"; again; hands click 600 18 2 wait 800; "no longer large: $(place)"
+    hands down 500 18 drag 380 700 up 380 700 wait 500; "half below the screen: $(place)"; again; shot 'place'; hands by 1 1 key ctrl+n wait 2000; "a second window: $(place)"; shot 'place-two'; hands key ctrl+shift+w wait 800
 }
 if (part End) {
     Get-CimInstance Win32_Process -Filter "Name='hemo.exe'" | Format-Table ProcessId, ParentProcessId, @{n='private MB';e={[int]($_.PrivatePageCount/1MB)}}, @{n='working MB';e={[int]($_.WorkingSetSize/1MB)}}, @{n='ms';e={($_.KernelModeTime + $_.UserModeTime)/1e4}}, CommandLine | Out-String -Width 200

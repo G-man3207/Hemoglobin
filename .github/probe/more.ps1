@@ -42,3 +42,17 @@ function plays($what) {
 }
 $Toasts = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
 function toasts($what) { "$what`: $(($Toasts::History.GetHistory('Hemoglobin') | ForEach-Object { "$($_.Tag)/$($_.Group) $($_.Content.GetXml())" }) -join "`n    ")" }
+# 150 % is there only on a larger screen than the 1024x768 that these machines begin with.
+Add-Type @"
+using System; using System.Runtime.InteropServices; using System.Collections.Generic;
+public static class Glass {
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] public struct Mode {
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string name; public short version, driver, size, extra; public int fields, x, y, turned, fixedOut; public short color, duplex, yres, tt, collate;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string form; public short logPixels; public int bits, width, height, flags, rate, a, b, c, d, e, f, g, h; }
+  [DllImport("user32", CharSet = CharSet.Unicode)] static extern bool EnumDisplaySettingsW(string device, int which, ref Mode m);
+  [DllImport("user32", CharSet = CharSet.Unicode)] static extern int ChangeDisplaySettingsW(ref Mode m, int how);
+  public static string All() { var s = new SortedSet<string>(); var m = new Mode { size = (short)Marshal.SizeOf(typeof(Mode)) }; for (int i = 0; EnumDisplaySettingsW(null, i, ref m); i++) s.Add(m.width.ToString("0000") + "x" + m.height); return string.Join(" ", s); }
+  public static int Set(int w, int h) { var m = new Mode { size = (short)Marshal.SizeOf(typeof(Mode)) }; for (int i = 0; EnumDisplaySettingsW(null, i, ref m); i++) if (m.width == w && m.height == h) return ChangeDisplaySettingsW(ref m, 0); return -9; }
+  public static int Largest() { var m = new Mode { size = (short)Marshal.SizeOf(typeof(Mode)) }; var best = m; for (int i = 0; EnumDisplaySettingsW(null, i, ref m); i++) if ((long)m.width * m.height >= (long)best.width * best.height) best = m; return ChangeDisplaySettingsW(ref best, 0); }
+}
+"@

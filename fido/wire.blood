@@ -1,0 +1,176 @@
+/// One security key on the wire: messages in packets of 64 bytes, as CTAPHID has them:
+/// https://fidoalliance.org/specs/fido-v2.1-ps-20210615/fido-client-to-authenticator-protocol-v2.1-ps-errata-20220621.html#usb
+/// Whatever it sends could be wrong or meant badly.
+namespace hemo.fido
+
+/// A security key, our channel to it, and what the browser said meanwhile.
+struct Key {
+    fd: i32
+    poll: std.sys.Poller
+    channel: Vec<u8> = []
+    /// The answer to `getInfo`, or nothing for one from before CTAP2.
+    info: hemo.Item = .Nothing
+    /// It speaks the older language, U2F.
+    speaks_old: bool = false
+    inbox: std.bytes.Bytes
+    orders: Vec<Order> = []
+    /// What a command proves by that the user was asked for the PIN, and the way that goes with it: `pin.blood`.
+    token: Vec<u8> = []
+    way: u8 = 0
+    /// What the browser knows last about a touch.
+    told: Option<bool> = .None
+}
+
+/// It is over: there is something to say, or nobody listens any more.
+struct End { why: Option<Why> }
+
+fn broken() -> End { End { why: .Some(.Broken) } }
+
+const INIT: u8 = 0x06
+const MESSAGE: u8 = 0x03
+const CBOR: u8 = 0x10
+priv const CANCEL: u8 = 0x11
+priv const KEEP_ALIVE: u8 = 0x3B
+priv const WRONG: u8 = 0x3F
+priv const EVERYBODY: [u8; 4] = [0xFF, 0xFF, 0xFF, 0xFF]
+const PACKET: u64 = 64
+/// The longest message that fits into the packets that a message can have.
+const LONGEST: u64 = 7609
+/// A key says ten times a second that it is still at it. One that is silent for so long never answers.
+priv const SILENCE: u64 = 3_000_000_000
+
+/// Asks for a channel, and what the key can do.
+fn Key.greet(mut k: Key) needs { std.os.Libc, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { End } {
+    k.channel = EVERYBODY.to_vec()
+    let nonce = std.sys.Random.bytes(8) ?? []
+    // Others may ask at the same time, and all hear all answers.
+    for _ in 0..20 {
+        let got = k.call(INIT, nonce)?
+        if got.len() < 17 || got[..8].to_vec() != nonce { continue }
+        k.channel = got[8..12].to_vec()
+        let (cbor, no_message) = (4u8, 8u8)
+        k.speaks_old = got[16] & no_message == 0
+        if got[16] & cbor != 0 {
+            let (status, info) = k.ctap(0x04, .None)?
+            if status == 0 { k.info = info }
+        }
+        if k.info == .Nothing && !k.speaks_old { fail broken() }
+        return
+    }
+    fail broken()
+}
+
+/// Sends a message and waits for the answer. Meanwhile the browser hears when the key wants a touch, and may end it.
+fn Key.call(mut k: Key, command: u8, data: [u8]) -> Vec<u8> needs { std.os.Libc, std.sys.Poll, std.sys.Clock } fails { End } {
+    if data.len() > LONGEST { fail End { why: .Some(.Unfit) } }
+    let rest = data.len().saturating_sub(PACKET - 7)
+    k.put([command | 0x80, (data.len() >> 8).to_u8(), (data.len() & 0xFF).to_u8()], data[..data.len() - rest])?
+    let at = data.len() - rest
+    for n in 0..(rest + PACKET - 6) / (PACKET - 5) {
+        let end = std.num.min(at + PACKET - 5, data.len())
+        k.put([n.to_u8()], data[at..end])?
+        at = end
+    }
+    let (got, size, next, is_begun): (Vec<u8>, u64, u8, bool) = ([], 0, 0, false)
+    loop {
+        let p = k.packet()?
+        if p.len() < PACKET || p[..4].to_vec() != k.channel { continue }
+        if p[4] & 0x80 == 0 {
+            // The next piece of the answer.
+            if !is_begun { continue }
+            if p[4] != next { fail broken() }
+            next += 1
+            got.append_move(p[5..std.num.min(5 + size - got.len(), PACKET)].to_vec())
+        } else {
+            size = p[5].to_u64() << 8 | p[6].to_u64()
+            let said = p[4] & 0x7F
+            if said == KEEP_ALIVE {
+                if p[7] == 2 { k.wants_touch(false) }
+                continue
+            }
+            if said != command || size > LONGEST || is_begun {
+                // Another program has it for a moment.
+                let busy: u8 = 0x06
+                fail if said == WRONG && p[7] == busy { End { why: .Some(.Denied) } } else { broken() }
+            }
+            is_begun = true
+            got = p[7..std.num.min(7 + size, PACKET)].to_vec()
+        }
+        if got.len() == size { return got }
+    }
+}
+
+/// Tells the browser once that the key waits for a finger.
+fn Key.wants_touch(mut k: Key, known: bool) needs { std.os.Libc } {
+    if k.told == .Some(known) { return }
+    k.told = .Some(known)
+    say(.WantsTouch { known })
+}
+
+/// One packet. In front of it goes the number of the report, which is none.
+priv fn Key.put(k: Key, head: [u8], data: [u8]) needs { std.os.Libc } fails { End } {
+    let out: Vec<u8> = [0]
+    out.append_cloned(k.channel)
+    out.append_move(head.to_vec())
+    out.append_move(data.to_vec())
+    while out.len() < PACKET + 1 { out.push(0) }
+    std.os.write_raw_all(k.fd, out) catch { std.os.Errno { .. } => fail End { why: .Some(.Gone) } }
+}
+
+/// The next packet of the key.
+priv fn Key.packet(mut k: Key) -> Vec<u8> needs { std.os.Libc, std.sys.Poll, std.sys.Clock } fails { End } {
+    let until = std.sys.Clock.now() + SILENCE
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until { fail broken() }
+        if !k.wait(.Some(until - now))? { continue }
+        let packet: Vec<u8> = Vec.zeroed_u8(PACKET)
+        let n = std.sys.read_raw(k.fd, mut packet) catch { std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { continue } else { fail End { why: .Some(.Gone) } } }
+        packet.truncate(n)
+        return packet
+    }
+}
+
+/// Waits until the key or the browser says something. Answers whether it was the key. Ends when nobody waits for it any more.
+priv fn Key.wait(mut k: Key, timeout: Option<u64>) -> bool needs { std.os.Libc, std.sys.Poll } fails { End } {
+    let events: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut k.poll, mut events, timeout) catch { std.sys.IoError { .. } => fail broken() }
+    let is_key = false
+    for e in events {
+        if e.token.raw != 0 {
+            if e.hangup || e.error { fail End { why: .Some(.Gone) } }
+            is_key = true
+            continue
+        }
+        let n = hemo.read_more(0, mut k.inbox) catch { std.os.Errno { code } => if code == std.os.EINTR { continue } else { 0 } }
+        while hemo.take_block(mut k.inbox) is .Some(block) { k.orders.push(hemo.unpack(block) catch { std.Malformed { .. } => .Stop }) }
+        if n == 0 || k.orders.any({ o => o is .Stop }) {
+            // It would go on blinking otherwise.
+            if k.channel.len() == 4 { let _ = try k.put([CANCEL | 0x80, 0, 0], []) }
+            fail End { why: .None }
+        }
+    }
+    is_key
+}
+
+/// What the browser wants next, whenever that is.
+fn Key.order(mut k: Key) -> Order needs { std.os.Libc, std.sys.Poll } fails { End } {
+    while k.orders.is_empty() { let _ = k.wait(.None)? }
+    k.orders.try_remove(0) ?? .Stop
+}
+
+/// Lets some time pass, for keys that are asked again and again.
+fn Key.pause(mut k: Key, ns: u64) needs { std.os.Libc, std.sys.Poll } fails { End } { let _ = k.wait(.Some(ns))? }
+
+/// A command of CTAP2. Answers its status, and what came with it.
+fn Key.ctap(mut k: Key, command: u8, params: Option<hemo.Item>) -> (u8, hemo.Item) needs { std.os.Libc, std.sys.Poll, std.sys.Clock } fails { End } {
+    let all: Vec<u8> = [command]
+    if params is .Some(x) { x.write(mut all) }
+    // As much as it takes at once.
+    if all.len().to_i64() > (k.info.at(5).int() ?? 1024) { fail End { why: .Some(.Unfit) } }
+    let got = k.call(CBOR, all)?
+    if got.is_empty() { fail broken() }
+    (got[0], if got.len() > 1 { hemo.item_of(got[1..]) ?? fail broken() } else { .Nothing })
+}
+
+fn say(n: News) needs { std.os.Libc } { hemo.write_block(1, hemo.pack(n)) ?? () }

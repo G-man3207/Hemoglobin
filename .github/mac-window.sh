@@ -4,6 +4,8 @@
 ./hemo http://127.0.0.1:8765/ > out/hemo.txt 2>&1 &
 hemo=$!
 sleep 5; shot page; echo "It is at $(place)"
+# It opens as it was the last time, and the places below are for this size.
+events "set position of window 1 of $US to {25, 40}"; events "set size of window 1 of $US to {973, 653}"; sleep 1
 ps -axo pid,ppid,rss,command | grep '[h]emo'
 
 echo '--- Typing'

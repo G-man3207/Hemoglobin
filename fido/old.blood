@@ -1,0 +1,130 @@
+/// Keys from before CTAP2, which know neither PINs nor accounts: U2F (CTAP1),
+/// https://fidoalliance.org/specs/fido-u2f-v1.2-ps-20170411/fido-u2f-raw-message-formats-v1.2-ps-20170411.html
+namespace hemo.fido
+
+priv const REGISTER: u8 = 1
+priv const AUTHENTICATE: u8 = 2
+priv const FINE: u16 = 0x9000
+/// Nobody touched it yet. To a question whether it has a key this means yes.
+priv const NOT_YET: u16 = 0x6985
+/// How often it is asked whether somebody touched it.
+priv const PAUSE: u64 = 200_000_000
+
+/// The hashes by which such a key may know the website.
+fn apps_of(x: Wish) -> Vec<Vec<u8>> {
+    let out = [std.crypto.sha256(std.bytes.of_str(x.rp)).to_vec()]
+    if x.w.app is .Some(app) { out.push(std.crypto.sha256(std.bytes.of_str(app)).to_vec()) }
+    out
+}
+
+/// A command as smart cards have them. Answers its status and what came with it.
+priv fn Key.old(mut k: Key, command: u8, how: u8, data: [u8]) -> (u16, Vec<u8>) needs { std.os.Libc, std.sys.Poll, std.sys.Clock } fails { End } {
+    let all: Vec<u8> = [0, command, how, 0, 0, (data.len() >> 8).to_u8(), (data.len() & 0xFF).to_u8()]
+    all.append_move(data.to_vec())
+    all.append_move([0, 0])
+    let got = k.call(MESSAGE, all)?
+    let n = got.len()
+    if n < 2 { fail broken() }
+    let status = got[n - 2].to_u16() << 8 | got[n - 1].to_u16()
+    got.truncate(n - 2)
+    (status, got)
+}
+
+/// Whether the key has made this one for that website.
+fn Key.has_old(mut k: Key, app: Vec<u8>, id: Vec<u8>) -> bool needs { std.os.Libc, std.sys.Poll, std.sys.Clock } fails { End } {
+    let only_looks: u8 = 7
+    k.old(AUTHENTICATE, only_looks, asked_for(Vec.zeroed_u8(32), app, id))?.0 == NOT_YET
+}
+
+/// Whether it knows that one only as U2F had it.
+fn Key.is_old_only(mut k: Key, x: Wish, id: Vec<u8>) -> bool needs { std.os.Libc, std.sys.Poll, std.sys.Clock } fails { End } {
+    k.ctap(GET, .Some(.Table([(.Int(1), .Text(x.rp.clone())), (.Int(2), .Bytes(x.hash.clone())), (.Int(3), .List([key_with(id)])), (.Int(5), .Table([(.Text("up"), .Flag(false))]))])))?.0 != 0
+}
+
+priv fn asked_for(hash: Vec<u8>, app: Vec<u8>, id: Vec<u8>) -> Vec<u8> {
+    let out = hash.clone()
+    out.append_cloned(app)
+    out.push((id.len() & 0xFF).to_u8())
+    out.append_cloned(id)
+    out
+}
+
+/// Asks until somebody touches it.
+priv fn Key.old_touch(mut k: Key, command: u8, how: u8, data: Vec<u8>) -> Vec<u8> needs { std.os.Libc, std.sys.Poll, std.sys.Clock } fails { End } {
+    loop {
+        let (status, got) = k.old(command, how, data)?
+        if status == FINE { return got }
+        if status != NOT_YET { fail End { why: .Some(.Unfit) } }
+        k.wants_touch(false)
+        k.pause(PAUSE)?
+    }
+}
+
+/// A new key for the website with this hash.
+fn Key.register(mut k: Key, hash: Vec<u8>, app: Vec<u8>) -> Vec<u8> needs { std.os.Libc, std.sys.Poll, std.sys.Clock } fails { End } {
+    let data = hash.clone()
+    data.append_cloned(app)
+    k.old_touch(REGISTER, 0, data)?
+}
+
+/// Does what a page wants with such a key, as far as it can, and says it in the words of today.
+fn Key.do_old(mut k: Key, x: Wish, known: Option<Vec<u8>>) needs { std.os.Libc, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { End } {
+    if x.w.verify is .Required { fail End { why: .Some(.Unsure) } }
+    let own = apps_of(x)[0].clone()
+    let .Some(n) = x.w.new else {
+        let .Some(id) = known else { fail k.refuse()? }
+        let app = own.clone()
+        for a in apps_of(x) { if k.has_old(a, id)? { app = a.clone(); break } }
+        let signs: u8 = 3
+        let got = k.old_touch(AUTHENTICATE, signs, asked_for(x.hash, app, id))?
+        if got.len() < 6 { fail broken() }
+        // Whether somebody was there, and how often it signed, follow the hash as they do today.
+        let data = app
+        data.append_move(got[..5].to_vec())
+        return say(.Signed { id: id.clone(), data, signature: got[5..].to_vec(), user: .None })
+    }
+    if n.stays is .Required || n.has_algs && !n.algs.contains(hemo.ES256) { fail End { why: .Some(.Unfit) } }
+    if known.is_some() {
+        k.blink()?
+        fail End { why: .Some(.Known) }
+    }
+    let got = k.register(x.hash, own)?
+    let (data, statement) = read_registration(got, own) ?? fail broken()
+    say(.Made { format: "fido-u2f", data, statement: statement.packed(), transports: ["usb"], stays: .Some(false) })
+}
+
+/// The answer to a registration: a 5, the public key, the length of the id and the id, a certificate, and the signature by that.
+fn read_registration(got: Vec<u8>, app: Vec<u8>) -> Option<(Vec<u8>, hemo.Item)> {
+    if got.len() < 68 || got[0] != 5 || got[1] != 4 { return .None }
+    let (point, size) = (got[1..66].to_vec(), got[66].to_u64())
+    let end = 67 + size
+    if size == 0 || got.len() < end + 4 || got[end] != 0x30 { return .None }
+    // How long the certificate is, says that itself.
+    let (long, short) = (got[end + 1] == 0x82, got[end + 1] < 0x80)
+    if !long && !short { return .None }
+    let last = end + if long { 4 + (got[end + 2].to_u64() << 8 | got[end + 3].to_u64()) } else { 2 + got[end + 1].to_u64() }
+    if last >= got.len() { return .None }
+    let data = app.clone()
+    data.append_move([hemo.PRESENT | hemo.IS_NEW, 0, 0, 0, 0])
+    data.append_move(Vec.zeroed_u8(16))
+    data.append_move([0, got[66]])
+    data.append_move(got[67..end].to_vec())
+    hemo.Item.Table([(.Int(1), .Int(2)), (.Int(3), .Int(hemo.ES256.to_i64())), (.Int(-1), .Int(1)), (.Int(-2), .Bytes(point[1..33].to_vec())), (.Int(-3), .Bytes(point[33..].to_vec()))]).write(mut data)
+    .Some((data, .Table([(.Text("x5c"), .List([.Bytes(got[end..last].to_vec())])), (.Text("sig"), .Bytes(got[last..].to_vec()))])))
+}
+
+test "what an old key says of a new one" {
+    let got: Vec<u8> = [5, 4]
+    got.append_move(Vec.filled<u8>(64, 7))
+    got.append_move([2, 0xAA, 0xBB, 0x30, 3, 1, 2, 3, 9, 9])
+    let app = Vec.filled<u8>(32, 1)
+    let .Some((data, statement)) = read_registration(got, app) else { return assert false }
+    assert data[..32].to_vec() == app && data[32] == 0x41 && data[53..57].to_vec() == [0, 2, 0xAA, 0xBB]
+    assert hemo.item_of(data[57..]) is .Some(open) && open.at(-2).bytes() == .Some(Vec.filled<u8>(32, 7)) && hemo.spki_of(open).is_some()
+    assert statement.named("sig").bytes() == .Some([9, 9]) && statement.named("x5c").items() == [.Bytes([0x30, 3, 1, 2, 3])]
+    // Whatever is missing or claims to be longer.
+    for n in 0..got.len() - 1 { assert read_registration(got[..n].to_vec(), app).is_none() }
+    let wrong = got.clone()
+    wrong[70] = 0x82
+    assert read_registration(wrong, app).is_none()
+}

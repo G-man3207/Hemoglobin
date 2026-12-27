@@ -56,7 +56,7 @@ out 60 116 800 160 'drag-link'; out 60 166 800 300 'drag-text'; out 100 260 800 
 # TextEdit is locked in itself: it may only read a file that somebody gives it, if whoever does so may.
 printf '{\\rtf1\\ansi }' > /tmp/taken.rtf; open -a TextEdit /tmp/taken.rtf; sleep 3; for what in 'position of window 1 to {620, 100}' 'size of window 1 to {380, 500}'; do events "tell process \"TextEdit\" to set $what"; done; events "set frontmost of $US to true"; sleep 1
 out 60 116 800 300 'drag-into-program'; out 60 166 800 320; out 100 260 800 360; echo "TextEdit has: $(events 'get value of text area 1 of scroll area 1 of window 1 of process "TextEdit"' | tr '\n' '|')"
-events "set frontmost of $US to true"; sleep 1; hands key 1 cmd wait 1500 key 38 cmd shift wait 800; shot downloads; out 260 130 800 440; shot 'files-in-program'; pkill -9 TextEdit; sleep 1; out 260 130 800 560 'drag-file'; hands key 53; ls -la ~/Desktop
+events "set frontmost of $US to true"; sleep 1; hands key 1 cmd wait 1500 key 38 cmd shift wait 800; shot downloads; out 260 110 800 440; shot 'files-in-program'; pkill -9 TextEdit; sleep 1; out 260 110 800 560 'drag-file'; hands key 53; ls -la ~/Desktop
 hands key 17 cmd wait 500; go http://127.0.0.1:8765/second.html; out 180 18 760 300 'drag-tab'; sleep 1.5; count 'after a tab went out'; shot 'tab-out'; place; from=$(at 150 18)
 hands down $from drag 300 80 wait 600; shot 'drag-tab-back'; hands drag 305 78 wait 200 up 305 78 wait 2500; count 'after it came back'; shot 'tab-back'
 hands key 12 cmd wait 2000; rm -rf ~/Desktop/*
@@ -91,7 +91,7 @@ PAGE
 open out/Hemoglobin.app; sleep 4; go http://127.0.0.1:8765/habits.html; title 'the languages'
 hands click $(at 200 160) type 'teh wrold of tea ' wait 1500; shot misspelled; hands right $(at 84 160) wait 800; shot 'better-words'; /tmp/things press AXMenuItem world | tail -1; title 'the word that was meant'
 hands right $(at 98 116) wait 800; title 'the right button on a word'; shot 'word-menu'; hands key 53 wait 300
-hands click $(at 60 243) wait 2500 key 5 cmd shift wait 1500 type "$PWD/site/" wait 1000 key 36 wait 2000; shot 'files-of-a-kind'; hands key 53 wait 800
+hands click $(at 60 243) wait 2500 key 5 cmd shift wait 1500 type "$PWD/site/" wait 1000 key 36 wait 2000; shot 'files-of-a-kind'; hands key 53 wait 800 key 53 wait 800; shot 'before-it-plays'
 hands click $(at 40 296) wait 1500; title 'it plays'; hands media 16 wait 1000; title 'after the key for that'; hands media 16 wait 1000; title 'and once more'; hands media 17 wait 1000; title 'the next one'
 echo "so many of Apple's Music: $(pgrep -x Music | wc -l)"; events 'tell process "ControlCenter" to click (first menu bar item of menu bar 1 whose description contains "Control")' > /dev/null; sleep 1.5; shot 'what-plays'; hands key 53 wait 500
 hands key 13 cmd wait 1500 media 16 wait 1500; echo "and once nothing plays: $(pgrep -x Music | wc -l)"; pkill -x Music; hands key 12 cmd wait 2500; defaults write -g AppleLanguages -array en-US

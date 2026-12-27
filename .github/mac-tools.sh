@@ -21,11 +21,18 @@ addEventListener('mousemove', e => { if (document.pointerLockElement) say(`${e.m
 </script>
 PAGE
 echo '<!doctype html><title>Second</title><h1>Second</h1>' > site/second.html
-python3 -m http.server 8765 --bind 127.0.0.1 --directory site > /dev/null 2>&1 &
+python3 -c '
+import functools, http.server, socketserver
+class Here(http.server.ThreadingHTTPServer):
+    # Without looking for the name of this computer: macOS 26 asks over our window whether Python may look around in the network.
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = "127.0.0.1", 8765
+Here(("127.0.0.1", 8765), functools.partial(http.server.SimpleHTTPRequestHandler, directory="site")).serve_forever()' > /dev/null 2>&1 &
 server=$!
 # The next script wants the same port.
 trap 'kill $server; wait $server; pkill hemo; cp ~/Library/Logs/DiagnosticReports/*hemo* out/ 2>/dev/null' EXIT
-sleep 1
+for i in $(seq 90); do curl -s -m 2 -o /dev/null http://127.0.0.1:8765/ && break; sleep 0.5; done; [ $i -lt 9 ] || echo "the website answered after $i tries"
 n=0
 shot() { n=$((n + 1)); screencapture -C -x ${2:-} "out/$(printf %02d $n)-$1.png" || echo "no picture of $1"; }
 hands() { osascript -l JavaScript .github/mac-hands.js "$@"; }
@@ -37,6 +44,14 @@ place() { events "get {position, size} of window 1 of $US" | tr -d ,; }
 # A place in the window in front, wherever that is now.
 at() { read -r x y w h <<< "$(place)"; echo $((x + $1)) $((y + $2)); }
 corner() { read -r x y w h <<< "$(place)"; echo $((x + w - $1)) $((y + h - $1)); }
+# Says yes to a question of macOS, once it is there.
+allow() {
+  for i in $(seq 24); do
+    for asks in UserNotificationCenter CoreServicesUIAgent universalAccessAuthWarn; do events "tell process \"$asks\" to click button \"Allow\" of window 1" | grep -q '^button' && { sleep 1; return; }; done
+    sleep 0.5
+  done
+  echo "nobody asked. Windows are of: $(events 'get name of every process whose (count of windows) > 0')"
+}
 # out/Hemoglobin.app, much as tools/pack.py makes it.
 make_app() {
   local app=out/Hemoglobin.app/Contents; mkdir -p $app/MacOS; cp hemo $app/MacOS/hemo

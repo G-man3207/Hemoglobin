@@ -1,0 +1,165 @@
+/// How a key hears a PIN, so that nobody else on the wire does ("PIN/UV auth protocol" one and two), and what a command proves by it.
+namespace hemo.fido
+
+/// What the key and we have in common for one PIN: a secret to seal with, one to sign with, and our half of it.
+priv struct Shared { seal: Vec<u8>, sign: Vec<u8>, half: hemo.Item }
+
+const CLIENT_PIN: u8 = 0x06
+
+/// The way that the key likes best among those that we know. Before CTAP 2.1 it says nothing, and means the first.
+priv fn Key.best_way(k: Key) -> u8 {
+    for x in k.info.at(6).items() { if x is .Int(1) { return 1 } else if x is .Int(2) { return 2 } }
+    1
+}
+
+/// Asks the key for its half. With each PIN that was wrong it takes another one.
+priv fn Key.agree(mut k: Key) -> Shared needs { std.os.Libc, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { End } {
+    k.way = k.best_way()
+    let (status, got) = k.ctap(CLIENT_PIN, .Some(.Table([(.Int(1), .Int(k.way.to_i64())), (.Int(2), .Int(2))])))?
+    let curve = crypto.Curve.named("P-256") ?? fail broken()
+    let theirs: Vec<u8> = [4]
+    for i in [-2i64, -3] { theirs.append_move(got.at(1).at(i).bytes() ?? []) }
+    if status != 0 || theirs.len() != 65 { fail broken() }
+    for _ in 0..10 {
+        let d = std.sys.Random.bytes(32) ?? []
+        let own = curve.public_key(d) ?? continue
+        let z = curve.shared(d, theirs) ?? fail broken()
+        let half = hemo.Item.Table([(.Int(1), .Int(2)), (.Int(3), .Int(-25)), (.Int(-1), .Int(1)), (.Int(-2), .Bytes(own[1..33].to_vec())), (.Int(-3), .Bytes(own[33..].to_vec()))])
+        if k.way == 1 {
+            let both = std.crypto.sha256(z).to_vec()
+            return Shared { seal: both.clone(), sign: both, half }
+        }
+        let secret = std.crypto.hkdf_sha256_extract([0u8; 32], z)
+        return Shared { seal: std.crypto.hkdf_sha256_expand(secret, b"CTAP2 AES key", 32) ?? [], sign: std.crypto.hkdf_sha256_expand(secret, b"CTAP2 HMAC key", 32) ?? [], half }
+    }
+    fail broken()
+}
+
+/// AES-256 in CBC of whole blocks, with nothing added. The second way puts a new start in front of it, and the first one starts with zeros.
+priv fn sealed(way: u8, key: [u8], text: [u8]) -> Vec<u8> needs { std.sys.Random } {
+    let start: Vec<u8> = if way == 1 { Vec.zeroed_u8(16) } else { std.sys.Random.bytes(16) ?? Vec.zeroed_u8(16) }
+    let out = crypto.Aes.new(key).cbc(start, text)
+    // What it adds for texts of any length.
+    out.truncate(text.len())
+    if way == 1 { return out }
+    start.append_move(out)
+    start
+}
+
+priv fn opened(way: u8, key: [u8], data: [u8]) -> Option<Vec<u8>> {
+    let skip: u64 = if way == 1 { 0 } else { 16 }
+    if data.len() <= skip || data.len() % 16 != 0 { return .None }
+    let before = Vec.zeroed_u8(16)
+    before.append_move(data.to_vec())
+    if skip != 0 { before = data.to_vec() }
+    let out = data[skip..].to_vec()
+    crypto.Aes.new(key).decrypt(mut out)
+    for i in 0..out.len() { out[i] = out[i] ^ before[i] }
+    .Some(out)
+}
+
+/// `authenticate` of the protocol.
+priv fn proof(way: u8, key: [u8], data: [u8]) -> Vec<u8> {
+    let all = std.crypto.hmac_sha256(key, data).to_vec()
+    if way == 1 { all.truncate(16) }
+    all
+}
+
+/// What goes along with a command for `hash` once the user has shown who they are.
+fn Key.proof_for(k: Key, hash: [u8]) -> Vec<u8> { proof(k.way, k.token, hash) }
+
+/// The key finds out whether this is its user, so that its next command for `rp` can say so. `may`: what for. Answers whether it did, and otherwise
+/// that is up to the command itself, by its option `uv`.
+fn Key.verify(mut k: Key, may: u8, rp: str) -> bool needs { std.os.Libc, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { End } {
+    let options = k.info.at(4)
+    let has_tokens = options.named("pinUvAuthToken") == .Flag(true)
+    let has_pin = options.named("clientPin") == .Flag(true)
+    if options.named("uv") == .Flag(true) {
+        if !has_tokens { return false }
+        // A finger that it knows. When it has seen enough wrong ones, it wants the PIN.
+        loop {
+            let s = k.agree()?
+            k.wants_touch(true)
+            let (status, got) = k.ctap(CLIENT_PIN, .Some(.Table([(.Int(1), .Int(k.way.to_i64())), (.Int(2), .Int(6)), (.Int(3), s.half.clone()), (.Int(9), .Int(may.to_i64())), (.Int(10), .Text(rp.clone()))])))?
+            k.told = .None
+            if status == 0 { return k.take_token(s, got)? }
+            let (timed_out, invalid) = (0x2Fu8, 0x3Fu8)
+            if status == timed_out || status == invalid { continue }
+            if !has_pin { fail end_of(status) }
+            break
+        }
+    }
+    if !has_pin { k.make_pin()? }
+    let (was_wrong, left): (bool, Option<u32>) = (false, .None)
+    loop {
+        say(.WantsPin { is_new: false, least: 4, was_wrong, left })
+        let pin = k.pin()?
+        let s = k.agree()?
+        let hash = sealed(k.way, s.seal, std.crypto.sha256(std.bytes.of_str(pin))[..16])
+        let parts: Vec<(hemo.Item, hemo.Item)> = [(.Int(1), .Int(k.way.to_i64())), (.Int(2), .Int(if has_tokens { 9 } else { 5 })), (.Int(3), s.half.clone()), (.Int(6), .Bytes(hash))]
+        if has_tokens { parts.append_move([(.Int(9), .Int(may.to_i64())), (.Int(10), .Text(rp.clone()))]) }
+        let (status, got) = k.ctap(CLIENT_PIN, .Some(.Table(parts)))?
+        if status == 0 { return k.take_token(s, got)? }
+        let wrong: u8 = 0x31
+        if status != wrong { fail end_of(status) }
+        was_wrong = true
+        let (_, tries) = k.ctap(CLIENT_PIN, .Some(.Table([(.Int(1), .Int(k.way.to_i64())), (.Int(2), .Int(1))])))?
+        left = if tries.at(3).int() is .Some(n) && n >= 0 && n < 100 { .Some(n.to_u32()) } else { .None }
+    }
+}
+
+priv fn Key.take_token(mut k: Key, s: Shared, got: hemo.Item) -> bool fails { End } {
+    k.token = opened(k.way, s.seal, got.at(2).bytes() ?? []) ?? fail broken()
+    true
+}
+
+/// The PIN that the user types.
+priv fn Key.pin(mut k: Key) -> str needs { std.os.Libc, std.sys.Poll } fails { End } { loop { if k.order()? is .Pin(text) { return text.clone() } } }
+
+/// The user makes up a PIN for a key that has none yet.
+priv fn Key.make_pin(mut k: Key) needs { std.os.Libc, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { End } {
+    // One that can't have a PIN never knows who touches it.
+    if k.info.at(4).named("clientPin") != .Flag(false) { fail End { why: .Some(.Unsure) } }
+    let least = std.num.clamp(k.info.at(13).int() ?? 4, 4, 63).to_u32()
+    let was_wrong = false
+    loop {
+        say(.WantsPin { is_new: true, least, was_wrong, left: .None })
+        let bytes = std.bytes.of_str(k.pin()?)
+        was_wrong = true
+        if bytes.len() > 63 { continue }
+        while bytes.len() < 64 { bytes.push(0) }
+        let s = k.agree()?
+        let new = sealed(k.way, s.seal, bytes)
+        let (status, _) = k.ctap(CLIENT_PIN, .Some(.Table([(.Int(1), .Int(k.way.to_i64())), (.Int(2), .Int(3)), (.Int(3), s.half.clone()), (.Int(4), .Bytes(proof(k.way, s.sign, new))), (.Int(5), .Bytes(new))])))?
+        let too_simple: u8 = 0x37
+        if status == 0 { return }
+        if status != too_simple { fail end_of(status) }
+    }
+}
+
+/// What a status means for the user.
+fn end_of(status: u8) -> End {
+    End { why: .Some(match status {
+        0x19 => Why.Known
+        0x26 | 0x2B | 0x2C | 0x39 | 0x01 | 0x02 | 0x03 => .Unfit
+        0x27 | 0x2D | 0x3A | 0x2F | 0x06 => .Denied
+        0x28 => .Full
+        0x2E | 0x22 => .Stranger
+        0x32 | 0x3C => .Locked
+        0x34 => .Paused
+        0x35 | 0x36 | 0x3F => .Unsure
+        _ => .Broken
+    }) }
+}
+
+test "both ways to seal, as the standard has them" {
+    provide { std.sys.Host } {
+        let (key, text) = (Vec.filled<u8>(32, 7), Vec.filled<u8>(48, 9))
+        for way in [1u8, 2] {
+            let data = sealed(way, key, text)
+            assert data.len() == if way == 1 { 48 } else { 64 }
+            assert opened(way, key, data) == .Some(text.clone()) && opened(way, key, data[..data.len() - 1]).is_none() && opened(way, key, []).is_none()
+        }
+        assert opened(2, key, Vec.filled<u8>(16, 1)).is_none() && proof(1, key, text).len() == 16 && proof(2, key, text).len() == 32
+    }
+}

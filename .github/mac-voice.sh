@@ -52,7 +52,7 @@ sudo -n bash -c 'mkdir -p /private/var/db/Accessibility; printf a > /private/var
 vo() { limit 10 osascript -e "tell application \"VoiceOver\" to $1" 2>&1; }
 /System/Library/CoreServices/VoiceOver.app/Contents/MacOS/VoiceOverStarter > /dev/null 2>&1 || osascript -e 'tell application "VoiceOver" to activate' &
 # macOS asks whether this script may do that.
-sleep 8; vo 'get content of last phrase' & sleep 4; shot 'may-it'; hands click 600 373 wait 2500; wait $!; vo 'get content of last phrase'
+sleep 8; vo 'get content of last phrase' & p=$!; allow; shot 'may-it'; wait $p; vo 'get content of last phrase'
 events "set frontmost of $US to true"; sleep 1; hands click $(at 300 20) wait 1500; shot voice
 # VoiceOver takes keys of its own only from System Events.
 said() {

@@ -28,7 +28,7 @@
     } finally { Remove-Item $new -Recurse -Force -ErrorAction SilentlyContinue }
     "$(& "$to\hemo.exe" --version) is in $to, and Hemoglobin in the start menu."
     $app = "$to\Hemoglobin.exe"
-    $link = (New-Object -ComObject WScript.Shell).CreateShortcut("$([Environment]::GetFolderPath('Programs', 'Create'))\Hemoglobin.lnk")
+    $link = (New-Object -ComObject WScript.Shell).CreateShortcut("$([Environment]::GetFolderPath('Programs'))\Hemoglobin.lnk")
     $link.TargetPath = $app
     $link.Save()
     # Windows asks people itself which browser opens links, and lists those that say here what they open. The last entry is for "Installed apps".

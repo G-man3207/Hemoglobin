@@ -172,7 +172,7 @@ if (part Looks) {
 }
 if ([Environment]::OSVersion.Version.Build -lt 26100 -and (part Japanese)) {
     # The input method of Windows, which GitHub's machines have to fetch first, Windows 2025 for longer than anybody waits. Its draft is in the page, and
-    # its words beside that.
+    # its words beside that. Nobody goes back to English: on these machines every program hangs then, Notepad too, in imjpapi!CImeBrokerThread::Terminate.
     Add-WindowsCapability -Online -Name Language.Basic~~~ja-JP~0.0.1.0 | Out-Null
     $l = New-WinUserLanguageList ja-JP; $l.Add('en-US'); Set-WinUserLanguageList $l -Force; hands wait 3000
     hands click $at.t key ctrl+a key delete; [Hands]::Keyboard('00000411')
@@ -180,8 +180,7 @@ if ([Environment]::OSVersion.Version.Build -lt 26100 -and (part Japanese)) {
     hands key space wait 1000 key space wait 1500; shot words; title 'words to pick from'; hands key enter wait 800; title 'written'
     # Whoever goes elsewhere leaves it as it is.
     hands type sushi wait 800 click $at.n wait 800; title 'left behind'; shot left; hands type kaki wait 800 key escape key escape wait 500; title 'given up'
-    hands click 300 58 wait 500 type tokyo wait 1000; shot 'draft-in-the-bar'; hands key enter wait 500 key escape key escape wait 300; hands key '#19'
-    Set-WinUserLanguageList en-US -Force; [Hands]::Keyboard('00000409'); hands wait 1000
+    hands click 300 58 wait 500 type tokyo wait 1000; shot 'draft-in-the-bar'; hands key enter wait 500 key escape key escape wait 300
 }
 if (part End) {
     Get-CimInstance Win32_Process -Filter "Name='hemo.exe'" | Format-Table ProcessId, ParentProcessId, @{n='private MB';e={[int]($_.PrivatePageCount/1MB)}}, @{n='working MB';e={[int]($_.WorkingSetSize/1MB)}}, @{n='ms';e={($_.KernelModeTime + $_.UserModeTime)/1e4}}, CommandLine | Out-String -Width 200

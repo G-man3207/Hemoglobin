@@ -1,0 +1,469 @@
+# Opens the window of the hemo in this folder, uses it as a person does, and leaves pictures of the screen in out/.
+param([string]$Only = '')
+$ErrorActionPreference = 'Continue'
+mkdir out, site -Force | Out-Null
+Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
+[Hands]::Sharp(); [Hands]::WholeWindows()
+@'
+<!doctype html><html lang=en><title>Tasks</title><style>body { font: 16px system-ui; margin: 24px } p { margin: 6px 0 } .long { height: 3000px; background: linear-gradient(#fff, #9cf) }</style>
+<h1 id=lock onclick="this.requestPointerLock()">Tasks</h1><form onsubmit="event.preventDefault(); done.textContent = n.value; n.value = ''"><input id=n aria-label=New> <button>Add</button> <b id=done></b></form>
+<textarea id=t cols=40 rows=3></textarea> <button id=fill onclick="document.documentElement.requestFullscreen()">Fill the screen</button> <a id=link href="/second.html">A link</a> <a id=keep href="/second.html" download=second.txt>Keep it</a> <a id=mail href="mailto:me@example.com">Write</a> <input type=file id=pick multiple>
+<p style="font-size: 32px">&#x1F600; Gr&uuml;&szlig;e, &#x65E5;&#x672C;&#x8A9E;</p>
+<p><button id=sound onclick="const c = new AudioContext, o = c.createOscillator(); o.connect(c.destination); o.start(); o.stop(c.currentTime + 4); say('sound ' + c.state)">Sound</button> <a id=blank target=_blank href="/second.html">In a tab</a> <span id=zoom style="cursor: zoom-in">zoom</span> <span id=grab style="cursor: grab">grab</span> <span id=move style="cursor: move">move</span> <button id=tell onclick="Notification.requestPermission().then(x => { say('notifications ' + x); const n = new Notification('Bread', { body: 'It is ready' }); n.onclick = () => say('clicked it'); n.onshow = () => say('it shows'); n.onerror = () => say('it failed') })">Tell me</button></p><div class=long></div>
+<script>
+// The title of the window tells what the page has heard.
+let last = [], told = 0
+const say = text => { last.push(text); last = last.slice(-6); clearTimeout(told); told = setTimeout(() => { document.title = last.join(' | ') + ` [${n.value}] [${t.value.replace(/\n/g, '\u21A9')}] ${Math.round(scrollY)} ${innerWidth}x${innerHeight}@${devicePixelRatio}` }, 60) }
+const mods = e => ['ctrl', 'alt', 'shift', 'meta'].filter(m => e[m + 'Key']).join('+')
+for (const type of ['keydown', 'keyup', 'mousedown', 'mouseup', 'contextmenu', 'compositionstart', 'compositionend', 'paste', 'copy']) addEventListener(type, e => say(`${type} ${e.key ?? e.button ?? e.data ?? ''}${e.code ? '/' + e.code : ''} ${mods(e)}`.trim()), true)
+addEventListener('wheel', e => say(`wheel ${e.deltaX},${e.deltaY} ${mods(e)}`.trim()))
+addEventListener('paste', async e => {
+  const file = e.clipboardData.files[0], picture = file && await createImageBitmap(file)
+  say([...e.clipboardData.types].join(',') + (picture ? ` ${file.name} ${picture.width}x${picture.height}` : ` <${e.clipboardData.getData('text/html')}>`))
+})
+for (const type of ['pointerdown', 'pointerup', 'pointercancel']) addEventListener(type, e => e.pointerType === 'mouse' || say(`${type} ${e.pointerType} ${Math.round(e.clientX)},${Math.round(e.clientY)}`))
+for (const type of ['dragenter', 'drop']) addEventListener(type, async e => { e.preventDefault(); say(`${type} ${[...e.dataTransfer.types]} ${e.dataTransfer.getData('text')}${(await Promise.all([...e.dataTransfer.files].map(async f => f.name + ':' + await f.text()))).join()}`) })
+addEventListener('dragover', e => e.preventDefault())
+pick.onchange = async () => say('picked ' + (await Promise.all([...pick.files].map(async f => f.name + ':' + (await f.text()).trim()))).join())
+for (const type of ['scroll', 'resize', 'fullscreenchange', 'focus', 'blur']) addEventListener(type, () => say(type))
+document.addEventListener('visibilitychange', () => say(document.visibilityState))
+document.addEventListener('pointerlockchange', () => say(document.pointerLockElement ? 'held' : 'free'))
+addEventListener('mousemove', e => { if (document.pointerLockElement) say(`${e.movementX},${e.movementY}`) })
+// For the script that tries all this: F9 asks where everything is.
+addEventListener('keydown', e => e.key === 'F9' && setTimeout(() => document.title = 'at ' + [...document.querySelectorAll('[id]')].map(e => { const r = e.getBoundingClientRect(); return `${e.id} ${Math.round(r.x + Math.min(r.width / 2, 40))} ${Math.round(r.y + r.height / 2)}` }).join(' '), 200))
+</script>
+'@ | Set-Content site\index.html -Encoding utf8
+'<!doctype html><title>Second</title><h1>Second</h1>' | Set-Content site\second.html -Encoding utf8
+$server = Start-Process python '-m http.server 8765 --bind 127.0.0.1 --directory site' -PassThru -WindowStyle Hidden
+foreach ($i in 1..50) { try { $null = Invoke-WebRequest http://127.0.0.1:8765/ -UseBasicParsing; break } catch { Start-Sleep -Milliseconds 200 } }
+$n = 0
+function shot($name) { $script:n++; [Hands]::Shot("$PWD\out\$('{0:00}' -f $script:n)-$name.png") }
+function title($what) { hands wait 400; "$what`: $([Hands]::Title() -replace ' \S+ Hemoglobin$')" }
+function place { $r = [Hands]::Place(); "$($r.X) $($r.Y) $($r.Width) $($r.Height)" }
+# Places count from the upper left of the window in front.
+function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }
+function part($name) { $script:is_on = -not $Only -or $Only -match $name; if ($script:is_on) { "--- $name" }; $script:is_on }
+# The first start has to look at all fonts, once from the disk and once from memory, and the last one knows them.
+$fonts = "$env:LOCALAPPDATA\Hemoglobin\Cache\fonts"
+foreach ($start in 'first', 'again', 'last') {
+    if ($start -eq 'again') { Remove-Item $fonts }
+    $from = Get-Date
+    $hemo = Start-Process .\hemo.exe 'http://127.0.0.1:8765/' -PassThru -NoNewWindow -RedirectStandardOutput out\hemo.txt -RedirectStandardError out\hemo-errors.txt
+    $null = $hemo.Handle
+    foreach ($i in 1..1000) { if ([Hands]::Find('Hemoglobin')) { break }; Start-Sleep -Milliseconds 10 }
+    "The $start window came after $([int]((Get-Date) - $from).TotalMilliseconds) ms"
+    foreach ($ms in 300, 700, 1500, 4000) { Start-Sleep -Milliseconds ([Math]::Max(1, $ms - ((Get-Date) - $from).TotalMilliseconds)); shot "$start-$ms" }
+    "It took $([int]((Get-Process -Id $hemo.Id).CPU * 1000)) ms of the processor, and the list of fonts was there after $([int]((Get-Item $fonts).LastWriteTime - $from).TotalMilliseconds) ms"
+    if ($start -ne 'last') { $r = [Hands]::Place(); [Hands]::Do(@('click', ($r.Width - 23), 18)); "it ended: $($hemo.WaitForExit(5000)), status $($hemo.ExitCode)" }
+}
+"There are $((Get-ChildItem C:\Windows\Fonts -Include *.ttf, *.ttc, *.otf -Recurse).Count) fonts"
+"It is at $(place), and has $([Hands]::Things())"
+# A mouse that never went anywhere is none to Windows.
+hands move 500 500 by 1 1
+# The bar of the window lies over the page.
+hands key f9 wait 800; $said = [Hands]::Title() -split ' '; $at = @{}
+for ($i = 1; $i + 2 -lt $said.Count; $i += 3) { $at[$said[$i]] = @([int]$said[$i + 1], ([int]$said[$i + 2] + 81)) }
+$at.Keys | Sort-Object | ForEach-Object { "$_ $($at[$_])" } | Out-String | ForEach-Object { $_ -replace "`r?`n", ', ' }
+Get-CimInstance Win32_Process -Filter "Name='hemo.exe'" | Format-Table ProcessId, ParentProcessId, @{n='private MB';e={[int]($_.PrivatePageCount/1MB)}}, @{n='working MB';e={[int]($_.WorkingSetSize/1MB)}}, CommandLine | Out-String -Width 200
+Get-Content out\hemo.txt, out\hemo-errors.txt
+
+if (part Typing) {
+    hands click $at.n type 'Buy bread'; title typed
+    hands key ctrl+a key ctrl+x wait 200 click $at.t key ctrl+v wait 200 type ' and more'; title 'cut and pasted'; "clipboard: $(Get-Clipboard)"
+    Set-Clipboard 'from elsewhere'; hands key ctrl+v; title pasted
+    hands key enter type 'one two' key home type '<' key end type '>' key ctrl+left type '_'; title 'ends of lines'
+    hands key num7 key shift+a key f13 key pause; title 'keys of all sorts'
+}
+if (part Clipboard) {
+    $clip = [System.Windows.Forms.Clipboard]
+    hands key escape click 500 600 key ctrl+a key ctrl+c; "clipboard: $([Hands]::ClipboardUsers(1500))"; "text: $($clip::GetText() -replace "`r`n", '\r\n')"; "html: $($clip::GetText('Html') -replace "`r?`n", ' ')"
+    $data = New-Object System.Windows.Forms.DataObject; $data.SetText('bold'); $data.SetText("Version:0.9`r`nStartHTML:0000000105`r`nEndHTML:0000000160`r`nStartFragment:0000000105`r`nEndFragment:0000000116`r`n<b>bold</b>", 'Html'); $clip::SetDataObject($data, $true)
+    hands click $at.t key ctrl+v; title 'text with HTML'
+    $clip::SetImage((New-Object System.Drawing.Bitmap 30, 20)); hands key ctrl+v wait 400; title 'a picture'
+    hands move 500 640 right 500 640 wait 500 key escape
+}
+if (part Files) {
+    'one' | Set-Content out\one.txt -Encoding ascii; 'two' | Set-Content 'out\two words.txt' -Encoding ascii
+    hands click $at.pick wait 2000; shot 'file-dialog'; hands type "$PWD\out\one.txt" key enter wait 1000; title 'a file'
+    hands click $at.pick wait 2000 type "`"$PWD\out\one.txt`" `"$PWD\out\two words.txt`"" key enter wait 1000; title 'two files'
+    [Hands]::Drop(@("$PWD\out\one.txt", "$PWD\out\two words.txt"), $null, 400, 500); Start-Sleep 1; title 'dropped files'; shot 'after-drop'
+    [Hands]::Drop($null, 'some text', 400, 500); Start-Sleep 1; title 'a dropped text'
+}
+if (part Mouse) {
+    hands move 500 500 wheel 0 -120 wait 600; title 'a notch'; hands wheel 0 360 wait 600; title 'and back'
+    hands wheel 0 -30 wheel 0 -30 wheel 0 -30 wait 600; title 'a touchpad'; hands wheel 0 360 wait 400
+    foreach ($x in 't', 'link', 'zoom', 'grab', 'move') { hands move $at[$x] wait 300; shot "pointer-$x" }
+    hands right 500 560 wait 500; shot menu; hands key escape
+    hands click $at.link wait 800; title 'a link'; hands xbutton 1 wait 800; title 'back by the mouse'; hands xbutton 2 wait 800; title 'and forward'; hands key alt+left wait 800; title 'back by the key'
+}
+if (part Tabs) {
+    hands middle $at.link wait 1000; shot 'link-in-a-tab'; hands down 320 18 drag 360 300 wait 500; shot 'tab-on-its-way'; hands up 360 300 wait 1500; shot 'tab-as-window'; title 'a tab as a window'
+    hands key ctrl+w wait 1000; title 'and it is gone'; hands key ctrl+t wait 800 type 'example.com' wait 600; shot address; hands key escape wait 100 key ctrl+w wait 500; title 'after a tab came and went'
+    hands key ctrl+n wait 2000; shot 'two-windows'; hands key ctrl+shift+w wait 1000; title 'after a window came and went'
+}
+if (part Restore) {
+    # What a window is like when it comes back, after all sorts of things.
+    foreach ($before in 'nothing', 'f11', 'double', 'win+left') {
+        switch ($before) { 'f11' { hands key f11 wait 1000 key f11 wait 1000 } 'double' { hands click 600 18 2 wait 800 click 600 18 2 wait 800 } 'win+left' { hands key win+left wait 1500 key escape wait 500 } }
+        $r = [Hands]::Place(); hands click ($r.Width - 115) 18 wait 1000; $away = [Hands]::State(); [Hands]::Restore(); hands wait 1000; "after $before`: $([Hands]::State())  ($away)"
+    }
+    shot restored; hands key win+down wait 500; [Hands]::Restore(); hands wait 500
+}
+if (part Keyboards) {
+    # The keys by their places: german = q+AltGr, ' then e, y, sz; french = the row of digits; us-international = ' then e, ' then space
+    foreach ($k in @('00000407', 'german', @('altgr+@10', '@0D', '@12', '@15', '@0C', 'shift+@03')), @('0000040C', 'french', @('@02', '@03', 'shift+@02', 'altgr+@0B', '@1A', '@12')), @('00020409', 'us-international', @('@28', '@12', '@28', 'space', 'altgr+@1F')), @('00000419', 'russian', @('@10', '@11', 'ctrl+@1E')), @('00000409', 'english', @('@10', '@28'))) {
+        hands click $at.t key ctrl+a key delete; [Hands]::Keyboard($k[0]); foreach ($x in $k[2]) { hands key $x }; title $k[1]
+    }
+}
+if (part Reader) {
+    # What Narrator, NVDA and test tools get, over UI Automation.
+    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase
+    $A = [System.Windows.Automation.AutomationElement]; $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+    function by($what, $is) { New-Object System.Windows.Automation.PropertyCondition $A::"${what}Property", $is }
+    function does($e, $pattern) { $e.GetCurrentPattern(("System.Windows.Automation.${pattern}Pattern" -as [type])::Pattern) }
+    function told($e) { $c = $e.Current; $r = $c.BoundingRectangle; "$($c.LocalizedControlType) '$($c.Name)'$(if ($c.HasKeyboardFocus) { ' with the focus' }) at $([int]$r.X),$([int]$r.Y) $([int]$r.Width)x$([int]$r.Height)" }
+    function tree($e, $deep) { (' ' * 2 * $deep) + (told $e); for ($c = $walker.GetFirstChild($e); $c; $c = $walker.GetNextSibling($c)) { tree $c ($deep + 1) } }
+    $ours = $A::RootElement.FindFirst('Children', (by ClassName 'Hemoglobin')); tree $ours 0
+    $field = $ours.FindFirst('Descendants', (by Name 'New')); (does $field Value).SetValue('Milk'); $field.SetFocus(); hands wait 300; "it has '$((does $field Value).Current.Value)' and is $(told $A::FocusedElement)"
+    (does ($ours.FindFirst('Descendants', (by Name 'Add'))) Invoke).Invoke(); hands wait 300
+    $text = (does ($ours.FindFirst('Descendants', (by ControlType ([System.Windows.Automation.ControlType]::Document)))) Text).DocumentRange; "the page after Add: $($text.GetText(-1) -replace "`n", ' / ')"
+    $found = $text.FindText('Keep it', $false, $true); "'$($found.GetText(-1))' is in $(told $found.GetEnclosingElement()), and there itself: $($found.GetBoundingRectangles())"
+}
+if (part Sound) {
+    hands click $at.sound; "the loudest that came to the ears: $([Hands]::Peak(2500))"; title sound; shot sound; hands wait 2500
+}
+if (part Notices) {
+    hands click $at.tell wait 1000; shot 'may-it'; hands click 645 188 wait 2000; shot notice; title 'a notification'
+}
+if (part Touch) {
+    hands fingers 1 400 500 400 300 wait 1000; title 'a finger scrolls'; hands fingers 1 400 300 400 500 wait 1000
+    hands fingers 1 $at.link $at.link wait 1000; title 'a tap on a link'; hands key alt+left wait 800
+    hands fingers 2 400 400 300 400 500 400 600 400 wait 1000; title 'two fingers apart'; shot pinched; hands fingers 2 300 400 440 400 600 400 460 400 wait 1000 key ctrl+0 wait 500; title 'and together'
+}
+if (part Emoji) {
+    hands click $at.t key ctrl+a key delete key win+. wait 2500; shot emoji; hands type smile wait 1500 key enter wait 500 key escape wait 500; title emoji
+}
+if (part Locks) {
+    hands click $at.lock wait 500; title 'pointer lock'; hands by 30 10 by -5 7; title 'the mouse goes'; shot 'pointer-lock'; hands key escape wait 500; title 'no longer'
+}
+if (part Others) {
+    hands click $at.keep wait 1500; shot download; "downloads: $(Get-ChildItem ~\Downloads | ForEach-Object { "$($_.Name) $($_.Length)" })"; Get-Content ~\Downloads\second.txt -Stream Zone.Identifier
+    hands click $at.mail wait 1000; shot mailto; hands key escape
+    hands key f12 wait 2000; shot 'developer-tools'; hands key f12 wait 800; title 'without them again'
+    $was = [Hands]::Title(); Start-Process .\hemo.exe 'http://127.0.0.1:8765/second.html' -NoNewWindow; hands wait 1500; "a link from another program: $([Hands]::Title())"; hands key ctrl+w wait 500
+    Start-Process notepad; hands wait 2000; shot notepad; Start-Process .\hemo.exe 'http://127.0.0.1:8765/second.html' -NoNewWindow; hands wait 1500; shot 'before-notepad'; Get-Process notepad | Stop-Process; hands key ctrl+w wait 500
+}
+if (part Print) {
+    # A printer that writes into a file.
+    $printed, $usual = 'C:\Users\Public\printed.pdf', (New-Object -ComObject WScript.Network)
+    Add-PrinterPort $printed; Add-Printer 'Into a file' -DriverName 'Microsoft Print To PDF' -PortName $printed; $usual.SetDefaultPrinter('Into a file')
+    hands key ctrl+p wait 3000; shot 'before-print'; hands key enter wait 700; shot prints; hands wait 6000; shot printed; "printed: $((Get-Item $printed).Length) bytes"; Copy-Item $printed out
+    # The one that everybody has asks for the name of a file, and the first time nobody gives it one.
+    $usual.SetDefaultPrinter('Microsoft Print to PDF'); $printed = "$PWD\out\second.pdf"
+    hands key ctrl+p wait 3000 key enter wait 3000; shot 'where-to'; hands key escape wait 1500; shot 'nowhere'; hands key enter wait 3000 type $printed key enter wait 8000; shot 'there'; "and: $((Get-Item $printed).Length) bytes"
+}
+if (part Window) {
+    $was = place
+    # So that its right edge and its lower one are on the screen.
+    hands down 500 18 drag 460 -2 up 460 -2 wait 500; "moved by -40, -20 from $was`: $(place)"
+    hands click 600 18 2 wait 800; "double click on the bar: $(place)"; shot large; title large; hands click 600 18 2 wait 800; "and once more: $(place)"
+    # What one pulls at lies around what one sees.
+    $r = [Hands]::Place(); $x, $y = ($r.Width + 2), ($r.Height + 2); hands down $x $y
+    foreach ($by in 40, 80, 120, 60, 100) { hands drag ($x - $by) ($y - $by); shot "pulled-by-$by" }
+    hands up ($x - 100) ($y - 100) wait 600; "smaller: $(place)"; title resized; shot smaller
+    hands key f11 wait 1200; shot full; title 'full screen'; place; hands key f11 wait 1200; title 'no longer'; place
+    $r = [Hands]::Place(); hands move ($r.Width - 69) 18 wait 1500; shot 'over-large-button'; hands click ($r.Width - 69) 18 wait 800; "by the button: $(place)"; $r = [Hands]::Place(); hands click ($r.Width - 69) 18 wait 800; "and back: $(place)"
+    hands key alt+space wait 600; shot 'system-menu'; hands key escape right 500 18 wait 600; shot 'menu-of-bar'; hands key escape
+    hands key win+left wait 1200; "Win+Left: $(place)"; shot left-half; hands key win+up wait 800 key win+down wait 800; "and Win+Up, Win+Down: $(place)"
+    $r = [Hands]::Place(); hands click ($r.Width - 115) 18 wait 1000; "put away: $([Hands]::IsIconic()) $([Hands]::State())"; [Hands]::Restore(); foreach ($ms in 50, 200, 1000) { Start-Sleep -Milliseconds $ms; "back after $ms ms: $([Hands]::State())" }; title 'back again'
+}
+if (part Looks) {
+    $themes = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
+    Set-ItemProperty $themes AppsUseLightTheme 0; [Hands]::Changed(); Start-Sleep 2; shot dark
+    Set-ItemProperty $themes AppsUseLightTheme 1; [Hands]::Changed(); Start-Sleep 1
+    foreach ($k in 1, 2) { [Hands]::Scale($k); Start-Sleep 3; title "scale $k"; place; shot "scale-$k" }
+    [Hands]::Scale(0); Start-Sleep 2; title 'as before'
+}
+if ([Environment]::OSVersion.Version.Build -lt 26100 -and (part Japanese)) {
+    # The input method of Windows, which GitHub's machines have to fetch first, Windows 2025 for longer than anybody waits. Its draft is in the page, and
+    # its words beside that. Nobody goes back to English: on these machines every program hangs then, Notepad too, in imjpapi!CImeBrokerThread::Terminate.
+    Add-WindowsCapability -Online -Name Language.Basic~~~ja-JP~0.0.1.0 | Out-Null
+    $l = New-WinUserLanguageList ja-JP; $l.Add('en-US'); Set-WinUserLanguageList $l -Force; hands wait 3000
+    hands click $at.t key ctrl+a key delete; [Hands]::Keyboard('00000411')
+    hands key '#19' wait 1500 type nihongo wait 1000; shot draft; title 'a draft'
+    hands key space wait 1000 key space wait 1500; shot words; title 'words to pick from'; hands key enter wait 800; title 'written'
+    # Whoever goes elsewhere leaves it as it is.
+    hands type sushi wait 800 click $at.n wait 800; title 'left behind'; shot left; hands type kaki wait 800 key escape key escape wait 500; title 'given up'
+    hands click 300 58 wait 500 type tokyo wait 1000; shot 'draft-in-the-bar'; hands key enter wait 500 key escape key escape wait 300
+}
+if (part Reader) {
+    . .github\probe\reader.ps1
+    $w = window_of; "asked for the first time: $((Measure-Command { $script:w = window_of }).TotalMilliseconds) ms"
+    "--- everything, as it is"; $took = Measure-Command { $script:said = tree $w }; $said; "$($said.Count) things in $([int]$took.TotalMilliseconds) ms"
+    "--- what a reader stops at"; tree $w $Tree::ControlViewWalker
+    $doc = $w.FindFirst($Scope::Descendants, (New-Object System.Windows.Automation.PropertyCondition $A::ControlTypeProperty, ([System.Windows.Automation.ControlType]::Document)))
+    "the page: $(line_of $doc)"
+    $text = $doc.GetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern); $all = $text.DocumentRange
+    "its text: $($all.GetText(-1) -replace "`n", '\n')"
+    $r = $all.Clone(); $r.ExpandToEnclosingUnit('Word'); $words = @($r.GetText(-1)); foreach ($i in 1..12) { if (-not $r.Move('Word', 1)) { break }; $words += $r.GetText(-1) }; "by words: $(($words | ForEach-Object { "[$($_ -replace "`n", '\n')]" }) -join '')"
+    $found = $all.FindText('Keep it', $false, $true); "found: '$($found.GetText(-1))' in $(line_of $found.GetEnclosingElement()), at $($found.GetBoundingRectangles())"
+    $field = one 'New'; "a field: $(line_of $field)"; $field.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue('Milk'); "it holds: $($field.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value)"
+    $field.SetFocus(); Start-Sleep -Milliseconds 300; "the focus: $(line_of ($A::FocusedElement))"
+    (one 'Add').GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); Start-Sleep -Milliseconds 300; title 'after Add'
+    $p = $A::FromPoint((New-Object System.Windows.Point (([Hands]::Place()).X + $at.link[0]), (([Hands]::Place()).Y + $at.link[1]))); "at the link: $(line_of $p)"
+    (one 'Menu').GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); Start-Sleep 1; "--- the menu"; tree ($w.FindFirst($Scope::Descendants, (New-Object System.Windows.Automation.PropertyCondition $A::ControlTypeProperty, ([System.Windows.Automation.ControlType]::Menu)))); "the focus: $(line_of ($A::FocusedElement))"; shot 'reader-menu'; hands key escape
+}
+if (part Nvda) {
+    if (-not (Test-Path C:\nvda)) {
+        Invoke-WebRequest (((Invoke-RestMethod https://api.github.com/repos/nvaccess/nvda/releases/latest).assets | Where-Object name -like 'nvda_*.exe' | Select-Object -First 1).browser_download_url) -OutFile C:\nvda.exe -UseBasicParsing
+        Start-Process C:\nvda.exe '--create-portable-silent --portable-path=C:\nvda --minimal' -Wait
+    }
+    # Without its questions at the first start.
+    mkdir C:\nvda\userConfig -Force | Out-Null; "[general]`n`tshowWelcomeDialogAtStartup = False`n[update]`n`tautoCheck = False`n`taskedAllowUsageStats = True" | Set-Content C:\nvda\userConfig\nvda.ini -Encoding ascii
+    Start-Process C:\nvda\nvda.exe '--log-level=12 --log-file=C:\nvda.log --minimal --disable-addons'; hands wait 12000
+    $script:read = 0; $script:quoted = '''((?:[^''\\]|\\.)*)''|"((?:[^"\\]|\\.)*)"'
+    function says($what) {
+        hands wait 900; $all = Get-Content C:\nvda.log; $new = $all[$script:read..($all.Count)]; $script:read = $all.Count
+        $words = @($new | Where-Object { $_ -like 'Speaking *' } | ForEach-Object { @([regex]::Matches($_, $script:quoted) | ForEach-Object { $_.Groups[1].Value + $_.Groups[2].Value } | Where-Object { $_ -notmatch '^en(_US)?$' }) -join ', ' })
+        "$what`: " + ($words -join ' | ')
+        $new | Where-Object { $_ -match '^(ERROR|CRITICAL)' } | Select-Object -First 3 | ForEach-Object { "    $_" }
+    }
+    says 'at the start'
+    hands key ctrl+l; says 'the address'; hands key escape; says 'back in the page'
+    hands key ctrl+home; says 'to the start'; foreach ($i in 1..8) { hands key down; says "down $i" }
+    hands key ctrl+home; says 'to the start again'; hands key h; says 'next heading'; hands key k; says 'next link'; hands key k; says 'and the next'; hands key b; says 'next button'; hands key e; says 'next field'; hands key d; says 'next landmark'
+    hands key ctrl+home key ctrl+right; says 'a word'; hands key ctrl+right; says 'and one more'; hands key right; says 'a letter'
+    hands click $at.n; says 'a click into the field'; hands type 'Tea'; says 'typed'; hands key tab; says 'tab'; hands key enter; says 'enter'
+    Start-Process notepad; hands wait 1500; [Hands]::Restore(); says 'back from another program'; Get-Process notepad -ErrorAction SilentlyContinue | Stop-Process; [Hands]::Restore()
+    hands click ([Hands]::Place().Width - 25) 58; says 'our menu'; hands key down; says 'down'; hands key down; says 'down'; hands key escape; says 'escape'
+    Copy-Item C:\nvda.log out\nvda.log
+    Start-Process C:\nvda\nvda.exe '--quit' -Wait
+}
+if (part Narrator) {
+    New-Item HKCU:\Software\Microsoft\Narrator\NarratorHome -Force | Out-Null; Set-ItemProperty HKCU:\Software\Microsoft\Narrator\NarratorHome AutoStart 0; Set-ItemProperty HKCU:\Software\Microsoft\Narrator\NarratorHome MinimizeType 0
+    Start-Process narrator; hands wait 9000; shot 'narrator-came'; Get-Process *narr* | ForEach-Object { "$($_.Name) $($_.MainWindowTitle)" }
+    [Hands]::Restore(); hands wait 1500
+    # What it said last, which it puts on the clipboard for whoever asks.
+    function tells($what) { hands wait 1300; Set-Clipboard '-'; hands key caps+ctrl+x wait 500; "$what`: $(Get-Clipboard)" }
+    tells 'at the start'; shot 'narrator'
+    hands key ctrl+l; tells 'the address'; hands key escape; tells 'back in the page'
+    hands key ctrl+home; tells 'to the start'; hands key caps+space; tells 'scan mode'
+    foreach ($i in 1..6) { hands key down; tells "down $i" }
+    hands key ctrl+home; tells 'to the start again'; hands key h; tells 'next heading'; hands key k; tells 'next link'; hands key b; tells 'next button'; hands key f; tells 'next field'; hands key d; tells 'next landmark'
+    hands key caps+space; hands click $at.n; tells 'a click into the field'; hands type 'Tea'; tells 'typed'; hands key tab; tells 'tab'; shot 'narrator-tab'
+    hands click ([Hands]::Place().Width - 25) 58; tells 'our menu'; hands key down; tells 'down'; hands key down; tells 'down'; hands key escape; tells 'escape'
+    Get-Process Narrator -ErrorAction SilentlyContinue | Stop-Process -Force
+}
+if (part Large) {
+    . .github\probe\reader.ps1
+    "<!doctype html><title>Large</title><h1>Large</h1>$((1..1500 | ForEach-Object { "<p>This is paragraph $_ with <a href='/second.html?$_'>link $_</a> in it.</p>$(if ($_ % 50 -eq 0) { "<h2>Chapter $($_ / 50)</h2>" })" }) -join '')" | Set-Content site\large.html -Encoding utf8
+    hands key ctrl+l type 'http://127.0.0.1:8765/large.html' key enter wait 2500; $w = window_of
+    $page = { $w.FindFirst($Scope::Descendants, (New-Object System.Windows.Automation.PropertyCondition $A::ControlTypeProperty, ([System.Windows.Automation.ControlType]::Document))) }
+    "the page: $((Measure-Command { $script:doc = & $page }).TotalMilliseconds) ms"
+    foreach ($again in 1, 2) { "all links: $((Measure-Command { $script:links = $doc.FindAll($Scope::Descendants, (New-Object System.Windows.Automation.PropertyCondition $A::ControlTypeProperty, ([System.Windows.Automation.ControlType]::Hyperlink))) }).TotalMilliseconds) ms for $($links.Count)" }
+    $text = $doc.GetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern); "all text: $((Measure-Command { $script:words = $text.DocumentRange.GetText(-1) }).TotalMilliseconds) ms for $($words.Length) letters"
+    $r = $text.DocumentRange.Clone(); $r.ExpandToEnclosingUnit('Line'); "100 lines: $((Measure-Command { foreach ($i in 1..100) { $null = $r.Move('Line', 1); $null = $r.GetText(-1) } }).TotalMilliseconds) ms, now at $($r.GetText(-1))"
+    Get-CimInstance Win32_Process -Filter "Name='hemo.exe'" | Format-Table ProcessId, @{n='private MB';e={[int]($_.PrivatePageCount/1MB)}}, @{n='ms';e={($_.KernelModeTime + $_.UserModeTime)/1e4}}, CommandLine | Out-String -Width 200
+    hands key alt+left wait 800
+}
+if (part Kinds) {
+    # Things of all kinds, with NVDA, which has to be there from the part Nvda.
+    @'
+<!doctype html><html lang=en><meta charset=utf-8><title>Kinds</title>
+<header><h1>The shop</h1></header><nav aria-label=Main><ul><li><a href=/second.html aria-current=page>Bread</a><li><a href=/second.html>Milk</a></ul></nav>
+<main><h2>Prices</h2><table><caption>Today</caption><tr><th>What<th>Price<tr><th scope=row>Tea<td>3 euros<tr><th scope=row>Coffee<td>4 euros</table>
+<h3>Order</h3><form aria-label=Order><label>Name <input id=name value=Ada required></label> <label><input type=checkbox id=gift checked> A gift</label> <fieldset><legend>Size</legend><label><input type=radio name=s> Small</label> <label><input type=radio name=s checked> Large</label></fieldset>
+<label>Day <select id=day><option>Monday<option selected>Tuesday</select></label> <label>How many <input type=range id=many min=1 max=5 value=2></label> <button id=buy type=button aria-expanded=false aria-describedby=hint>Buy</button> <span id=hint>You can still go back</span></form>
+<p>Some <b>bold</b> words, a <a href=/second.html>link in them</a>, and <span lang=de>Guten Tag</span>.</p><img src=/pic.png alt="A loaf"> <div role=status id=said></div><div role=alert id=cry></div></main>
+<script>buy.onclick = () => { buy.setAttribute('aria-expanded', 'true'); setTimeout(() => said.textContent = 'The basket has 2 things', 1500); setTimeout(() => cry.textContent = 'The bread is burning', 4000) }</script>
+'@ | Set-Content site\kinds.html -Encoding utf8
+    Start-Process C:\nvda\nvda.exe '--log-level=12 --log-file=C:\nvda2.log --minimal --disable-addons'; hands wait 9000; Copy-Item C:\nvda.log C:\nvda1.log -ErrorAction SilentlyContinue; [Hands]::Restore()
+    function heard($what) { hands wait 900; $all = @(Get-Content C:\nvda2.log -Encoding utf8); $new = $all[$script:heard_so_far..($all.Count)]; $script:heard_so_far = $all.Count; $words = @($new | Where-Object { $_ -like 'Speaking *' } | ForEach-Object { @([regex]::Matches($_, $script:quoted) | ForEach-Object { $_.Groups[1].Value + $_.Groups[2].Value } | Where-Object { $_ -notmatch '^en(_US)?$' }) -join ', ' }); "$what`: " + ($words -join ' | '); $new | Where-Object { $_ -match '^(ERROR|CRITICAL)' } | Select-Object -First 3 | ForEach-Object { "    $_" } }
+    $script:heard_so_far = 0
+    hands key ctrl+l type 'http://127.0.0.1:8765/kinds.html' key enter wait 3000; heard 'it came'; hands key ctrl+home; heard 'the start'
+    foreach ($i in 1..24) { hands key down; heard "down $i" }
+    hands key ctrl+home; heard 'the start'
+    foreach ($k in 'd', 'd', 'h', '2', '3', 't', 'l', 'x', 'r', 'c', 'e', 'b', 'g', 'f') { hands key $k; heard "key $k" }
+    hands key ctrl+home key t; heard 'the table'; foreach ($k in 'ctrl+alt+down', 'ctrl+alt+right', 'ctrl+alt+down', 'ctrl+alt+left') { hands key $k; heard $k }
+    hands key ctrl+home; heard 'the start'; foreach ($i in 1..9) { hands key tab; heard "tab $i" }
+    hands key ctrl+home key b key b; heard 'at the button'; hands key space; heard 'pressed'; hands wait 1500; heard 'the status'; hands wait 2500; heard 'the alert'
+    Start-Process C:\nvda\nvda.exe '--quit' -Wait; Copy-Item C:\nvda2.log out\nvda-kinds.log
+}
+if ($Only -match 'Toasts|Media|Dialog|Drags|Spelling|Links|Contrast|Sheets|Letters|Jumps') { . .github\probe\more.ps1 }
+if ($Only -match 'Toasts|Media|Dialog|Drags|Spelling|Links|Contrast') {
+    @'
+<!doctype html><html lang=en><meta charset=utf-8><title>More</title><style>body { font: 16px system-ui; margin: 24px } p { margin: 10px 0 } img { width: 60px; height: 40px }</style>
+<p><a id=link href="/second.html?a=1&b=2">The second page</a> <img id=pic src="/pic.png" alt="A picture"> <span id=words>These words go along</span></p>
+<p><button id=toasts>Notify</button> <button id=play>Play</button> <input type=file id=pics accept="image/*" multiple> <input type=file id=sheet accept=".csv"></p>
+<p><textarea id=t cols=40 rows=4 lang=en></textarea></p>
+<script>
+let last = []; const say = text => { last.push(text); last = last.slice(-6); document.title = last.join(' | ') }
+navigator.serviceWorker?.register('/sw.js'); navigator.serviceWorker?.addEventListener('message', e => say(e.data))
+toasts.onclick = async () => { say(await Notification.requestPermission()); const r = await navigator.serviceWorker.ready
+  for (const i of [1, 2, 3]) await r.showNotification(`Bread ${i}`, { body: `Loaf <${i}> & "butter"`, tag: `t${i}`, actions: [{ action: `eat${i}`, title: 'Eat it' }, { action: `later${i}`, title: 'Later' }] }); say('showed 3') }
+play.onclick = async () => { const n = 8000 * 20, b = new DataView(new ArrayBuffer(44 + n)); [...'RIFF'].forEach((c, i) => b.setUint8(i, c.charCodeAt())); b.setUint32(4, 36 + n, true); [...'WAVEfmt '].forEach((c, i) => b.setUint8(8 + i, c.charCodeAt())); b.setUint32(16, 16, true); b.setUint16(20, 1, true); b.setUint16(22, 1, true); b.setUint32(24, 8000, true); b.setUint32(28, 8000, true); b.setUint16(32, 1, true); b.setUint16(34, 8, true); [...'data'].forEach((c, i) => b.setUint8(36 + i, c.charCodeAt())); b.setUint32(40, n, true); for (let i = 0; i < n; i++) b.setUint8(44 + i, 128 + 40 * Math.sin(i / 3))
+  const a = window.a = new Audio(URL.createObjectURL(new Blob([b], { type: 'audio/wav' }))); a.loop = true; for (const x of ['play', 'pause']) a.addEventListener(x, () => say(x + 's')); await a.play()
+  navigator.mediaSession.metadata = new MediaMetadata({ title: 'A long sound', artist: 'The probe', album: 'Of windows' }); for (const x of ['nexttrack', 'previoustrack']) navigator.mediaSession.setActionHandler(x, () => say(x)) }
+for (const e of [pics, sheet]) e.onchange = () => say(e.id + ' ' + [...e.files].map(f => f.name))
+addEventListener('dragstart', e => say('drags')); addEventListener('dragend', e => say('ends ' + e.dataTransfer.dropEffect))
+addEventListener('keydown', e => e.key === 'F9' && setTimeout(() => document.title = 'at ' + [...document.querySelectorAll('[id]')].map(e => { const r = e.getBoundingClientRect(); return `${e.id} ${Math.round(r.x + Math.min(r.width / 2, 40))} ${Math.round(r.y + r.height / 2)}` }).join(' '), 200))
+</script>
+'@ | Set-Content site\more.html -Encoding utf8
+    'addEventListener("install", () => skipWaiting()); addEventListener("activate", e => e.waitUntil(clients.claim())); const tell = async what => { for (const c of await clients.matchAll()) c.postMessage(what) }; addEventListener("notificationclick", e => { e.notification.close(); e.waitUntil(tell(`clicked ${e.notification.title} ${e.action}`)) }); addEventListener("notificationclose", e => e.waitUntil(tell(`closed ${e.notification.title}`)))' | Set-Content site\sw.js -Encoding ascii
+    $b = New-Object System.Drawing.Bitmap 120, 80; $g = [System.Drawing.Graphics]::FromImage($b); $g.Clear([System.Drawing.Color]::Tomato); $g.FillEllipse([System.Drawing.Brushes]::Gold, 30, 10, 60, 60); $g.Dispose(); $b.Save("$PWD\site\pic.png"); $b.Dispose()
+    function open_more { hands key ctrl+l type 'http://127.0.0.1:8765/more.html' key enter wait 1500 click 440 500 key f9 wait 800; $said = [Hands]::Title() -split ' '; $script:in = @{}; for ($i = 1; $i + 2 -lt $said.Count; $i += 3) { $script:in[$said[$i]] = @([int]$said[$i + 1], ([int]$said[$i + 2] + 81)) } }
+    open_more; "$(($in.Keys | Sort-Object | ForEach-Object { "$_ $($in[$_])" }) -join ', ')"
+}
+if (part Toasts) {
+    hands click $in.toasts wait 1000; shot 'may-it'; $yes = 0
+    . .github\probe\reader.ps1; try { (one 'Allow').GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() } catch { "no button: $_"; hands click 645 188 }
+    hands wait 700; shot 'toast-1'; hands wait 1500; shot 'toast-2'; title 'notifications'; toasts 'in the center'
+    Get-ItemProperty HKCU:\Software\Classes\AppUserModelId\Hemoglobin -ErrorAction SilentlyContinue | Format-List DisplayName, IconUri
+    # By the button of the one that shows, while another program lies in front of us.
+    Start-Process notepad; hands wait 1200; [Hands]::Do(@('key', 'escape')); "before: $([Hands]::Front())"
+    # Windows 2025 shows none on these machines, where nobody is to be disturbed. Its search finds no window for the other's, so here is where the button is on a screen of 1024x768.
+    if ([Environment]::OSVersion.Version.Build -lt 26100) { $r = [Hands]::Place(); hands click (742 - $r.X) (683 - $r.Y) wait 1800; title 'after a click on its button'; "in front: $([Hands]::Front())"; shot 'toast-clicked' }
+    hands key win+n wait 2000; shot 'center'; hands key escape wait 500; toasts 'left'
+    Get-Process notepad -ErrorAction SilentlyContinue | Stop-Process
+}
+if (part Media) {
+    hands click $in.play wait 1500; title 'plays'; plays 'the display'; shot 'plays'
+    $s = session; if ($s) { "pause: $(await ($s.TryPauseAsync()) ([bool]))"; hands wait 800; title 'paused'; plays 'then'; "next: $(await ($s.TrySkipNextAsync()) ([bool]))"; hands wait 500; title 'next' }
+    hands key '#B3' wait 800; title 'the key to play'; plays 'then'; hands key '#B0' wait 500; title 'the key for the next one'; hands key '#B3' wait 800; title 'the key again'; plays 'at last'
+    hands key ctrl+t wait 500; hands key ctrl+shift+tab wait 500; hands key ctrl+w wait 1200; plays 'after its tab closed'; open_more
+}
+if (part Dialog) {
+    mkdir C:\pics -Force | Out-Null; Copy-Item site\pic.png C:\pics\one.png; Copy-Item site\pic.png C:\pics\two.jpg; 'x' | Set-Content C:\pics\words.txt; 'a,b' | Set-Content C:\pics\table.csv
+    hands click $in.pics wait 2500; shot 'dialog-first'; hands type 'C:\pics' key enter wait 1200; shot 'dialog-pictures'; hands type 'one.png' key enter wait 1000; title 'a picture'
+    hands click $in.pics wait 2500; shot 'dialog-again'; hands key escape wait 500; hands click $in.sheet wait 2500; shot 'dialog-csv'; hands type 'table.csv' key enter wait 1000; title 'a table'
+}
+if (part Drags) {
+    [Taker]::Shape('Hemoglobin', 0, 0, 545, 700); hands wait 800; "our window: $(place)"; open_more; [Taker]::Open(560, 120, 420, 420); $r = [Hands]::Place()
+    function drags($what, $from) { hands down $from drag ($from[0] + 30) ($from[1] + 6) drag 480 300 wait 300; shot "drag-$what-out"; hands drag (760 - $r.X) (330 - $r.Y) wait 600; shot "drag-$what"; hands up 0 0 wait 900; "$what`: $([Taker]::Said())"; title "  the page" }
+    drags 'link' $in.link; drags 'picture' $in.pic
+    hands click $in.words 3 wait 1200; drags 'words' $in.words
+    hands click $in.words wait 200 down $in.link drag 400 200 drag (760 - $r.X) (330 - $r.Y) wait 300 key escape wait 300 up 0 0 wait 500; "escaped: $([Taker]::Said())"; title '  the page'
+    [Taker]::Close()
+    mkdir C:\drop -Force | Out-Null; Start-Process explorer C:\drop; hands wait 3000; "the Explorer: $([Taker]::Put('CabinetWClass', 540, 60, 480, 560))"; hands wait 800
+    foreach ($x in @('link', $in.link), @('picture', $in.pic)) { hands down $x[1] drag ($x[1][0] + 30) ($x[1][1] + 6) drag 480 300 drag (800 - $r.X) (400 - $r.Y) wait 800; shot "explorer-$($x[0])"; hands up 0 0 wait 2000 }
+    shot 'explorer-after'; Get-ChildItem C:\drop | ForEach-Object { "$($_.Name) $($_.Length)" }; Get-ChildItem C:\drop\*.url | ForEach-Object { Get-Content $_ }; Get-ChildItem C:\drop\*.png | ForEach-Object { Get-Content $_ -Stream Zone.Identifier -ErrorAction SilentlyContinue }
+    # A download, out of the list of them.
+    . .github\probe\reader.ps1; [Hands]::Restore(); hands wait 600 key ctrl+l type 'http://127.0.0.1:8765/pic.png' key enter wait 1200 key ctrl+s wait 1800 key ctrl+j wait 900; shot 'downloads'; "downloads: $((Get-ChildItem ~\Downloads | ForEach-Object Name) -join ' ')"
+    $row = (window_of).FindAll($Scope::Descendants, [System.Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.Name -like 'pic*.png*' -and $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button } | Select-Object -Last 1
+    if ($row) { $q = $row.Current.BoundingRectangle; "the row: $(line_of $row)"; Remove-Item C:\drop\*; $x0 = [int]($q.X - $r.X + 20); $y0 = [int]($q.Y - $r.Y + $q.Height / 2); hands down $x0 $y0 drag ($x0 + 25) ($y0 + 4) wait 200 drag 480 300 drag (800 - $r.X) (400 - $r.Y) wait 800; shot 'explorer-download'; hands up 0 0 wait 2000; "in the folder: $((Get-ChildItem C:\drop | ForEach-Object { "$($_.Name) $($_.Length)" }) -join ', ')" }
+    [Taker]::End('CabinetWClass'); hands wait 800; [Hands]::Restore(); hands wait 500
+    # A tab: out of its strip, over the bar of another window, and into nothing.
+    hands key escape wait 200 key escape key ctrl+t wait 800 type 'http://127.0.0.1:8765/second.html' key enter wait 1200; shot 'two-tabs'
+    hands down 320 18 drag 360 80 drag (700 - $r.X) (400 - $r.Y) wait 700; shot 'tab-out'; hands up 0 0 wait 2000; shot 'tab-its-window'; "its window: $(place)"; title 'it has'
+    hands down 150 18 drag 150 90 wait 200; $h = [Hands]::Place(); hands drag (300 - $h.X) (30 - $h.Y) wait 700; shot 'tab-over-the-other'; hands up 0 0 wait 1500; shot 'tab-back'
+    [Taker]::Shape('Hemoglobin', 26, 26, 989, 661); hands wait 800
+}
+if (part Spelling) {
+    [Hands]::Restore(); open_more; hands click $in.t type 'This is a helo to the wrold and more ' text ([string][char]0x441 + [char]0x43B + [char]0x43E + [char]0x432 + [char]0x43E + ' ') wait 4000; shot 'spelling'; hands right ($in.t[0] + 60) ($in.t[1] - 30) wait 1500; shot 'spelling-menu'; hands key down wait 100 key enter wait 800; title 'right'; shot 'spelling-right'; hands key escape
+}
+if (part Links) {
+    $app = 'Software\Clients\StartMenuInternet\Hemoglobin\Capabilities'; $exe = "$PWD\hemo.exe"
+    foreach ($e in @('Software\Classes\HemoglobinPage', '', 'Web page'), @('Software\Classes\HemoglobinPage\shell\open\command', '', "`"$exe`" --link `"%1`""), @($app, 'ApplicationName', 'Hemoglobin'), @($app, 'ApplicationDescription', 'A web browser'), @("$app\URLAssociations", 'http', 'HemoglobinPage'), @("$app\URLAssociations", 'https', 'HemoglobinPage'), @("$app\FileAssociations", '.html', 'HemoglobinPage'), @("$app\FileAssociations", '.htm', 'HemoglobinPage'), @('Software\RegisteredApplications', 'Hemoglobin', $app)) { $k = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($e[0]); $k.SetValue($e[1], $e[2]); $k.Close() }
+    . .github\probe\reader.ps1; [Hands]::Changed()
+    (one 'Menu').GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); hands wait 800; shot 'our-menu'
+    $about = (window_of).FindAll($Scope::Descendants, [System.Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.Name -like 'About*' } | Select-Object -First 1; $about.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); hands wait 1200; shot 'about'
+    try { (one 'Open them here').GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() } catch { "no such button: $_" }; hands wait 6000; shot 'windows-asks'; "in front: $([Hands]::Front())"
+    $set = $A::RootElement.FindFirst($Scope::Descendants, (New-Object System.Windows.Automation.PropertyCondition $A::NameProperty, 'Set default')); if ($set) { $set.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); hands wait 3000 }; shot 'chosen'
+    foreach ($k in 'UserChoice', 'UserChoiceLatest', 'UserChoiceLatest\ProgId') { "$k`: $((Get-ItemProperty "HKCU:\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\$k" -ErrorAction SilentlyContinue).ProgId)" }
+    Get-Process SystemSettings -ErrorAction SilentlyContinue | Stop-Process; [Taker]::Front('Hemoglobin'); hands wait 1500; shot 'and-we-know'; hands key escape
+}
+if (part Contrast) {
+    Start-Process 'C:\Windows\Resources\Ease of Access Themes\hcblack.theme'; hands wait 5000; shot 'high-contrast'; Get-Process SystemSettings -ErrorAction SilentlyContinue | Stop-Process; [Taker]::Front('Hemoglobin'); hands wait 1000; shot 'high-contrast-ours'
+    Start-Process 'C:\Windows\Resources\Themes\aero.theme'; hands wait 5000; Get-Process SystemSettings -ErrorAction SilentlyContinue | Stop-Process; [Taker]::Front('Hemoglobin'); hands wait 1000
+}
+if (part Letters) {
+    Copy-Item .github\probe\letters.html site\letters.html; "screens: $([Glass]::All()); now: $([Glass]::Set(1920, 1080))"; hands wait 2500
+    $tuner = "HKCU:\Software\Microsoft\Avalon.Graphics\$(([System.Windows.Forms.Screen]::PrimaryScreen.DeviceName) -replace '^\\\\\.\\')"
+    "tuned for all: $(Get-ItemProperty ($tuner -replace '^HKCU', 'HKLM') -ErrorAction SilentlyContinue | Out-String) for the user: $(Get-ItemProperty $tuner -ErrorAction SilentlyContinue | Out-String)"; "DirectWrite: $([Write]::Says())"
+    function edge($name) { $edge = "$env:TEMP\edge-$name"; Start-Process 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' "--user-data-dir=$edge --no-first-run --no-default-browser-check --disable-features=msEdgeWelcomePage --kiosk http://127.0.0.1:8765/letters.html --edge-kiosk-type=fullscreen"; hands wait 8000; shot "letters-edge-$name"; Get-Process msedge -ErrorAction SilentlyContinue | Stop-Process -Force; hands wait 800 }
+    foreach ($k in 0, 2) {
+        [Hands]::Scale($k); hands wait 2500; edge $k; [Taker]::Front('Hemoglobin')
+        hands key ctrl+l type 'http://127.0.0.1:8765/letters.html' key enter wait 1200 key f11 wait 1800; shot "letters-ours-$k"; title "ours at $k"; hands key f11 wait 1000
+    }
+    [Hands]::Scale(0); hands wait 1500
+    # As somebody has it who went through the tuner for ClearType: gamma, contrast and level.
+    foreach ($t in @(1000, 0, 100), @(1800, 0, 100), @(1000, 100, 100), @(2200, 100, 100), @(1800, 200, 100), @(1800, 50, 0)) {
+        $null = New-Item $tuner -Force; $i = 0; foreach ($key in 'GammaLevel', 'EnhancedContrastLevel', 'ClearTypeLevel') { Set-ItemProperty $tuner $key $t[$i] -Type DWord; $i++ }; Set-ItemProperty $tuner PixelStructure 1 -Type DWord
+        "tuned to $t`: DirectWrite: $([Write]::Says())"; edge ($t -join '-')
+    }
+    Remove-Item $tuner -Recurse -ErrorAction SilentlyContinue
+    "back: $([Glass]::Set(1024, 768))"; hands wait 2000
+}
+if (part Sheets) {
+    . .github\probe\reader.ps1; "now: $([Glass]::Set(1920, 1080))"; hands wait 2500
+    '<!doctype html><html lang=en><meta charset=utf-8><title>Fields</title><style>body { font: 16px system-ui; margin: 24px } p { margin: 12px 0 }</style><p><input type=date id=date value=2026-12-27> <input type=time id=time value=05:00> <input type=color id=color value="#cc3355"> <select id=pick><option>Monday<option>Tuesday<option>Wednesday</select></p><p><button id=alert onclick="alert(`Something happened`)">Alert</button> <button id=prompt onclick="prompt(`What is your name?`, `Ada`)">Prompt</button> <button id=where onclick="navigator.geolocation.getCurrentPosition(() => {}, () => {})">Where</button> <input list=l id=list><datalist id=l><option>Apple<option>Banana</datalist></p><form action="/second.html"><input id=user name=user autocomplete=username value=ada> <input id=word type=password autocomplete=current-password value=secret123> <button id=sign>Sign in</button></form><script>addEventListener("keydown", e => e.key === "F9" && setTimeout(() => document.title = "at " + [...document.querySelectorAll("[id]")].map(e => { const r = e.getBoundingClientRect(); return `${e.id} ${Math.round((r.x + Math.min(r.width / 2, 40)) * devicePixelRatio)} ${Math.round((r.y + r.height / 2) * devicePixelRatio)}` }).join(" "), 200))</script>' | Set-Content site\fields.html -Encoding utf8
+
+    foreach ($k in 0, 1, 2) {
+        [Hands]::Scale($k); hands wait 2500; $size = @('100', '125', '150')[$k]; $z = @(1, 1.25, 1.5)[$k]
+        hands key ctrl+t wait 900; shot "new-tab-$size"; hands type 'taskz' wait 800; shot "address-$size"; hands key escape key ctrl+w wait 500
+        foreach ($what in 'Bookmarks', 'History', 'Downloads', 'Passwords', 'Clear history', 'Search engine', 'Find in page', 'Let an agent', 'Print', 'About') {
+            (one 'Menu').GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); hands wait 600; if ($what -eq 'Bookmarks') { shot "menu-$size" }
+            $it = (window_of).FindAll($Scope::Descendants, (New-Object System.Windows.Automation.PropertyCondition $A::ControlTypeProperty, ([System.Windows.Automation.ControlType]::MenuItem))) | Where-Object { $_.Current.Name -like "$what*" } | Select-Object -First 1
+            if (-not $it -or -not $it.Current.IsEnabled) { "no $what"; hands key escape wait 300; continue }
+            $it.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); hands wait $(if ($what -eq 'Print') { 3000 } else { 1300 }); shot "$($what -replace ' ', '-')-$size"; hands key escape wait 400
+        }
+        # The tabs at the side, put away and back on top.
+        hands key ctrl+shift+s wait 1000; shot "side-$size"; hands key ctrl+shift+s wait 900; shot "side-away-$size"; hands move 2 300 by 1 0 wait 900; shot "side-over-$size"; hands move 600 400 key f10 wait 700; shot "menu-by-f10-$size"
+        try { (window_of).FindAll($Scope::Descendants, (New-Object System.Windows.Automation.PropertyCondition $A::ControlTypeProperty, ([System.Windows.Automation.ControlType]::MenuItem))) | Where-Object { $_.Current.Name -like 'Tabs on top*' } | Select-Object -First 1 | ForEach-Object { $_.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() }; hands wait 900 } catch { "$_" }
+        hands key f12 wait 2000; shot "tools-$size"; hands key f12 wait 600
+        try { (one 'About this site').GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); hands wait 800; shot "site-$size"; hands key escape wait 300 } catch { "$_" }
+        hands key ctrl+l type 'http://127.0.0.1:8765/fields.html' key enter wait 1500 key f9 wait 800; $said = [Hands]::Title() -split ' '; $f = @{}; for ($i = 1; $i + 2 -lt $said.Count; $i += 3) { if ($said[$i + 1] -match '^\d+$') { $f[$said[$i]] = @([int]$said[$i + 1], ([int]$said[$i + 2] + [int](81 * $z))) } }
+        foreach ($what in 'date', 'time', 'color', 'pick', 'alert', 'prompt', 'where', 'list') { if ($f[$what]) { hands click $f[$what] wait 900; if ($what -eq 'list') { hands type 'a' wait 500 }; shot "$what-$size"; hands key escape wait 400 } }
+        if ($f.sign) { hands click $f.sign wait 1300; shot "save-password-$size"; hands key escape wait 300 }
+        hands key ctrl+l type 'nobody.invalid' key enter wait 2500; shot "no-server-$size"; hands key alt+left wait 800; hands right 300 400 wait 600; shot "page-menu-$size"; hands key escape wait 300; hands right 150 18 wait 600; shot "tab-menu-$size"; hands key escape wait 300
+    }
+    [Hands]::Scale(0); hands wait 1500; $null = [Glass]::Set(1024, 768); hands wait 2000
+}
+if (part Place) {
+    function again { $r = [Hands]::Place(); hands click ($r.Width - 23) 18; $ended = $hemo.WaitForExit(5000); $script:hemo = Start-Process .\hemo.exe 'http://127.0.0.1:8765/' -PassThru -NoNewWindow -RedirectStandardOutput out\hemo.txt -RedirectStandardError out\hemo-errors.txt; $null = $hemo.Handle; hands wait 2500; "ended: $ended, and it is at $(place)" }
+    [Hands]::Restore(); hands wait 400 key escape wait 200 key escape wait 200; "it is at $(place)"; hands down 500 18 drag 380 90 up 380 90 wait 500; "moved: $(place)"; again
+    hands click 600 18 2 wait 800; "large: $(place)"; again; hands click 600 18 2 wait 800; "no longer large: $(place)"
+    hands down 500 18 drag 380 700 up 380 700 wait 500; "half below the screen: $(place)"; again; shot 'place'; hands by 1 1 key ctrl+n wait 2000; "a second window: $(place)"; shot 'place-two'; hands key ctrl+shift+w wait 800
+}
+if (part Jumps) {
+    # A right click on our button in the task bar, and what is in its menu. Places count from our window, so they are taken off again.
+    . .github\probe\reader.ps1
+    $by_name = { param($in, $like) $in.FindAll($Scope::Descendants, [System.Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.Name -like $like } | Select-Object -First 1 }
+    function at_middle($e) { $r = $e.Current.BoundingRectangle; $o = [Hands]::Place(); @([int]($r.X + $r.Width / 2 - $o.X), [int]($r.Y + $r.Height / 2 - $o.Y)) }
+    Get-ChildItem "$env:APPDATA\Microsoft\Windows\Recent\CustomDestinations" -ErrorAction SilentlyContinue | ForEach-Object { "list: $($_.Name) $($_.Length)" }
+    foreach ($what in 'New window', 'New private window') {
+        $bar = $A::RootElement.FindFirst($Scope::Children, (New-Object System.Windows.Automation.PropertyCondition $A::ClassNameProperty, 'Shell_TrayWnd')); $own = & $by_name $bar '*Hemoglobin*'
+        if (-not $own) { 'no button in the task bar'; shot 'no-button'; break }
+        "our button: '$($own.Current.Name)'"; $m = at_middle $own; hands right $m[0] $m[1] wait 1800; shot "task-bar-$($what -replace ' ', '-')"
+        $entry = $null; foreach ($top in $A::RootElement.FindAll($Scope::Children, [System.Windows.Automation.Condition]::TrueCondition)) { if ($top.Current.ClassName -ne 'Hemoglobin') { $entry = & $by_name $top $what; if ($entry) { "in '$($top.Current.Name)' ($($top.Current.ClassName))"; break } } }
+        if (-not $entry) { "no '$what'"; hands key escape wait 400; continue }
+        $m = at_middle $entry; hands click $m[0] $m[1] wait 3000; shot "after-$($what -replace ' ', '-')"; title $what; "windows: $(($A::RootElement.FindAll($Scope::Children, (New-Object System.Windows.Automation.PropertyCondition $A::ClassNameProperty, 'Hemoglobin')) | ForEach-Object { $_.Current.Name }) -join ' | ')"
+        hands key ctrl+shift+w wait 900
+    }
+}
+if (part Signed) {
+    # For a build that calls itself older than the newest release (AS=0.3.2 win-push.sh window): it gets that from GitHub, checks its signature and goes on with it. Last of all, since hemo.exe is another one then.
+    . .github\probe\reader.ps1
+    function pick($like) {
+        (one 'Menu').GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); hands wait 700
+        $all = (window_of).FindAll($Scope::Descendants, (New-Object System.Windows.Automation.PropertyCondition $A::ControlTypeProperty, ([System.Windows.Automation.ControlType]::MenuItem))); $it = $all | Where-Object { $_.Current.Name -like $like } | Select-Object -First 1
+        "$like`: $(if ($it) { $it.Current.Name } else { "none of $(($all | ForEach-Object { $_.Current.Name }) -join ', ')" })"; if ($it) { $it.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() } else { hands key escape }; hands wait 800
+    }
+    "it is $(.\hemo.exe --version)"; hands key ctrl+t wait 500 type 'http://127.0.0.1:8765/second.html' key enter wait 1200
+    pick 'About Hemoglobin*'; hands wait 2500; shot 'about'; hands key escape wait 400; pick 'Update to*'; shot 'update-comes'
+    $took = Measure-Command { foreach ($i in 1..120) { if (Get-ChildItem . -Filter *.old) { break }; Start-Sleep -Milliseconds 500 } }; hands wait 1500; "there after $([int]$took.TotalSeconds) s: $((Get-ChildItem . -Filter hemo* | ForEach-Object { "$($_.Name) $($_.Length)" }) -join ', '); it says $(.\hemo.exe --version)"; shot 'update-there'
+    pick 'Restart with*'; hands wait 4000; [Hands]::Restore(); hands wait 1000; shot 'update-after'; title 'after the restart'; Get-CimInstance Win32_Process -Filter "Name='hemo.exe'" | Format-Table ProcessId, ParentProcessId, CommandLine | Out-String -Width 200
+    Get-Content out\hemo-errors.txt
+}
+if (part End) {
+    Get-CimInstance Win32_Process -Filter "Name='hemo.exe'" | Format-Table ProcessId, ParentProcessId, @{n='private MB';e={[int]($_.PrivatePageCount/1MB)}}, @{n='working MB';e={[int]($_.WorkingSetSize/1MB)}}, @{n='ms';e={($_.KernelModeTime + $_.UserModeTime)/1e4}}, CommandLine | Out-String -Width 200
+    "It has $([Hands]::Things())"
+    $r = [Hands]::Place(); hands click ($r.Width - 23) 18
+    if ($hemo.WaitForExit(5000)) { "ended by its button with status $($hemo.ExitCode)" } else { 'still there after its button'; shot 'still-there' }
+    Start-Sleep 1; "so many are left: $((Get-Process hemo -ErrorAction SilentlyContinue | Measure-Object).Count)"
+}
+Get-Content out\hemo.txt, out\hemo-errors.txt
+Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force
+Stop-Process $server
+exit 0

@@ -622,7 +622,8 @@ if (part Kept) {
 })()
 </script>
 '@ | Set-Content site\kept.html -Encoding ascii; '// nothing' | Set-Content site\keeps.js -Encoding ascii
-    '<!doctype html><title>login</title><form onsubmit="event.preventDefault(); document.body.textContent = `Welcome`; document.title = `welcome`"><input id=n name=name autocomplete=username><input id=p name=password type=password autocomplete=current-password><button>Sign in</button></form><script>setInterval(() => { if (window.n) document.title = `login ${n.value}/${p.value}` }, 300)</script>' | Set-Content site\login.html -Encoding ascii
+    '<!doctype html><title>login</title><form action="/welcome.html"><input id=n name=name autocomplete=username aria-label="Who"><input id=p name=password type=password autocomplete=current-password><button>Sign in</button></form><script>setInterval(() => document.title = `login ${n.value}/${p.value}`, 300)</script>' | Set-Content site\login.html -Encoding ascii
+    '<!doctype html><title>welcome</title><h1>Welcome</h1>' | Set-Content site\welcome.html -Encoding ascii
     '<!doctype html><title>long</title><h1>Long</h1><div style="height: 5000px"></div><p>The end</p><script>const say = () => document.title = "long " + Math.round(scrollY); addEventListener("scroll", say); setTimeout(say, 1500)</script>' | Set-Content site\long.html -Encoding ascii
     foreach ($x in 'pinme', 'faveme') { "<!doctype html><title>$x</title><h1>$x</h1>" | Set-Content "site\$x.html" -Encoding ascii }
     function kinds($kind) { @((window_of).FindAll($Scope::Descendants, (New-Object System.Windows.Automation.PropertyCondition $A::ControlTypeProperty, ([System.Windows.Automation.ControlType]::$kind)))) }
@@ -634,6 +635,7 @@ if (part Kept) {
         $i = kinds 'MenuItem' | Where-Object { $_.Current.Name -eq $item } | Select-Object -First 1
         if ($i) { $i.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); hands wait 700; "$name`: $item" } else { "$name has no $item but $((kinds 'MenuItem' | ForEach-Object { $_.Current.Name }) -join ', ')"; hands key escape }
     }
+    function click_on($kind, $name) { $e = kinds $kind | Where-Object { $_.Current.Name -eq $name } | Select-Object -First 1; if ($e) { $r = $e.Current.BoundingRectangle; $p = [Hands]::Place(); hands click ([int]($r.X + $r.Width / 2 - $p.X)) ([int]($r.Y + $r.Height / 2 - $p.Y)) wait 1200 } else { "no $kind $name" } }
     function go_to($name) { $e = row $name; if ($e) { $r = $e.Current.BoundingRectangle; $p = [Hands]::Place(); hands click ([int]($r.X + 40 - $p.X)) ([int]($r.Y + $r.Height / 2 - $p.Y)) wait 2200 } else { "no row $name" } }
     function ends { $r = [Hands]::Place(); hands click ($r.Width - 23) 18; "it ended: $($script:hemo.WaitForExit(20000)), status $($script:hemo.ExitCode)" }
     "it is $(.\hemo.exe --version)"
@@ -649,7 +651,7 @@ if (part Kept) {
         begins
         "tabs: $(tabs_of)"; title 'in front'; shot "kept-$($next.Name)"
         go_to 'kept'; title 'what a website keeps'; go_to 'long'; title 'where it was scrolled to'
-        hands key ctrl+t wait 500 type 'http://127.0.0.1:8765/login.html' key enter wait 2500; title 'the password'; shot "password-$($next.Name)"; hands key ctrl+w wait 700
+        hands key ctrl+t wait 500 type 'http://127.0.0.1:8765/login.html' key enter wait 2000; click_on 'Edit' 'Who'; shot "offered-$($next.Name)"; click_on 'ListItem' 'ada'; title 'the password'; shot "password-$($next.Name)"; hands key ctrl+w wait 700
         "messages: $(((window_of).FindAll($Scope::Descendants, [System.Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.Name -match 'Uncaught|crashed|The interface' } | ForEach-Object { $_.Current.Name } | Select-Object -Unique) -join ' | ')"
         hands key ctrl+shift+o wait 1200; shot "bookmarks-$($next.Name)"; hands key ctrl+h wait 1200; shot "history-$($next.Name)"; ends; Get-Content "out\$($next.Name)-errors.txt"
         # "Clear history and data": the time, and what of the two.

@@ -429,16 +429,17 @@ if (part Place) {
 if (part Jumps) {
     # A right click on our button in the task bar, and what is in its menu. Places count from our window, so they are taken off again.
     . .github\probe\reader.ps1
-    $by_name = { param($in, $like) $in.FindAll($Scope::Descendants, [System.Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.Name -like $like } | Select-Object -First 1 }
     function at_middle($e) { $r = $e.Current.BoundingRectangle; $o = [Hands]::Place(); @([int]($r.X + $r.Width / 2 - $o.X), [int]($r.Y + $r.Height / 2 - $o.Y)) }
-    Get-ChildItem "$env:APPDATA\Microsoft\Windows\Recent\CustomDestinations" -ErrorAction SilentlyContinue | ForEach-Object { "list: $($_.Name) $($_.Length)" }
+    Get-ChildItem "$env:APPDATA\Microsoft\Windows\Recent\CustomDestinations" -ErrorAction SilentlyContinue | ForEach-Object { "list: $($_.Name) $($_.Length) of $($_.LastWriteTime)" }
     foreach ($what in 'New window', 'New private window') {
-        $bar = $A::RootElement.FindFirst($Scope::Children, (New-Object System.Windows.Automation.PropertyCondition $A::ClassNameProperty, 'Shell_TrayWnd')); $own = & $by_name $bar '*Hemoglobin*'
-        if (-not $own) { 'no button in the task bar'; shot 'no-button'; break }
+        $bar = $A::RootElement.FindFirst($Scope::Children, (New-Object System.Windows.Automation.PropertyCondition $A::ClassNameProperty, 'Shell_TrayWnd'))
+        # Other names on Windows 2022, where the button lies deeper.
+        $own = $bar.FindAll($Scope::Descendants, (New-Object System.Windows.Automation.PropertyCondition $A::ControlTypeProperty, ([System.Windows.Automation.ControlType]::Button))) | Where-Object { $_.Current.Name -like '*Hemoglobin*' } | Select-Object -First 1
+        if (-not $own) { "no button in the task bar, only $(($bar.FindAll($Scope::Descendants, [System.Windows.Automation.Condition]::TrueCondition) | ForEach-Object { $_.Current.Name } | Where-Object { $_ }) -join ', ')"; shot 'no-button'; break }
+        # Its first entry has the keyboard on Windows 2025, and on 2022 the last one.
         "our button: '$($own.Current.Name)'"; $m = at_middle $own; hands right $m[0] $m[1] wait 1800; shot "task-bar-$($what -replace ' ', '-')"
-        $entry = $null; foreach ($top in $A::RootElement.FindAll($Scope::Children, [System.Windows.Automation.Condition]::TrueCondition)) { if ($top.Current.ClassName -ne 'Hemoglobin') { $entry = & $by_name $top $what; if ($entry) { "in '$($top.Current.Name)' ($($top.Current.ClassName))"; break } } }
-        if (-not $entry) { "no '$what'"; hands key escape wait 400; continue }
-        $m = at_middle $entry; hands click $m[0] $m[1] wait 3000; shot "after-$($what -replace ' ', '-')"; title $what; "windows: $(($A::RootElement.FindAll($Scope::Children, (New-Object System.Windows.Automation.PropertyCondition $A::ClassNameProperty, 'Hemoglobin')) | ForEach-Object { $_.Current.Name }) -join ' | ')"
+        if ([Environment]::OSVersion.Version.Build -lt 26100) { hands key home wait 200 }; if ($what -like '*private*') { hands key down wait 200 }; hands key enter wait 3000; shot "after-$($what -replace ' ', '-')"
+        "windows: $(($A::RootElement.FindAll($Scope::Children, (New-Object System.Windows.Automation.PropertyCondition $A::ClassNameProperty, 'Hemoglobin')) | ForEach-Object { $_.Current.Name }) -join ' | ')"; "in front: $([Hands]::Front())"
         hands key ctrl+shift+w wait 900
     }
 }

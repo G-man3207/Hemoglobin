@@ -116,6 +116,20 @@ if (part Keyboards) {
         hands click $at.t key ctrl+a key delete; [Hands]::Keyboard($k[0]); foreach ($x in $k[2]) { hands key $x }; title $k[1]
     }
 }
+if (part Reader) {
+    # What Narrator, NVDA and test tools get, over UI Automation.
+    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase
+    $A = [System.Windows.Automation.AutomationElement]; $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+    function by($what, $is) { New-Object System.Windows.Automation.PropertyCondition $A::"${what}Property", $is }
+    function does($e, $pattern) { $e.GetCurrentPattern(("System.Windows.Automation.${pattern}Pattern" -as [type])::Pattern) }
+    function told($e) { $c = $e.Current; $r = $c.BoundingRectangle; "$($c.LocalizedControlType) '$($c.Name)'$(if ($c.HasKeyboardFocus) { ' with the focus' }) at $([int]$r.X),$([int]$r.Y) $([int]$r.Width)x$([int]$r.Height)" }
+    function tree($e, $deep) { (' ' * 2 * $deep) + (told $e); for ($c = $walker.GetFirstChild($e); $c; $c = $walker.GetNextSibling($c)) { tree $c ($deep + 1) } }
+    $ours = $A::RootElement.FindFirst('Children', (by ClassName 'Hemoglobin')); tree $ours 0
+    $field = $ours.FindFirst('Descendants', (by Name 'New')); (does $field Value).SetValue('Milk'); $field.SetFocus(); hands wait 300; "it has '$((does $field Value).Current.Value)' and is $(told $A::FocusedElement)"
+    (does ($ours.FindFirst('Descendants', (by Name 'Add'))) Invoke).Invoke(); hands wait 300
+    $text = (does ($ours.FindFirst('Descendants', (by ControlType ([System.Windows.Automation.ControlType]::Document)))) Text).DocumentRange; "the page after Add: $($text.GetText(-1) -replace "`n", ' / ')"
+    $found = $text.FindText('Keep it', $false, $true); "'$($found.GetText(-1))' is in $(told $found.GetEnclosingElement()), and there itself: $($found.GetBoundingRectangles())"
+}
 if (part Sound) {
     hands click $at.sound; "the loudest that came to the ears: $([Hands]::Peak(2500))"; title sound; shot sound; hands wait 2500
 }

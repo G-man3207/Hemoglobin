@@ -190,6 +190,16 @@ public static class Look {
   [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr w, StringBuilder s, int n);
   [DllImport("user32", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowW(string kind, string title);
   static string Name(IntPtr w) { var s = new StringBuilder(100); GetClassNameW(w, s, 100); uint p; GetWindowThreadProcessId(w, out p); string n = ""; try { n = System.Diagnostics.Process.GetProcessById((int)p).ProcessName; } catch { } return n + "/" + s + "/" + w.ToInt64().ToString("x"); }
+  [DllImport("user32", CharSet = CharSet.Unicode)] static extern IntPtr LoadKeyboardLayoutW(string id, uint how);
+  [DllImport("user32")] static extern bool PostMessageW(IntPtr w, uint what, IntPtr a, IntPtr b);
+  [DllImport("user32")] static extern IntPtr GetKeyboardLayout(uint t);
+  /// Another keyboard for the first window of this kind, and whether that still answers.
+  public static string Switch(string kind, string id) {
+    var w = FindWindowW(kind, null); if (w == IntPtr.Zero) return "no " + kind; uint pid; var t = GetWindowThreadProcessId(w, out pid); IntPtr r;
+    PostMessageW(w, 0x50, IntPtr.Zero, LoadKeyboardLayoutW(id, 1)); System.Threading.Thread.Sleep(1500);
+    var from = DateTime.Now; var ok = SendMessageTimeoutW(w, 0, IntPtr.Zero, IntPtr.Zero, 2, 3000, out r) != IntPtr.Zero;
+    return string.Format("{0} answers {1} after {2} ms, keyboard {3:x}", kind, ok, (int)(DateTime.Now - from).TotalMilliseconds, GetKeyboardLayout(t).ToInt64());
+  }
   public static string Now() {
     P p; GetCursorPos(out p); var a = new Arrow { size = Marshal.SizeOf(typeof(Arrow)) }; GetCursorInfo(ref a); var ours = FindWindowW("Hemoglobin", null); uint pid; var t = GetWindowThreadProcessId(ours, out pid);
     var i = new Info { size = Marshal.SizeOf(typeof(Info)) }; GetGUIThreadInfo(t, ref i); IntPtr r;
@@ -199,31 +209,35 @@ public static class Look {
 }
 "@
 
-function states { $id = (Get-CimInstance Win32_Process -Filter "Name='hemo.exe'" | Where-Object CommandLine -like '*--user32*').ProcessId; $p = Get-Process -Id $id; "  threads: $(($p.Threads | ForEach-Object { "$($_.Id) $($_.ThreadState) $(if ($_.ThreadState -eq 'Wait') { $_.WaitReason }) $([int]$_.TotalProcessorTime.TotalMilliseconds) ms" }) -join '; ')" }
-function look($what) { $now = [Look]::Now(); "look, ${what}: $now"; if ($now -match 'answers False') { states; if (-not $script:stuck) { $script:stuck = $true; stack } } }
-function stack {
-    $id = (Get-CimInstance Win32_Process -Filter "Name='hemo.exe'" | Where-Object CommandLine -like '*--user32*').ProcessId
-    $cdb = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe' -ErrorAction SilentlyContinue
-    "debugger: $cdb"
-    if ($cdb) { & $cdb.FullName -p $id -pv -y 'srv*C:\symbols*https://msdl.microsoft.com/download/symbols' -c '.lines -d; ~*kn 60; q' 2>&1 | Select-Object -Last 220 | Out-String -Width 220 }
+
+function stack($name) {
+    $cdb = 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe'
+    foreach ($id in (Get-Process $name -ErrorAction SilentlyContinue).Id) { "--- stack of $name $id"; & $cdb -p $id -pv -y 'srv*C:\symbols*https://msdl.microsoft.com/download/symbols' -c '.lines -d; ~*kn 60; q' 2>&1 | Where-Object { $_ -match 'Suspend|imjp|Ime|combase|RPCRT4|MSCTF|hemo\+|COMDLG|ole32|InputS' } | Out-String -Width 200 }
 }
+function ime { Get-CimInstance Win32_Process | Where-Object Name -match 'ime|ctfmon|TextInput|dllhost|RuntimeBroker' | ForEach-Object { "  $($_.Name) $($_.ProcessId) $($_.CommandLine)" } }
+    "UAC: $((Get-ItemProperty HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System).EnableLUA)"; whoami /groups | findstr Label
     Add-WindowsCapability -Online -Name Language.Basic~~~ja-JP~0.0.1.0 | Out-Null
     $l = New-WinUserLanguageList ja-JP; $l.Add('en-US'); Set-WinUserLanguageList $l -Force; hands wait 3000
-    look 'at the start'
-    hands click $at.t key ctrl+a key delete; [Hands]::Keyboard('00000411'); look 'Japanese'
-    hands key '#19' wait 1500 type nihongo wait 1000 key enter wait 500; title 'written'; look 'wrote'
-    hands key '#19' wait 500; look 'method off'
-    [Hands]::Keyboard('00000409'); look 'English'; hands type abc wait 500; title 'abc'
-    [Hands]::Keyboard('00000411'); look 'Japanese again'; hands key '#19' wait 500 type kaki wait 800 key enter wait 500; title 'kaki'; look 'wrote again'
-    hands key win+space wait 1500; look 'by Win and space'; hands type def wait 500; title 'def'; shot switched
-    hands key win+space wait 1500; look 'and back'; hands type sushi wait 800; title 'sushi'
-    # With a draft that is open.
-    hands key win+space wait 1500; look 'with a draft'; title 'left'; hands key win+space wait 1000
-    hands click 300 58 wait 500 type tokyo wait 1000; look 'in the bar'; hands key enter wait 500 key escape key escape wait 300; look 'out of the bar'; hands key '#19' wait 500; look 'off'
-    [Hands]::Keyboard('00000409'); hands wait 500; look 'English after the bar'
-    Set-WinUserLanguageList en-US -Force; look 'the list'; hands wait 1000; look 'the list, a second later'
-    [Hands]::Keyboard('00000409'); look 'and asked'; hands wait 1000; look 'later'
-    hands click $at.t wait 300 type ghi wait 500; title 'ghi'; look 'at the end'; shot 'at-the-end'
+    ime
+    # First a program of Windows itself, in which the same happens.
+    Set-Content out\note.txt ''; Start-Process notepad out\note.txt; hands wait 2000
+    "to Japanese: $([Look]::Switch('Notepad', '00000411'))"
+    $send = New-Object -ComObject WScript.Shell
+    $x = [Hands].GetMethod('Strike', [Reflection.BindingFlags]'NonPublic,Static')
+    foreach ($k in 0x19, 0x4E, 0x49, 0x48, 0x4F, 0x4E, 0x47, 0x4F) { foreach ($up in $false, $true) { $null = $x.Invoke($null, @([uint32]$k, $up)) }; Start-Sleep -Milliseconds 200 }
+    Start-Sleep 1; shot 'notepad-draft'; foreach ($up in $false, $true) { $null = $x.Invoke($null, @([uint32]0x0D, $up)) }; Start-Sleep 1
+    foreach ($up in $false, $true) { $null = $x.Invoke($null, @([uint32]0x19, $up)) }; Start-Sleep 1
+    "to English: $([Look]::Switch('Notepad', '00000409'))"; shot 'notepad-english'
+    ime
+    stack notepad
+    foreach ($n in 1..4) { Start-Sleep 5; "Notepad $($n * 5) s later: $([Look]::Switch('Notepad', '00000409'))" }
+    Stop-Process -Name notepad -Force; Start-Sleep 1
+    # Now ours.
+    [Hands]::Restore(); hands click $at.t; "to Japanese: $([Look]::Switch('Hemoglobin', '00000411'))"
+    hands key '#19' wait 1500 type nihongo wait 1000 key enter wait 500 key '#19' wait 500
+    "to English: $([Look]::Switch('Hemoglobin', '00000409'))"
+    ime
+    foreach ($n in 1..6) { Start-Sleep 20; "Hemoglobin $($n * 20) s later: $([Look]::Switch('Hemoglobin', '00000409'))" }
 }
 if (part End) {
     Get-CimInstance Win32_Process -Filter "Name='hemo.exe'" | Format-Table ProcessId, ParentProcessId, @{n='private MB';e={[int]($_.PrivatePageCount/1MB)}}, @{n='working MB';e={[int]($_.WorkingSetSize/1MB)}}, @{n='ms';e={($_.KernelModeTime + $_.UserModeTime)/1e4}}, CommandLine | Out-String -Width 200

@@ -102,13 +102,15 @@ Work, home and a journey can each have a space: a name, a colour, pinned tabs an
 
 Two, three or four pages can stand side by side in one window. Drag a tab to the left or the right of the page, take "Side by side with this page" from its menu, or "Open link side by side" from that of a link. They are one row in the list, and come and go together. The one that you click in has a frame and the keyboard, and the line between two of them can be pulled. "Alone again" in the menu of the row takes one out. The tab of an agent can stand there as well: drag its row there, or take "Show beside this page" from its menu, and you read on while you see what it does.
 
+<img src="docs/assets/beside.webp" alt="The Hemoglobin window with two pages side by side: at the left an article of Wikipedia about tide pools, at the right the checkout of a tea shop, which an agent has filled in. At the bottom of the side it asks: All filled in. Please check it, and pay.">
+
 `Ctrl+T` doesn't open an empty tab there. It asks in the middle of the window where to go. As you type it finds open tabs, what is pinned, bookmarks and the history, and what the browser can do, by its name: "Downloads", "Print", "Dark mode". `Ctrl+L` is the same for the address of the tab that you are in. `Enter` opens what is chosen, and `Escape` leaves everything as it was.
 
 Your spaces, favourites, pinned tabs and folders from Arc can come along. An empty tab offers that where Arc has them, and so does "Import" in the list of bookmarks. On another computer take "From a file" there, and give it `StorableSidebar.json` from the folder `~/Library/Application Support/Arc` of your Mac. A space with a profile of its own keeps its sign-ins to itself here, too, but you sign in anew.
 
 A misspelled word gets a red line while you write, in your own languages and that of the page. The right button offers what you may have meant, and "Add to dictionary" makes it right. The dictionaries are those of your system. On Linux that is the package `hunspell-sv` for Swedish, and so on. The keys for play and pause, the button on your headphones and the media controls of your desktop work for what plays in a tab, and the screen stays on while a film runs. If links in other programs shall open here, "About" can see to that. There you can also have each of those open in a small window: look at it and close it, or "Move to my tabs" keeps it.
 
-On Linux a website can use your camera and your microphone, once you allow it for that website. As long as it does, its tab and the toolbar have a red sign, and a click on that one stops it.
+On Linux and Windows a website can use your camera and your microphone, once you allow it for that website. As long as it does, its tab and the toolbar have a red sign, and a click on that one stops it. Calls go from browser to browser, or over a server as in Jitsi, LiveKit and whatever is built on mediasoup, with sound, pictures and messages. Others hear Opus and see VP8 of you, and you see VP8, VP9 and H.264 of them. Without the camera or the microphone you still hear and see the others.
 
 Hemoglobin leaves out what websites want from companies that show ads or follow people from one website to the next. "Block ads and trackers" in the menu turns that off. On 58 news sites, shops and forums whose question about cookies got a yes, the page in the middle then asks for 178 files instead of 384, is through after 2.5 seconds instead of 7.3, and takes 344 MB instead of 679. Many of the empty places that ads leave behind close, too. Some websites ask you to allow their ads again: "Allow ads on" with the name of the website, in the menu, does that for this one alone. The button at the front of the address says how many requests were left out. Which companies these are stands in [`quiet_names.blood`](quiet_names.blood), a list of our own: we looked at whom 1,240 websites ask. Agents and test suites see websites as they are, with all of it.
 
@@ -120,7 +122,7 @@ Screen readers such as Orca read the pages and the window itself, over AT-SPI. N
 
 `F12` opens developer tools beside the page or below it: its elements with the CSS rules behind each, a console, and its requests with what went out and came back. "Inspect" in the menu of the right button goes to one element, and `Ctrl+Shift+C` picks one. An agent in the same tab knows what you picked: "make this one wider" is enough.
 
-On a touch screen a finger scrolls and taps, one that stays opens the menu, and two zoom. Pages find out that there is one, and hear of all fingers.
+Two fingers on a touchpad, or on a touch screen, bring a page as near as they go apart. It stays as it was laid out, two fingers move over it, and `Ctrl+0` shows all of it again. On a touch screen a finger scrolls and taps, one that stays opens the menu, and two quick taps on a text make that as wide as the window, or lead back. Pages find out that there is one, and hear of all fingers.
 
 ## Test with it
 
@@ -162,10 +164,7 @@ Every command prints what an agent, or a person at a terminal, wants to know nex
 
 A plugin is a folder in `~/.config/hemo/plugins`, on Windows in `%LOCALAPPDATA%\Hemoglobin\plugins`, with a `plugin.json` that says which pages and requests it is about. `page.js` runs in those pages. `main.js` runs on its own and gets `hemo`: `hemo.command(name, help, f)` adds a command to the command line, to MCP and to the window at once, and `hemo.on('request', f)` can block or redirect requests. `plugin/plugins.blood` has the details.
 
-Two to use and to learn from are in `plugin/examples`. `others` adds `hemo others`, which says whom pages asked besides their own website. `sponsors` jumps over the paid parts of films on YouTube that people have marked at [SponsorBlock](https://sponsor.ajay.app). Its server hears four letters of a hash that thousands of films have in common, not which film you watch. Copy a folder there, or try it with `--plugin`:
-
-    mkdir -p ~/.config/hemo/plugins/sponsors && cd ~/.config/hemo/plugins/sponsors
-    curl -fsSLO "https://raw.githubusercontent.com/G-man3207/Hemoglobin/main/plugin/examples/sponsors/{plugin.json,page.js}"
+One to use and to learn from is `plugin/examples/others`: copied there, or with `--plugin`, it adds `hemo others`, which says whom pages asked besides their own website.
 
 ## How it is built
 
@@ -185,7 +184,8 @@ Two to use and to learn from are in `plugin/examples`. `others` adds `hemo other
 
 - Extensions of other browsers.
 - A graphics card: WebGL is drawn by the processor, in the process of the page.
-- Sound and pictures in calls (WebRTC has its data channels), the camera and the microphone on a Mac or on Windows, and films with copy protection.
+- The camera and the microphone on a Mac, and films with copy protection.
+- In calls: showing others your screen, encryption on top of that of the connection, AV1, and pictures of you in anything but VP8.
 - More than one core for programs with threads. Workers can share memory with their page, in WebAssembly as well, if the website keeps itself apart from others as Chrome wants it (`Cross-Origin-Opener-Policy` and `Cross-Origin-Embedder-Policy`), but such workers take turns with it in one process. Other workers run at the same time.
 - Dates before the time zones of today: `Temporal` and `Intl` know only the rules that hold now, and `Temporal` no calendars but `iso8601`, `gregory`, `buddhist` and `persian`.
 - In PDF files: filling in forms.
@@ -195,7 +195,7 @@ Two to use and to learn from are in `plugin/examples`. `others` adds `hemo other
 
 ## Build
 
-Needs [Blood](https://blood-lang.org) 0.0.24; `workspace.blood` picks the version. A Mac also needs `xcode-select --install` once, and Windows Clang and the C++ workload of the Visual Studio Build Tools.
+Needs [Blood](https://blood-lang.org) 0.0.25; `workspace.blood` picks the version. A Mac also needs `xcode-select --install` once, and Windows Clang and the C++ workload of the Visual Studio Build Tools.
 
     blood pkg fetch
     blood build hemo.main --lto thin -o ./hemo

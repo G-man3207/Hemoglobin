@@ -1,0 +1,194 @@
+/// SRTP: packets of sound and pictures, each encrypted by itself (RFC 3711 and 7714). The keys come out of the handshake (RFC 5764).
+namespace rtc
+
+/// How to encrypt, as DTLS numbers it, the best first: with AES-GCM, or with AES as a counter and a sum by HMAC-SHA1.
+const PROFILES: [u16; 2] = [7, 1]
+priv const GCM: u16 = 7
+
+/// Which numbers came already, so that nobody can send a packet twice: the highest one, and which of the 64 up to there.
+@derive(Copy)
+struct Window { highest: u64, seen: u64 }
+
+const NOTHING_YET: Window = Window { highest: 0, seen: 0 }
+
+/// Whether a number didn't come before, and isn't too old to tell.
+fn Window.is_fresh(w: Window, n: u64) -> bool { n > w.highest || w.highest - n < 64 && w.seen >> (w.highest - n).to_u32() & 1 == 0 }
+
+fn Window.note(mut w: Window, n: u64) {
+    if n > w.highest {
+        let by = n - w.highest
+        w.seen = if by >= 64 { 0 } else { w.seen << by.to_u32() }
+        w.highest = n
+    }
+    w.seen = w.seen | 1u64 << (w.highest - n).to_u32()
+}
+
+/// The number that a packet has beyond 65535, by the highest one so far.
+fn beyond(highest: u64, low: u16) -> u64 {
+    let near = highest & ~0xFFFFu64 | low.to_u64()
+    if near + 0x8000 < highest { near + 0x10000 } else if near > highest + 0x8000 && near >= 0x10000 { near - 0x10000 } else { near }
+}
+
+/// All that goes one way.
+struct Guard {
+    /// For sound and pictures, and for what both sides say about them.
+    media: Keys
+    control: Keys
+    /// How many packets of the second kind went out.
+    count: u32
+    /// What came from whom.
+    sources: Vec<(u32, Window, Window)>
+}
+
+priv struct Keys { aes: crypto.Aes, gcm: Option<std.crypto.AesGcmKey>, sum: Vec<u8>, salt: Vec<u8> }
+
+/// Nobody has so many cameras and microphones.
+priv const MOST_SOURCES: u64 = 500
+/// How much a sum takes, in both ways to encrypt.
+priv const GCM_SUM: u64 = 16
+priv const SHA_SUM: u64 = 10
+
+/// How long the key and the salt of a profile are.
+fn key_sizes(profile: u16) -> (u64, u64) { (16, if profile == GCM { 12 } else { 14 }) }
+
+fn Guard.new(profile: u16, key: [u8], salt: [u8]) -> Guard {
+    let master = crypto.Aes.new(key[..16])
+    Guard { media: Keys.new(profile, master, salt, 0), control: Keys.new(profile, master, salt, 3), count: 0, sources: [] }
+}
+
+/// `label`: what they are for, 0 or 3.
+fn Keys.new(profile: u16, master: crypto.Aes, salt: [u8], label: u8) -> Keys {
+    let key = derived(master, salt, label, 16)
+    Keys { aes: crypto.Aes.new(key), gcm: if profile == GCM { (try std.crypto.AesGcmKey.new(key)).ok() } else { .None }, sum: derived(master, salt, label + 1, 20), salt: derived(master, salt, label + 2, salt.len) }
+}
+
+priv fn derived(master: crypto.Aes, salt: [u8], label: u8, n: u64) -> Vec<u8> {
+    let x: [u8; 16] = [0; 16]
+    for i in 0..salt.len { x[i] = salt[i] }
+    x[7] = x[7] ^ label
+    master.ctr(x, 16, Vec.zeroed_u8(n))
+}
+
+/// What is mixed into each packet: the salt with the source and the number.
+priv fn Keys.start(k: Keys, source: u32, number: u64) -> [u8; 16] {
+    let x: [u8; 16] = [0; 16]
+    let at: u64 = if k.gcm is .Some(_) { 2 } else { 4 }
+    for i in 0..k.salt.len() { x[i] = k.salt[i] }
+    for i in 0..4u64 { x[at + i] = x[at + i] ^ (source >> (24 - 8 * i).to_u32() & 255).to_u8() }
+    for i in 0..6u64 { x[at + 4 + i] = x[at + 4 + i] ^ (number >> (40 - 8 * i).to_u32() & 255).to_u8() }
+    x
+}
+
+/// Encrypts what is behind `head` bytes. `tail` belongs to what the sum is over.
+priv fn Keys.seal(k: Keys, source: u32, number: u64, head: u64, d: [u8], tail: [u8]) -> Vec<u8> {
+    let x = k.start(source, number)
+    let out = d[..head].to_vec()
+    if k.gcm is .Some(g) {
+        let more = out.clone()
+        more.push_bytes(tail)
+        out.resize_u8(d.len + GCM_SUM, 0)
+        let _ = try g.seal_into(first_twelve(x), more, d[head..], mut out.slice_mut(head, d.len + GCM_SUM))
+        return out
+    }
+    out.append_move(k.aes.ctr(x, 16, d[head..]))
+    let all = out.clone()
+    all.push_bytes(tail)
+    out.push_bytes(std.crypto.hmac_sha1(k.sum, all)[..SHA_SUM])
+    out
+}
+
+/// What is behind `head` bytes, if the sum is right.
+priv fn Keys.open(k: Keys, source: u32, number: u64, head: u64, d: [u8], tail: [u8]) -> Option<Vec<u8>> {
+    let x = k.start(source, number)
+    if k.gcm is .Some(g) {
+        if d.len < head + GCM_SUM { return .None }
+        let more = d[..head].to_vec()
+        more.push_bytes(tail)
+        let out = std.bytes.Bytes.with_capacity(d.len)
+        let went = try g.open(first_twelve(x), more, d[head..], mut out)
+        return if went is .Ok(_) { .Some(out.into_vec()) } else { .None }
+    }
+    if d.len < head + SHA_SUM { return .None }
+    let end = d.len - SHA_SUM
+    let all = d[..end].to_vec()
+    all.push_bytes(tail)
+    if !std.crypto.ct_eq(std.crypto.hmac_sha1(k.sum, all)[..SHA_SUM], d[end..]) { return .None }
+    .Some(k.aes.ctr(x, 16, d[head..end]))
+}
+
+priv fn first_twelve(x: [u8; 16]) -> [u8; 12] {
+    let out: [u8; 12] = [0; 12]
+    for i in 0..12u64 { out[i] = x[i] }
+    out
+}
+
+/// How often the number of a packet went over 65535, which only the sum by HMAC needs to be told.
+priv fn Guard.turns(g: Guard, number: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if g.media.gcm.is_none() { out.push_u32_be((number >> 16).to_u32()) }
+    out
+}
+
+/// Encrypts a packet, whose header is so long. `number` goes on beyond 65535.
+fn Guard.seal(g: Guard, head: u64, number: u64, d: [u8]) -> Vec<u8> { g.media.seal(std.bytes.load_u32_be(d, 8), number, head, d, g.turns(number)) }
+
+/// What is in a packet, and its number beyond 65535. Nothing if it isn't from the other side, or came already.
+fn Guard.open(mut g: Guard, head: u64, d: [u8]) -> Option<(u64, Vec<u8>)> {
+    let (source, low) = (std.bytes.load_u32_be(d, 8), std.bytes.load_u16_be(d, 2))
+    let w = if g.source(source) is .Some(k) { g.sources[k].1 } else { NOTHING_YET }
+    let number = if w.seen == 0 { low.to_u64() } else { beyond(w.highest, low) }
+    if !w.is_fresh(number) { return .None }
+    let out = g.media.open(source, number, head, d, g.turns(number))?
+    g.note(source, false, number)
+    .Some((number, out))
+}
+
+/// Encrypts what is said about sound and pictures: all but the first 8 bytes.
+fn Guard.seal_control(mut g: Guard, d: [u8]) -> Vec<u8> {
+    let (source, number) = (std.bytes.load_u32_be(d, 4), g.count)
+    // After two billion it begins again, and nobody gets there.
+    g.count = (g.count + 1) & 0x7FFF_FFFF
+    let tail: Vec<u8> = []
+    tail.push_u32_be(0x8000_0000 | number)
+    let out = g.control.seal(source, number.to_u64(), 8, d, tail)
+    // The number goes before the sum by HMAC, and behind the one of GCM.
+    let at = if g.control.gcm is .Some(_) { out.len() } else { out.len() - SHA_SUM }
+    let sum = out.slice(at, out.len())
+    out.truncate(at)
+    out.append_move(move tail)
+    out.append_move(sum)
+    out
+}
+
+fn Guard.open_control(mut g: Guard, d: [u8]) -> Option<Vec<u8>> {
+    let is_gcm = g.control.gcm is .Some(_)
+    let behind: u64 = if is_gcm { 0 } else { SHA_SUM }
+    if d.len < 12 + behind { return .None }
+    let at = d.len - behind - 4
+    let (source, number) = (std.bytes.load_u32_be(d, 4), std.bytes.load_u32_be(d, at))
+    let n = (number & 0x7FFF_FFFF).to_u64()
+    // Whoever doesn't encrypt it still signs it. We always ask for both.
+    if number >> 31 == 0 { return .None }
+    if g.source(source) is .Some(k) && !g.sources[k].2.is_fresh(n) { return .None }
+    let body = d[..at].to_vec()
+    body.push_bytes(d[at + 4..])
+    let out = d[..8].to_vec()
+    out.append_move(g.control.open(source, n, 8, body, d[at..at + 4])?)
+    g.note(source, true, n)
+    .Some(out)
+}
+
+priv fn Guard.source(g: Guard, source: u32) -> Option<u64> { g.sources.find_index({ s => s.0 == source }) }
+
+/// Counts a packet that was right.
+priv fn Guard.note(mut g: Guard, source: u32, is_control: bool, n: u64) {
+    let k = g.source(source) ?? {
+        if g.sources.len() >= MOST_SOURCES { let _ = g.sources.try_remove(0) }
+        g.sources.push((source, NOTHING_YET, NOTHING_YET))
+        g.sources.len() - 1
+    }
+    let w = if is_control { g.sources[k].2 } else { g.sources[k].1 }
+    if w.seen == 0 { w.highest = n }
+    w.note(n)
+    if is_control { g.sources[k].2 = w } else { g.sources[k].1 = w }
+}

@@ -1,0 +1,510 @@
+/// Takes out of what the microphone hears what the loudspeakers play, and the noise. Otherwise the others in a call hear themselves, and a fan.
+///
+/// A filter learns what the room makes of a sound between the two, as a Kalman filter in the frequency domain does (Enzner and Vary 2006; Kuech, Mabande and
+/// Enzner 2014). Small loudspeakers rattle and people move, so some of it stays. How loud that is goes by how loud it was so far when the loudspeakers were
+/// as loud as now, band by band, and whatever isn't louder than that goes. The noise is what is there while nobody speaks (Gerkmann and Hendriks 2012).
+// Measured with 90 recordings of other people's devices, a third of each kind, by Microsoft's AECMOS, where 5 is the best. Echo while only the others speak
+// 4.2, and while both do 4.5; the own voice meanwhile 3.5, and alone 4.0. What WebRTC has gets 4.2, 4.4, 2.6 and 3.3 there.
+// shortcut: what comes from two loudspeakers counts as one sound; learn a filter for each once somebody hears music in calls
+namespace hemo.sound
+
+/// So many samples come at a time, 10 ms, and it looks at twice as many. That has so many pitches, 50 Hz apart.
+pub const BIT: u64 = 480
+priv const LOOK: u64 = 960
+priv const PITCHES: u64 = 481
+/// As many as `Tones` has room for.
+priv const EIGHTS: u64 = 488
+/// How many bits the filter is long: 120 ms.
+priv const ROOM_BITS: u64 = 12
+/// How much of what it learned stays from one bit to the next, by its square.
+priv const STAYS: f32 = 0.998
+/// The loudspeakers can be so much earlier, in samples: a second.
+priv const MOST_PAST: u64 = 52_800
+/// The filter begins so much before the echo does.
+priv const AHEAD: u64 = 1200
+
+/// Where the bands of the ear begin.
+priv const BANDS: u64 = 23
+priv const EDGES: [u64; 24] = [0, 2, 4, 6, 8, 10, 13, 16, 20, 24, 29, 35, 42, 50, 60, 72, 87, 105, 127, 154, 190, 240, 310, 481]
+/// Bands up to this one tell whether somebody speaks.
+priv const SPOKEN: u64 = 21
+
+priv const WHOLE_TURN: f64 = 6.283_185_307_179_586
+
+// --- Spectra ------------------------------------------------------------------------------------
+
+@inline(always)
+priv fn eight(v: [f32], at: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(v, at) }
+
+@inline(always)
+priv fn all_of(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+
+/// A Fourier transform of one size, which has no factors but 2, 3 and 5 (Stockham's).
+priv struct Wheel { cos: Vec<f32>, sin: Vec<f32>, re: Vec<f32>, im: Vec<f32> }
+
+/// The lower half of a spectrum, with nothing behind it up to a whole number of eights.
+priv struct Tones { re: Vec<f32>, im: Vec<f32> }
+
+priv fn Tones.new(size: u64) -> Tones { Tones { re: Vec.filled((size + 7) / 8 * 8, 0.0f32), im: Vec.filled((size + 7) / 8 * 8, 0.0f32) } }
+
+priv fn Wheel.new(size: u64) -> Wheel {
+    let angle = WHOLE_TURN / size.to_f64()
+    Wheel { cos: [(k.to_f64() * angle).cos().to_f32() for k in 0..size], sin: [(k.to_f64() * angle).sin().to_f32() for k in 0..size], re: Vec.filled(size, 0.0f32), im: Vec.filled(size, 0.0f32) }
+}
+
+/// The spectrum of some numbers. With both swapped it goes the other way round, and the two together multiply by the size.
+priv fn Wheel.turn(mut w: Wheel, mut re: Vec<f32>, mut im: Vec<f32>) {
+    let n = w.cos.len()
+    let (rest, done) = (n, 1u64)
+    while rest > 1 {
+        let p: u64 = if rest % 4 == 0 { 4 } else if rest % 2 == 0 { 2 } else if rest % 3 == 0 { 3 } else { 5 }
+        rest /= p
+        for j in 0..rest {
+            let (from, to, step) = (j * done, j * done * p, rest * done)
+            if p == 4 && done < 8 {
+                let (c1, s1, c2, s2, c3, s3) = (w.cos[j * done], w.sin[j * done], w.cos[2 * j * done], w.sin[2 * j * done], w.cos[3 * j * done], w.sin[3 * j * done])
+                for k in 0..done {
+                    let (a, b, c, d) = (from + k, from + k + step, from + k + 2 * step, from + k + 3 * step)
+                    let (ar, ai, br, bi) = (re[a] + re[c], im[a] + im[c], re[a] - re[c], im[a] - im[c])
+                    let (cr, ci, dr, di) = (re[b] + re[d], im[b] + im[d], re[b] - re[d], im[b] - im[d])
+                    let (xr, xi, yr, yi, zr, zi) = (br + di, bi - dr, ar - cr, ai - ci, br - di, bi + dr)
+                    w.re[to + k] = ar + cr
+                    w.im[to + k] = ai + ci
+                    w.re[to + done + k] = xr * c1 + xi * s1
+                    w.im[to + done + k] = xi * c1 - xr * s1
+                    w.re[to + 2 * done + k] = yr * c2 + yi * s2
+                    w.im[to + 2 * done + k] = yi * c2 - yr * s2
+                    w.re[to + 3 * done + k] = zr * c3 + zi * s3
+                    w.im[to + 3 * done + k] = zi * c3 - zr * s3
+                }
+                continue
+            }
+            for r in 0..p {
+                let out = to + r * done
+                for q in 0..p {
+                    let (i, at) = ((q * r * (n / p) + j * r * done) % n, from + q * step)
+                    spun(mut w.re.items.slice_mut(out, out + done), mut w.im.items.slice_mut(out, out + done), re[at..at + done], im[at..at + done], w.cos[i], w.sin[i], q == 0)
+                }
+            }
+        }
+        std.mem.swap(mut re, mut w.re)
+        std.mem.swap(mut im, mut w.im)
+        done *= p
+    }
+}
+
+/// Adds numbers turned by an angle, or begins with them.
+priv fn spun(mut re: [f32], mut im: [f32], x: [f32], y: [f32], cos: f32, sin: f32, begins: bool) {
+    let (n, k, keep) = (x.len, 0u64, if begins { 0.0f32 } else { 1.0 })
+    if re.len != n || im.len != n || y.len != n { return }
+    while k + 8 <= n {
+        let (a, b) = (eight(x, k), eight(y, k))
+        (eight(re, k) * all_of(keep) + a * all_of(cos) + b * all_of(sin)).store_slice(mut re, k)
+        (eight(im, k) * all_of(keep) + b * all_of(cos) - a * all_of(sin)).store_slice(mut im, k)
+        k += 8
+    }
+    for k in k..n {
+        re[k] = re[k] * keep + x[k] * cos + y[k] * sin
+        im[k] = im[k] * keep + y[k] * cos - x[k] * sin
+    }
+}
+
+/// The spectra of two sounds at once, the lower half of each: the upper one says the same.
+priv fn Wheel.listen(mut w: Wheel, move a: Vec<f32>, move b: Vec<f32>) -> (Tones, Tones) {
+    w.turn(mut a, mut b)
+    let n = a.len()
+    let (x, y) = (Tones.new(n / 2 + 1), Tones.new(n / 2 + 1))
+    for k in 0..n / 2 + 1 {
+        let m = (n - k) % n
+        x.re[k] = (a[k] + a[m]) / 2.0
+        x.im[k] = (b[k] - b[m]) / 2.0
+        y.re[k] = (b[k] + b[m]) / 2.0
+        y.im[k] = (a[m] - a[k]) / 2.0
+    }
+    (move x, move y)
+}
+
+/// The two sounds that have these spectra.
+priv fn Wheel.sound(mut w: Wheel, x: Tones, y: Tones) -> (Vec<f32>, Vec<f32>) {
+    let n = w.cos.len()
+    let (a, b, part) = (Vec.filled<f32>(n, 0.0), Vec.filled<f32>(n, 0.0), 1.0 / n.to_f32())
+    for k in 0..n / 2 + 1 {
+        let m = (n - k) % n
+        a[m] = (x.re[k] + y.im[k]) * part
+        b[m] = (y.re[k] - x.im[k]) * part
+        a[k] = (x.re[k] - y.im[k]) * part
+        b[k] = (x.im[k] + y.re[k]) * part
+    }
+    w.turn(mut b, mut a)
+    (move a, move b)
+}
+
+// --- How late the echo is -----------------------------------------------------------------------
+
+/// Compares both sounds four times a second, at 8000 samples a second.
+priv struct Lag {
+    wheel: Wheel
+    low: Vec<f32>
+    /// The last samples as they came, and the last second of them at the lower rate: of the microphone, and of the loudspeakers.
+    fine: [Vec<f32>; 2]
+    coarse: [Vec<f32>; 2]
+    /// What both have in common.
+    common: Tones
+    count: u64
+    last: i64
+}
+
+priv const LOW_BIT: u64 = 80
+priv const SECOND_OF: u64 = 8192
+/// So many samples before and after are searched, at the lower rate: 50 and 700 ms.
+priv const EARLY: u64 = 400
+priv const LATEST: u64 = 5600
+
+priv fn Lag.new() -> Lag {
+    // Only what the lower rate can have.
+    let low = [((if n == 36 { 0.15 } else { (WHOLE_TURN * 0.075 * (n.to_f64() - 36.0)).sin() / (WHOLE_TURN * (n.to_f64() - 36.0) / 2.0) }) * (0.54 - 0.46 * (WHOLE_TURN * n.to_f64() / 72.0).cos())).to_f32() for n in 0..73u64]
+    Lag { wheel: Wheel.new(SECOND_OF * 2), low, fine: [Vec.filled(72, 0.0f32), Vec.filled(72, 0.0f32)], coarse: [Vec.filled(SECOND_OF, 0.0f32), Vec.filled(SECOND_OF, 0.0f32)], common: Tones.new(SECOND_OF + 1), count: 0, last: -99_999 }
+}
+
+/// How many samples later than the loudspeakers play it the microphone hears it, once that is sure.
+priv fn Lag.hear(mut l: Lag, heard: [f32], played: [f32]) -> Option<u64> {
+    let i: u64 = 0
+    for new in [heard, played] {
+        l.fine[i].append_copy(new.to_vec())
+        l.coarse[i].copy_within(0, LOW_BIT, SECOND_OF - LOW_BIT)
+        for k in 0..LOW_BIT {
+            let sum: f32 = 0.0
+            for n in 0..73u64 { sum += l.fine[i][k * 6 + n] * l.low[n] }
+            l.coarse[i][SECOND_OF - LOW_BIT + k] = sum
+        }
+        l.fine[i].drop_front(BIT)
+        i += 1
+    }
+    l.count += 1
+    if l.count % 25 != 0 || l.coarse[1].fold(0.0f32, { sum, x => sum + x * x }) < 1e-4 { return .None }
+    let (a, b): (Vec<f32>, Vec<f32>) = ([], [])
+    for k in 0..SECOND_OF * 2 {
+        let share = if k < SECOND_OF { 0.5 - 0.5 * (WHOLE_TURN.to_f32() * k.to_f32() / SECOND_OF.to_f32()).cos() } else { 0.0 }
+        a.push(if k < SECOND_OF { l.coarse[0][k] * share } else { 0.0 })
+        b.push(if k < SECOND_OF { l.coarse[1][k] * share } else { 0.0 })
+    }
+    let (x, y) = l.wheel.listen(move a, move b)
+    let even = Tones.new(SECOND_OF + 1)
+    for k in 0..SECOND_OF + 1 {
+        l.common.re[k] = l.common.re[k] * 0.8 + x.re[k] * y.re[k] + x.im[k] * y.im[k]
+        l.common.im[k] = l.common.im[k] * 0.8 + x.im[k] * y.re[k] - x.re[k] * y.im[k]
+        // Every pitch counts the same, or the loudest ones would say it alone.
+        let size = (l.common.re[k] * l.common.re[k] + l.common.im[k] * l.common.im[k]).sqrt() + 1e-9
+        even.re[k] = l.common.re[k] / size
+        even.im[k] = l.common.im[k] / size
+    }
+    let (same, _) = l.wheel.sound(even, even)
+    let (best, at, all) = (0.0f32, 0i64, same.fold(0.0f32, { sum, x => sum + x * x }) / same.len().to_f32())
+    for k in 0..EARLY + LATEST {
+        let x = same[(k + SECOND_OF * 2 - EARLY) % (SECOND_OF * 2)].abs()
+        if x <= best { continue }
+        best = x
+        at = (k.to_i64() - EARLY.to_i64()) * 6
+    }
+    let was = std.mem.replace(mut l.last, at)
+    if best > 12.0 * all.sqrt() && (at - was).abs() <= 48 { .Some(std.num.max(at, 0).to_u64()) } else { .None }
+}
+
+// --- Taking it out ------------------------------------------------------------------------------
+
+pub struct Echo {
+    /// Whether the noise goes, too.
+    hushes: bool
+    wheel: Wheel
+    window: Vec<f32>
+    lag: Lag
+    /// What the loudspeakers played so far, how much earlier than now the filter looks at it, and how much earlier than that most of the echo began.
+    past: Vec<f32>
+    shift: u64 = 0
+    main: u64 = AHEAD
+    /// The last bits of that as spectra, the newest at `head`; the filter for each, and how unsure that is.
+    played: Vec<Tones>
+    head: u64 = 0
+    filter: Vec<Tones>
+    unsure: Vec<Vec<f32>>
+    /// What the filter can't explain.
+    else_there: Vec<f32>
+    /// The last bits of what is left and of what was heard, and the second half of the last one that goes out.
+    left: Vec<f32>
+    heard: Vec<f32>
+    tail: Vec<f32>
+    /// By pitch: how loud the loudspeakers are, with what lingers in the room; the noise; how likely somebody speaks; and the voice of the last bit.
+    far: Vec<f32>
+    noise: Vec<f32> = []
+    speaks: Vec<f32>
+    voice: Vec<f32>
+    /// By band: how loud the room answers at most; how loud what the filter leaves is, both in proportion to the loudspeakers, the second in dB; and the loudest
+    /// that those were.
+    answers: [f32; 23] = [0.3; 23]
+    rest: [f32; 23] = [0.0; 23]
+    peaks: [f32; 23] = [1e-9; 23]
+    /// How the loudness of the loudspeakers and that of what is left go up and down together: means of both, their squares, and their product.
+    sways: [[f32; 23]; 5] = [[0.0; 23]; 5]
+    /// Whether somebody speaks here, and whether they did in the last third of a second.
+    is_here: f32 = 0.0
+    was_here: f32 = 0.0
+    dice: u32 = 1
+}
+
+pub fn Echo.new(hushes: bool) -> Echo {
+    let (silence, none) = (Vec.filled<f32>(EIGHTS, 0.0), Tones.new(PITCHES))
+    let e = Echo {
+        hushes, wheel: Wheel.new(LOOK), window: [(0.5 - 0.5 * (WHOLE_TURN * n.to_f64() / LOOK.to_f64()).cos()).sqrt().to_f32() for n in 0..LOOK], lag: Lag.new(), past: Vec.filled(MOST_PAST, 0.0f32),
+        played: Vec.filled(ROOM_BITS, none.clone()), filter: Vec.filled(ROOM_BITS, none), unsure: Vec.filled(ROOM_BITS, silence.clone()), else_there: Vec.filled(EIGHTS, 1e-3f32),
+        left: Vec.filled(BIT, 0.0f32), heard: Vec.filled(BIT, 0.0f32), tail: Vec.filled(BIT, 0.0f32), far: silence.clone(), speaks: Vec.filled(PITCHES, 0.5f32), voice: move silence,
+    }
+    e.forget()
+    e
+}
+
+/// How loud a room answers in part `i` of the filter, if it is as loud as `answer` in all: most of it at once.
+priv fn fades(i: u64, answer: f32) -> f32 { answer * 0.2921 * (-0.3454 * i.to_f32()).exp() }
+
+/// Nothing is known of the room.
+priv fn Echo.forget(mut e: Echo) {
+    for i in 0..ROOM_BITS {
+        for band in 0..BANDS { for k in EDGES[band]..EDGES[band + 1] { e.unsure[i][k] = fades(i, e.answers[band]) } }
+        e.filter[i] = Tones.new(PITCHES)
+    }
+}
+
+/// What the loudspeakers played up to so many samples ago, twice a bit long.
+priv fn Echo.before(e: Echo, ago: u64) -> Vec<f32> { if ago + LOOK <= MOST_PAST { e.past[MOST_PAST - ago - LOOK..MOST_PAST - ago].to_vec() } else { Vec.filled(LOOK, 0.0f32) } }
+
+/// The echo is so late: the filter has to look there.
+priv fn Echo.aim(mut e: Echo, lag: u64) {
+    let want = lag.saturating_sub(AHEAD)
+    // Not for a little, since it begins anew then.
+    if lag < e.shift || lag > e.shift + 2 * AHEAD {
+        e.shift = want
+        e.forget()
+        // So all of the echo stays for now.
+        for i in 0..BANDS { e.rest[i] = e.rest[i].max(decibels(e.answers[i])) }
+        for i in 1..ROOM_BITS {
+            let (tones, _) = e.wheel.listen(e.before(want + i * BIT), Vec.filled(LOOK, 0.0f32))
+            e.played[(e.head + i - 1) % ROOM_BITS] = move tones
+        }
+    }
+    e.main = lag.saturating_sub(e.shift)
+}
+
+priv fn windowed(a: [f32], b: [f32], window: Vec<f32>) -> Vec<f32> { [(if i < BIT { a[i] } else { b[i - BIT] }) * window[i] for i in 0..LOOK] }
+
+/// How loud a sound is in each band.
+priv fn bands_of(power: Vec<f32>) -> [f32; 23] {
+    let out = [0.0f32; 23]
+    for band in 0..BANDS { for k in EDGES[band]..EDGES[band + 1] { out[band] += power[k] } }
+    out
+}
+
+/// One bit of what the microphone heard, and what the loudspeakers played meanwhile, from -1 to 1. What is left of the bit before comes out.
+pub fn Echo.clean(mut e: Echo, heard: [f32], played: [f32]) -> Vec<f32> {
+    if heard.len != BIT || played.len != BIT { return heard.to_vec() }
+    e.past.copy_within(0, BIT, MOST_PAST - BIT)
+    for i in 0..BIT { e.past[MOST_PAST - BIT + i] = played[i] }
+    if e.lag.hear(heard, played) is .Some(lag) { e.aim(lag) }
+    e.head = (e.head + ROOM_BITS - 1) % ROOM_BITS
+    let far = e.before(e.shift + e.main)
+    for i in 0..LOOK { far[i] *= e.window[i] }
+    let (now, far) = e.wheel.listen(e.before(e.shift), move far)
+    e.played[e.head] = move now
+    let left = e.subtract(heard)
+    let (one, two) = (windowed(e.left, left, e.window), windowed(e.heard, heard, e.window))
+    e.left = move left
+    e.heard = heard.to_vec()
+    let (left, all) = e.wheel.listen(move one, move two)
+    let out = e.finish(left, all, far)
+    let (sound, _) = e.wheel.sound(out, Tones.new(PITCHES))
+    let done = [e.tail[i] + sound[i] * e.window[i] for i in 0..BIT]
+    e.tail = [sound[i] * e.window[i] for i in BIT..LOOK]
+    done
+}
+
+/// What the filter leaves, which learns from that.
+priv fn Echo.subtract(mut e: Echo, heard: [f32]) -> Vec<f32> {
+    let guess = Tones.new(PITCHES)
+    for i in 0..ROOM_BITS {
+        let (x, w): (view Tones, view Tones) = (e.played[(e.head + i) % ROOM_BITS], e.filter[i])
+        let k: u64 = 0
+        while k < EIGHTS {
+            let (a, b, c, d) = (eight(x.re, k), eight(x.im, k), eight(w.re, k), eight(w.im, k))
+            (eight(guess.re, k) + a * c - b * d).store_slice(mut guess.re, k)
+            (eight(guess.im, k) + a * d + b * c).store_slice(mut guess.im, k)
+            k += 8
+        }
+    }
+    // One part of the filter after the other is kept to its length.
+    let part = e.lag.count % ROOM_BITS
+    let (guess, short) = e.wheel.sound(guess, e.filter[part])
+    let (left, late) = ([heard[i] - guess[BIT + i] for i in 0..BIT], Vec.filled<f32>(LOOK, 0.0))
+    for i in 0..BIT {
+        short[BIT + i] = 0.0
+        late[BIT + i] = left[i]
+    }
+    let (off, short) = e.wheel.listen(move late, move short)
+    e.filter[part] = move short
+    let (sums, least) = (Vec.filled<f32>(EIGHTS, 1e-6), Vec.filled<f32>(EIGHTS, 0.0))
+    for i in 0..ROOM_BITS {
+        let x: view Tones = e.played[(e.head + i) % ROOM_BITS]
+        let k: u64 = 0
+        while k < EIGHTS {
+            let (a, b) = (eight(x.re, k), eight(x.im, k))
+            (eight(sums, k) + (a * a + b * b) * eight(e.unsure[i], k)).store_slice(mut sums, k)
+            k += 8
+        }
+    }
+    for k in 0..EIGHTS {
+        e.else_there[k] = 0.8 * e.else_there[k] + 0.2 * (off.re[k] * off.re[k] + off.im[k] * off.im[k])
+        sums[k] += 2.0 * e.else_there[k]
+    }
+    for band in 0..BANDS { for k in EDGES[band]..EDGES[band + 1] { least[k] = fades(0, e.answers[band]) } }
+    for i in 0..ROOM_BITS {
+        let (at, faint, k) = ((e.head + i) % ROOM_BITS, all_of(0.3 * fades(i, 1.0) / fades(0, 1.0)), 0u64)
+        while k < EIGHTS {
+            let (a, b, u, v, open) = (eight(e.played[at].re, k), eight(e.played[at].im, k), eight(off.re, k), eight(off.im, k), eight(e.unsure[i], k))
+            let step = open / eight(sums, k)
+            let (x, y) = (eight(e.filter[i].re, k) + step * (a * u + b * v), eight(e.filter[i].im, k) + step * (a * v - b * u))
+            let more = std.simd.f32x8.max(x * x + y * y, eight(least, k) * faint)
+            (all_of(STAYS) * open * (all_of(1.0) - all_of(0.5) * (a * a + b * b) * step) + all_of(1.0 - STAYS) * more + all_of(1e-9)).store_slice(mut e.unsure[i], k)
+            // What isn't learned from is forgotten slowly.
+            (x * all_of(0.999)).store_slice(mut e.filter[i].re, k)
+            (y * all_of(0.999)).store_slice(mut e.filter[i].im, k)
+            k += 8
+        }
+    }
+    left
+}
+
+/// Takes away the rest of the echo and the noise.
+priv fn Echo.finish(mut e: Echo, left: Tones, all: Tones, far: Tones) -> Tones {
+    let (power, whole) = ([left.re[k] * left.re[k] + left.im[k] * left.im[k] for k in 0..PITCHES], [all.re[k] * all.re[k] + all.im[k] * all.im[k] for k in 0..PITCHES])
+    for k in 0..PITCHES { e.far[k] = (far.re[k] * far.re[k] + far.im[k] * far.im[k]).max(e.far[k] * 0.45) }
+    if e.noise.is_empty() { e.noise = [x + 1e-9 for x in power] }
+    let (plays, stays, hears, noise) = (bands_of(e.far), bands_of(power), bands_of(whole), bands_of(e.noise))
+    let (same, both) = (0.0f32, 1e-9f32)
+    for i in 0..BANDS {
+        let (a, b) = ((plays[i] + 1e-9).ln(), (stays[i] + 1e-9).ln())
+        let j: u64 = 0
+        for x in [a, b, a * a, b * b, a * b] {
+            e.sways[j][i] = 0.98 * e.sways[j][i] + 0.02 * x
+            j += 1
+        }
+        let weight = (EDGES[i + 1] - EDGES[i]).to_f32().sqrt()
+        same += weight * (e.sways[4][i] - e.sways[0][i] * e.sways[1][i]).max(0.0)
+        both += weight * ((e.sways[2][i] - e.sways[0][i] * e.sways[0][i]) * (e.sways[3][i] - e.sways[1][i] * e.sways[1][i])).max(1e-9).sqrt()
+    }
+    // It is surely an echo where it goes up and down with the loudspeakers.
+    let sure = ((same / both - 0.2) / 0.3).clamp(0.0, 1.0)
+    let (echo, louder, weights) = ([0.0f32; 23], 0.0f32, 0.0f32)
+    for i in 0..BANDS {
+        let size = (EDGES[i + 1] - EDGES[i]).to_f32()
+        e.peaks[i] = plays[i].max(e.peaks[i] * 0.9995)
+        if plays[i] > e.peaks[i] * 1e-3 && plays[i] > 1e-4 * size {
+            e.answers[i] = (e.answers[i] * if hears[i] > plays[i] * e.answers[i] { 1.05 } else { 0.9 }).clamp(1e-6, 1e4)
+            let now = decibels((stays[i] + 1e-12) / (plays[i] + 1e-9))
+            // Down at once, and up only as far as that is sure.
+            if now < e.rest[i] || stays[i] > 3.0 * noise[i] { e.rest[i] = (e.rest[i] + if now < e.rest[i] { -0.4 } else { 0.01 + 0.4 * sure }).clamp(-60.0, 45.0) }
+        }
+        echo[i] = (e.rest[i] * 0.230_258_5).exp()
+        if i < SPOKEN {
+            louder += size.sqrt() * decibels((stays[i] + 1e-12) / (echo[i] * plays[i] + noise[i])).clamp(-5.0, 15.0)
+            weights += size.sqrt()
+        }
+    }
+    // Somebody speaks here when many bands are louder than an echo would be. Whoever spoke a moment ago needs less for that.
+    let now = 1.0 / (1.0 + (12.0 - 7.0 * (e.was_here * 2.0).min(1.0) - louder / weights).exp())
+    e.was_here = 0.97 * e.was_here + 0.03 * now
+    e.is_here = now.max(e.is_here * 0.85)
+    let out = Tones.new(PITCHES)
+    for i in 0..BANDS {
+        let share = echo[i] * plays[i] / (echo[i] * plays[i] + noise[i])
+        // If nobody does, all of it goes.
+        let open = e.is_here + (1.0 - e.is_here) * (1.0 - 0.97 * share)
+        for k in EDGES[i]..EDGES[i + 1] {
+            let was = e.noise[k]
+            let spoken = 1.0 / (1.0 + 32.623 * (-(power[k] / was * 0.969_347).min(50.0)).exp())
+            e.speaks[k] = 0.9 * e.speaks[k] + 0.1 * spoken
+            if e.speaks[k] > 0.99 { spoken = spoken.min(0.99) }
+            e.noise[k] = (0.8 * was + 0.2 * ((1.0 - spoken) * power[k] + spoken * was)).max(1e-9)
+            let unwanted = 10.0 * echo[i] * e.far[k] + 1e-10 + if e.hushes { e.noise[k] } else { 0.0 }
+            let voice = 0.92 * e.voice[k] / unwanted + 0.08 * (power[k] / unwanted - 1.0).max(0.0)
+            let gain = voice / (1.0 + voice)
+            e.voice[k] = gain * gain * power[k]
+            gain *= open
+            // A little noise stays, always the same: silence that comes and goes is worse.
+            let fill = ((if e.hushes { 0.032 } else { 1.0 }) * e.noise[k] - gain * gain * power[k]).max(0.0).sqrt()
+            let turn = e.roll() % LOOK
+            out.re[k] = left.re[k] * gain + fill * e.wheel.cos[turn]
+            out.im[k] = left.im[k] * gain + fill * e.wheel.sin[turn]
+        }
+    }
+    out
+}
+
+priv fn decibels(x: f32) -> f32 { 4.342_944_8 * x.ln() }
+
+@overflow(wrap)
+priv fn Echo.roll(mut e: Echo) -> u64 {
+    e.dice = e.dice * 1_664_525 + 1_013_904_223
+    (e.dice >> 8).to_u64()
+}
+
+test "spectra of two sounds at once, and back" {
+    let r = std.rand.seeded(5)
+    for size in [960u64, 16, 30] {
+        let w = Wheel.new(size)
+        let (a, b) = ([r.below(1000).to_f32() / 500.0 - 1.0 for _ in 0..size], [r.below(1000).to_f32() / 500.0 - 1.0 for _ in 0..size])
+        let (x, y) = w.listen(a.clone(), b.clone())
+        for k in [0u64, 1, size / 3, size / 2] {
+            let (re, im) = ([0.0f64; 2], [0.0f64; 2])
+            for i in 0..size {
+                let angle = WHOLE_TURN * (i * k % size).to_f64() / size.to_f64()
+                for (which, v) in [(0u64, a[i].to_f64()), (1, b[i].to_f64())] {
+                    re[which] += v * angle.cos()
+                    im[which] -= v * angle.sin()
+                }
+            }
+            for (is, want) in [(x.re[k], re[0]), (x.im[k], im[0]), (y.re[k], re[1]), (y.im[k], im[1])] { assert (is.to_f64() - want).abs() < 0.001 }
+        }
+        let (c, d) = w.sound(x, y)
+        for i in 0..size { assert (c[i] - a[i]).abs() < 0.0001 && (d[i] - b[i]).abs() < 0.0001 }
+    }
+}
+
+/// A room of our own: what the loudspeaker plays comes back after `late` samples, and then ever fainter.
+priv fn in_a_room(played: Vec<f32>, late: u64) -> Vec<f32> {
+    let r = std.rand.seeded(9)
+    let room = [(late + n * 7, (r.below(2000).to_f32() / 1000.0 - 1.0) * 0.5 * (-n.to_f32() / 40.0).exp()) for n in 0..200u64]
+    [room.fold(0.0f32, { sum, x => if i < x.0 { sum } else { sum + played[i - x.0] * x.1 } }) for i in 0..played.len()]
+}
+
+priv fn loudness(a: [f32]) -> f32 {
+    let sum: f32 = 1e-12
+    for i in 0..a.len { sum += a[i] * a[i] }
+    decibels(sum / a.len.to_f32())
+}
+
+/// Syllables of noise, a fifth of a second each, with pauses, from there on for ten seconds in all.
+priv fn babble(mut r: std.rand.Rng, from: u64, every: u64) -> Vec<f32> {
+    [if i < from || i / 9600 % every == 0 { 0.0 } else { (r.below(2000).to_f32() / 1000.0 - 1.0) * 0.2 } for i in 0..480_000u64]
+}
+
+test "the others in a call don't hear themselves, but whoever speaks here" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let played = babble(mut r, 0, 3)
+    let voice = babble(mut r, 336_000, 4)
+    for late in [500u64, 9000] {
+        let (heard, e, out): (Vec<f32>, Echo, Vec<f32>) = (in_a_room(played, late), Echo.new(true), [])
+        for i in 0..heard.len() { heard[i] += voice[i] + (r.below(2000).to_f32() / 1000.0 - 1.0) * 0.0005 }
+        for i in 0..1000u64 { out.append_copy(e.clean(heard[i * BIT..i * BIT + BIT], played[i * BIT..i * BIT + BIT])) }
+        // It comes 10 ms later.
+        let gone = loudness(heard[192_000..336_000]) - loudness(out[192_480..336_480])
+        let kept = loudness(out[345_600..480_000]) - loudness(voice[345_120..479_520])
+        assert gone > 40.0 && kept.abs() < 3.0
+    }
+}

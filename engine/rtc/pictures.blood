@@ -1,0 +1,323 @@
+/// The pictures of a call come in packets, a large one in hundreds: RFC 7741 says how for VP8, RFC 9628 for VP9, RFC 6184 for H.264, and AV1 has a paper of its
+/// own ("RTP Payload Format For AV1"). Packets come late, twice or never, and whoever sends them may write anything into them.
+namespace rtc
+
+/// What pictures are packed with.
+@derive(Copy, Eq)
+pub enum Pack { Vp8, Vp9, H264, Av1 }
+
+/// A whole picture, as the readers in `media` take it: H.264 in units with four bytes of length, AV1 in units that say their size, and the layers of VP9 as one.
+pub struct Packed {
+    pub data: Vec<u8>
+    pub time: u32
+    /// Nobody needs an earlier one to read it.
+    pub is_key: bool
+}
+
+priv struct Part {
+    number: u64
+    time: u32
+    /// The last of its picture.
+    is_last: bool
+    /// The first of a picture that needs no earlier one.
+    begins: bool
+    data: Vec<u8>
+}
+
+/// Puts the packets of one film together.
+pub struct Collector {
+    priv kind: Pack
+    /// In their order, each once.
+    priv parts: Vec<Part> = []
+    priv bytes: u64 = 0
+    /// The packet that is next, or none while it waits for a picture that needs no earlier one.
+    priv at: Option<u64> = .None
+    /// The parameters of H.264 came by, so that pictures without them can be read, too.
+    priv is_set_up: bool = false
+}
+
+/// So many wait at most, which is seconds of the best films that calls have.
+priv const MOST_PARTS: u64 = 4096
+priv const MOST_BYTES: u64 = 8 << 20
+/// So many are asked for again at a time.
+priv const MOST_MISSING: u64 = 500
+
+pub fn Collector.new(kind: Pack) -> Collector { Collector { kind } }
+
+/// A packet came. Its number goes on beyond 65535, and packets that only fill the line have one, too: those bring nothing, but nothing is missing then.
+pub fn Collector.take(mut c: Collector, number: u64, time: u32, is_last: bool, payload: [u8]) {
+    let n = c.parts.len()
+    if c.at is .Some(at) && number < at || n > 0 && c.parts[n - 1].number.saturating_sub(number) > MOST_PARTS { return }
+    let i = n
+    while i > 0 && c.parts[i - 1].number > number { i -= 1 }
+    if i > 0 && c.parts[i - 1].number == number { return }
+    let begins = c.begins(payload)
+    c.parts.insert(i, Part { number, time, is_last, begins, data: payload.to_vec() }) ?? return
+    c.bytes += payload.len
+    // Where that much waits for something, nobody sends it any more.
+    let (old, rest) = (0u64, c.bytes)
+    while old < n && (rest > MOST_BYTES || number.saturating_sub(c.parts[old].number) > MOST_PARTS) {
+        rest -= c.parts[old].data.len()
+        old += 1
+    }
+    if old > 0 || c.at is .Some(at) && number.saturating_sub(at) > MOST_PARTS {
+        c.drop(old)
+        c.at = .None
+    }
+}
+
+priv fn Collector.drop(mut c: Collector, n: u64) {
+    for i in 0..n { c.bytes -= c.parts[i].data.len() }
+    c.parts.drop_front(n)
+}
+
+/// The next whole picture, or nothing while a packet before its end is missing.
+pub fn Collector.next(mut c: Collector) -> Option<Packed> {
+    loop {
+        let at = match c.at {
+            .Some(at) => at
+            .None => {
+                c.drop(c.parts.find_index({ p => p.begins })?)
+                c.parts[0].number
+            }
+        }
+        c.at = .Some(at)
+        let (n, is_whole) = (0u64, false)
+        while !is_whole {
+            if n >= c.parts.len() || c.parts[n].number != at + n { return .None }
+            n += 1
+            // Those that fill the line have the time of the picture before.
+            is_whole = c.parts[n - 1].is_last || n < c.parts.len() && c.parts[n].number == at + n && c.parts[n].time != c.parts[0].time
+        }
+        let (made, time) = (c.unpack(n), c.parts[0].time)
+        c.drop(n)
+        c.at = .Some(at + n)
+        match move made {
+            .Some((data, is_key)) => if !data.is_empty() { return .Some(Packed { data: move data, time, is_key }) }
+            // Nonsense, and all that comes from it.
+            .None => c.at = .None
+        }
+    }
+}
+
+/// Somebody has to ask for a picture that needs no earlier one.
+pub fn Collector.waits(c: Collector) -> bool { c.at.is_none() }
+
+/// The packets that didn't come yet, though later ones did.
+pub fn Collector.missing(c: Collector) -> Vec<u64> {
+    let (out, next): (Vec<u64>, u64) = ([], if c.at is .Some(at) { at } else if c.parts.is_empty() { 0 } else { c.parts[0].number })
+    for p in c.parts {
+        while next < p.number && out.len() < MOST_MISSING {
+            out.push(next)
+            next += 1
+        }
+        next = p.number + 1
+    }
+    out
+}
+
+/// Gives up on what is missing, and goes on with the next picture that needs no earlier one.
+pub fn Collector.skip(mut c: Collector) {
+    // That may be here already, but isn't the one that has a gap itself.
+    let gone: Option<u32> = if !c.parts.is_empty() && c.at == .Some(c.parts[0].number) && !c.missing().is_empty() { .Some(c.parts[0].time) } else { .None }
+    let to: u64 = 0
+    while to < c.parts.len() && (!c.parts[to].begins || gone == .Some(c.parts[to].time)) { to += 1 }
+    c.drop(to)
+    c.at = .None
+}
+
+/// Whether a picture begins with this packet that needs no earlier one.
+priv fn Collector.begins(mut c: Collector, d: [u8]) -> bool {
+    match c.kind {
+        .Vp8 => vp8_front(d) is .Some((from, true)) && d[from] & 1 == 0
+        .Vp9 => vp9_front(d) is .Some((_, true)) && d[0] & 0x40 == 0
+        .Av1 => d.len > 0 && d[0] & 0x88 == 8
+        .H264 => {
+            for (from, _) in h264_units(d) {
+                let kind = d[from] & 31
+                if kind == 7 { c.is_set_up = true }
+                // The first slice begins with macroblock 0, which is a 1.
+                if kind == 7 || c.is_set_up && (kind == 5 && from + 1 < d.len && d[from + 1] & 0x80 != 0 || kind == 28 && d.len > 2 && d[1] & 0x9F == 0x85 && d[2] & 0x80 != 0) { return true }
+            }
+            false
+        }
+    }
+}
+
+/// What the first `n` packets hold together, and whether that needs no earlier picture. Nothing, if it can't be a picture.
+priv fn Collector.unpack(c: Collector, n: u64) -> Option<(Vec<u8>, bool)> {
+    let (out, is_key): (Vec<u8>, bool) = ([], false)
+    // Of VP9 how long each layer is, of AV1 a unit that goes on in the next packet, and of H.264 where one begins that does.
+    let (layers, unit, open): (Vec<u64>, Vec<u8>, Option<u64>) = ([], [], .None)
+    for i in 0..n {
+        let d = c.parts[i].data.view_of()
+        if d.len == 0 { continue }
+        match c.kind {
+            .Vp8 => {
+                let (from, starts) = vp8_front(d)?
+                if out.is_empty() != starts { return .None }
+                if starts { is_key = d[from] & 1 == 0 }
+                out.push_bytes(d[from..])
+            }
+            .Vp9 => {
+                let (from, _) = vp9_front(d)?
+                if d[0] & 8 != 0 { layers.push(0) }
+                if layers.is_empty() || layers.len() > 8 { return .None }
+                if out.is_empty() { is_key = d[0] & 0x40 == 0 }
+                layers[layers.len() - 1] += d.len - from
+                out.push_bytes(d[from..])
+            }
+            .Av1 => {
+                // The first goes on from the packet before, the last goes on in the next one, and how many there are: that one doesn't say its size then.
+                let (goes_on, stays, count) = (d[0] & 0x80 != 0, d[0] & 0x40 != 0, (d[0] >> 4 & 3).to_u64())
+                is_key = is_key || d[0] & 8 != 0
+                if goes_on == unit.is_empty() { return .None }
+                let (at, k) = (1u64, 0u64)
+                while at < d.len {
+                    k += 1
+                    let size = if k == count { d.len - at } else { leb(d, mut at)? }
+                    if size > d.len - at { return .None }
+                    unit.push_bytes(d[at..at + size])
+                    at += size
+                    if at < d.len || !stays { push_unit(mut out, std.mem.take(mut unit))? }
+                }
+            }
+            .H264 => {
+                if d[0] & 31 == 28 {
+                    if d.len < 2 { return .None }
+                    if d[1] & 0x80 != 0 {
+                        open = .Some(out.len())
+                        out.push_u32_be(0)
+                        out.push(d[0] & 0xE0 | d[1] & 31)
+                        is_key = is_key || d[1] & 31 == 5
+                    }
+                    let from = open?
+                    out.push_bytes(d[2..])
+                    out.put_u32_be(from, (out.len() - from - 4).to_u32())
+                } else {
+                    open = .None
+                    for (from, to) in h264_units(d) {
+                        out.push_u32_be((to - from).to_u32())
+                        out.push_bytes(d[from..to])
+                        is_key = is_key || d[from] & 31 == 5
+                    }
+                }
+            }
+        }
+    }
+    if !unit.is_empty() { return .None }
+    // As files have several layers in one sample: their sizes stand behind them.
+    if layers.len() > 1 {
+        let mark = 0xD8 | (layers.len() - 1).to_u8()
+        out.push(mark)
+        for x in layers { out.push_u32_le(x.to_u32()) }
+        out.push(mark)
+    }
+    .Some((move out, is_key))
+}
+
+priv fn byte_at(d: [u8], i: u64) -> Option<u8> { if i < d.len { .Some(d[i]) } else { .None } }
+
+/// Where a picture goes on behind the few bytes in front, and whether it begins there: section 4.2 of RFC 7741.
+priv fn vp8_front(d: [u8]) -> Option<(u64, bool)> {
+    let (head, at) = (byte_at(d, 0)?, 1u64)
+    if head & 0x80 != 0 {
+        let more = byte_at(d, 1)?
+        at = 2
+        if more & 0x80 != 0 { at += if byte_at(d, 2)? & 0x80 != 0 { 2 } else { 1 } }
+        if more & 0x40 != 0 { at += 1 }
+        if more & 0x30 != 0 { at += 1 }
+    }
+    if at < d.len { .Some((at, head & 0x17 == 0x10)) } else { .None }
+}
+
+/// The same for VP9: section 4.2 of RFC 9628. It begins with the lowest of its layers.
+priv fn vp9_front(d: [u8]) -> Option<(u64, bool)> {
+    let (head, at, layer) = (byte_at(d, 0)?, 1u64, 0u8)
+    if head & 0x80 != 0 { at += if byte_at(d, 1)? & 0x80 != 0 { 2 } else { 1 } }
+    if head & 0x20 != 0 {
+        layer = byte_at(d, at)? >> 1 & 7
+        at += if head & 0x10 != 0 { 1 } else { 2 }
+    }
+    // Up to three pictures that it is made from.
+    if head & 0x50 == 0x50 {
+        for _ in 0..3u64 {
+            at += 1
+            if byte_at(d, at - 1)? & 1 == 0 { break }
+        }
+    }
+    // The sizes of all layers, and how the next pictures need each other.
+    if head & 2 != 0 {
+        let has = byte_at(d, at)?
+        at += 1
+        if has & 0x10 != 0 { at += ((has >> 5).to_u64() + 1) * 4 }
+        if has & 8 != 0 {
+            let n = byte_at(d, at)?
+            at += 1
+            for _ in 0..n { at += 1 + (byte_at(d, at)? >> 2 & 3).to_u64() }
+        }
+    }
+    if at < d.len { .Some((at, head & 8 != 0 && layer == 0)) } else { .None }
+}
+
+/// Where the units of H.264 are in a packet: it is one, or has several with two bytes of length. Of one in pieces it is the piece.
+priv fn h264_units(d: [u8]) -> Vec<(u64, u64)> {
+    if d.len == 0 { return [] }
+    if d[0] & 31 != 24 { return [(0, d.len)] }
+    let (out, at): (Vec<(u64, u64)>, u64) = ([], 1)
+    while at + 2 < d.len {
+        let to = at + 2 + std.bytes.load_u16_be(d, at).to_u64()
+        if to > d.len { break }
+        if to > at + 2 { out.push((at + 2, to)) }
+        at = to
+    }
+    out
+}
+
+/// `leb128()` of AV1: seven bits per byte, the lowest first.
+priv fn leb(d: [u8], mut at: u64) -> Option<u64> {
+    let out: u64 = 0
+    for i in 0..5u64 {
+        let b = byte_at(d, at)?
+        at += 1
+        out |= (b & 127).to_u64() << i * 7
+        if b < 128 { return .Some(out) }
+    }
+    .None
+}
+
+/// A unit of AV1 comes without its size, and files have it with that. Those that only calls or only files need go.
+priv fn push_unit(mut out: Vec<u8>, unit: Vec<u8>) -> Option<()> {
+    if unit.is_empty() || unit[0] >> 3 & 15 is 2 | 8 | 15 { return .Some(()) }
+    let (d, at) = (unit.view_of(), if unit[0] & 4 != 0 { 2u64 } else { 1 })
+    if at > d.len { return .None }
+    let to = d.len
+    out.push(d[0] | 2)
+    out.push_bytes(d[1..at])
+    if d[0] & 2 != 0 {
+        let size = leb(d, mut at)?
+        if size > d.len - at { return .None }
+        to = at + size
+    }
+    let left = to - at
+    while left > 127 {
+        out.push((left & 127).to_u8() | 128)
+        left >>= 7
+    }
+    out.push(left.to_u8())
+    out.push_bytes(d[at..to])
+    .Some(())
+}
+
+/// What packets of at most `most` bytes hold for a picture in VP8. `count` is its number among the pictures.
+pub fn split_vp8(data: [u8], count: u32, most: u64) -> Vec<Vec<u8>> {
+    let (out, room, at): (Vec<Vec<u8>>, u64, u64) = ([], std.num.max(most.saturating_sub(4), 1), 0)
+    while at < data.len {
+        let part: Vec<u8> = [if at == 0 { 0x90 } else { 0x80 }, 0x80, 0x80 | (count >> 8 & 127).to_u8(), (count & 255).to_u8()]
+        let to = std.num.min(at + room, data.len)
+        part.push_bytes(data[at..to])
+        out.push(move part)
+        at = to
+    }
+    out
+}

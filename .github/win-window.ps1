@@ -103,12 +103,13 @@ if (part Tabs) {
     hands key ctrl+n wait 2000; shot 'two-windows'; hands key ctrl+shift+w wait 1000; title 'after a window came and went'
 }
 if (part Restore) {
-    # What a window is like when it comes back, after all sorts of things.
+    # What a window is like when it comes back, after all sorts of things. Windows 10 makes a quarter and not a half of one that reaches behind the task bar.
+    hands down 500 18 drag 500 -20 up 500 -42 wait 500
     foreach ($before in 'nothing', 'f11', 'double', 'win+left') {
         switch ($before) { 'f11' { hands key f11 wait 1000 key f11 wait 1000 } 'double' { hands click 600 18 2 wait 800 click 600 18 2 wait 800 } 'win+left' { hands key win+left wait 1500 key escape wait 500 } }
         $r = [Hands]::Place(); hands click ($r.Width - 115) 18 wait 1000; $away = [Hands]::State(); [Hands]::Restore(); hands wait 1000; "after $before`: $([Hands]::State())  ($away)"
     }
-    shot restored; hands key win+down wait 500; [Hands]::Restore(); hands wait 500
+    shot restored; hands down 300 18 drag 400 70 drag 600 80 up 600 80 wait 800; "pulled off the edge: $(place)"
 }
 if (part Keyboards) {
     # The keys by their places: german = q+AltGr, ' then e, y, sz; french = the row of digits; us-international = ' then e, ' then space

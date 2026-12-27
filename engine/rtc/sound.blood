@@ -1,0 +1,385 @@
+/// Sound on its way to the other side and back. What comes waits just long enough that packets which take longer are there in time too, and goes out
+/// evenly: where something is missing the last wave goes on and fades, and with too much or too little in store a wave is left out or comes twice.
+namespace rtc
+
+/// How sound is packed. As numbers of 8 bits, 8000 a second, it is what telephones have.
+@derive(Copy, Eq)
+pub enum SoundKind { Opus, MuLaw, ALaw }
+
+/// So many frames go out at a time, 48,000 a second: 10 ms. Each has a number for the left and one for the right.
+pub const STEP: u64 = 480
+priv const PER_MS: i64 = 48
+
+/// In frames, as all times here are. What is in store at least and at most, and how much more or less than wanted does no harm. With more than the last one,
+/// some is left out.
+priv const LEAST_STORED: i64 = 20 * PER_MS
+priv const MOST_STORED: i64 = 500 * PER_MS
+priv const SPARE: i64 = 15 * PER_MS
+priv const FAR_TOO_MUCH: i64 = 400 * PER_MS
+/// A wave that goes on without anything new is gone after so long, and after so much longer it is a pause.
+priv const FADES: i64 = 80 * PER_MS
+priv const PAUSE: i64 = 500 * PER_MS
+/// The other side's clock can't jump by that much.
+priv const ANOTHER: i64 = 60_000 * PER_MS
+/// The store goes by so many of the last packets.
+priv const LOOKS_BACK: u64 = 400
+/// Packets that wait, whatever the other side sends.
+priv const MOST_WAITING: u64 = 200
+/// Over how many frames something new takes the place of what was made up, how many of what went out are kept, and how many it takes to leave out a wave.
+priv const BLENDS: u64 = 240
+priv const REMEMBERED: u64 = 1440
+priv const ROOM: u64 = 1440
+
+pub struct SoundIn {
+    kind: SoundKind
+    /// One, once a packet has come.
+    opus: Vec<media.Opus>
+    /// Packets whose turn it isn't yet, by their time since the first one.
+    waiting: Vec<(i64, Vec<u8>)>
+    /// The time of the last packet, by its own clock and by ours.
+    newest: Option<(u32, i64)>
+    /// The time that comes after what is in `store`, which is unpacked but not heard yet. And the last that was heard.
+    next: i64
+    store: Vec<f32>
+    last: Vec<f32>
+    /// Something goes out. Before that, and after a pause, the store fills up first.
+    is_going: bool
+    /// How many frames were made up since the last real one, how many of those while nobody knew what is missing, and the wave of which they are.
+    made_up: u64
+    owed: i64
+    wave: Vec<f32>
+    /// When the last packets came, less the time that is in them. The least of these, and how much later than that everything is heard.
+    delays: Vec<i64>
+    at: u64
+    /// When the last one came, and its delay.
+    came: (f64, i64)
+    soonest: i64
+    keeps: i64
+    /// When a wave was left out or came twice, in frames.
+    changed: u64
+    /// How loud it is, from 0 to 1, and the square of that times the seconds that it was so, all in all.
+    pub loud: f32
+    pub energy: f64
+    /// How many packets came too late, or twice. How many frames went out, how many of them were made up, and how many went to get back in step.
+    pub late: u64
+    pub frames: u64
+    pub concealed: u64
+    pub hurried: u64
+}
+
+pub fn SoundIn.new(kind: SoundKind) -> SoundIn {
+    SoundIn {
+        kind, opus: [], waiting: [], newest: .None, next: 0, store: [], last: Vec.filled(REMEMBERED * 2, 0.0f32), is_going: false, made_up: 0, owed: 0, wave: [], delays: [], at: 0, came: (0.0, 0), soonest: 0, keeps: 2 * LEAST_STORED, changed: 0,
+        loud: 0.0, energy: 0.0, late: 0, frames: 0, concealed: 0, hurried: 0,
+    }
+}
+
+/// A packet came, which is of this time by its own clock.
+pub fn SoundIn.hear(mut s: SoundIn, time: u32, move data: Vec<u8>, now: f64) {
+    let slow: i64 = if s.kind == .Opus { 1 } else { 6 }
+    let last = s.newest ?? (time, 0)
+    let at = last.1 + (time.wrapping_sub(last.0)).to_i32().to_i64() * slow
+    let delay = frames_at(now) - at
+    // Its clock begins anew, with another program on the other side.
+    if !s.delays.is_empty() && (delay - s.soonest).abs() > ANOTHER {
+        s = SoundIn { energy: s.energy, late: s.late, frames: s.frames, concealed: s.concealed, hurried: s.hurried, ..SoundIn.new(s.kind) }
+        return s.hear(time, move data, now)
+    }
+    // After a pause some go on with their clock from where they were, as if there had been none.
+    if !s.is_going && s.waiting.is_empty() && !s.delays.is_empty() && delay - s.soonest > MOST_STORED { s.delays = [] }
+    if at > last.1 || s.newest is .None { s.newest = .Some((time, at)) }
+    // Of those that come all at once after a break only the first one says how long that was.
+    if now - s.came.0 > 5.0 || delay > s.came.1 { s.look_at(delay) }
+    s.came = (now, delay)
+    if s.is_going && at < s.next || s.waiting.any({ w => w.0 == at }) {
+        s.late += 1
+        return
+    }
+    if s.waiting.len() >= MOST_WAITING { let _ = s.waiting.try_remove(0) }
+    let k = s.waiting.find_index({ w => w.0 > at }) ?? s.waiting.len()
+    s.waiting.insert(k, (at, move data)) ?? ()
+}
+
+/// Keeps so much in store that all but the slowest of a hundred packets come in time.
+priv fn SoundIn.look_at(mut s: SoundIn, delay: i64) {
+    if s.delays.len() < LOOKS_BACK { s.delays.push(delay) } else { s.delays[s.at % LOOKS_BACK] = delay }
+    s.at += 1
+    let all = s.delays.clone()
+    all.sort()
+    s.soonest = all[0]
+    // Nobody knows much after the first few.
+    let wants = all[all.len() * 98 / 100] - all[0] + LEAST_STORED / 2
+    s.keeps = std.num.clamp(wants, if all.len() < 20 { 2 * LEAST_STORED } else { LEAST_STORED }, MOST_STORED)
+}
+
+priv fn frames_at(now: f64) -> i64 { (now * PER_MS.to_f64()).to_i64() }
+
+/// How much later than it should be everything is heard.
+priv fn SoundIn.behind(s: SoundIn, now: f64) -> i64 { frames_at(now) - s.next + (s.store.len() / 2).to_i64() - s.soonest - s.keeps }
+
+/// The next `STEP` frames. Nothing while there is a pause.
+pub fn SoundIn.step(mut s: SoundIn, now: f64) -> Vec<f32> {
+    if !s.is_going {
+        s.loud = 0.0
+        if s.waiting.is_empty() { return [] }
+        s.next = s.waiting[0].0
+        if s.behind(now) < 0 { return [] }
+        s.is_going = true
+        s.made_up = 0
+        s.owed = 0
+    }
+    if s.behind(now) > FAR_TOO_MUCH && !s.waiting.is_empty() { s.leave_out(now) }
+    while s.store.len() < STEP * 2 && s.unpack() {}
+    s.keep_step(now)
+    if s.store.len() < STEP * 2 {
+        let n = STEP - s.store.len() / 2
+        s.make_up(n)
+        s.owed += n.to_i64()
+    }
+    let out = s.store.slice(0, STEP * 2)
+    s.store = s.store.slice(STEP * 2, s.store.len())
+    s.last.append_copy(out)
+    s.last = s.last.slice(STEP * 2, s.last.len())
+    s.frames += STEP
+    s.loud = loudness(out)
+    s.energy += (s.loud * s.loud).to_f64() * 0.01
+    if s.made_up.to_i64() > PAUSE && s.waiting.is_empty() {
+        s.is_going = false
+        s.store = []
+        s.last = Vec.filled(REMEMBERED * 2, 0.0f32)
+    }
+    out
+}
+
+/// Moves on to where everything is in time again.
+priv fn SoundIn.leave_out(mut s: SoundIn, now: f64) {
+    let to = s.next + s.behind(now)
+    if s.made_up == 0 {
+        s.start_wave()
+        s.made_up = 1
+    }
+    s.store = []
+    s.owed = 0
+    s.waiting.retain({ w => w.0 >= to })
+    s.next = if s.waiting.is_empty() { to } else { s.waiting[0].0 }
+}
+
+/// Puts what comes next into the store. `false` when nothing is there.
+priv fn SoundIn.unpack(mut s: SoundIn) -> bool {
+    if s.waiting.is_empty() { return false }
+    let gap = s.waiting[0].0 - s.next
+    if gap > 0 {
+        // Lost, or not sent because there was nothing to hear. Some of it was made up already while nothing came.
+        let known = std.num.min(gap, s.owed)
+        s.owed -= known
+        s.next += known
+        if gap > known {
+            let n = std.num.min(gap - known, STEP.to_i64())
+            s.make_up(n.to_u64())
+            s.next += n
+        }
+        return true
+    }
+    let (_, data) = s.waiting.try_remove(0) ?? return false
+    if gap < 0 { return true }
+    let some = s.sound_of(data)
+    s.next += (some.len() / 2).to_i64()
+    if s.made_up > 0 {
+        let n = std.num.min(BLENDS, some.len() / 2)
+        let before = s.wave_from(s.made_up, n)
+        for k in 0..n { for j in 0..2u64 { some[2 * k + j] = before[2 * k + j] + (some[2 * k + j] - before[2 * k + j]) * k.to_f32() / n.to_f32() } }
+        s.made_up = 0
+        s.owed = 0
+    }
+    s.store.append_move(move some)
+    true
+}
+
+/// What is in a packet. One that makes no sense is silence.
+priv fn SoundIn.sound_of(mut s: SoundIn, data: [u8]) -> Vec<f32> {
+    if s.kind == .Opus {
+        if s.opus.is_empty() { s.opus.push(media.Opus.new(media.opus_head(2)) catch { media.Broken { .. } => return [] }) }
+        if (try s.opus[0].push(data)) is .Ok(some) { return some.clone() }
+        return Vec.filled(std.num.max(media.Opus.length(data), STEP) * 2, 0.0f32)
+    }
+    let out: Vec<f32> = Vec.with_capacity(data.len * 12)
+    let before = if s.store.is_empty() { s.last[s.last.len() - 1] } else { s.store[s.store.len() - 1] }
+    for b in data {
+        let x = if s.kind == .ALaw { media.a_law(b) } else { media.mu_law(b) }
+        for k in 1..7u32 {
+            let y = before + (x - before) * k.to_f32() / 6.0
+            out.push(y)
+            out.push(y)
+        }
+        before = x
+    }
+    out
+}
+
+// --- Without a gap ------------------------------------------------------------------------------
+
+/// Takes the last wave that there was, to go on with it.
+priv fn SoundIn.start_wave(mut s: SoundIn) {
+    let all = s.last.clone()
+    all.append_copy(s.store)
+    let all = all.slice(all.len() - REMEMBERED * 2, all.len())
+    let (lag, _) = period(all, REMEMBERED - STEP, true)
+    s.wave = all.slice((REMEMBERED - lag) * 2, REMEMBERED * 2)
+}
+
+/// So many frames of it, which fade from one to the next.
+priv fn SoundIn.wave_from(s: SoundIn, from: u64, n: u64) -> Vec<f32> {
+    let (size, out) = (s.wave.len() / 2, Vec.with_capacity<f32>(n * 2))
+    for k in from..from + n {
+        let loud = (1.0 - k.to_f32() / FADES.to_f32()).max(0.0)
+        for j in 0..2u64 { out.push(if size == 0 { 0.0 } else { s.wave[2 * (k % size) + j] * loud }) }
+    }
+    out
+}
+
+/// Goes on with the last wave, as nothing better is there.
+priv fn SoundIn.make_up(mut s: SoundIn, n: u64) {
+    if s.made_up == 0 { s.start_wave() }
+    let some = s.wave_from(s.made_up, n)
+    s.store.append_move(move some)
+    s.made_up += n
+    s.concealed += n
+}
+
+/// Leaves out a wave where there is too much in store, and adds one where there is too little.
+priv fn SoundIn.keep_step(mut s: SoundIn, now: f64) {
+    let behind = s.behind(now)
+    if behind.abs() < SPARE || s.made_up > 0 || s.frames - s.changed < (if behind > 10 * SPARE { 1 } else { 3 }) * STEP { return }
+    while s.store.len() < ROOM * 2 && !s.waiting.is_empty() && s.waiting[0].0 <= s.next && s.unpack() {}
+    if s.store.len() < ROOM * 2 { return }
+    let (lag, likeness) = period(s.store, 0, false)
+    if likeness < 0.6 && loudness(s.store) > 0.003 && behind.abs() < 6 * SPARE { return }
+    let is_shorter = behind > 0
+    let (from, out) = (std.mem.take(mut s.store), Vec<f32>.with_capacity(0))
+    if !is_shorter { out = from.slice(0, lag * 2) }
+    // One wave goes over into the next one, or back into the last.
+    for k in 0..lag { for j in 0..2u64 {
+        let (a, b, part) = (from[2 * k + j], from[2 * (k + lag) + j], k.to_f32() / lag.to_f32())
+        out.push(if is_shorter { a + (b - a) * part } else { b + (a - b) * part })
+    } }
+    out.append_copy(from.slice(if is_shorter { lag * 4 } else { lag * 2 }, from.len()))
+    s.store = move out
+    s.changed = s.frames
+    s.hurried += lag
+}
+
+/// The length of the waves from a place on, in frames of 2.5 to 15 ms, and how much one is like the next: 1 if it is the same. `is_back`: like the one before.
+priv fn period(all: [f32], from: u64, is_back: bool) -> (u64, f32) {
+    let (best, lag) = ((120u64, -1.0f32), 120u64)
+    while lag <= 720 {
+        let x = likeness(all, from, if is_back { from - lag } else { from + lag }, 4)
+        if x > best.1 { best = (lag, x) }
+        lag += 4
+    }
+    let rough = best.0
+    best.1 = -1.0
+    for lag in std.num.max(rough - 3, 120)..std.num.min(rough + 4, 721) {
+        let x = likeness(all, from, if is_back { from - lag } else { from + lag }, 1)
+        if x > best.1 { best = (lag, x) }
+    }
+    best
+}
+
+/// How much 10 ms from one place are like those from another, by every so manyth frame.
+priv fn likeness(all: [f32], from: u64, there: u64, step: u64) -> f32 {
+    let (both, own, other, k) = (0.0f32, 1.0e-9f32, 1.0e-9f32, 0u64)
+    while k < STEP {
+        let (a, b) = (all[2 * (from + k)] + all[2 * (from + k) + 1], all[2 * (there + k)] + all[2 * (there + k) + 1])
+        both += a * b
+        own += a * a
+        other += b * b
+        k += step
+    }
+    both / (own * other).sqrt()
+}
+
+/// The square root of the mean of all squares.
+fn loudness(all: [f32]) -> f32 {
+    let sum = 0.0f32
+    for x in all { sum += x * x }
+    (sum / std.num.max(all.len, 1).to_f32()).sqrt()
+}
+
+// --- The other way ------------------------------------------------------------------------------
+
+/// A packet takes 20 ms.
+priv const PACKED: u64 = 960
+
+pub struct SoundOut {
+    kind: SoundKind
+    writer: media.OpusWriter
+    channels: u64
+    /// What isn't enough for a packet yet.
+    held: Vec<f32>
+    /// For sound with another rate: the last frame that came, and how far behind it the next one is that goes, in frames that come.
+    before: Vec<f32>
+    ahead: f64
+    /// The time of the next packet, by the clock of its kind.
+    time: u32
+    /// How loud the last packet is, as `SoundIn` has it, and how many there were.
+    pub loud: f32
+    pub energy: f64
+    pub packets: u64
+}
+
+pub fn SoundOut.new(kind: SoundKind, channels: u32, time: u32) -> SoundOut { SoundOut { kind, writer: media.OpusWriter.new(channels), channels: channels.to_u64(), held: [], before: [], ahead: 0.0, time, loud: 0.0, energy: 0.0, packets: 0 } }
+
+/// Frames that come at another rate, as those between them.
+priv fn SoundOut.resample(mut s: SoundOut, some: Vec<f32>, rate: u32) -> Vec<f32> {
+    let (c, step) = (s.channels, rate.to_f64() / 48_000.0)
+    let all = if s.before.is_empty() { some.slice(0, std.num.min(c, some.len())) } else { std.mem.take(mut s.before) }
+    all.append_copy(some)
+    let (last, out) = (all.len() / c - 1, Vec<f32>.new())
+    while s.ahead < last.to_f64() {
+        let k = s.ahead.to_u64()
+        let part = (s.ahead - k.to_f64()).to_f32()
+        for j in 0..c { out.push(all[k * c + j] + (all[(k + 1) * c + j] - all[k * c + j]) * part) }
+        s.ahead += step
+    }
+    s.ahead -= last.to_f64()
+    s.before = all.slice(last * c, (last + 1) * c)
+    out
+}
+
+/// Takes some sound at this rate, with its channels in turns, and gives the packets that are full: their time, and what is in them. Each has so many bits a
+/// second.
+pub fn SoundOut.push(mut s: SoundOut, some: Vec<f32>, rate: u32, bits: u64) -> Vec<(u32, Vec<u8>)> {
+    if some.len() < s.channels { return [] }
+    if rate == 48_000 { s.held.append_copy(some) } else { s.held.append_copy(s.resample(some, rate)) }
+    let (out, at, n): (Vec<(u32, Vec<u8>)>, u64, u64) = ([], 0, PACKED * s.channels)
+    while at + n <= s.held.len() {
+        let piece = s.held.slice(at, at + n)
+        s.loud = loudness(piece)
+        s.energy += (s.loud * s.loud).to_f64() * 0.02
+        s.packets += 1
+        out.push((s.time, match s.kind {
+            .Opus => s.writer.write(piece, bits / 50)
+            // One of six, after they became one.
+            _ => [law_of(s.kind, piece[k * 6 * s.channels..(k + 1) * 6 * s.channels]) for k in 0..PACKED / 6]
+        }))
+        s.time = s.time.wrapping_add(if s.kind == .Opus { PACKED.to_u32() } else { (PACKED / 6).to_u32() })
+        at += n
+    }
+    s.held = s.held.slice(at, s.held.len())
+    out
+}
+
+/// Some numbers as one of 8 bits: a sign, how often it was doubled, and four more bits (ITU-T G.711).
+priv fn law_of(kind: SoundKind, some: [f32]) -> u8 {
+    let sum = 0.0f32
+    for x in some { sum += x }
+    let x = (sum / some.len.to_f32()).clamp(-1.0, 1.0)
+    let (sign, y): (u8, u32) = (if x < 0.0 { 0 } else { 0x80 }, (x.abs() * 32767.0).to_u32())
+    if kind == .MuLaw {
+        let y = std.num.min(y, 32635) + 132
+        let e = 24 - y.leading_zeros()
+        return ~((sign ^ 0x80) | (e << 4).to_u8() | (y >> (e + 3) & 15).to_u8())
+    }
+    let e = if y < 256 { 0u32 } else { 24 - y.leading_zeros() }
+    (sign | (e << 4).to_u8() | (y >> (if e == 0 { 4 } else { e + 3 }) & 15).to_u8()) ^ 0x55
+}

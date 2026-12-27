@@ -1,0 +1,397 @@
+namespace media
+
+// How the samples of a VP8 picture come about, as its plan says: from other pictures or from the samples around them, and from coefficients. When all are
+// there, the edges between blocks are smoothed.
+
+/// Makes the samples of VP8 pictures: of brightness, or of both colours.
+pub struct Vp8Maker {
+    priv colours: bool
+    priv now: Shot
+    /// Pictures that others are made from, and which of them is the last, the golden and the other one, or `NO_SHOT`.
+    priv kept: Vec<Shot>
+    priv slots: [u64; 3]
+    // Room to work.
+    priv room: Vec<u8>
+    priv part: Vec<u8>
+}
+
+pub fn Vp8Maker.new(colours: bool) -> Vp8Maker { Vp8Maker { colours, now: Shot.new(0, 0, colours), kept: [], slots: [NO_SHOT; 3], room: Vec.filled(64 * 24, 0), part: Vec.filled(64 * 8, 0) } }
+
+/// Makes a picture. It has to see all plans, in their order. Answers what is to be seen, with only its own planes.
+@overflow(wrap)
+pub fn Vp8Maker.make(mut m: Vp8Maker, x: Vp8Plan) -> Option<Picture> {
+    let (wide, high) = (x.cols * 16, x.rows * 16)
+    if m.now.wide != wide || m.now.high != high { m.now = Shot.new(wide, high, m.colours) }
+    m.now.surround(m.colours)
+    let (levels, at) = (if m.colours { x.levels_uv.view_of() } else { x.levels_y.view_of() }, 0u64)
+    for row in 0..x.rows {
+        if row > 0 && !m.colours {
+            // Behind the last block of a row it looks like the end of the row above.
+            let end = m.now.place(0, wide, row * 16 - 1)
+            for i in 0..4 { m.now.planes[0][end + i] = m.now.planes[0][end - 1] }
+        }
+        for col in 0..x.cols { at = m.make_block(x, x.blocks[row * x.cols + col], row, col, levels, at) }
+    }
+    m.smooth_vp8(x)
+    m.now.add_margins(m.colours)
+    let out: Option<Picture> = if x.is_shown { .Some(m.now.crop(x, m.colours)) } else { .None }
+    m.keep_vp8(x)
+    out
+}
+
+/// What is around a picture while its blocks are made: 127 above it, and 129 to its left.
+@overflow(wrap)
+priv fn Shot.surround(mut s: Shot, colours: bool) {
+    for p in planes_of(colours) {
+        let (w, h) = if p == 0 { (s.wide, s.high) } else { (s.wide / 2, s.high / 2) }
+        let (first, stride) = (s.place(p, 0, 0), s.stride(p))
+        for x in first - stride - 1..first - stride + w + 4 { s.planes[p][x] = 127 }
+        for y in 0..h { s.planes[p][first + y * stride - 1] = 129 }
+    }
+}
+
+/// The part of the picture that is to be seen.
+priv fn Shot.crop(s: Shot, x: Vp8Plan, colours: bool) -> Picture {
+    let p = Picture { width: x.wide.to_u32(), height: x.high.to_u32(), time: x.time, y: [], u: [], v: [], is_full: false, matrix: 6 }
+    if colours {
+        p.u = cut_out(s.planes[1], s.place(1, 0, 0), s.stride(1), (x.wide + 1) / 2, (x.high + 1) / 2)
+        p.v = cut_out(s.planes[2], s.place(2, 0, 0), s.stride(2), (x.wide + 1) / 2, (x.high + 1) / 2)
+    } else { p.y = cut_out(s.planes[0], s.place(0, 0, 0), s.stride(0), x.wide, x.high) }
+    p
+}
+
+/// Keeps the picture for those that come, and says which are the golden and the other one from now on.
+priv fn Vp8Maker.keep_vp8(mut m: Vp8Maker, x: Vp8Plan) {
+    let this: u64 = NO_SHOT - 1
+    // The golden one takes what the other one has just become, but not this picture.
+    if x.other is 1 | 2 { m.slots[2] = m.slots[x.other.to_u64() - 1] }
+    if x.golden is 1 | 2 { m.slots[1] = m.slots[if x.golden == 1 { 0u64 } else { 2 }] }
+    for (renews, i) in [(x.is_last, 0u64), (x.golden == 3, 1), (x.other == 3, 2)] { if renews { m.slots[i] = this } }
+    if !m.slots.any({ k => k == this }) { return }
+    // One that nobody needs any more gives its planes to the next.
+    let at: u64 = 0
+    while at < m.kept.len() && m.slots.any({ k => k == at }) { at += 1 }
+    if at == m.kept.len() { m.kept.push(Shot.new(0, 0, m.colours)) }
+    std.mem.swap(mut m.now, mut m.kept[at])
+    for i in 0..3 { if m.slots[i] == this { m.slots[i] = at } }
+}
+
+// --- Blocks -------------------------------------------------------------------------------------
+
+/// Makes a block. Its coefficients begin at `at` in `levels`. Answers where the next ones do.
+@overflow(wrap)
+priv fn Vp8Maker.make_block(mut m: Vp8Maker, x: Vp8Plan, b: Vp8Block, row: u64, col: u64, levels: [i32], at: u64) -> u64 {
+    let next = at
+    if b.ref > 0 { m.compensate_vp8(x, b, row, col) }
+    for p in planes_of(m.colours) {
+        let (size, stride) = (if p == 0 { 16u64 } else { 8 }, m.now.stride(p))
+        let to = m.now.place(p, col * size, row * size)
+        let is_split = b.ref == 0 && p == 0 && b.mode == VP8_SQUARES
+        if b.ref == 0 && !is_split { guess_vp8(mut m.now.planes[p], to, stride, size, if p == 0 { b.mode } else { b.colour_mode }, col > 0, row > 0) }
+        if is_split {
+            // The squares at the right edge take what is above the next block, wherever they are.
+            for y in [3u64, 7, 11] { m.now.planes[0].copy_within(to + y * stride + 16, to - stride + 16, 4) }
+        }
+        let (first, across) = (if p == 0 { 0u64 } else { 12 + p * 4 }, size / 4)
+        for k in 0..across * across {
+            let here = to + k / across * 4 * stride + k % across * 4
+            if is_split { guess_square_vp8(mut m.now.planes[0], here, stride, x.modes[b.parts.to_u64() + k]) }
+            if b.has >> (first + k).to_u32() & 1 == 0 { continue }
+            let count = levels[next].to_u64()
+            add_square_vp8(mut m.now.planes[p], here, stride, levels[next + 1..next + 1 + count])
+            next += 1 + count
+        }
+    }
+    next
+}
+
+/// Guesses a block from the samples above it and to its left: sections 12.2 and 12.3.
+@overflow(wrap)
+priv fn guess_vp8(mut p: [u8], at: u64, stride: u64, size: u64, mode: u8, left: bool, up: bool) {
+    match mode {
+        VP8_MEAN => {
+            let sum: u32 = 0
+            for i in 0..size {
+                if up { sum += p[at - stride + i].to_u32() }
+                if left { sum += p[at + i * stride - 1].to_u32() }
+            }
+            let shift: u32 = if size == 16 { 4 } else { 3 }
+            let mean = if up && left { sum + size.to_u32() >> shift + 1 } else if up || left { sum + size.to_u32() / 2 >> shift } else { 128 }
+            for y in 0..size { fill_row(mut p, at + y * stride, size, mean.to_u8()) }
+        }
+        VP8_DOWN => { for y in 0..size { p.copy_within(at + y * stride, at - stride, size) } }
+        VP8_ACROSS => {
+            for y in 0..size { fill_row(mut p, at + y * stride, size, p[at + y * stride - 1]) }
+        }
+        _ => {
+            let above = std.simd.u8x16.load(p, at - stride)
+            let corner = p[at - stride - 1].to_i32()
+            for y in 0..size {
+                let here = at + y * stride
+                let v = bytes_of(limited_row(wide16(above) + many(p[here - 1].to_i32() - corner)))
+                if size == 16 { v.store(mut p, here) } else { std.simd.u8x16.select(before(8), v, std.simd.u8x16.load(p, here)).store(mut p, here) }
+            }
+        }
+    }
+}
+
+/// Where the samples of a square come from in most modes, along the edge from the bottom left to the top right: the mean of the sample at a place and
+/// the next one, or, 16 higher, of it and both beside it.
+priv const VP8_LINES: [[u8; 16]; 8] = [
+    [22, 23, 24, 25, 22, 23, 24, 25, 22, 23, 24, 25, 22, 23, 24, 25], [20, 20, 20, 20, 19, 19, 19, 19, 18, 18, 18, 18, 17, 17, 17, 17],
+    [23, 24, 25, 26, 24, 25, 26, 27, 25, 26, 27, 28, 26, 27, 28, 29], [21, 22, 23, 24, 20, 21, 22, 23, 19, 20, 21, 22, 18, 19, 20, 21],
+    [5, 6, 7, 8, 21, 22, 23, 24, 20, 5, 6, 7, 19, 21, 22, 23], [6, 7, 8, 9, 23, 24, 25, 26, 7, 8, 9, 27, 24, 25, 26, 28],
+    [4, 21, 22, 23, 3, 20, 4, 21, 2, 19, 3, 20, 1, 18, 2, 19], [3, 19, 2, 18, 2, 18, 1, 17, 1, 17, 0, 0, 0, 0, 0, 0],
+]
+
+/// Guesses a square of 4 by 4: section 12.3.
+@overflow(wrap)
+priv fn guess_square_vp8(mut p: [u8], at: u64, stride: u64, mode: u8) {
+    // From the bottom left over the corner to the top right. The ends count twice.
+    let e = [0u32; 15]
+    for i in 0..4 { e[4 - i] = p[at + i * stride - 1].to_u32() }
+    for i in 0..9 { e[5 + i] = p[at - stride - 1 + i].to_u32() }
+    e[0] = e[1]
+    e[14] = e[13]
+    if mode < 2 {
+        let mean = e[1] + e[2] + e[3] + e[4] + e[6] + e[7] + e[8] + e[9] + 4 >> 3
+        for k in 0..16u64 { p[at + (k >> 2) * stride + (k & 3)] = if mode == 0 { mean.to_u8() } else { limited_byte((e[4 - (k >> 2)] + e[6 + (k & 3)]).to_i32() - e[5].to_i32()) } }
+        return
+    }
+    let line = VP8_LINES[mode.to_u64() - 2]
+    for k in 0..16u64 {
+        let i = (line[k] & 15).to_u64()
+        p[at + (k >> 2) * stride + (k & 3)] = (if line[k] > 15 { e[i - 1] + e[i] * 2 + e[i + 1] + 2 >> 2 } else { e[i] + e[i + 1] + 1 >> 1 }).to_u8()
+    }
+}
+
+/// Adds what the coefficients of a square say: section 14.4.
+@overflow(wrap)
+priv fn add_square_vp8(mut p: [u8], at: u64, stride: u64, levels: [i32]) {
+    if levels.len == 1 && levels[0] & 15 == 0 {
+        // The first one alone is the same everywhere.
+        let by = (levels[0] >> 4) + 4 >> 3
+        for y in 0..4 { for i in at + y * stride..at + y * stride + 4 { p[i] = limited_byte(p[i].to_i32() + by) } }
+        return
+    }
+    let x = [0i32; 16]
+    for v in levels { x[(v & 15).to_u64()] = v >> 4 }
+    for i in 0..4 {
+        let (a, b, c, d) = turned_four(x[i], x[i + 4], x[i + 8], x[i + 12])
+        x[i] = a
+        x[i + 4] = b
+        x[i + 8] = c
+        x[i + 12] = d
+    }
+    for y in 0..4 {
+        let (a, b, c, d) = turned_four(x[y * 4], x[y * 4 + 1], x[y * 4 + 2], x[y * 4 + 3])
+        let i = at + y * stride
+        p[i] = limited_byte(p[i].to_i32() + (a + 4 >> 3))
+        p[i + 1] = limited_byte(p[i + 1].to_i32() + (b + 4 >> 3))
+        p[i + 2] = limited_byte(p[i + 2].to_i32() + (c + 4 >> 3))
+        p[i + 3] = limited_byte(p[i + 3].to_i32() + (d + 4 >> 3))
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn turned_four(a: i32, b: i32, c: i32, d: i32) -> (i32, i32, i32, i32) {
+    let (e, f) = ((b * 35468 >> 16) - d - (d * 20091 >> 16), b + (b * 20091 >> 16) + (d * 35468 >> 16))
+    (a + c + f, a - c + e, a - c - e, a + c - f)
+}
+
+// --- From other pictures ------------------------------------------------------------------------
+
+/// The factors for a place between samples, in eighths, with a zero at each end: section 18.3.
+priv const VP8_SIX: [[i16; 8]; 8] = [
+    [0, 0, 0, 128, 0, 0, 0, 0], [0, 0, -6, 123, 12, -1, 0, 0], [0, 2, -11, 108, 36, -8, 1, 0], [0, 0, -9, 93, 50, -6, 0, 0], [0, 3, -16, 77, 77, -16, 3, 0], [0, 0, -6, 50, 93, -9, 0, 0],
+    [0, 1, -8, 36, 108, -11, 2, 0], [0, 0, -1, 12, 123, -6, 0, 0],
+]
+priv const VP8_TWO: [[i16; 8]; 8] = [
+    [0, 0, 0, 128, 0, 0, 0, 0], [0, 0, 0, 112, 16, 0, 0, 0], [0, 0, 0, 96, 32, 0, 0, 0], [0, 0, 0, 80, 48, 0, 0, 0], [0, 0, 0, 64, 64, 0, 0, 0], [0, 0, 0, 48, 80, 0, 0, 0],
+    [0, 0, 0, 32, 96, 0, 0, 0], [0, 0, 0, 16, 112, 0, 0, 0],
+]
+
+/// Takes the samples of a block from the picture that it points into: section 18.
+@overflow(wrap)
+priv fn Vp8Maker.compensate_vp8(mut m: Vp8Maker, x: Vp8Plan, b: Vp8Block, row: u64, col: u64) {
+    let from = m.slots[b.ref.to_u64() - 1]
+    // One of another size is from before a picture that was broken.
+    if from == NO_SHOT || m.kept[from].wide != m.now.wide || m.kept[from].high != m.now.high { return }
+    let is_split = b.mode == VP8_SPLIT
+    for p in planes_of(m.colours) {
+        let size: u64 = if p == 0 { 16 } else { 8 }
+        let part: u64 = if is_split { 4 } else { size }
+        let across = size / part
+        let (stride, factors) = (m.now.stride(p), if x.is_rough { VP8_TWO } else { VP8_SIX })
+        for k in 0..across * across {
+            let (left, top) = (col * size + k % across * part, row * size + k / across * part)
+            // In eighths of a sample. One of colours takes the mean of the four around it.
+            let by = b.by
+            if is_split { by = if p == 0 { x.moves[b.parts.to_u64() + k] } else { mean_vp8(x, b, k) } }
+            if p == 0 { by = Vp8Move { x: by.x * 2, y: by.y * 2 } } else if x.is_whole { by = Vp8Move { x: by.x & ~7, y: by.y & ~7 } }
+            let (w, h) = if p == 0 { (m.now.wide, m.now.high) } else { (m.now.wide / 2, m.now.high / 2) }
+            // Far outside of a picture everything looks like its edge.
+            let to = m.now.place(p, left, top)
+            let at = near(top, (by.y >> 3).to_i64(), h, part, 32) * stride + near(left, (by.x >> 3).to_i64(), w, part, 32) + m.now.place(p, 0, 0)
+            moved_vp8(m.kept[from].planes[p], stride, at, factors, (by.x & 7).to_u64(), (by.y & 7).to_u64(), part, mut m.now.planes[p], to, mut m.room, mut m.part)
+        }
+    }
+}
+
+/// The move of a square of colours.
+@overflow(wrap)
+priv fn mean_vp8(x: Vp8Plan, b: Vp8Block, k: u64) -> Vp8Move {
+    let at = b.parts.to_u64() + (k >> 1) * 8 + (k & 1) * 2
+    let sum = VP8_STILL
+    for i in [at, at + 1, at + 4, at + 5] { sum = Vp8Move { x: sum.x + x.moves[i].x, y: sum.y + x.moves[i].y } }
+    Vp8Move { x: if sum.x < 0 { -(2 - sum.x >> 2) } else { sum.x + 2 >> 2 }, y: if sum.y < 0 { -(2 - sum.y >> 2) } else { sum.y + 2 >> 2 } }
+}
+
+/// Takes a square from another picture, `fx` and `fy` eighths of a sample from the one at `at`.
+@overflow(wrap)
+priv fn moved_vp8(p: [u8], stride: u64, at: u64, factors: [[i16; 8]; 8], fx: u64, fy: u64, size: u64, mut to: [u8], start: u64, mut room: [u8], mut part: [u8]) {
+    if size == 16 {
+        if fx == 0 && fy == 0 {
+            for y in 0..16 { std.simd.u8x16.load(p, at + y * stride).store(mut to, start + y * stride) }
+        } else if fy == 0 { eight_across(p, stride, at, factors[fx], 16, 16, mut to, stride, start, false) } else if fx == 0 { eight_down(p, stride, at, factors[fy], 16, 16, mut to, stride, start, false) } else {
+            eight_across(p, stride, at - stride * 3, factors[fx], 16, 23, mut room, 64, 0, false)
+            eight_down(room, 64, 192, factors[fy], 16, 16, mut to, stride, start, false)
+        }
+        return
+    }
+    // Samples come by 16. What is beside a smaller part is there already, so it goes another way.
+    eight_across(p, stride, at - stride * 3, factors[fx], 16, size + 7, mut room, 64, 0, false)
+    eight_down(room, 64, 192, factors[fy], 16, size, mut part, 64, 0, false)
+    for y in 0..size { for i in 0..size { to[start + y * stride + i] = part[y * 64 + i] } }
+}
+
+// --- Edges --------------------------------------------------------------------------------------
+
+/// Smooths the edges of all blocks: section 15.
+@overflow(wrap)
+priv fn Vp8Maker.smooth_vp8(mut m: Vp8Maker, x: Vp8Plan) {
+    // The simple way is for brightness only.
+    if x.is_simple && m.colours { return }
+    for i in 0..x.blocks.len() {
+        let b: view Vp8Block = x.blocks[i]
+        let level = b.level.to_i32()
+        if level == 0 { continue }
+        let (row, col) = (i / x.cols, i % x.cols)
+        let inside = level
+        if x.sharpness > 0 { inside = std.num.min(level >> (if x.sharpness > 4 { 2 } else { 1 }), 9 - x.sharpness.to_i32()) }
+        inside = std.num.max(inside, 1)
+        let steep: i32 = if level >= 40 { 2 } else if level >= 15 { 1 } else { 0 }
+        if !x.is_key && level >= 20 { steep += 1 }
+        let e = Vp8Edge { is_simple: x.is_simple, outer: false, most: 0, inside, steep }
+        let (outer, inner) = (Vp8Edge { outer: true, most: (level + 2) * 2 + inside, ..e }, Vp8Edge { most: level * 2 + inside, ..e })
+        // Both colours at once, eight lines of each.
+        let size: u64 = if m.colours { 8 } else { 16 }
+        let p: u64 = if m.colours { 1 } else { 0 }
+        let (stride, at) = (m.now.stride(p), m.now.place(p, col * size, row * size))
+        if col > 0 { m.smooth_line(at, stride, true, outer) }
+        if b.inner { for k in 1..size / 4 { if !m.colours || k == 1 { m.smooth_line(at + k * 4, stride, true, inner) } } }
+        if row > 0 { m.smooth_line(at, stride, false, outer) }
+        if b.inner { for k in 1..size / 4 { if !m.colours || k == 1 { m.smooth_line(at + k * 4 * stride, stride, false, inner) } } }
+    }
+}
+
+/// How an edge is smoothed: by how much the samples beside it may differ, those further inside, and from where on that counts as steep.
+@derive(Copy)
+priv struct Vp8Edge {
+    is_simple: bool
+    /// It is between two blocks.
+    outer: bool
+    most: i32
+    inside: i32
+    steep: i32
+}
+
+/// Smooths the 16 lines across an edge whose first sample behind it is at `at`. `down` is for edges that go down.
+@overflow(wrap)
+priv fn Vp8Maker.smooth_line(mut m: Vp8Maker, at: u64, stride: u64, down: bool, e: Vp8Edge) {
+    let x = [std.simd.u8x16.splat(0); 8]
+    if !down {
+        let start = at - stride * 4
+        for i in 0..8 { x[i] = m.sixteen(start + i * stride) }
+        if !smooth_sixteen(mut x, e) { return }
+        for i in 1..7 { m.put_sixteen(start + i * stride, x[i]) }
+        return
+    }
+    let start = at - 4
+    // The eight lines below, or those of the other colour.
+    let rows = [std.simd.u8x16.splat(0); 16]
+    for i in 0..8 {
+        rows[i] = std.simd.u8x16.load(m.now.planes[one_if(m.colours)], start + i * stride)
+        rows[i + 8] = if m.colours { std.simd.u8x16.load(m.now.planes[2], start + i * stride) } else { std.simd.u8x16.load(m.now.planes[0], start + (i + 8) * stride) }
+        x[i] = woven(rows[i], rows[i + 8])
+    }
+    x = weave(weave(weave(x)))
+    if !smooth_sixteen(mut x, e) { return }
+    x = weave(weave(weave(x)))
+    for i in 0..16 {
+        let v = std.simd.u8x16.select(before(8), if i & 1 == 0 { x[i / 2] } else { end(x[i / 2]) }, rows[i])
+        if m.colours { v.store(mut m.now.planes[if i < 8 { 1u64 } else { 2 }], start + i % 8 * stride) } else { v.store(mut m.now.planes[0], start + i * stride) }
+    }
+}
+
+/// 16 samples of brightness from a place on, or eight of each colour.
+@inline(always)
+priv fn Vp8Maker.sixteen(m: Vp8Maker, at: u64) -> simd<u8, 16> {
+    if !m.colours { return std.simd.u8x16.load(m.now.planes[0], at) }
+    std.simd.u8x16.select(before(8), std.simd.u8x16.load(m.now.planes[1], at), end(std.simd.u8x16.load(m.now.planes[2], at)))
+}
+
+@inline(always)
+priv fn Vp8Maker.put_sixteen(mut m: Vp8Maker, at: u64, v: simd<u8, 16>) {
+    if !m.colours { return v.store(mut m.now.planes[0], at) }
+    std.simd.u8x16.select(before(8), v, std.simd.u8x16.load(m.now.planes[1], at)).store(mut m.now.planes[1], at)
+    std.simd.u8x16.select(before(8), end(v), std.simd.u8x16.load(m.now.planes[2], at)).store(mut m.now.planes[2], at)
+}
+
+/// A number with a sign in eight bits.
+@inline(always)
+priv fn signed_row(v: simd<i16, 16>) -> simd<i16, 16> { v.max(many(-128)).min(many(127)) }
+
+/// Smooths 16 lines of eight samples, of which the edge is in the middle: sections 15.2 and 15.3. Answers whether anything changed.
+@inline
+@overflow(wrap)
+priv fn smooth_sixteen(mut v: [simd<u8, 16>; 8], e: Vp8Edge) -> bool {
+    let half = many(128)
+    let (p2, p1, p0) = (wide16(v[1]) - half, wide16(v[2]) - half, wide16(v[3]) - half)
+    let (q0, q1, q2) = (wide16(v[4]) - half, wide16(v[5]) - half, wide16(v[6]) - half)
+    let there = apart(p0, q0) * many(2) + (apart(p1, q1) >> 1) < many(e.most + 1)
+    let steep = many(e.steep)
+    let is_steep = (apart(p1, p0) > steep) | (apart(q1, q0) > steep)
+    if !e.is_simple {
+        let (p3, q3, inside) = (wide16(v[0]) - half, wide16(v[7]) - half, many(e.inside + 1))
+        there = there & (apart(p3, p2) < inside) & (apart(p2, p1) < inside) & (apart(p1, p0) < inside) & (apart(q3, q2) < inside) & (apart(q2, q1) < inside) & (apart(q1, q0) < inside)
+    }
+    if !there.any() { return false }
+    let none = many(0)
+    let outside = signed_row(p1 - q1)
+    // Blocks that differ little are smoothed further into them.
+    if e.outer && !e.is_simple {
+        let w = signed_row(outside + (q0 - p0) * many(3))
+        let flat = choose(there & !is_steep, w, none)
+        let (a, b, c) = (flat * many(27) + many(63) >> 7, flat * many(18) + many(63) >> 7, flat * many(9) + many(63) >> 7)
+        let near = choose(there & is_steep, w, none)
+        let (up, down) = (signed_row(near + many(4)) >> 3, signed_row(near + many(3)) >> 3)
+        v[1] = bytes_of(signed_row(p2 + c) + half)
+        v[2] = bytes_of(signed_row(p1 + b) + half)
+        v[3] = bytes_of(signed_row(p0 + a + down) + half)
+        v[4] = bytes_of(signed_row(q0 - a - up) + half)
+        v[5] = bytes_of(signed_row(q1 - b) + half)
+        v[6] = bytes_of(signed_row(q2 - c) + half)
+        return true
+    }
+    let by = choose(there, signed_row((if e.is_simple { outside } else { choose(is_steep, outside, none) }) + (q0 - p0) * many(3)), none)
+    let (up, down) = (signed_row(by + many(4)) >> 3, signed_row(by + many(3)) >> 3)
+    v[3] = bytes_of(signed_row(p0 + down) + half)
+    v[4] = bytes_of(signed_row(q0 - up) + half)
+    if e.is_simple { return true }
+    let more = choose(there & !is_steep, up + many(1) >> 1, none)
+    v[2] = bytes_of(signed_row(p1 + more) + half)
+    v[5] = bytes_of(signed_row(q1 - more) + half)
+    true
+}

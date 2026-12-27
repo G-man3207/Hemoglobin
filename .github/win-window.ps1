@@ -59,6 +59,8 @@ foreach ($start in 'first', 'again', 'last') {
 }
 "There are $((Get-ChildItem C:\Windows\Fonts -Include *.ttf, *.ttc, *.otf -Recurse).Count) fonts"
 "It is at $(place)"
+# A mouse that never went anywhere is none to Windows.
+hands move 500 500 by 1 1
 # The bar of the window lies over the page.
 hands key f9 wait 800; $said = [Hands]::Title() -split ' '; $at = @{}
 for ($i = 1; $i + 2 -lt $said.Count; $i += 3) { $at[$said[$i]] = @([int]$said[$i + 1], ([int]$said[$i + 2] + 81)) }
@@ -96,7 +98,7 @@ if (part Mouse) {
     hands click $at.link wait 800; title 'a link'; hands xbutton 1 wait 800; title 'back by the mouse'; hands xbutton 2 wait 800; title 'and forward'; hands key alt+left wait 800; title 'back by the key'
 }
 if (part Tabs) {
-    hands middle $at.link wait 1000; shot 'link-in-a-tab'; hands down 100 18 drag 160 300 wait 500; shot 'tab-on-its-way'; hands up 160 300 wait 1500; shot 'tab-as-window'; title 'a tab as a window'
+    hands middle $at.link wait 1000; shot 'link-in-a-tab'; hands down 320 18 drag 360 300 wait 500; shot 'tab-on-its-way'; hands up 360 300 wait 1500; shot 'tab-as-window'; title 'a tab as a window'
     hands key ctrl+w wait 1000; title 'and it is gone'; hands key ctrl+t wait 800 type 'example.com' wait 600; shot address; hands key escape wait 100 key ctrl+w wait 500; title 'after a tab came and went'
     hands key ctrl+n wait 2000; shot 'two-windows'; hands key ctrl+shift+w wait 1000; title 'after a window came and went'
 }
@@ -139,16 +141,22 @@ if (part Others) {
 }
 if (part Print) {
     # A printer that writes into a file.
-    $printed = 'C:\Users\Public\printed.pdf'
-    Add-PrinterPort $printed; Add-Printer 'Into a file' -DriverName 'Microsoft Print To PDF' -PortName $printed; (New-Object -ComObject WScript.Network).SetDefaultPrinter('Into a file')
-    hands key ctrl+p wait 3000; shot 'before-print'; hands key enter wait 5000; shot printed; "printed: $((Get-Item $printed).Length) bytes"; Copy-Item $printed out
+    $printed, $usual = 'C:\Users\Public\printed.pdf', (New-Object -ComObject WScript.Network)
+    Add-PrinterPort $printed; Add-Printer 'Into a file' -DriverName 'Microsoft Print To PDF' -PortName $printed; $usual.SetDefaultPrinter('Into a file')
+    hands key ctrl+p wait 3000; shot 'before-print'; hands key enter wait 700; shot prints; hands wait 6000; shot printed; "printed: $((Get-Item $printed).Length) bytes"; Copy-Item $printed out
+    # The one that everybody has asks for the name of a file, and the first time nobody gives it one.
+    $usual.SetDefaultPrinter('Microsoft Print to PDF'); $printed = "$PWD\out\second.pdf"
+    hands key ctrl+p wait 3000 key enter wait 3000; shot 'where-to'; hands key escape wait 1500; shot 'nowhere'; hands key enter wait 3000 type $printed key enter wait 8000; shot 'there'; "and: $((Get-Item $printed).Length) bytes"
 }
 if (part Window) {
     $was = place
-    hands down 500 18 drag 530 48 up 530 48 wait 500; "moved by 30, 30 from $was`: $(place)"
+    # So that its right edge and its lower one are on the screen.
+    hands down 500 18 drag 460 -2 up 460 -2 wait 500; "moved by -40, -20 from $was`: $(place)"
     hands click 600 18 2 wait 800; "double click on the bar: $(place)"; shot large; title large; hands click 600 18 2 wait 800; "and once more: $(place)"
     # What one pulls at lies around what one sees.
-    $r = [Hands]::Place(); hands down ($r.Width + 2) ($r.Height + 2) drag ($r.Width - 98) ($r.Height - 78) wait 100; shot pulls; hands up ($r.Width - 98) ($r.Height - 78) wait 600; "smaller: $(place)"; title resized; shot smaller
+    $r = [Hands]::Place(); $x, $y = ($r.Width + 2), ($r.Height + 2); hands down $x $y
+    foreach ($by in 40, 80, 120, 60, 100) { hands drag ($x - $by) ($y - $by); shot "pulled-by-$by" }
+    hands up ($x - 100) ($y - 100) wait 600; "smaller: $(place)"; title resized; shot smaller
     hands key f11 wait 1200; shot full; title 'full screen'; place; hands key f11 wait 1200; title 'no longer'; place
     $r = [Hands]::Place(); hands move ($r.Width - 69) 18 wait 1500; shot 'over-large-button'; hands click ($r.Width - 69) 18 wait 800; "by the button: $(place)"; $r = [Hands]::Place(); hands click ($r.Width - 69) 18 wait 800; "and back: $(place)"
     hands key alt+space wait 600; shot 'system-menu'; hands key escape right 500 18 wait 600; shot 'menu-of-bar'; hands key escape
@@ -178,7 +186,7 @@ if ([Environment]::OSVersion.Version.Build -lt 26100 -and (part Japanese)) {
 if (part End) {
     Get-CimInstance Win32_Process -Filter "Name='hemo.exe'" | Format-Table ProcessId, ParentProcessId, @{n='private MB';e={[int]($_.PrivatePageCount/1MB)}}, @{n='working MB';e={[int]($_.WorkingSetSize/1MB)}}, @{n='ms';e={($_.KernelModeTime + $_.UserModeTime)/1e4}}, CommandLine | Out-String -Width 200
     $r = [Hands]::Place(); hands click ($r.Width - 23) 18
-    if ($hemo.WaitForExit(5000)) { "ended by its button with status $($hemo.ExitCode)" } else { 'still there after its button' }
+    if ($hemo.WaitForExit(5000)) { "ended by its button with status $($hemo.ExitCode)" } else { 'still there after its button'; shot 'still-there' }
     Start-Sleep 1; "so many are left: $((Get-Process hemo -ErrorAction SilentlyContinue | Measure-Object).Count)"
 }
 Get-Content out\hemo.txt, out\hemo-errors.txt

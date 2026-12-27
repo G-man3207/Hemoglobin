@@ -86,13 +86,14 @@ priv fn Net.hop(n: Net, mut h: Hand, mut q: Quest, mut e: Entry) -> bool needs {
     n.note(h.tab, e)
     if q.seen_as is .Cors { check_cors(q, r.answer)? }
     let next = header(r.answer.headers, "location")
-    if next is .Some(address) && http.is_redirect(r.answer.status) {
+    if http.is_redirect(r.answer.status) && (next.is_some() || !(q.redirect is .Follow)) {
         // Nobody reads more of it than where it leads.
         if r.keep is .Some(k) { n.store(k.clone()) }
+        let address = next ?? ""
         match q.redirect {
             .Error => fail .Failed("The server sends us elsewhere, which this request doesn't allow")
             .Manual => {
-                n.note_lead(h, r.answer.status, address, q.to)
+                if next.is_some() { n.note_lead(h, r.answer.status, address, q.to) }
                 n.tell(mut h, .Head(page.Head { id: h.id, url: q.first.clone(), redirected: false, status: 0, status_text: "", headers: [], visibility: .OpaqueRedirect }))?
                 return false
             }
@@ -132,6 +133,8 @@ fn Quest.follow(mut q: Quest, address: str, a: Answer) fails { Error } {
     if !q.rules.all({ r => r.allows(to) }) { fail .Failed("The Content-Security-Policy of the page doesn't allow ${to.origin()}, where the server sends us") }
     if to.fragment.is_none() { to.fragment = q.to.fragment.clone() }
     let same = to.origin() == q.to.origin()
+    if !same { q.login = .None }
+    if q.streams && a.status != 303 { fail .Failed("The server sends us elsewhere, but what a stream gave can't be sent again") }
     if q.from is .Some(from) && !(q.mode is .Navigate) {
         let named = !to.username.is_empty() || !to.password.is_empty()
         if named && (q.seen_as is .Cors || q.mode is .Cors && !from.owns(to)) { fail .Failed("CORS: a redirect to an address with a password in it") }
@@ -182,7 +185,10 @@ fn Net.route(n: Net, mut q: Quest) needs { std.sys.Clock } fails { Error } {
     if q.mode is .Navigate || from.owns(q.to) && q.seen_as is .Basic { return }
     match q.mode {
         .SameOrigin => fail .Failed("${q.to.origin()} is another origin, which this request doesn't allow")
-        .NoCors => q.seen_as = .Opaque
+        .NoCors => {
+            if !(q.redirect is .Follow) { fail .Failed("A no-cors request to another origin has to follow redirects") }
+            q.seen_as = .Opaque
+        }
         _ => q.seen_as = .Cors
     }
 }
@@ -233,11 +239,15 @@ priv fn Net.ask(n: Net, mut h: Hand, mut q: Quest) -> Reply from {} needs { Outs
 
     // Who somebody is goes where their cookies go.
     let knows = reach.is_some() && !q.sets("Authorization")
-    let said = if knows { n.login_for(q, .None, "") } else { "" }
+    // Whom a script names counts instead of whoever is known, but goes out only once the server asks.
+    let named = std.mem.replace(mut q.login, .None)
+    let is_named = named.is_some()
+    let said = if knows && !is_named { n.login_for(q, .None, "") } else { "" }
     if !said.is_empty() { sent.push(("Authorization", said.clone())) }
     let (conn, a) = n.exchange(mut h, q, from.space, sent)?
     while knows && a.status == 401 && header(a.headers, "www-authenticate") is .Some(asked) {
-        let given = try n.show(mut h, q, HOLD_LOGIN, .Login(Told.of(q, a, protocol_of(conn))))
+        if move std.mem.replace(mut named, .None) is .Some((name, password)) { n.set_login(q.to.origin(), name, password) } else if is_named { break }
+        let given = if is_named { Result<Word, Error>.Ok(.Go) } else { try n.show(mut h, q, HOLD_LOGIN, .Login(Told.of(q, a, protocol_of(conn)))) }
         if given is .Ok(w) && w is .Answer { .. } {
             n.hang_up(move conn)
             let r = made_up(q.to).change(n, w)
@@ -263,6 +273,7 @@ priv fn Net.ask(n: Net, mut h: Hand, mut q: Quest) -> Reply from {} needs { Outs
         conn = move again
         a = b
     }
+    if is_named && a.status == 401 { n.forget_logins(q.to.origin()) }
     if reach.is_some() { n.take_cookies(q, a, now) }
     // Cookies that came with that go, too.
     if reach.is_some() && n.clear_site(q, a, owner) { forgets = true }
@@ -494,9 +505,9 @@ priv fn Net.deliver(n: Net, mut h: Hand, q: Quest, mut r: Reply, mut e: Entry) n
     if q.seen_as is .Opaque {
         check_resource_policy(q, a)?
         // Where the redirects led to and what the server said is none of the page's business, except for the encoding of
-        // text that it gets, and where addresses in a stylesheet start from.
+        // text that it gets, where the pictures of a camera end, and where addresses in a stylesheet start from.
         let good = a.status >= 200 && a.status < 300
-        let headers: Vec<(str, str)> = if q.purpose is .Script | .Style { [("content-type", header(a.headers, "content-type") ?? ""), ("referrer-policy", header(a.headers, "referrer-policy") ?? "")] } else { [] }
+        let headers: Vec<(str, str)> = if q.purpose is .Script | .Style { [("content-type", header(a.headers, "content-type") ?? ""), ("referrer-policy", header(a.headers, "referrer-policy") ?? "")] } else if e.kind == page.MIXED { [("content-type", header(a.headers, "content-type") ?? "")] } else { [] }
         head = page.Head { url: if q.purpose is .Style { head.url } else { q.first.clone() }, redirected: false, status: if good { 200 } else { 404 }, status_text: "", headers, ..head }
         if q.purpose is .Fetch | .Other {
             // Scripts can't read a byte of it.
@@ -509,7 +520,13 @@ priv fn Net.deliver(n: Net, mut h: Hand, q: Quest, mut r: Reply, mut e: Entry) n
             ended = piece.is_empty()
             start.push_bytes(piece)
         }
-        if is_data(a, start, q.purpose) { fail .Failed("This is data of ${q.to.origin()}, not ${article(q.purpose)}") }
+        // How a later part of a film begins says nothing: what was before it does.
+        let is_later = q.purpose is .Media && a.status == 206 && !(head.part is .Some((0, _)))
+        let address = q.to.without_fragment()
+        let is_known = is_later && q.from is .Some(d) && d.films.contains(address)
+        let begins: Vec<u8> = if is_later { [0] } else { start.clone() }
+        if !is_known && is_data(a, begins, q.purpose) { fail .Failed("This is data of ${q.to.origin()}, not ${article(q.purpose)}") }
+        if q.purpose is .Media && !is_later { n.note_given(h.tab, address, true) }
     }
     if !q.integrity.is_empty() {
         if q.seen_as is .Opaque { fail .Failed("Only a CORS request can check the integrity of something from another origin") }
@@ -522,7 +539,7 @@ priv fn Net.deliver(n: Net, mut h: Hand, q: Quest, mut r: Reply, mut e: Entry) n
         }
         if !matches_integrity(start, q.integrity) { fail .Failed("This is not what the page expects (integrity)") }
     }
-    if e.kind == "text/event-stream" {
+    if e.kind == "text/event-stream" || e.kind == page.MIXED {
         r.patience = FOREVER
         n.is_lasting(h.key)
     }
@@ -534,7 +551,7 @@ priv fn Net.deliver(n: Net, mut h: Hand, q: Quest, mut r: Reply, mut e: Entry) n
         n.set_document(h.tab, d)
     }
     if q.is_worker && q.from is .Some(d) { n.set_document(h.tab, Document { url: q.to.clone(), first: .None, policy: policy_of(a), ..d.clone() }) }
-    if q.purpose is .Style { n.note_sheet(h.tab, head.url) }
+    if q.purpose is .Style { n.note_given(h.tab, head.url, false) }
     n.tell(mut h, .Head(move head))?
     let kept: Vec<u8> = []
     // For the log: what scripts got, and why something failed.

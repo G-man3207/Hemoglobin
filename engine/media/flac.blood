@@ -1,0 +1,421 @@
+namespace media
+
+// FLAC (RFC 9639): sound that comes back exactly as it was. Each frame is for itself, and doesn't say how long it is.
+
+/// What a file says of all its sound: 34 bytes in front of it.
+@derive(Copy)
+struct FlacInfo {
+    rate: u32
+    channels: u32
+    bits: u32
+    /// How many samples there are, or 0 when nobody knew.
+    all: u64
+}
+
+fn FlacInfo.of(b: [u8]) -> Option<FlacInfo> {
+    if b.len < 18 { return .None }
+    let x = std.bytes.load_u64_be(b, 10)
+    let i = FlacInfo { rate: (x >> 44).to_u32(), channels: (x >> 41 & 7).to_u32() + 1, bits: (x >> 36 & 31).to_u32() + 1, all: x & 0xF_FFFF_FFFF }
+    if i.rate == 0 { .None } else { .Some(i) }
+}
+
+/// Those 34 bytes, out of what other kinds of files have in front of a track.
+fn flac_setup(b: [u8]) -> Vec<u8> { if b.len >= 42 && b[4] & 127 == 0 { b[8..42].to_vec() } else { [] } }
+
+/// What a frame says of itself.
+@derive(Copy)
+struct FlacHead {
+    /// In bytes.
+    size: u64
+    samples: u64
+    rate: u32
+    channels: u32
+    bits: u32
+    /// Two channels say how they differ: the second one (8), the first one (9), or both (10).
+    way: u8
+    /// Of the frame, or of its first sample.
+    number: u64
+}
+
+/// The head of the frame that begins with these bytes, if one does.
+fn flac_head(b: [u8], i: FlacInfo) -> Option<FlacHead> {
+    if b.len < 7 || b[0] != 255 || b[1] & 0xFE != 0xF8 || b[3] & 1 != 0 { return .None }
+    let (samples, rate, channels, bits) = (b[2] >> 4, b[2] & 15, b[3] >> 4, b[3] >> 1 & 7)
+    if samples == 0 || rate == 15 || channels > 10 || bits == 3 { return .None }
+    // The number is packed as characters are in UTF-8, but can be longer.
+    let more = (b[4] ^ 255).leading_zeros().to_u64()
+    if more is 1 | 8 { return .None }
+    let number = b[4].to_u64() & 127 >> more
+    let at: u64 = 5
+    while at < 4 + more {
+        if at == b.len || b[at] >> 6 != 2 { return .None }
+        number = number << 6 | (b[at] & 63).to_u64()
+        at += 1
+    }
+    // The longest that can still follow.
+    if b.len < at + 5 { return .None }
+    let count = match samples {
+        1 => 192u64
+        2 | 3 | 4 | 5 => 144 << samples.to_u64()
+        6 => b[at].to_u64() + 1
+        7 => std.bytes.load_u16_be(b, at).to_u64() + 1
+        _ => 1 << samples.to_u64()
+    }
+    at += match samples { 6 => 1, 7 => 2, _ => 0 }
+    let hertz = match rate { 0 => i.rate, 12 => b[at].to_u32() * 1000, 13 => std.bytes.load_u16_be(b, at).to_u32(), 14 => std.bytes.load_u16_be(b, at).to_u32() * 10, _ => FLAC_RATES[rate.to_u64()] }
+    at += match rate { 12 => 1, 13 | 14 => 2, _ => 0 }
+    let check: u8 = 0
+    for x in b[..at] {
+        check = check ^ x
+        for _ in 0..8 { check = if check > 127 { (check & 127) << 1 ^ 7 } else { check << 1 } }
+    }
+    if check != b[at] || hertz == 0 { return .None }
+    .Some(FlacHead {
+        size: at + 1, samples: count, rate: hertz, channels: if channels > 7 { 2 } else { channels.to_u32() + 1 }, bits: if bits == 0 { i.bits } else { FLAC_BITS[bits.to_u64()] },
+        way: if channels > 7 { channels } else { 0 }, number,
+    })
+}
+
+priv const FLAC_RATES: [u32; 12] = [0, 88200, 176400, 192000, 8000, 16000, 22050, 24000, 32000, 44100, 48000, 96000]
+priv const FLAC_BITS: [u32; 8] = [0, 8, 12, 0, 16, 20, 24, 32]
+
+// --- Unpacking ----------------------------------------------------------------------------------
+
+pub struct Flac {
+    priv info: FlacInfo
+    pub channels: u32
+}
+
+/// `setup`: the 34 bytes, or the first 18 of them.
+pub fn Flac.new(setup: [u8]) -> Flac fails { Broken } {
+    let info = FlacInfo.of(setup) ?? fail Broken { why: "FLAC without what it says of itself" }
+    Flac { info, channels: info.channels }
+}
+
+/// Unpacks a frame: numbers from -1 to 1 for each channel, in turns.
+@overflow(wrap)
+pub fn Flac.push(mut f: Flac, data: [u8]) -> Vec<f32> fails { Broken } {
+    let h = flac_head(data, f.info) ?? fail Broken { why: "a frame without a head" }
+    // Bits are read by eight bytes at a time.
+    let bytes = data.to_vec()
+    for _ in 0..16 { bytes.push(0) }
+    let b = FlacBits { at: h.size * 8, end: data.len * 8 }
+    let all: Vec<Vec<i64>> = []
+    for c in 0..h.channels {
+        // How two channels differ takes a bit more.
+        let more: u64 = if h.way == 9 && c == 0 || h.way is 8 | 10 && c == 1 { 1 } else { 0 }
+        all.push(read_flac_channel(mut b, bytes, h.samples, h.bits.to_u64() + more)?)
+    }
+    for i in 0..if h.way == 0 { 0 } else { h.samples } {
+        let (x, y) = (all[0][i], all[1][i])
+        match h.way {
+            8 => { all[1][i] = x - y }
+            9 => { all[0][i] = x + y }
+            _ => {
+                let sum = x * 2 | y & 1
+                all[0][i] = sum + y >> 1
+                all[1][i] = sum - y >> 1
+            }
+        }
+    }
+    f.channels = h.channels
+    let low = 1.0 / (1u64 << h.bits.to_u64() - 1).to_f64()
+    // `level` for 16 bits, which those with less become.
+    let high = if h.bits > 16 { low } else { low * 32768.0 / 32767.0 }
+    let out: Vec<f32> = Vec.with_capacity(h.samples * h.channels.to_u64())
+    for i in 0..h.samples { for c in 0..all.len() { out.push((all[c][i].to_f64() * if all[c][i] > 0 { high } else { low }).to_f32()) } }
+    out
+}
+
+@derive(Copy)
+priv struct FlacBits {
+    at: u64
+    end: u64
+}
+
+/// The next `n` bits, which are no more than 57.
+@inline
+@overflow(wrap)
+priv fn FlacBits.take(mut b: FlacBits, data: [u8], n: u64) -> u64 {
+    if n == 0 || b.at >= b.end {
+        b.at += n
+        return 0
+    }
+    let x = std.bytes.load_u64_be(data, b.at >> 3) << (b.at & 7) >> 64 - n
+    b.at += n
+    x
+}
+
+/// The same with a sign.
+@inline
+@overflow(wrap)
+priv fn FlacBits.signed(mut b: FlacBits, data: [u8], n: u64) -> i64 {
+    let x = b.take(data, n)
+    if n > 0 && x >> n - 1 != 0 { x.to_i64() - (1i64 << n.to_i64()) } else { x.to_i64() }
+}
+
+/// How many zeros come before the next one.
+@inline
+@overflow(wrap)
+priv fn FlacBits.zeros(mut b: FlacBits, data: [u8]) -> u64 {
+    let n: u64 = 0
+    while b.at < b.end {
+        let x = std.bytes.load_u64_be(data, b.at >> 3) << (b.at & 7)
+        let k = std.num.min(x.leading_zeros(), 56)
+        n += k
+        b.at += k
+        if k < 56 {
+            b.at += 1
+            return n
+        }
+    }
+    n
+}
+
+/// Reads the samples of a channel: section 9.2.
+@overflow(wrap)
+priv fn read_flac_channel(mut b: FlacBits, data: [u8], n: u64, bits: u64) -> Vec<i64> fails { Broken } {
+    let kind = b.take(data, 7)
+    let empty = if b.take(data, 1) != 0 { b.zeros(data) + 1 } else { 0 }
+    if empty >= bits { fail Broken { why: "samples without bits" } }
+    let bits = bits - empty
+    let out: Vec<i64> = Vec.with_capacity(n)
+    let (order, factors, shift) = (0u64, [0i64; 32], 0i64)
+    match kind {
+        0 => { out = Vec.filled(n, b.signed(data, bits)) }
+        1 => { for _ in 0..n { out.push(b.signed(data, bits)) } }
+        8 | 9 | 10 | 11 | 12 => {
+            order = kind - 8
+            for i in 0..4 { factors[i] = FLAC_FIXED[order][i] }
+        }
+        _ if kind > 31 && kind < 64 => { order = kind - 31 }
+        _ => fail Broken { why: "a channel of an unknown kind" }
+    }
+    if kind > 1 {
+        if order > n { fail Broken { why: "a frame that is too short" } }
+        for _ in 0..order { out.push(b.signed(data, bits)) }
+        if kind > 31 {
+            let size = b.take(data, 4) + 1
+            shift = b.signed(data, 5)
+            if size == 16 || shift < 0 { fail Broken { why: "a guess that is none" } }
+            for i in 0..order { factors[i] = b.signed(data, size) }
+        }
+        read_flac_rest(mut b, data, n, order, mut out)?
+        // Each is what those before it let one expect, and what is said about that.
+        for i in order..n {
+            let sum: i64 = 0
+            for k in 0..order { sum += factors[k] * out[i - 1 - k] }
+            out[i] += sum >> shift
+        }
+    }
+    if b.at > b.end { fail Broken { why: "a frame that is cut off" } }
+    if empty > 0 { for x in mut out { x = x << empty.to_i64() } }
+    out
+}
+
+/// What the sample before counts, the one before that, and so on.
+priv const FLAC_FIXED: [[i64; 4]; 5] = [[0, 0, 0, 0], [1, 0, 0, 0], [2, -1, 0, 0], [3, -3, 1, 0], [4, -6, 4, -1]]
+
+/// Reads how the samples behind the first `order` differ from what one expects: section 9.2.7.
+@overflow(wrap)
+priv fn read_flac_rest(mut b: FlacBits, data: [u8], n: u64, order: u64, mut out: Vec<i64>) fails { Broken } {
+    let wide = b.take(data, 2) + 4
+    let log = b.take(data, 4)
+    if wide > 5 || n & (1 << log) - 1 != 0 || n >> log < order { fail Broken { why: "a frame in parts that don't fit" } }
+    for part in 0..1u64 << log {
+        let count = (n >> log) - (if part == 0 { order } else { 0 })
+        let k = b.take(data, wide)
+        if k == (1 << wide) - 1 {
+            let size = b.take(data, 5)
+            for _ in 0..count { out.push(b.signed(data, size)) }
+        } else {
+            for _ in 0..count {
+                let x = b.zeros(data) << k | b.take(data, k)
+                out.push((x >> 1).to_i64() ^ -((x & 1).to_i64()))
+            }
+        }
+        if b.at > b.end { fail Broken { why: "a frame that is cut off" } }
+    }
+}
+
+// --- Files --------------------------------------------------------------------------------------
+
+/// A file that comes in pieces.
+pub struct FlacFile {
+    pub tracks: Vec<Track>
+    /// In seconds, or 0 when nobody knows.
+    pub duration: f64
+    /// Of the file, or 0.
+    priv size: u64
+    /// The bytes that are still of use, and where in the file the first of them is.
+    priv held: Vec<u8>
+    priv start: u64
+    priv info: Option<FlacInfo>
+    /// Where the next block in front of the sound begins, and then the sound itself.
+    priv first: u64
+    /// Samples, and where their frames begin behind `first`.
+    priv points: Vec<(u64, u64)>
+    /// How many samples each frame has if frames are numbered, or 1 if samples are.
+    priv block: u64
+    /// Whether what is held begins with a frame, and up to where no other one begins in it.
+    priv is_frame: bool
+    priv seen: u64
+    /// The number of the next sample, once that is known.
+    priv place: Option<u64>
+    /// The time that a jump goes to, until it got there, and how often it may still come down too late.
+    priv jump: Option<(f64, u32)>
+}
+
+/// `size` is that of the whole file, or 0.
+pub fn FlacFile.new(size: u64) -> FlacFile {
+    FlacFile { tracks: [], duration: 0.0, size, held: [], start: 0, info: .None, first: 0, points: [], block: 1, is_frame: true, seen: 0, place: .Some(0), jump: .None }
+}
+
+/// No frame is longer than this: 65,535 samples of 8 channels with 32 bits.
+priv const MOST_FLAC: u64 = 2_200_000
+
+/// Where in the file it goes on, or `None` at its end.
+pub fn FlacFile.wants(f: FlacFile) -> Option<u64> {
+    let at = f.start + f.held.len()
+    if f.size > 0 && at >= f.size { .None } else { .Some(at) }
+}
+
+/// Lets go of what is before a place in the file, which may not be there yet.
+priv fn FlacFile.drop_before(mut f: FlacFile, at: u64) {
+    let n = at - f.start
+    f.held = if n < f.held.len() { f.held.slice(n, f.held.len()) } else { [] }
+    f.start = at
+    f.seen = 0
+}
+
+/// Takes bytes from the place `at` in the file, and answers the samples that are complete with them.
+pub fn FlacFile.feed(mut f: FlacFile, at: u64, bytes: [u8]) -> Vec<Sample> fails { Broken } {
+    hold_bytes(mut f.held, mut f.start, at, bytes)?
+    if f.tracks.is_empty() && !f.read_heads()? { return [] }
+    let info = f.info ?? return []
+    let out: Vec<Sample> = []
+    let (all, i) = (std.mem.take(mut f.held), 0u64)
+    while f.next_frame(info, all.view_of()[i..]) is .Some((head, size)) {
+        let begins = f.start
+        f.start += size
+        f.seen = 0
+        i += size
+        let h = head ?? continue
+        let place = f.place ?? h.number * f.block
+        let time = place.to_f64() / info.rate.to_f64()
+        if f.jump is .Some((goal, tries)) {
+            if time > goal && begins > f.first {
+                // Too far. The bytes between, and as many again.
+                let share = if tries == 0 { 1.0 } else { ((time - goal + 0.5) * 2.0 / (time + 0.5)).min(1.0) }
+                f.go(f.first + ((begins - f.first).to_f64() * (1.0 - share)).to_u64())
+                f.jump = .Some((goal, tries.saturating_sub(1)))
+                return []
+            }
+            f.jump = .None
+        }
+        out.push(Sample { track: 0, time, decode: time, lasts: h.samples.to_f64() / info.rate.to_f64(), is_key: true, data: all.slice(i - size, i) })
+        f.place = .Some(place + h.samples)
+    }
+    f.held = all.slice(i, all.len())
+    out
+}
+
+/// Reads the blocks in front of the sound. Answers whether that was all of them.
+priv fn FlacFile.read_heads(mut f: FlacFile) -> bool fails { Broken } {
+    if f.first == 0 { f.first = 4 }
+    loop {
+        // Pictures in between can be large, and nobody needs them.
+        if f.first < f.start { fail Broken { why: "a file with a hole in it" } }
+        f.drop_before(f.first)
+        if f.held.len() < 4 { return false }
+        let (kind, size) = (f.held[0] & 127, (std.bytes.load_u32_be(f.held, 0) & 0xFF_FFFF).to_u64())
+        if kind == 127 { fail Broken { why: "FLAC without sound" } }
+        if kind is 0 | 3 {
+            if f.held.len() < 4 + size { return false }
+            let b = f.held.slice(4, 4 + size)
+            if kind == 0 && f.info.is_none() {
+                f.info = FlacInfo.of(b)
+                // The least and the most that a frame has.
+                if f.info.is_some() && std.bytes.load_u16_be(b, 0) == std.bytes.load_u16_be(b, 2) { f.block = std.bytes.load_u16_be(b, 0).to_u64() }
+            }
+            if kind == 3 {
+                for i in 0..size / 18 {
+                    let (sample, at) = (std.bytes.load_u64_be(b, i * 18), std.bytes.load_u64_be(b, i * 18 + 8))
+                    let (last, _) = if f.points.is_empty() { (0u64, 0u64) } else { f.points[f.points.len() - 1] }
+                    if sample > last && at < MAX_PLACE && sample < MAX_PLACE { f.points.push((sample, at)) }
+                }
+            }
+        }
+        let is_last = f.held[0] > 127
+        f.first += 4 + size
+        if !is_last { continue }
+        let info = f.info ?? fail Broken { why: "FLAC without what it says of itself" }
+        f.drop_before(f.first)
+        f.duration = info.all.to_f64() / info.rate.to_f64()
+        f.tracks.push(flac_track(info, f.duration))
+        return true
+    }
+}
+
+fn flac_track(i: FlacInfo, duration: f64) -> Track {
+    let setup: Vec<u8> = Vec.filled(10, 0)
+    setup.push_u64_be(i.rate.to_u64() << 44 | (i.channels - 1).to_u64() << 41 | (i.bits - 1).to_u64() << 36 | i.all)
+    Track { id: 1, codec: .Flac, name: "flac", is_video: false, width: 0, height: 0, aspect: 1.0, turn: 0, rate: i.rate, channels: i.channels, setup, duration, language: "" }
+}
+
+/// How many of the next bytes belong together, with the head of the frame that they are, if they are one. `None` if that takes more bytes.
+// shortcut: without the size of the file its last frame is lost, tell `feed` of the end when that matters
+priv fn FlacFile.next_frame(mut f: FlacFile, info: FlacInfo, b: [u8]) -> Option<(Option<FlacHead>, u64)> {
+    let is_end = f.size > 0 && f.start + b.len >= f.size
+    // The last frame can be shorter than the longest head.
+    let least: u64 = if is_end { 7 } else { 17 }
+    let i = f.seen
+    if !f.is_frame {
+        // After a jump, and where something is broken.
+        while i + least <= b.len && !(b[i] == 255 && flac_head(b[i..], info) is .Some(h) && (h.rate, h.channels, h.bits) == (info.rate, info.channels, info.bits)) { i += 1 }
+        f.is_frame = i + least <= b.len
+        return if f.is_frame || i > 0 { .Some((.None, i)) } else { .None }
+    }
+    if b.len < least { return .None }
+    if flac_head(b, info) is .Some(h) {
+        // It ends where another one begins that has the number after its own, and says the same of the sound.
+        i = std.num.max(i, h.size)
+        while i + least <= b.len {
+            if b[i] == 255 && (b[i + 2] ^ b[2] | b[i + 3] ^ b[3]) & 15 == 0 && flac_head(b[i..], info) is .Some(next) && (next.number == h.number + 1 || next.number == h.number + h.samples) {
+                // Old files number samples without saying so.
+                f.block = if next.number == h.number + 1 { h.samples } else { 1 }
+                return .Some((.Some(h), i))
+            }
+            i += 1
+        }
+        if is_end { return .Some((.Some(h), b.len)) }
+        f.seen = i
+        if b.len < MOST_FLAC { return .None }
+    }
+    f.is_frame = false
+    .Some((.None, 1))
+}
+
+priv fn FlacFile.go(mut f: FlacFile, at: u64) {
+    f.held = []
+    f.start = at
+    f.seen = 0
+    f.is_frame = at == f.first
+    f.place = if at == f.first { .Some(0) } else { .None }
+}
+
+/// Goes to a time, or a bit before it. Answers `false` before it is known what there is.
+pub fn FlacFile.seek(mut f: FlacFile, time: f64) -> bool {
+    let info = f.info ?? return false
+    if f.tracks.is_empty() { return false }
+    let goal = ((time - 0.3).max(0.0) * info.rate.to_f64()).min(1e15).to_u64()
+    // Between the two points around it the bytes are spread as evenly as one can tell.
+    let (a, b) = ((0u64, 0u64), ((f.duration * info.rate.to_f64()).to_u64(), f.size.saturating_sub(f.first)))
+    for p in f.points { if p.0 <= goal { a = p } else if p.0 < b.0 || b.0 == 0 { b = p } }
+    let at = if b.0 <= a.0 || b.1 <= a.1 { a.1 } else { a.1 + ((b.1 - a.1).to_f64() * ((goal - a.0).to_f64() / (b.0 - a.0).to_f64()).min(1.0)).to_u64() }
+    // At the very end there would be nothing to find.
+    let rest = f.size.saturating_sub(f.first)
+    f.go(f.first + if rest > 0 { std.num.min(at, rest.saturating_sub(65536)) } else { a.1 })
+    f.jump = .Some((time, 9))
+    true
+}

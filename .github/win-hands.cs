@@ -90,10 +90,10 @@ public static class Hands {
     [DllImport("user32")] static extern bool GetCursorInfo(ref Arrow a);
     [DllImport("user32")] static extern bool GetIconInfo(IntPtr i, out Shape s);
     [DllImport("user32")] static extern bool DrawIconEx(IntPtr dc, int x, int y, IntPtr i, int w, int h, int step, IntPtr brush, int how);
-    /// Copies of the screen come without it.
+    /// Copies of the screen come without it, and Windows hides it as long as there is no mouse but only fingers.
     static void Pointer(Graphics g) {
         var a = new Arrow { size = Marshal.SizeOf(typeof(Arrow)) }; Shape s;
-        if (!GetCursorInfo(ref a) || a.flags != 1 || !GetIconInfo(a.shape, out s)) return;
+        if (!GetCursorInfo(ref a) || a.flags == 0 || !GetIconInfo(a.shape, out s)) return;
         var dc = g.GetHdc(); DrawIconEx(dc, a.x - s.x, a.y - s.y, a.shape, 0, 0, 0, IntPtr.Zero, 3); g.ReleaseHdc(dc);
     }
 

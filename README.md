@@ -100,7 +100,7 @@ What you go back to every day can stay at the side. Drag a tab up there, or take
 
 Work, home and a journey can each have a space: a name, a colour, pinned tabs and tabs of today of its own. The `+` at the bottom of the side makes one, and a dot stands there for each. Click on it, press `Ctrl+Alt+Left` or `Ctrl+Alt+Right`, or push the side with two fingers. A tab goes to another space from its menu, or when you let go of it on a dot. A space can keep its sign-ins to itself: websites don't know you there from the others, so you can be in two accounts of the same website at once. You choose that when you make it. Favourites are in all spaces.
 
-Two, three or four pages can stand side by side in one window. Drag a tab to the left or the right of the page, take "Side by side with this page" from its menu, or "Open link side by side" from that of a link. They are one row in the list, and come and go together. The one that you click in has a frame and the keyboard, and the line between two of them can be pulled. "Alone again" in the menu of the row takes one out.
+Two, three or four pages can stand side by side in one window. Drag a tab to the left or the right of the page, take "Side by side with this page" from its menu, or "Open link side by side" from that of a link. They are one row in the list, and come and go together. The one that you click in has a frame and the keyboard, and the line between two of them can be pulled. "Alone again" in the menu of the row takes one out. The tab of an agent can stand there as well: drag its row there, or take "Show beside this page" from its menu, and you read on while you see what it does.
 
 `Ctrl+T` doesn't open an empty tab there. It asks in the middle of the window where to go. As you type it finds open tabs, what is pinned, bookmarks and the history, and what the browser can do, by its name: "Downloads", "Print", "Dark mode". `Ctrl+L` is the same for the address of the tab that you are in. `Enter` opens what is chosen, and `Escape` leaves everything as it was.
 
@@ -108,7 +108,7 @@ Your spaces, favourites, pinned tabs and folders from Arc can come along. An emp
 
 A misspelled word gets a red line while you write, in your own languages and that of the page. The right button offers what you may have meant, and "Add to dictionary" makes it right. The dictionaries are those of your system. On Linux that is the package `hunspell-sv` for Swedish, and so on. The keys for play and pause, the button on your headphones and the media controls of your desktop work for what plays in a tab, and the screen stays on while a film runs. If links in other programs shall open here, "About" can see to that. There you can also have each of those open in a small window: look at it and close it, or "Move to my tabs" keeps it.
 
-On Linux and Windows a website can use your camera and your microphone, once you allow it for that website. As long as it does, its tab and the toolbar have a red sign, and a click on that one stops it. Calls go from browser to browser, or over a server as in Jitsi, LiveKit and whatever is built on mediasoup, with sound, pictures and messages. Others hear Opus and see VP8 of you, and you see VP8, VP9 and H.264 of them. Without the camera or the microphone you still hear and see the others.
+On Linux a website can use your camera and your microphone, once you allow it for that website. As long as it does, its tab and the toolbar have a red sign, and a click on that one stops it.
 
 Hemoglobin leaves out what websites want from companies that show ads or follow people from one website to the next. "Block ads and trackers" in the menu turns that off. On 58 news sites, shops and forums whose question about cookies got a yes, the page in the middle then asks for 178 files instead of 384, is through after 2.5 seconds instead of 7.3, and takes 344 MB instead of 679. Many of the empty places that ads leave behind close, too. Some websites ask you to allow their ads again: "Allow ads on" with the name of the website, in the menu, does that for this one alone. The button at the front of the address says how many requests were left out. Which companies these are stands in [`quiet_names.blood`](quiet_names.blood), a list of our own: we looked at whom 1,240 websites ask. Agents and test suites see websites as they are, with all of it.
 
@@ -173,19 +173,19 @@ Two to use and to learn from are in `plugin/examples`. `others` adds `hemo other
 
 - **One process per document.** A page runs in a process that can't open files, connect to anything or start programs: after it starts, the kernel refuses all of that. It only exchanges messages with the browser process, and `engine/page/protocol.blood` is all it can say. Workers and frames of other websites get processes of their own; frames of the same website share one, as their scripts reach into each other.
 - **The browser process trusts no page.** Cookies, origins, CORS and storage are enforced there, by what it knows itself.
+- **What others keep in a page stays there.** A chat or a film from another website has cookies and storage for this one website only, so nobody can follow you with them from one website to the next.
 - **On a Mac the window is locked in, too.** It is in a process of its own, with much of the system's code around it. That process can't read your files or write any, reach the network, start programs or use the camera.
 - **The engine can't reach the system either.** The package `engine` has no capabilities, and the compiler checks that.
 - **No JIT**, so no memory is ever both written by a page and run as code.
 - Some servers forget to send a certificate between their own and the root. Then the browser asks the address that their certificate names for it, as Chrome does: over plain HTTP and without cookies. What comes only counts if the whole chain holds with it.
 - The interface of the window is itself a page, drawn by the engine.
-- The user agent is that of Chrome with `Hemoglobin/0.1` in the first brackets: many sites turn away names they don't know, or send them old fonts. `navigator.vendor` and `productSub` are what the HTML standard asks of browsers with such a name. Nothing else pretends to be Chrome.
+- The user agent is that of Chrome with `Hemoglobin/` and its version in the first brackets: many sites turn away names they don't know, or send them old fonts. `navigator.vendor` and `productSub` are what the HTML standard asks of browsers with such a name. Nothing else pretends to be Chrome.
 
 ## What it lacks
 
 - Extensions of other browsers.
 - A graphics card: WebGL is drawn by the processor, in the process of the page.
-- The camera and the microphone on a Mac, and films with copy protection.
-- In calls: showing others your screen, encryption on top of that of the connection, AV1, and pictures of you in anything but VP8.
+- Sound and pictures in calls (WebRTC has its data channels), the camera and the microphone on a Mac or on Windows, and films with copy protection.
 - More than one core for programs with threads. Workers can share memory with their page, in WebAssembly as well, if the website keeps itself apart from others as Chrome wants it (`Cross-Origin-Opener-Policy` and `Cross-Origin-Embedder-Policy`), but such workers take turns with it in one process. Other workers run at the same time.
 - Dates before the time zones of today: `Temporal` and `Intl` know only the rules that hold now, and `Temporal` no calendars but `iso8601`, `gregory`, `buddhist` and `persian`.
 - In PDF files: filling in forms.

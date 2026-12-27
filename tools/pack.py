@@ -68,7 +68,8 @@ def trained(folder):
 
 def built(folder):
     """A release build. That for Linux has its relocations unpacked, as only glibc 2.36 and later can read them otherwise, and has in it what
-    it needs of libgcc, as that is from GCC 12. Its constants stay where they are used: the loop of the interpreter has no registers for them."""
+    it needs of libgcc, as that is from GCC 12. Its constants stay where they are used: the loop of the interpreter has no registers for them. And
+    what runs one after the other stands closer together than clang places it by itself, which takes a tenth of all jumps away."""
     hemo, options = folder / ('hemo.exe' if WINDOWS else 'hemo'), {}
     if not MAC and not WINDOWS:
         options['BLOOD_CC'] = str(clang_for_all(folder))
@@ -81,7 +82,7 @@ def clang_for_all(folder):
     # Of two such options the linker follows the last.
     clang.write_text('''#!/bin/sh
 case " $* " in *" -c "*) exec clang "$@";; esac
-exec clang "$@" -static-libgcc -Wl,-z,nopack-relative-relocs -Wl,-mllvm,-disable-constant-hoisting
+exec clang "$@" -static-libgcc -Wl,-z,nopack-relative-relocs -Wl,-mllvm,-disable-constant-hoisting -Wl,-mllvm,-enable-ext-tsp-block-placement
 ''')
     clang.chmod(0o755)
     return clang

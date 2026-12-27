@@ -27,7 +27,7 @@ public static class Way {
     static IntPtr session;
     public static string For(string url, string script) {
         if (session == IntPtr.Zero) session = WinHttpOpen("hemo", 1, null, null, 0);
-        var a = script == null ? new Auto { flags = 1, detect = 3 } : new Auto { flags = 2, script = Marshal.StringToHGlobalUni(script) }; Info i; var t = Stopwatch.StartNew();
+        var a = string.IsNullOrEmpty(script) ? new Auto { flags = 1, detect = 3 } : new Auto { flags = 2, script = Marshal.StringToHGlobalUni(script) }; Info i; var t = Stopwatch.StartNew();
         bool ok = WinHttpGetProxyForUrl(session, url, ref a, out i); int e = Marshal.GetLastWin32Error(); double ms = t.Elapsed.TotalMilliseconds;
         return ok ? string.Format("{0}: kind {1}, {2} ({3:0.00} ms)", url, i.kind, Text(i.proxy), ms) : string.Format("{0}: failed {1} ({2:0.00} ms)", url, e, ms);
     }

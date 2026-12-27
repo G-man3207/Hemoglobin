@@ -32,11 +32,12 @@ RUNTIME = f'https://github.com/AppImage/type2-runtime/releases/download/20251108
 SHA256 = {'x86_64': '2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d', 'aarch64': '00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444'}.get(CPU)
 # The first version of glibc for it, and what the loader looks for in its place.
 OLDEST = {'x86_64': (b'GLIBC_2.2.5\0', 0x09691A75), 'aarch64': (b'GLIBC_2.17\0', 0x06969197)}.get(CPU)
-# What tools/train.py found out about the program, so that clang can put what runs all the time together. For clang 18, which these machines have.
-PROFILE = 'https://github.com/G-man3207/Hemoglobin/releases/download/profile-3/'
+# What tools/train.py found out about the program, so that clang can put what runs all the time together. An older clang than this can't read it.
+CLANG = 20
+PROFILE = 'https://github.com/G-man3207/Hemoglobin/releases/download/profile-4/'
 PROFILES = {
-    'hemo-linux-x86_64.profdata.xz': '27e49a5253ed6f733ca2344b71cfcdba6b52a58df14a706f4e2a6db50f7de51e',
-    'hemo-linux-aarch64.profdata.xz': 'c0a7a43cc929a3dbe37246168451361e0f49d18a7806dc5b8eddfe320d737414',
+    'hemo-linux-x86_64.profdata.xz': '5e138f1a2fd535eec5660e611026a02d6b0a0f3d31529849f093bea708ef0b4a',
+    'hemo-linux-aarch64.profdata.xz': 'b3f4411062e84e4be49936074bb92266b64ebfee4851659d88dad3ab9623260e',
 }
 HERE = pathlib.Path(__file__).resolve().parent.parent
 SHARE = pathlib.Path('usr/share')
@@ -54,6 +55,10 @@ def trained(folder):
     """The options for a build with a profile. Without one the program does the same, only slower."""
     name = f'hemo-{platform.system()}-{CPU}.profdata.xz'.lower()
     if not PROFILES.get(name):
+        return []
+    here = int(re.search(r'version (\d+)', subprocess.run(['clang', '--version'], check=True, capture_output=True, text=True).stdout)[1])
+    if here < CLANG:
+        print(f'Building without a profile: that takes clang {CLANG}, and this is {here}')
         return []
     try:
         data = urllib.request.urlopen(PROFILE + name).read()

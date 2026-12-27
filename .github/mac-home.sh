@@ -53,25 +53,34 @@ echo '<!doctype html><title>Drag</title><body style="margin: 20px; font: 20px/30
 out() { hands down $(at $1 $2) drag $(at $(($1 + 60)) $(($2 + 20))) wait 200 drag $3 $4 wait 700; [ -n "${5:-}" ] && shot "$5"; hands drag $(($3 + 5)) $4 wait 300 up $(($3 + 5)) $4 wait 1200; }
 rm -rf ~/Desktop/*; open out/Hemoglobin.app; sleep 4; events "set position of window 1 of $US to {20, 60}"; events "set size of window 1 of $US to {560, 480}"; go http://127.0.0.1:8765/drag.html; sleep 1
 out 60 116 800 160 'drag-link'; out 60 166 800 300 'drag-text'; out 100 260 800 440 'drag-picture'; ls -la ~/Desktop; cmp ~/Desktop/a\ cup.png 'site/a cup.png' && echo 'the picture is the same file'; xattr ~/Desktop/a\ cup.png
-open -a TextEdit; sleep 2; osascript -e 'tell application "TextEdit"' -e 'make new document' -e 'set bounds of window 1 to {620, 100, 1000, 500}' -e 'end tell' > /dev/null; sleep 1; events "set frontmost of $US to true"; sleep 1
-out 60 116 800 300 'drag-into-program'; out 60 166 800 320; echo "TextEdit has: $(osascript -e 'tell application "TextEdit" to get text of document 1' | tr '\n' '|')"; osascript -e 'tell application "TextEdit" to quit saving no'
+echo > /tmp/taken.txt; open -a TextEdit /tmp/taken.txt; sleep 3; for what in 'position of window 1 to {620, 100}' 'size of window 1 to {380, 400}'; do events "tell process \"TextEdit\" to set $what"; done; events "set frontmost of $US to true"; sleep 1
+out 60 116 800 300 'drag-into-program'; out 60 166 800 320; echo "TextEdit has: $(events 'get value of text area 1 of scroll area 1 of window 1 of process "TextEdit"' | tr '\n' '|')"; pkill -9 TextEdit
 events "set frontmost of $US to true"; sleep 1; hands key 1 cmd wait 1500 key 38 cmd shift wait 800; shot downloads; out 260 130 800 560 'drag-file'; hands key 53; ls ~/Desktop
-hands key 17 cmd wait 500; go http://127.0.0.1:8765/second.html; out 180 18 760 300 'drag-tab'; count 'after a tab went out'; shot 'tab-out'; place; from=$(at 150 18)
-hands down $from drag 300 80 wait 600; shot 'drag-tab-back'; hands drag 305 78 wait 200 up 305 78 wait 1200; count 'after it came back'; shot 'tab-back'
+hands key 17 cmd wait 500; go http://127.0.0.1:8765/second.html; out 180 18 760 300 'drag-tab'; sleep 1.5; count 'after a tab went out'; shot 'tab-out'; place; from=$(at 150 18)
+hands down $from drag 300 80 wait 600; shot 'drag-tab-back'; hands drag 305 78 wait 200 up 305 78 wait 2500; count 'after it came back'; shot 'tab-back'
 hands key 12 cmd wait 2000; rm -rf ~/Desktop/*
 
+echo '--- What the system does with a text, and the menu of the right button'
+# That menu is ours, so its entries are pressed as VoiceOver does.
+swiftc -o /tmp/things .github/mac-things.swift 2>&1 | grep error
+through() { hands right $(at 60 166) wait 700; [ -n "${3:-}" ] && shot "$3"; echo "$1: $(/tmp/things press AXMenuItem "$1" | tail -1)"; sleep 2; shot "$2"; hands key 53 wait 400 key 53 wait 400; }
+open out/Hemoglobin.app; sleep 4; go http://127.0.0.1:8765/drag.html; sleep 1; through 'Look up' look-up text-menu; through Services services; through Share share
+events "click menu bar item \"File\" of menu bar 1 of $US" > /dev/null & sleep 1; shot 'menu-of-the-system'; hands key 53; wait $!; sleep 0.5
+go http://127.0.0.1:8765/; title 'a page'; hands move $(at 300 500) taps wait 900; title 'two fingers tapped twice'; hands taps wait 900; title 'and again'; hands key 12 cmd wait 2500
+
 echo '--- The bars of the system on a whole screen'
-# They come over the window as soon as the mouse is at the upper edge, and our tabs go down with them.
+# They come over the window as soon as the mouse is at the upper edge, and our tabs go down with them. Where the menu bar always shows, nothing else comes.
+# How high our tabs are with the bars, and without them.
 whole() {
   open out/Hemoglobin.app; sleep 4; go http://127.0.0.1:8765/second.html; hands key 17 cmd wait 500; go http://127.0.0.1:8765/cookie.html
-  hands key 3 cmd ctrl wait 2500; title "$1: the second tab"; shot "$1"; hands move 500 6 move 500 1 move 500 0 wait 1500; shot "$1-bars"
-  hands click 120 $2 wait 700; title 'the first tab, clicked where it is now'; hands move 500 $(($2 + 44)) wait 1500; shot "$1-address"
-  hands move 500 400 wait 1500; shot "$1-after"; hands click 120 18 wait 700; title 'the same place without them'; hands click 330 18 wait 700; title 'the second tab again'
-  hands key 3 cmd ctrl wait 2500; title 'back'; place; hands key 12 cmd wait 2500
+  hands key 3 cmd ctrl wait 2500; title "$1: the second tab"; shot "$1"; hands move 500 60 move 500 6 move 500 1 move 500 0 wait 1500; shot "$1-bars"
+  hands click 120 $2 wait 700; title 'the first tab, clicked where it is now'; shot "$1-clicked"; hands click 500 $(($2 + 40)) wait 700; shot "$1-address"; hands key 53
+  hands move 500 400 wait 1500; shot "$1-after"; hands click 330 $3 wait 700; title 'the second tab, without them'; hands click 120 $3 wait 700; title 'and the first one again'
+  hands key 3 cmd ctrl wait 2500; title 'back'; shot "$1-back"; place; hands key 12 cmd wait 2500
 }
-low=$(( $(sw_vers -productVersion | cut -d. -f1) > 15 ? 80 : 70 ))
-whole full $low
-defaults write NSGlobalDomain AppleMenuBarVisibleInFullscreen -bool true; whole always $low; defaults delete NSGlobalDomain AppleMenuBarVisibleInFullscreen
+old=$(( $(sw_vers -productVersion | cut -d. -f1) < 26 ))
+whole full $((old ? 70 : 80)) 18
+defaults write NSGlobalDomain AppleMenuBarVisibleInFullscreen -bool true; whole always $((old ? 42 : 48)) $((old ? 42 : 48)); defaults delete NSGlobalDomain AppleMenuBarVisibleInFullscreen
 
 echo '--- The end'
 open out/Hemoglobin.app; sleep 4

@@ -18,7 +18,7 @@ Nothing in it comes from another browser. The HTML and CSS engines, layout, font
 
 This puts the [newest release](https://github.com/G-man3207/Hemoglobin/releases/latest) into `~/.local`, and the same line again updates it. It is for Linux with glibc 2.34, from 2021, or later, on arm64 or on x86-64 with AVX2. The AppImage there runs as it is.
 
-On a Mac with a chip of Apple and macOS 15 or later the same line puts the app into `~/Applications`, and `hemo` beside it. The window is new there, and VoiceOver can't read it yet.
+On a Mac with a chip of Apple and macOS 15 or later the same line puts the app into `~/Applications`, and `hemo` beside it. The window is new there. VoiceOver reads it.
 
 On Windows 10 and 11 it is one line in PowerShell, and again for an update:
 
@@ -90,7 +90,7 @@ An empty tab lists your bookmarks and where you often go, and after a start it c
 
 A misspelled word gets a red line while you write, in your own languages and that of the page. The right button offers what you may have meant, and "Add to dictionary" makes it right. The dictionaries are those of your system: for Swedish that is the package `hunspell-sv`, and so on. The keys for play and pause, the button on your headphones and the media controls of your desktop work for what plays in a tab, and the screen stays on while a film runs. If links in other programs shall open here, "About" can see to that.
 
-"Block ads and trackers" in the menu leaves out what websites want from companies that show ads or follow people from one website to the next. It is off until you say yes, which an empty tab asks you once. On 60 news sites, shops and forums whose question about cookies got a yes, the page in the middle then asks for 170 files instead of 342, is through after 3.0 seconds instead of 8.2, and takes 309 MB instead of 679; twelve news sites in tabs take 3.0 GB instead of 7.3. Some websites ask you to allow their ads again, and six of these 60 bring them back another way and get no faster. The button at the front of the address says how many requests were left out, and allows them for this website if you like. Which companies these are stands in [`quiet_names.blood`](quiet_names.blood), a list of our own: we looked at whom 1,240 websites ask. Agents and test suites see websites as they are, with all of it.
+Hemoglobin leaves out what websites want from companies that show ads or follow people from one website to the next. "Block ads and trackers" in the menu turns that off. On 60 news sites, shops and forums whose question about cookies got a yes, the page in the middle then asks for 170 files instead of 342, is through after 3.0 seconds instead of 8.2, and takes 309 MB instead of 679; twelve news sites in tabs take 3.0 GB instead of 7.3. Some websites ask you to allow their ads again, and six of these 60 bring them back another way and get no faster. The button at the front of the address says how many requests were left out, and allows them for this website if you like. Which companies these are stands in [`quiet_names.blood`](quiet_names.blood), a list of our own: we looked at whom 1,240 websites ask. Agents and test suites see websites as they are, with all of it.
 
 When you sign in somewhere, it asks whether to save the password. From then on a click into the field offers it, at exactly that site; nothing fills itself in. Where you sign up, it offers a new password and keeps it. Passwords lie encrypted on your disk, with their key in the keyring of your desktop. The menu lists them and takes in the files of other browsers, and no agent gets at them. Names and addresses that you sent with a form are offered in the next one that asks for them, with all that it would get.
 
@@ -150,6 +150,7 @@ One to use and to learn from is `plugin/examples/others`: copied there, or with 
 
 - **One process per document.** A page runs in a process that can't open files, connect to anything or start programs: after it starts, the kernel refuses all of that. It only exchanges messages with the browser process, and `engine/page/protocol.blood` is all it can say. Workers and frames of other websites get processes of their own; frames of the same website share one, as their scripts reach into each other.
 - **The browser process trusts no page.** Cookies, origins, CORS and storage are enforced there, by what it knows itself.
+- **On a Mac the window is locked in, too.** It is in a process of its own, with much of the system's code around it. That process can't read your files or write any, reach the network, start programs or use the camera.
 - **The engine can't reach the system either.** The package `engine` has no capabilities, and the compiler checks that.
 - **No JIT**, so no memory is ever both written by a page and run as code.
 - Some servers forget to send a certificate between their own and the root. Then the browser asks the address that their certificate names for it, as Chrome does: over plain HTTP and without cookies. What comes only counts if the whole chain holds with it.

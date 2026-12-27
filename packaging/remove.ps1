@@ -6,7 +6,7 @@ foreach ($i in 1..50) { if (-not (& $ours)) { break }; Start-Sleep -Milliseconds
 & $ours | Stop-Process -Force
 Start-Sleep -Milliseconds 300
 Remove-Item "$([Environment]::GetFolderPath('Programs'))\Hemoglobin.lnk"
-'Classes\HemoglobinPage', 'Clients\StartMenuInternet\Hemoglobin', 'Microsoft\Windows\CurrentVersion\Uninstall\Hemoglobin' | ForEach-Object { Remove-Item "HKCU:\Software\$_" -Recurse }
+'Classes\HemoglobinPage', 'Classes\AppUserModelId\Hemoglobin', 'Clients\StartMenuInternet\Hemoglobin', 'Microsoft\Windows\CurrentVersion\Uninstall\Hemoglobin' | ForEach-Object { Remove-Item "HKCU:\Software\$_" -Recurse -ErrorAction SilentlyContinue }
 Remove-ItemProperty HKCU:\Software\RegisteredApplications Hemoglobin
 $path = (Get-Item HKCU:\Environment).GetValue('Path', '', 'DoNotExpandEnvironmentNames') -split ';' -ne $PSScriptRoot -join ';'
 Set-ItemProperty HKCU:\Environment Path $path -Type ExpandString

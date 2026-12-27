@@ -131,7 +131,7 @@ while !words.isEmpty {
     case "watch":
         let seconds = Double(words.removeFirst())!, command = words.removeFirst()
         var o: AXObserver?
-        AXObserverCreate(pid, { _, x, what, _ in print("  heard \(what) of \(say(x))") }, &o)
+        AXObserverCreateWithInfoCallback(pid, { _, x, what, more, _ in print("  heard \(what) of \(say(x))\((more as? [String: Any])?["AXAnnouncementKey"].map { ": “\($0)”" } ?? "")") }, &o)
         for n in ["AXFocusedUIElementChanged", "AXValueChanged", "AXSelectedTextChanged", "AXLiveRegionChanged", "AXLiveRegionCreated", "AXLoadComplete", "AXAnnouncementRequested", "AXExpandedChanged", "AXTitleChanged", "AXUIElementDestroyed", "AXRowExpanded", "AXSelectedChildrenChanged", "AXLayoutComplete"] {
             let e = AXObserverAddNotification(o!, app, n as CFString, nil)
             if e != .success { print("  can't listen for \(n): \(e.rawValue)") }

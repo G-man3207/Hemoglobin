@@ -24,7 +24,8 @@ things() { /tmp/things "$@" 2>&1 | cut -c1-400; }
 limit() { perl -e 'alarm shift; exec @ARGV' "$@"; }
 swiftc -o /tmp/things .github/mac-things.swift 2>&1 | grep error
 make_app; open out/Hemoglobin.app; sleep 5; go http://127.0.0.1:8765/voice.html
-for i in $(seq 20); do [ "$(events "get name of window 1 of $US")" = 'Voice — Hemoglobin' ] && break; sleep 1; done; shot page
+for i in $(seq 20); do [ "$(events "get name of window 1 of $US")" = 'Voice — Hemoglobin' ] && break; sleep 1; done
+events "set position of window 1 of $US to {25, 40}"; events "set size of window 1 of $US to {973, 653}"; sleep 1; shot page
 
 echo '--- Before anybody asks, and after'; costs
 things tree; things tree 3 | tail -1; costs

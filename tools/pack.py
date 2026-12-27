@@ -11,6 +11,7 @@ is in it is the runtime of the AppImage project; it is downloaded, and only take
 import argparse
 import base64
 import hashlib
+import lzma
 import os
 import pathlib
 import platform
@@ -31,6 +32,12 @@ RUNTIME = f'https://github.com/AppImage/type2-runtime/releases/download/20251108
 SHA256 = {'x86_64': '2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d', 'aarch64': '00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444'}.get(CPU)
 # The first version of glibc for it, and what the loader looks for in its place.
 OLDEST = {'x86_64': (b'GLIBC_2.2.5\0', 0x09691A75), 'aarch64': (b'GLIBC_2.17\0', 0x06969197)}.get(CPU)
+# What tools/train.py found out about the program, so that clang can put what runs all the time together. For clang 18, which these machines have.
+PROFILE = 'https://github.com/G-man3207/Hemoglobin/releases/download/profile-1/'
+PROFILES = {
+    'hemo-linux-x86_64.profdata.xz': '18044739a49d737500795193eb5de8acd4ac093bb5a30106b85f5a2fdb1f2ddb',
+    'hemo-linux-aarch64.profdata.xz': 'f29adcc802e885c6e620addc2dd9ca06cbe4870bb5dbba3afd755a4395e4c220',
+}
 HERE = pathlib.Path(__file__).resolve().parent.parent
 SHARE = pathlib.Path('usr/share')
 LICENCES = [('doc/hemoglobin/LICENSE', 'LICENSE'), ('doc/hemoglobin/UNICODE-LICENSE.txt', 'UNICODE-LICENSE.txt'), ('doc/hemoglobin/HYPHENS-LICENSE.txt', 'HYPHENS-LICENSE.txt')]
@@ -43,13 +50,29 @@ def runtime():
     return data
 
 
+def trained(folder):
+    """The options for a build with a profile. Without one the program does the same, only slower."""
+    name = f'hemo-{platform.system()}-{CPU}.profdata.xz'.lower()
+    if not PROFILES.get(name):
+        return []
+    try:
+        data = urllib.request.urlopen(PROFILE + name).read()
+    except OSError as error:
+        print(f'Building without a profile: {PROFILE}{name}: {error}')
+        return []
+    if hashlib.sha256(data).hexdigest() != PROFILES[name]:
+        sys.exit(f'{PROFILE}{name} is not the file it was')
+    (folder / 'profile').write_bytes(lzma.decompress(data))
+    return ['--pgo', f'use={folder / "profile"}']
+
+
 def built(folder):
     """A release build. That for Linux has its relocations unpacked, as only glibc 2.36 and later can read them otherwise, and has in it what
     it needs of libgcc, as that is from GCC 12."""
     hemo, options = folder / ('hemo.exe' if WINDOWS else 'hemo'), {}
     if not MAC and not WINDOWS:
         options['BLOOD_CC'] = str(clang_for_all(folder))
-    subprocess.run(['blood', 'build', 'hemo.main', '--lto', 'thin', '-o', hemo], check=True, cwd=HERE, env={**os.environ, **options})
+    subprocess.run(['blood', 'build', 'hemo.main', '--lto', 'thin', *trained(folder), '-o', hemo], check=True, cwd=HERE, env={**os.environ, **options})
     return hemo
 
 

@@ -1,8 +1,8 @@
 // The hands of somebody at a Mac, for mac-window.sh: osascript -l JavaScript .github/mac-hands.js STEP...
 //   move X Y   by DX DY   click X Y [TIMES]   press X Y [cmd] [shift] [alt] [ctrl]   down X Y   drag X Y   up X Y   right X Y   wheel DX DY
-//   fingers DX DY TIMES   off   pinch BY TIMES   key CODE [cmd] [shift] [alt] [ctrl]   hold CODE MS   type TEXT   writes SOURCE   wait MS
+//   fingers DX DY TIMES   off   pinch BY TIMES   taps   key CODE [cmd] [shift] [alt] [ctrl]   hold CODE MS   type TEXT   writes SOURCE   wait MS
 // Places count from the top left of the screen, in points. CODE is the number of a key on Apple's keyboards. `fingers` scroll on a touchpad until
-// they are `off`. SOURCE is the beginning of what the system calls an input method.
+// they are `off`, and `taps` are two of them twice. SOURCE is the beginning of what the system calls an input method.
 ObjC.import('Cocoa')
 ObjC.import('Carbon')
 ObjC.bindFunction('TISCreateInputSourceList', ['id', ['id', 'bool']])
@@ -39,10 +39,10 @@ const scroll = (dx, dy, phase = 0) => {
   $.CGEventSetFlags(e, 0)
   post(e)
 }
-const pinch = (by, phase) => {
-  const e = $.CGEventCreate($()), gesture = 29, magnify = 8
+const pinch = (by, phase, kind = 8) => {
+  const e = $.CGEventCreate($()), gesture = 29
   $.CGEventSetType(e, gesture)
-  $.CGEventSetIntegerValueField(e, 110, magnify)
+  $.CGEventSetIntegerValueField(e, 110, kind)
   $.CGEventSetDoubleValueField(e, 113, by)
   $.CGEventSetIntegerValueField(e, 132, phase)
   post(e)
@@ -84,6 +84,8 @@ function run(words) {
     else if (step === 'fingers') { const dx = number(), dy = number(); scroll(0, 0, 1); for (let i = number(); i > 0; i--) scroll(dx, dy, 2) }
     else if (step === 'off') scroll(0, 0, 4)
     else if (step === 'pinch') { const by = number(); pinch(0, 1); for (let i = number(); i > 0; i--) pinch(by, 2); pinch(0, 4) }
+    // Two fingers that tap twice.
+    else if (step === 'taps') pinch(0, 0, 22)
     else if (step === 'writes') writes(words.shift())
     else if (step === 'press') { place(); const held = names(); mouse(MOVE, x, y, 1, held); mouse(DOWN, x, y, 1, held); mouse(UP, x, y, 1, held) }
     else if (step === 'key') { const code = number(); key(code, names()) }

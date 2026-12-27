@@ -26,10 +26,14 @@ function who_asks($name, $servers) {
     }
 }
 "--- which addresses browsers send to the proxy, with '$near'"; "asked: $($all -join ' ')"
-who_asks 'one for all' '127.0.0.1:3128'
-who_asks 'each its own' 'http=127.0.0.1:3128;https=127.0.0.1:3129'
-who_asks 'only for http' 'http=127.0.0.1:3128'
-who_asks 'socks' 'socks=127.0.0.1:1080'
-who_asks 'http and socks' 'http=127.0.0.1:3128;socks=127.0.0.1:1080'
+
+$null = [Way]::Set(3, '127.0.0.1:3128', $near, ''); [Way]::Says(); kept
+$C = 'C:\Program Files\Google\Chrome\Application\chrome.exe'
+foreach ($how in @('headless', '--headless=new'), @('window', '--start-maximized'), @('told', '--headless=new', '--proxy-server=127.0.0.1:3128')) {
+    $from = @(Get-Content $log).Count; $more = $how[1..5]
+    $p = Start-Process $C ($more + @("--user-data-dir=$env:TEMP\x-$($how[0])", '--no-first-run', "--log-net-log=$PWD\out\$($how[0]).json", 'http://127.0.0.1:8765/all.html')) -PassThru; Start-Sleep 12
+    Get-Process chrome -ErrorAction SilentlyContinue | ForEach-Object { $null = $_.CloseMainWindow() }; Start-Sleep 2; Get-Process chrome -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1
+    "$($how[0]): $((@(Get-Content $log) | Select-Object -Skip $from | Sort-Object -Unique) -join '; ')"
+}
 none; Stop-Process $proxy, $server -Force
 exit 0

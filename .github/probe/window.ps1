@@ -666,6 +666,37 @@ if (part Kept) {
         }
     }
 }
+if (part Switch) {
+    # Issue 13: Ctrl+Tab and Ctrl+Shift+Tab from wherever the keyboard is, on around both ends. It says the number of the page that is in front, by the window's title, by the tab that is lit and by the colour of the page itself, all three if they don't agree.
+    . .github\probe\reader.ps1
+    $colours = @{ 'fff8d0d0' = 1; 'ffd0f8d0' = 2; 'ffd0d0f8' = 3 }
+    foreach ($c in $colours.Keys) { $i = $colours[$c]; "<!doctype html><title>Page $i</title><body style='margin: 0; background: #$($c.Substring(2))'><h1>Page $i</h1><input id=i style='width: 300px; height: 60px'><p id=heard></p><script>addEventListener('keydown', e => heard.textContent += ' ' + e.key)</script>" | Set-Content "site\p$i.html" -Encoding ascii }
+    hands key ctrl+l wait 200 type 'http://127.0.0.1:8765/p1.html' key enter wait 1200; foreach ($i in 2, 3) { hands key ctrl+t wait 500 type "http://127.0.0.1:8765/p$i.html" key enter wait 1200 }
+    function now {
+        hands wait 450; $r = [Hands]::Place(); $b = New-Object System.Drawing.Bitmap 1, 1; $g = [System.Drawing.Graphics]::FromImage($b); $g.CopyFromScreen($r.X + $r.Width - 80, $r.Y + $r.Height - 80, 0, 0, $b.Size); $seen = $colours[$b.GetPixel(0, 0).Name]; $g.Dispose(); $b.Dispose()
+        $said = [Hands]::Title() -replace '^Page (\d).*', '$1'
+        $lit = @((window_of).FindAll($Scope::Descendants, (New-Object System.Windows.Automation.PropertyCondition $A::ControlTypeProperty, ([System.Windows.Automation.ControlType]::TabItem))) | Where-Object { $_.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected } | ForEach-Object { $_.Current.Name -replace '^Page (\d).*', '$1' }) -join '+'
+        if ("$said" -eq "$lit" -and "$said" -eq "$seen") { "$said" } else { "[title $said, lit $lit, seen $seen]" }
+    }
+    # From the first tab on, each time with the keyboard where `$before` puts it.
+    function walk($what, $before, $key = 'ctrl+tab', $times = 4) { hands key ctrl+1 wait 400; $all = @(now); foreach ($i in 1..$times) { & $before; hands key $key; $all += now }; "  $what, $key`: $($all -join ' > ')" }
+    function click_tab { $e = (window_of).FindAll($Scope::Descendants, (New-Object System.Windows.Automation.PropertyCondition $A::ControlTypeProperty, ([System.Windows.Automation.ControlType]::TabItem))) | Where-Object { $_.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected } | Select-Object -First 1; $q = $e.Current.BoundingRectangle; $r = [Hands]::Place(); hands click ([int]($q.X + 40 - $r.X)) ([int]($q.Y + $q.Height / 2 - $r.Y)) wait 200 }
+    foreach ($where in 'on top', 'at the side') {
+        "tabs $where"; $x = if ($where -eq 'on top') { 100 } else { 400 }
+        walk 'nothing before' { }; walk 'nothing before' { } 'ctrl+shift+tab'
+        walk 'a click into the page' { hands click 700 500 wait 150 }; walk 'a click into the page' { hands click 700 500 wait 150 } 'ctrl+shift+tab'
+        walk 'in a field of the page' { hands click $x $(if ($x -eq 100) { 170 } else { 110 }) wait 150 type 'a' }; shot "switch-field-$x"
+        walk 'in the address bar' { hands key ctrl+l wait 200 }; walk 'in the address bar' { hands key ctrl+l wait 200 } 'ctrl+shift+tab'; walk 'words in the address bar' { hands key ctrl+l wait 200 type 'pag' wait 400 }
+        walk 'a click on the tab' { click_tab }; walk 'the search in the page' { hands key ctrl+f wait 300 type 'x' }; hands key escape wait 200
+        walk 'the right Control' { } '#A3+tab'; walk 'by the places of the keys' { } '@1D+@0F'
+        hands key ctrl+1 wait 400 keydown ctrl; $all = @(); foreach ($i in 1..4) { hands key tab; $all += now }; hands keyup ctrl; "  Control stays down: 1 > $($all -join ' > ')"
+        hands key ctrl+1 wait 400 keydown ctrl key tab key tab key tab key tab keyup ctrl; "  four times quickly: 1 > $(now)"
+        hands key f11 wait 1000; walk 'full screen' { }; hands key f11 wait 1000
+        [Hands]::Keyboard('0000041D'); walk 'a Swedish keyboard' { }; walk 'a Swedish keyboard, the address bar' { hands key ctrl+l wait 200 } 'ctrl+tab'; [Hands]::Keyboard('00000409')
+        hands key ctrl+t wait 800; $all = @([Hands]::Title() -replace ' \S+ Hemoglobin$'); foreach ($i in 1..4) { hands key ctrl+tab; $all += "$([Hands]::Title() -replace ' \S+ Hemoglobin$')"; hands wait 450 }; "  from an empty tab: $($all -join ' > ')"; hands key ctrl+9 wait 400 key ctrl+w wait 600
+        shot "switch-$x"; hands key ctrl+shift+s wait 1500
+    }
+}
 if ($Only -match 'Signed|Shuts') {
     function pick($like, $rest = 800) {
         (one 'Menu').GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); hands wait 700

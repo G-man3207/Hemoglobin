@@ -660,11 +660,31 @@ if (part Kept) {
             $e = kinds 'RadioButton' | Where-Object { $_.Current.Name -eq $x[0] } | Select-Object -First 1; if ($e) { $e.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select() } else { "no $($x[0])" }
             foreach ($y in @('History', $x[1]), @('What sites keep', $x[2])) { $e = kinds 'CheckBox' | Where-Object { $_.Current.Name -like "$($y[0])*" } | Select-Object -First 1; if ($e) { $t = $e.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern); if ("$($t.Current.ToggleState)" -ne $y[1]) { $t.Toggle() } } else { "no $($y[0])" } }
             hands wait 300; shot "clear-$($x -join '-')"; $e = kinds 'Button' | Where-Object { $_.Current.Name -eq 'Clear' } | Select-Object -Last 1; $e.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); hands wait 1500; shot "cleared-$($x -join '-')"
-            hands key ctrl+h wait 1200; $n = @((window_of).FindAll($Scope::Descendants, [System.Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.Name -like '*127.0.0.1:8765/*.html*' }).Count; hands key escape wait 400 key ctrl+r wait 2500
-            title "cleared $($x[0]), history $($x[1]), sites $($x[2])`: $n rows of history left; after loading again"; ends
+            hands key ctrl+h wait 1200; $rows = @((window_of).FindAll($Scope::Descendants, [System.Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.Name -like '*127.0.0.1:8765/*.html*' }).Count; hands key escape wait 400 key ctrl+r wait 2500
+            title "cleared $($x[0]), history $($x[1]), sites $($x[2])`: $rows rows of history left; after loading again"; ends
             "  on the disk: $((Get-ChildItem $own -Recurse -File | Where-Object FullName -notmatch '\\Cache\\' | ForEach-Object { "$($_.FullName.Substring($own.Length + 1)) $($_.Length)" }) -join ', ')"; Get-Content "out\$($next.Name)-errors.txt"
         }
     }
+}
+if (part Bar) {
+    # The bookmark bar and dark pages (new in 0.5.0): shown by its key, filled by dragging the button in front of the address and a link, which on Windows are drags of the system; a click, the right button, 125 and 150 %, a new start.
+    . .github\probe\reader.ps1
+    function kind_of($kind) { @((window_of).FindAll($Scope::Descendants, (New-Object System.Windows.Automation.PropertyCondition $A::ControlTypeProperty, ([System.Windows.Automation.ControlType]::$kind)))) }
+    function middle($e) { $q = $e.Current.BoundingRectangle; $r = [Hands]::Place(); [int]($q.X + $q.Width / 2 - $r.X); [int]($q.Y + $q.Height / 2 - $r.Y) }
+    function in_bar { $t = kind_of 'ToolBar' | Where-Object { $_.Current.Name -eq 'Bookmark bar' } | Select-Object -First 1; if ($t) { ($t.FindAll($Scope::Children, [System.Windows.Automation.Condition]::TrueCondition) | ForEach-Object { "$($_.Current.Name)" }) -join ' | ' } else { 'no bar' } }
+    hands key ctrl+l wait 200 type 'http://127.0.0.1:8765/' key enter wait 1200 key ctrl+shift+b wait 1000; shot 'bar-empty'; "the bar, empty: $(in_bar)"
+    $bar = kind_of 'ToolBar' | Where-Object { $_.Current.Name -eq 'Bookmark bar' } | Select-Object -First 1; $to = middle $bar
+    $from = middle (one 'About this site'); hands down $from[0] $from[1] drag 300 $to[1] drag 200 $to[1] wait 300; shot 'bar-drag'; hands up 200 $to[1] wait 900; "the button of the address: $(in_bar)"
+    $link = kind_of 'Hyperlink' | Select-Object -First 1; $from = middle $link; hands down $from[0] $from[1] drag 500 $to[1] drag 600 $to[1] wait 300; shot 'bar-drag-link'; hands up 600 $to[1] wait 900; "a link of the page: $(in_bar)"; shot 'bar-two'
+    $e = $bar.FindAll($Scope::Children, [System.Windows.Automation.Condition]::TrueCondition); if ($e.Count) { $p = middle $e[$e.Count - 1]; if ($p[0] -le 0) { $p = middle $e[0] }; hands right $p[0] $p[1] wait 800; shot 'bar-menu'; "its menu: $((kind_of 'MenuItem' | ForEach-Object { $_.Current.Name }) -join ', ')"; hands key escape wait 400; $p = middle $e[0]; hands click $p[0] $p[1] wait 1500; title 'a click on the first' }
+    foreach ($k in 1, 2) { [Hands]::Scale($k); hands wait 2500; shot "bar-$(@('100', '125', '150')[$k])" }; [Hands]::Scale(0); hands wait 2000
+    foreach ($what in 'On', 'All pages', 'Off') {
+        (one 'Menu').GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); hands wait 800; if ($what -eq 'On') { shot 'dark-menu' }
+        $e = one $what; if ($e) { $p = middle $e; hands click $p[0] $p[1] wait 1200 key escape wait 500 } else { "no $what" }; shot "dark-$($what -replace ' ', '-')"
+    }
+    $r = [Hands]::Place(); hands click ($r.Width - 23) 18; "it ended: $($script:hemo.WaitForExit(20000)), status $($script:hemo.ExitCode)"
+    $env:HEMO_AGAIN = '1'; $script:hemo = Start-Process .\hemo.exe -PassThru -NoNewWindow -RedirectStandardOutput out\hemo.txt -RedirectStandardError out\hemo-errors.txt; $null = $script:hemo.Handle; $env:HEMO_AGAIN = ''; foreach ($i in 1..1000) { if ([Hands]::Find('Hemoglobin')) { break }; Start-Sleep -Milliseconds 10 }; Start-Sleep 2; [Hands]::Restore(); hands wait 500
+    "after a new start: $(in_bar)"; shot 'bar-again'; hands key ctrl+shift+b wait 700; "hidden by its key: $(in_bar)"
 }
 if ($Only -match 'Switch') {
     # Issue 13: Ctrl+Tab and Ctrl+Shift+Tab from wherever the keyboard is, on around both ends. It says the number of the page that is in front, by the window's title, by the tab that is lit and by the colour of the page itself, all three if they don't agree.
@@ -716,7 +736,7 @@ if (part SwitchLater) {
         hands key ctrl+shift+s wait 1500
     }
     hands key ctrl+shift+s wait 1500; of_row 'Page 2' 'Pin'; of_row 'Page 3' 'Make it a favourite'; hands key ctrl+1 wait 400; shot 'switch-pinned'; steps 'one pinned, one a favourite, at the side' 'ctrl+tab' 4; steps 'and back' 'ctrl+shift+tab' 4
-    foreach ($n in 'Page 1', 'Page 2', 'Page 3') { $q = (row_of $n).Current.BoundingRectangle; $r = [Hands]::Place(); hands click ([int]($q.X + $q.Width / 2 - $r.X)) ([int]($q.Y + $q.Height / 2 - $r.Y)) wait 500; steps "a click on $n" 'ctrl+tab' 3 }
+    foreach ($page in 'Page 1', 'Page 2', 'Page 3') { $q = (row_of $page).Current.BoundingRectangle; $r = [Hands]::Place(); hands click ([int]($q.X + $q.Width / 2 - $r.X)) ([int]($q.Y + $q.Height / 2 - $r.Y)) wait 500; steps "a click on $page" 'ctrl+tab' 3 }
     restarts; steps 'the same after a new start' 'ctrl+tab' 4; steps 'and back' 'ctrl+shift+tab' 4; shot 'switch-later'
 }
 if ($Only -match 'Signed|Shuts') {

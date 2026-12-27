@@ -10,6 +10,11 @@ fn Page.took_link(mut p: Page, n: dom.NodeId, on: bool, by_parser: bool) {
     let rel = p.dom.attr_or_empty(n, "rel").ascii_lower_str().split_whitespace()
     let address = p.dom.attr_or_empty(n, "href").trim()
     p.note_expected(n, on && rel.contains("expect"), address)
+    if rel.contains("icon") {
+        p.loader.icon_is_due = true
+        p.forget_link(n)
+        return
+    }
     let is_sheet = rel.contains("stylesheet") && !p.dom.has_attr(n, "disabled")
     let type = essence(p.dom.attr_or_empty(n, "type"))
     let has_set = rel.contains("preload") && p.dom.has_attr(n, "imagesrcset")
@@ -22,10 +27,6 @@ fn Page.took_link(mut p: Page, n: dom.NodeId, on: bool, by_parser: bool) {
         return
     }
     let url = u.text()
-    if rel.contains("icon") {
-        p.note_icon(url)
-        return
-    }
     let wants_hint = rel.contains("preload") || rel.contains("modulepreload") || rel.contains("prefetch")
     if !is_sheet && !wants_hint {
         p.forget_link(n)
@@ -33,8 +34,10 @@ fn Page.took_link(mut p: Page, n: dom.NodeId, on: bool, by_parser: bool) {
     }
     let words = if is_sheet { "" } else { std.text.join([p.dom.attr_or_empty(n, name) for name in ["as", "media", "type", "crossorigin", "imagesrcset", "imagesizes"]], " ") }
     let mark = "${if is_sheet { "sheet" } else { "hint" }} $url$words"
-    if p.loader.links.get_cloned(n.i) == .Some(mark.clone()) { return }
-    p.forget_link(n)
+    let was = p.loader.links.get_cloned(n.i) ?? ""
+    if was == mark { return }
+    // The sheet that it has stays until the next one is there: pages change all their colours that way.
+    if is_sheet && was.starts_with("sheet ") { p.loader.blocking.retain { x => x != n } } else { p.forget_link(n) }
     p.loader.links.insert(n.i, move mark)
     if !is_sheet {
         if rel.contains("modulepreload") {
@@ -185,14 +188,18 @@ fn Page.note_sheet(mut p: Page, l: Load) {
 fn Page.sheet_came(mut p: Page, n: dom.NodeId, l: Load) {
     let current = p.loader.links.get_cloned(n.i) ?? ""
     if !current.starts_with("sheet ") || p.dom.kind(n) == .Free { return }
+    // It may be for an address that the link no longer has.
+    let address = current[6..].clone()
+    if p.upgraded(address) != l.asked { return }
     let fits = p.is_sheet(l)
     // One that didn't come is an empty sheet, as in Chrome: pages look there for what they needn't wait for. A policy leaves nothing.
     if l.problem != .Some("") {
         let secret = if l.head is .Some(h) { h.visibility == .Opaque } else { !web.has_own_origin(p, l.url) }
         p.note_sheet(l)
         web.set_sheet(mut p, n, if fits { htm.decode_sheet(l.data, charset_in(l.type()), p.encoding_for(n)) } else { "" }, l.url, secret)
+        p.web.sheets.addresses.insert(n.i, move address)
         p.fetch_imports()
-    }
+    } else { web.drop_sheet(mut p, n) }
     p.sheet_done(n, fits)
 }
 
@@ -683,10 +690,39 @@ fn Page.font_came(mut p: Page, id: u32, others: Vec<str>, move data: Vec<u8>, at
 
 // --- Icons and the rest -------------------------------------------------------------------------
 
+/// How many pixels the picture of a tab has at the most, on a sharp screen.
+priv const ICON_SIZE: u64 = 32
+
 priv fn Page.note_icon(mut p: Page, url: str) {
-    if p.loader.icon != "" && !p.loader.icon.ends_with("/favicon.ico") || p.loader.icon == url { return }
+    if url == "" || p.loader.icon == url { return }
     p.loader.icon = url.clone()
     p.out.push(.Icon(url.clone()))
+}
+
+/// The icon that the document names now. Scripts put others there, with the number of new messages for one. It has enough pixels and not many more, and of several
+/// that fit it is the last one, as the standard says.
+fn Page.tell_icon(mut p: Page) {
+    if !std.mem.replace(mut p.loader.icon_is_due, false) { return }
+    let head = p.dom.child_of_html(.Head)
+    let n = if head.is_some() { p.dom.first_element(head) } else { dom.NONE }
+    let (best, least) = ("", std.u64.MAX)
+    while n.is_some() {
+        if p.dom.is_tag(n, .Link) && p.dom.attr_or_empty(n, "rel").ascii_lower_str().split_whitespace().contains("icon") {
+            let (media, href) = (p.dom.attr_or_empty(n, "media"), p.dom.attr_or_empty(n, "href").trim())
+            let sizes = p.dom.attr_or_empty(n, "sizes").ascii_lower_str().split_whitespace()
+            let off = if sizes.is_empty() { 0u64 } else { std.u64.MAX }
+            for x in sizes {
+                let wide = std.num.parse_u64(x.split("x")[0]) ?? ICON_SIZE
+                off = std.num.min(off, if wide >= ICON_SIZE { wide - ICON_SIZE } else { std.u64.MAX - wide })
+            }
+            if href != "" && off <= least && (media == "" || p.css.media_matches(media, p.viewport())) && web.resolve(p, href) is .Some(u) {
+                best = u.text()
+                least = off
+            }
+        }
+        n = p.dom.next_element(n)
+    }
+    p.note_icon(best)
 }
 
 /// Pages that name no icon may have one at the usual place.
@@ -721,12 +757,17 @@ fn Page.took_meta(mut p: Page, n: dom.NodeId) {
     let text = p.dom.attr_or_empty(n, "content").trim()
     // Several languages are none.
     if kind == "content-language" && !text.contains(",") && text.split_whitespace().get_cloned(0) is .Some(word) { p.dom.speak(word) }
-    if kind != "refresh" || p.loader.refresh.is_some() { return }
+    if kind == "refresh" { p.plan_refresh(text) }
+}
+
+/// Goes elsewhere by itself, as a page or its server says: `5; url=...`. The first one counts.
+fn Page.plan_refresh(mut p: Page, text: str) {
+    if p.loader.refresh.is_some() || p.opening.sandbox.is_some() && web.is_forbidden(p, "allow-scripts") { return }
     let end = text.find_byte_from(0, { c => !(std.text.is_ascii_digit(c) || c == '.') }) ?? text.len()
     let .Some(seconds) = (try { .Some(std.num.parse_f64(text[..end])?) } catch { std.Malformed { .. } => .None }) else { return }
     let rest = without(text[end..].clone(), ";,")
     if rest.ascii_lower_str().starts_with("url") && rest.contains("=") { rest = without(without(rest[3..].clone(), "="), "\"'") }
-    let to = if rest == "" { p.opening.url.clone() } else if web.resolve(p, rest) is .Some(u) { u.text() } else { return }
+    let to = if rest == "" { p.opening.url.clone() } else if web.resolve(p, rest) is .Some(u) && u.scheme != "javascript" { u.text() } else { return }
     p.loader.refresh = .Some((seconds * 1000.0 + if p.loader.stage == .Loaded { p.now } else { 0.0 }, move to))
 }
 
@@ -752,7 +793,7 @@ priv fn without(text: str, marks: str) -> str {
     text[from..to].clone()
 }
 
-/// Goes where `<meta http-equiv=refresh>` said.
+/// Goes where `plan_refresh` wants it.
 fn Page.refresh(mut p: Page) -> bool {
     let .Some((_, to)) = std.mem.replace(mut p.loader.refresh, .None) else { return false }
     if web.resolve(p, to) is .Some(u) { let _ = web.navigate(mut p, u, true) }

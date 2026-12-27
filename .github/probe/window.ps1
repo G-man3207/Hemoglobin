@@ -291,7 +291,7 @@ if (part Kinds) {
     hands key ctrl+home key b key b; heard 'at the button'; hands key space; heard 'pressed'; hands wait 1500; heard 'the status'; hands wait 2500; heard 'the alert'
     Start-Process C:\nvda\nvda.exe '--quit' -Wait; Copy-Item C:\nvda2.log out\nvda-kinds.log
 }
-if ($Only -match 'Snap|Pull|Media') {
+if ($Only -match 'Snap|Pull|Media|Shuts') {
     Add-Type @"
 using System; using System.Runtime.InteropServices;
 public static class Spot {
@@ -666,14 +666,33 @@ if (part Kept) {
         }
     }
 }
+if ($Only -match 'Signed|Shuts') {
+    function pick($like, $rest = 800) {
+        (one 'Menu').GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); hands wait 700
+        $all = (window_of).FindAll($Scope::Descendants, (New-Object System.Windows.Automation.PropertyCondition $A::ControlTypeProperty, ([System.Windows.Automation.ControlType]::MenuItem))); $it = $all | Where-Object { $_.Current.Name -like $like } | Select-Object -First 1
+        "$like`: $(if ($it) { $it.Current.Name } else { "none of $(($all | ForEach-Object { $_.Current.Name }) -join ', ')" })"; if ($it) { $it.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() } else { hands key escape }; if ($rest) { hands wait $rest }
+    }
+}
+if (part Shuts) {
+    # The newer version takes its place beside the window (chores.blood). Whoever closes that meanwhile has a program afterwards, the old one or the new one, and nothing is left over: each time in a folder of its own, closed as soon as this file of the update is there.
+    . .github\probe\reader.ps1
+    function shut { [void][Spot]::PostMessageW([Spot]::Get('Hemoglobin'), 0x10, [IntPtr]::Zero, [IntPtr]::Zero) }
+    shut; "the first one ended: $($hemo.WaitForExit(20000))"; $k = 0
+    foreach ($until in 'nothing', 'new', 'new\file.zip', 'new\hemo.exe', 'new\Hemoglobin.exe', 'new\Hemoglobin.exe', 'new\Hemoglobin.exe', 'all') {
+        $k++; $there = "$PWD\shut$k"; New-Item -ItemType Directory $there | Out-Null; Copy-Item hemo.exe, packaging\remove.ps1 $there; Copy-Item hemo.exe "$there\Hemoglobin.exe"
+        $p = Start-Process "$there\Hemoglobin.exe" 'http://127.0.0.1:8765/second.html' -PassThru -RedirectStandardError "out\shut$k.txt"; $null = $p.Handle
+        foreach ($i in 1..1000) { if ([Hands]::Find('Hemoglobin')) { break }; Start-Sleep -Milliseconds 10 }; Start-Sleep 3; [Hands]::Restore(); hands wait 300
+        $said = pick 'Update to*' 0; $from = Get-Date
+        if ($until -eq 'all') { while (-not (Get-ChildItem $there -Filter *.old) -and ((Get-Date) - $from).TotalSeconds -lt 60) { Start-Sleep -Milliseconds 100 }; Start-Sleep 2 } elseif ($until -ne 'nothing') { while (-not (Test-Path "$there\$until") -and ((Get-Date) - $from).TotalSeconds -lt 60) { } }
+        $ms = [int]((Get-Date) - $from).TotalMilliseconds; shut; $from = Get-Date; $ended = $p.WaitForExit(30000)
+        "$said; closed at '$until' after $ms ms: ended $ended after $([int]((Get-Date) - $from).TotalMilliseconds) ms, status $($p.ExitCode); there: $((Get-ChildItem $there -Recurse | ForEach-Object { "$($_.Name) $($_.Length)" }) -join ', '); they say $((& "$there\hemo.exe" --version) -join ' ') and $((& "$there\Hemoglobin.exe" --version | Out-String).Trim())"
+        Get-Content "out\shut$k.txt"; "  processes left: $((Get-Process hemo, Hemoglobin -ErrorAction SilentlyContinue | Measure-Object).Count)"
+    }
+    $script:hemo = Start-Process .\hemo.exe 'http://127.0.0.1:8765/' -PassThru -NoNewWindow -RedirectStandardOutput out\hemo.txt -RedirectStandardError out\hemo-errors.txt; $null = $script:hemo.Handle; Start-Sleep 4; [Hands]::Restore(); hands wait 500
+}
 if (part Signed) {
     # For a build that calls itself older than the newest release (AS=0.3.2 win-push.sh window): it gets that from GitHub, checks its signature and goes on with it. Last of all, since hemo.exe is another one then.
     . .github\probe\reader.ps1
-    function pick($like) {
-        (one 'Menu').GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); hands wait 700
-        $all = (window_of).FindAll($Scope::Descendants, (New-Object System.Windows.Automation.PropertyCondition $A::ControlTypeProperty, ([System.Windows.Automation.ControlType]::MenuItem))); $it = $all | Where-Object { $_.Current.Name -like $like } | Select-Object -First 1
-        "$like`: $(if ($it) { $it.Current.Name } else { "none of $(($all | ForEach-Object { $_.Current.Name }) -join ', ')" })"; if ($it) { $it.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() } else { hands key escape }; hands wait 800
-    }
     # It only touches a folder that install.ps1 has made.
     Copy-Item packaging\remove.ps1 .; "it is $(.\hemo.exe --version)"; hands key ctrl+t wait 500 type 'http://127.0.0.1:8765/second.html' key enter wait 1200
     pick 'About Hemoglobin*'; hands wait 2500; shot 'about'; hands key escape wait 400; pick 'Update to*'; shot 'update-comes'

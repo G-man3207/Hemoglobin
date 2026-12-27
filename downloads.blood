@@ -33,6 +33,8 @@ pub struct Download {
     mark: str = ""
     /// How much of it was there already when it did that.
     pub had: u64 = 0
+    /// How much of `got` isn't on the disk yet.
+    waits: u64 = 0
 }
 
 const MAX_DOWNLOADS: u64 = 1000
@@ -59,8 +61,8 @@ pub fn Download.title(d: Download) -> str {
     if d.path != "" { parts[parts.len() - 1].clone() } else { safe_name(if d.name != "" { d.name.clone() } else { name_of("", d.url) }) }
 }
 
-/// Where it grows until it is complete, so that nobody takes half of it for the whole.
-priv fn Download.part(d: Download) -> str { "${d.path}.part" }
+/// Where a file grows until it is complete, so that nobody takes half of it for the whole.
+priv fn part_of(path: str) -> str { "$path.part" }
 
 /// Files that can be asked for once more: nothing was sent for them.
 priv fn is_repeatable(n: page.Navigation) -> bool { n.method == "GET" && n.source.is_none() && n.url.starts_with("http") }
@@ -117,7 +119,7 @@ pub fn Browser.file_to_give(mut b: Browser, address: str, data: Vec<u8>) -> str 
     let known = std.text.lower(name)
     if !known.ends_with(".$ending") && !(ending == "jpg" && known.ends_with(".jpeg")) { name = "${name[..name.rfind(".") ?? name.len()]}.$ending" }
     let path = "${b.given}/$name"
-    if (try std.sys.Fs.write(path, data)) is .Err(_) { return "" }
+    if (try std.sys.Fs.write_atomic(path, data)) is .Err(_) { return "" }
     mark_foreign(path)
     path
 }
@@ -156,22 +158,85 @@ priv fn Browser.fetch_rest(mut b: Browser, k: u64) needs { Machine } {
 
 /// Forgets the downloads that are over, not their files.
 pub fn Browser.forget_downloads(mut b: Browser, since: i64 = 0) needs { std.sys.Fs } {
-    for d in b.downloads { if d.agent == 0 && d.begun >= since && d.can_go_on() { d.remove_files() } }
+    for d in b.downloads { if d.agent == 0 && d.begun >= since && d.can_go_on() { b.remove_files(d) } }
     b.downloads.retain({ d => d.agent != 0 || d.is_running() || d.begun < since })
     b.tell_downloads()
 }
 
-/// The browser ends, and with it what hasn't come yet.
 /// An agent is gone. What was on its way for it stops, and the files that it got stay.
 fn Browser.drop_downloads(mut b: Browser, agent: u32) needs { Machine } {
     for id in [d.id for d in b.downloads if d.agent == agent] { b.stop_download(id) }
-    for d in b.downloads { if d.agent == agent && d.can_go_on() { d.remove_files() } }
+    for d in b.downloads { if d.agent == agent && d.can_go_on() { b.remove_files(d) } }
     b.downloads.retain({ d => d.agent != agent })
 }
 
-fn Browser.end_downloads(b: Browser) needs { std.sys.Fs } { for d in b.downloads { if (d.is_running() || d.can_go_on()) && d.path != "" { d.remove_files() } } }
+/// The browser ends, and with it what hasn't come yet.
+fn Browser.end_downloads(b: Browser) needs { std.sys.Fs } {
+    // Nobody needs any more what still waits for the disk.
+    while move b.writer.jobs.try_recv() is .Ok(x) { if x is .Gone(path) { remove_file(path) } }
+    for d in b.downloads { if (d.is_running() || d.can_go_on()) && d.path != "" { remove_file(d.path) } }
+}
 
-priv fn Download.remove_files(d: Download) needs { std.sys.Fs } { for path in [d.path.clone(), d.part()] { std.sys.Fs.remove(path) ?? () } }
+priv fn remove_file(path: str) needs { std.sys.Fs } { for x in [path.clone(), part_of(path)] { std.sys.Fs.remove(x) ?? () } }
+
+/// The thread that writes them. A stick or a full card takes less than the network brings, and the window waits for neither.
+struct Writer {
+    jobs: std.sync.Channel<Writing>
+    /// The download, from where on, how much that was, whether that was the end of it, and why it didn't work, or nothing.
+    done: std.sync.Channel<(u32, u64, u64, bool, str)>
+}
+
+enum Writing {
+    /// More of download `id`, from there on. With the end of it the file gets its name.
+    More { id: u32, path: str, at: u64, data: Vec<u8>, done: bool }
+    Gone(str)
+}
+
+priv const SMALL_FILE: u64 = 8 * 1024 * 1024
+/// With so much on the way to the disk the network waits.
+priv const MOST_IN_LINE: u64 = 32 * 1024 * 1024
+
+fn Writer.new() -> Writer { Writer { jobs: std.sync.Channel.new(0), done: std.sync.Channel.new(0) } }
+
+/// Does the next thing. Answers false once `jobs` is closed.
+fn Writer.write_next(w: Writer) -> bool needs { Paper, std.sys.Clock, std.sys.Fs } {
+    let .Ok(x) = try w.jobs.recv() else { return false }
+    match move x {
+        .Gone(path) => remove_file(path)
+        .More { id, path, at, data, done } => {
+            let (part, size) = (part_of(path), data.len())
+            let from = std.num.min(at, if (try std.sys.Fs.stat(part)) is .Ok(s) { s.len } else { 0 })
+            let r = try {
+                // Behind a piece that didn't work, or in a file that somebody took away, there would be a hole.
+                if from < at { fail std.sys.io(.UnexpectedEof, part) }
+                if at == 0 { write_file(part, 0, .None)? }
+                write_file(part, at, .Some(move data))?
+                if done {
+                    mark_foreign(part)
+                    std.sys.Fs.rename(part, path)?
+                }
+            }
+            let _ = w.done.send((id, from, size, done, if r is .Err(e) { e.kind.message() } else { "" }))
+        }
+    }
+    true
+}
+
+/// What became of the pieces that went to the disk.
+fn Browser.hear_written(mut b: Browser) needs { Machine } {
+    while move b.writer.done.try_recv() is .Ok((id, at, size, done, why)) {
+        let k = b.downloads.find_index({ d => d.id == id }) ?? continue
+        b.downloads[k].waits = b.downloads[k].waits.saturating_sub(size)
+        if !b.downloads[k].is_running() { continue }
+        // Only up to there somebody can go on with it.
+        if why != "" { b.downloads[k].got = at }
+        if why != "" || done { b.end_download(k, why); continue }
+        if b.downloads[k].waits <= MOST_IN_LINE / 2 { b.net.hold(b.downloads[k].number, false) }
+    }
+}
+
+/// Takes away what there is of a file, once what is on its way to the disk is there.
+priv fn Browser.remove_files(b: Browser, d: Download) { let _ = b.writer.jobs.send(.Gone(d.path.clone())) }
 
 priv fn Browser.tell_downloads(mut b: Browser) { if !b.news.any({ n => n is .Downloads }) { b.news.push(.Downloads) } }
 
@@ -220,7 +285,6 @@ fn Browser.hear_download(mut b: Browser, number: u32, move m: page.In) needs { M
             if got > 0 {
                 // Otherwise it is another file by now, and all of that comes.
                 if h.status == 206 && header(h, "content-range").starts_with("bytes $got-") { return }
-                std.sys.Fs.remove(b.downloads[k].part()) ?? ()
                 b.downloads[k].got = 0
                 b.downloads[k].had = 0
                 b.downloads[k].size = try std.num.parse_u64(header(h, "content-length"))
@@ -230,11 +294,12 @@ fn Browser.hear_download(mut b: Browser, number: u32, move m: page.In) needs { M
             b.begin_download(tab, number, h, name, by, 0, b.downloads[k].again.clone())
         }
         .Body { data, done, .. } => {
-            if (try append(b.downloads[k].part(), data)) is .Err(e) { return b.end_download(k, e.kind.message()) }
+            let (id, path, at) = (b.downloads[k].id, b.downloads[k].path.clone(), b.downloads[k].got)
             b.downloads[k].got += data.len()
+            b.downloads[k].waits += data.len()
+            if b.downloads[k].waits > MOST_IN_LINE { b.net.hold(number, true) }
+            let _ = b.writer.jobs.send(.More { id, path, at, data: move data, done })
             b.tell_downloads()
-            if done { mark_foreign(b.downloads[k].part()) }
-            if done { b.end_download(k, if (try std.sys.Fs.rename(b.downloads[k].part(), b.downloads[k].path)) is .Err(e) { e.kind.message() } else { "" }) }
         }
         .Failed { message, .. } => {
             // As long as each try brings some of it, nobody has to ask for the rest.
@@ -254,7 +319,7 @@ priv fn Browser.end_download(mut b: Browser, k: u64, error: str) needs { Machine
     let (id, by, way, address, path) = (b.downloads[k].id, b.downloads[k].by, b.downloads[k].way, b.downloads[k].url.clone(), b.downloads[k].path.clone())
     if path != "" { b.tell_saved(id, by, way, address, if error == "" { .Some(path.clone()) } else { .None }) }
     if error == STOPPED { b.downloads[k].mark = "" }
-    if error != "" && path != "" && !b.downloads[k].can_go_on() { b.downloads[k].remove_files() }
+    if error != "" && path != "" && !b.downloads[k].can_go_on() { b.remove_files(b.downloads[k]) }
     let text = if b.tab(b.downloads[k].tab) is .Some(t) && !b.is_told(t, address) { "A file from ${joined_site(address)} ${if error == "" { "was saved" } else { "didn't come" }}" } else { b.downloads[k].line() }
     let (title, agent) = (b.downloads[k].title(), b.downloads[k].agent)
     if error == "" { b.tell_of_file(agent, "Saved $title") } else if error != STOPPED { b.tell_of_file(agent, "$title didn't come: $error") }
@@ -263,10 +328,15 @@ priv fn Browser.end_download(mut b: Browser, k: u64, error: str) needs { Machine
     if b.runs_wait(tab) { b.stay(tab, text, error != "") } else if b.tab(tab) is .Some(t) { b.tabs[t].note(text) }
 }
 
-/// Keeps a file that page `by` made.
-fn Browser.save_file(mut b: Browser, tab: u32, by: u32, name: str, data: Vec<u8>, address: str) needs { Machine } {
-    let text = b.keep_file(tab, name, data, by, address)
-    b.mention(tab, text)
+/// Keeps a file that page `by` made. A large one goes the way of downloads, since the window doesn't wait for the disk. Of others an agent hears at once where they are.
+fn Browser.save_file(mut b: Browser, tab: u32, by: u32, name: str, move data: Vec<u8>, address: str) needs { Machine } {
+    let size = data.len()
+    if size <= SMALL_FILE { return b.mention(tab, b.keep_file(tab, name, data, by, address)) }
+    let id = b.take_number()
+    let path = b.expect_file(tab, name, address, id, by, 0) catch { std.sys.IoError { kind, .. } => return b.mention(tab, "The file $name could not be saved: ${kind.message()}") }
+    b.add_download(Download { url: address.clone(), path: path.clone(), got: size, size: .Some(size), waits: size, id, number: id, tab, agent: b.gets_files(tab), by, begun: wall_seconds() })
+    let _ = b.writer.jobs.send(.More { id, path, at: 0, data: move data, done: true })
+    b.tell_downloads()
 }
 
 /// Writes a file among the downloads, and answers what became of it, for people. `is_secret`: nobody else on this machine may read it.

@@ -183,22 +183,16 @@ if ([Environment]::OSVersion.Version.Build -lt 26100 -and (part Japanese)) {
     hands click 300 58 wait 500 type tokyo wait 1000; shot 'draft-in-the-bar'; hands key enter wait 500 key escape key escape wait 300
 }
 
-if (part Real) {
-    function go($url, $name, $ms = 5000) { hands key ctrl+l wait 200 type $url wait 100 key enter wait $ms; shot $name; "$name`: $([Hands]::Title()), $((Get-Process hemo | ForEach-Object { [int]($_.PrivateMemorySize64/1MB) }) -join ' ') MB, processor $([int]((Get-Process hemo | Measure-Object CPU -Sum).Sum)) s" }
+if (part Film) {
+    function go($url, $ms = 5000) { hands key ctrl+l wait 200 type $url wait 100 key enter wait $ms }
     hands click 600 18 2 wait 1000
-    go 'https://en.wikipedia.org/wiki/Hemoglobin' wikipedia
-    hands move 500 500; foreach ($i in 1..15) { hands wheel 0 -120 wait 30 }; hands wait 600; shot 'wikipedia-scrolled'
-    go 'https://github.com/G-man3207/Hemoglobin' github 6000
-    go 'https://www.bbc.com/news' bbc 8000
-    foreach ($i in 1..10) { hands wheel 0 -120 wait 60 }; hands wait 1500; shot 'bbc-scrolled'
-    go 'https://www.openstreetmap.org/#map=13/59.3293/18.0686' map 8000
-    hands down 600 400 drag 400 300 up 400 300 wait 3000; shot 'map-dragged'
-    go 'https://www.w3schools.com/html/mov_bbb.mp4' film 3000; "sound of the film: $([Hands]::Peak(3000))"; shot 'film-later'
-    go 'https://www.youtube.com/watch?v=aqz-KE-bpKQ' youtube 12000; "sound of YouTube: $([Hands]::Peak(3000))"; shot 'youtube-later'
-    go 'https://www.svt.se/' svt 8000
-    go 'https://news.ycombinator.com/' news 4000
-    hands key ctrl+f wait 500 type 'comments' wait 700; shot find; hands key escape
-    hands key ctrl+j wait 1000; shot downloads; hands key ctrl+h wait 1000; shot history; hands key ctrl+shift+o wait 1000; shot bookmarks
+    go 'https://www.w3schools.com/html/mov_bbb.mp4' 4000
+    hands click 376 468 wait 1500; shot 'film-1'; "film: $([Hands]::Peak(1500))"; shot 'film-2'; "used: $((Get-Process hemo | ForEach-Object { [int]($_.CPU * 1000) }) -join ' ') ms"
+    hands wait 5000; shot 'film-3'; "after the end: $([Hands]::Peak(500))"
+    go 'https://upload.wikimedia.org/wikipedia/commons/transcoded/c/c0/Big_Buck_Bunny_4K.webm/Big_Buck_Bunny_4K.webm.720p.vp9.webm' 6000; shot 'webm-0'
+    hands key space wait 4000; shot 'webm-1'; "webm: $([Hands]::Peak(3000))"
+    $a = Get-Process hemo | ForEach-Object { $_.CPU }; Start-Sleep 5; $b = Get-Process hemo | ForEach-Object { $_.CPU }; "5 s of the film took $([int]((($b | Measure-Object -Sum).Sum - ($a | Measure-Object -Sum).Sum) * 1000)) ms of the processor of $((Get-CimInstance Win32_Processor).Name)"; shot 'webm-2'
+    hands key f wait 1500; shot 'webm-full'; hands key escape wait 500
 }
 if (part End) {
     Get-CimInstance Win32_Process -Filter "Name='hemo.exe'" | Format-Table ProcessId, ParentProcessId, @{n='private MB';e={[int]($_.PrivatePageCount/1MB)}}, @{n='working MB';e={[int]($_.WorkingSetSize/1MB)}}, @{n='ms';e={($_.KernelModeTime + $_.UserModeTime)/1e4}}, CommandLine | Out-String -Width 200

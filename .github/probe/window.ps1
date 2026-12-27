@@ -369,7 +369,7 @@ if (part Links) {
     (one 'Menu').GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); hands wait 800; shot 'our-menu'
     $about = (window_of).FindAll($Scope::Descendants, [System.Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.Name -like 'About Hemo*' } | Select-Object -First 1; $about.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); hands wait 1200; shot 'about'
     try { (one 'Open them here').GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() } catch { "no such button: $_" }; hands wait 6000; shot 'windows-asks'; "in front: $([Hands]::Front())"
-    $set = $A::RootElement.FindFirst($Scope::Descendants, (New-Object System.Windows.Automation.PropertyCondition $A::NameProperty, 'Set default')); if ($set) { $set.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); hands wait 3000 }; shot 'chosen'
+    $set = $A::RootElement.FindFirst($Scope::Descendants, (New-Object System.Windows.Automation.PropertyCondition $A::NameProperty, 'Set default')); if ($set) { $set.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() } elseif ([Environment]::OSVersion.Version.Build -ge 26100) { $r = [Hands]::Place(); hands click (742 - $r.X) (180 - $r.Y) }; hands wait 3500; shot 'chosen'
     foreach ($k in 'UserChoice', 'UserChoiceLatest', 'UserChoiceLatest\ProgId') { "$k`: $((Get-ItemProperty "HKCU:\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\$k" -ErrorAction SilentlyContinue).ProgId)" }
     Get-Process SystemSettings -ErrorAction SilentlyContinue | Stop-Process; [Taker]::Front('Hemoglobin'); hands wait 1500; shot 'and-we-know'; hands key escape
 }
@@ -442,6 +442,18 @@ if (part Jumps) {
         "windows: $(($A::RootElement.FindAll($Scope::Children, (New-Object System.Windows.Automation.PropertyCondition $A::ClassNameProperty, 'Hemoglobin')) | ForEach-Object { $_.Current.Name }) -join ' | ')"; "in front: $([Hands]::Front())"
         hands key ctrl+shift+w wait 900
     }
+}
+if (part Alarm) {
+    # Whether the firewall of Windows asks people something when a page begins a call, with its settings as on the computers of people: these machines have others.
+    Get-NetFirewallProfile | Format-Table Name, Enabled, NotifyOnListen, DefaultInboundAction | Out-String
+    Set-NetFirewallProfile -All -Enabled True -NotifyOnListen True -DefaultInboundAction Block -ErrorAction SilentlyContinue; Get-NetFirewallProfile | Format-Table Name, Enabled, NotifyOnListen, DefaultInboundAction | Out-String
+    function ours { @(Get-NetFirewallApplicationFilter | Where-Object { $_.Program -match 'hemo|python|asks' } | ForEach-Object { $f = $_; $r = Get-NetFirewallRule -AssociatedNetFirewallApplicationFilter $f; "$($r.DisplayName) $($r.Direction) $($r.Action) $($f.Program)" }) -join '; ' }
+    "rules before: $(ours)"
+    '<!doctype html><title>A call</title><p>Hello<script>(async () => { const p = window.p = new RTCPeerConnection; p.createDataChannel("x"); await p.setLocalDescription(await p.createOffer()); setTimeout(() => document.title = "gathered " + p.iceGatheringState + " " + (p.localDescription.sdp.match(/a=candidate/g) ?? []).length, 2500) })()</script>' | Set-Content site\call.html -Encoding ascii
+    hands key ctrl+l type 'http://127.0.0.1:8765/call.html' key enter wait 6000; title 'a page that begins a call'; shot 'alarm'
+    "windows: $(@(Get-Process | Where-Object MainWindowTitle | ForEach-Object { "$($_.Name) '$($_.MainWindowTitle)'" }) -join ', ')"; "rules after: $(ours)"; "who listens: $((netstat -ano -p udp | Select-String "\s$($hemo.Id)$" | ForEach-Object { $_.Line.Trim() }) -join ' | ')"
+    # So that it is known what the alarm looks like: a program that listens for TCP as a server does.
+    Copy-Item (Get-Command python).Source C:\asks.exe -ErrorAction SilentlyContinue; $p = Start-Process python '-m http.server 8799 --bind 0.0.0.0 --directory site' -PassThru -WindowStyle Hidden; hands wait 5000; shot 'alarm-of-another'; "windows: $(@(Get-Process | Where-Object MainWindowTitle | ForEach-Object { "$($_.Name) '$($_.MainWindowTitle)'" }) -join ', ')"; "rules after that: $(ours)"; Stop-Process $p
 }
 if (part Names) {
     # Two browsers of this computer talk over a data channel, and find each other only by their names in the local network.

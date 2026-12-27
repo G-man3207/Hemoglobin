@@ -1,0 +1,250 @@
+/// Large pictures in bands: several threads paint one each, at once. The page says what is to be painted and puts it together, and whoever has the threads
+/// calls `paint_band` for each of them, which only looks at the page. What they can't do, as with letters of a font that is still to come, the page does by
+/// itself afterwards. Canvases that a script has much to draw on go the same way, right before the picture.
+namespace page
+
+/// A part of the picture that somebody paints beside others, or of the canvas with this number in `web.Drawing`.
+pub struct Band {
+    board: Option<u32> = .None
+    area: paint.Area
+    /// As large as that, with so many rows above it, and maybe some below, that glass in it needs.
+    canvas: paint.Canvas
+    above: i32 = 0
+    /// The page's own, as they were when `Fonts.stage` said this, with the letters that were drawn here.
+    fonts: font.Fonts
+    stage: [u64; 8]
+    /// Of the pixels, for `Prints`.
+    prints: Vec<u64> = []
+    /// How many milliseconds that took. 0 if nobody says.
+    pub took: f64 = 0.0
+}
+
+/// What a picture that is painted in bands shows, and what is still to be said about it.
+struct Showing {
+    state: layout.PaintState
+    /// The point of the view at the top left.
+    left: f32
+    top: f32
+    /// The parts of the picture that are new, or `None` for all of it.
+    parts: Option<Vec<paint.Area>>
+    news: News
+}
+
+/// Nobody is woken for less: so many pixels, and so many milliseconds for the last picture as large as that, which was painted no longer ago than the last.
+const MUCH_TO_PAINT: u64 = 400_000
+const LONG_TO_PAINT: f64 = 5.0
+const STILL_PAINTS: f64 = 500.0
+/// So long one thread paints alone after several were no quicker, or lacked something, and twice as long each time that happens again.
+const STAYS_ALONE: f64 = 50.0
+/// With more bytes in font files than this a copy for each thread takes too much memory.
+const MANY_LETTERS: u64 = 24_000_000
+
+/// How much work each row is between the first two numbers, as the last bands showed.
+@derive(Copy)
+struct Effort { from: i32, to: i32, each: f64 }
+
+/// How to share these parts of the picture among the threads: one for each, about as much work as the others. Nothing if that isn't worth it.
+fn Page.cut(p: Page, areas: [paint.Area], glass: Vec<(layout.Area, f32)>) -> Vec<paint.Area> {
+    let (out, all, hands): (Vec<paint.Area>, u64, u64) = ([], 0, p.near.hands.to_u64())
+    for a in areas { all += pixels_in(a) }
+    if all < MUCH_TO_PAINT { return out }
+    let blurred = [pixels_around(a, p.view.scale) for a in p.screen.parts.blurred if !glass.any({ g => g.0 == a && g.1 * p.view.scale < MOST_AROUND })]
+    for a in areas {
+        // A pixel of what is blurred comes from others around it: all of that is in one band. Behind glass a band only needs some rows more.
+        let whole = [b for b in blurred if !b.meet(a).is_empty()]
+        let (n, top, step) = (std.num.clamp((pixels_in(a) * hands + all / 2) / all, 1, hands), a.y0, std.num.max((a.y1 - a.y0) / 32, 1))
+        for k in 0..n {
+            let y = if k + 1 == n { a.y1 } else { p.share_of(top, a.y1, 1.0 / (n - k).to_f64()) }
+            if k + 1 < n {
+                // In steps, since bands as high as the last ones need no new memory.
+                y = std.num.max(top, a.y0 + (y - a.y0 + step / 2) / step * step)
+                let (up, down) = (y, y)
+                while whole.find_index({ b => b.y0 < up && up < b.y1 }) is .Some(i) { up = whole[i].y0 }
+                while whole.find_index({ b => b.y0 < down && down < b.y1 }) is .Some(i) { down = whole[i].y1 }
+                y = std.num.min(if y - up < down - y && up > top + LEAST_ROWS { up } else { down }, a.y1)
+            }
+            if y > top { out.push(paint.Area { y0: top, y1: y, ..a }) }
+            top = std.num.max(top, y)
+        }
+    }
+    if out.len() < 2 { [] } else { out }
+}
+
+/// Bands with fewer rows than this are more work to have than to paint, and with more than so many beside them for glass, too.
+const LEAST_ROWS: i32 = 32
+const MOST_AROUND: f32 = 120.0
+
+/// How many rows beside a part glass in it needs.
+priv fn Page.rows_around(p: Page, a: paint.Area, glass: Vec<(layout.Area, f32)>) -> i32 {
+    let most = 0.0f32
+    for (g, r) in glass { if r * p.view.scale < MOST_AROUND && !pixels_around(g, p.view.scale).meet(a).is_empty() { most = most.max(r) } }
+    // Its larger pixels may begin farther out.
+    if most == 0.0 { 0 } else { (most * p.view.scale * 1.4).ceil().to_i32() + 2 }
+}
+
+/// The row before which so much of the work of these rows is done.
+priv fn Page.share_of(p: Page, from: i32, to: i32, share: f64) -> i32 {
+    let all = 0.0f64
+    for y in from..to { all += p.effort(y) }
+    let (sum, y) = (0.0f64, from)
+    while y < to - 1 && sum < all * share {
+        sum += p.effort(y)
+        y += 1
+    }
+    y
+}
+
+priv fn Page.effort(p: Page, y: i32) -> f64 { if p.screen.efforts.find_index({ e => e.from <= y && y < e.to }) is .Some(i) { p.screen.efforts[i].each } else { 1.0 } }
+
+fn Page.stay_alone(mut p: Page) {
+    p.screen.alone_until = p.now + STAYS_ALONE * (1u32 << p.screen.fails).to_f64()
+    p.screen.fails = std.num.min(p.screen.fails + 1, 8)
+}
+
+/// Gets a picture ready to be painted in bands. Answers whether it will be.
+fn Page.plan_bands(mut p: Page, parts: Option<Vec<paint.Area>>, left: f32, top: f32, caret: bool, news: News) -> bool {
+    // shortcut: pages in frames are painted by one thread, worth more once one of them fills a large window
+    if p.near.hands < 2 || p.realm != 0 || p.opening.kind == .Frame || p.now > p.screen.painted + STILL_PAINTS || p.now < p.screen.alone_until || p.fonts.weight() > MANY_LETTERS { return false }
+    if (if p.screen.banded { p.screen.alone } else { p.screen.paints }) < LONG_TO_PAINT { return false }
+    let state = p.begin_paint(caret, p.is_clear(), p.grid(), false)
+    p.tree.arrange(p.dom, p.css)
+    let glass = p.tree.panes_of_glass(p.css)
+    let areas = p.cut(parts ?? [p.screen.prints.area()], glass)
+    if areas.is_empty() {
+        p.screen.lit = std.mem.replace(mut state.lit, layout.Lights {})
+        return false
+    }
+    let old = std.mem.take(mut p.screen.bands)
+    for a in areas {
+        let b = p.new_band(.None, a)
+        if old.try_remove(0) is .Some(last) { std.mem.swap(mut b.canvas, mut last.canvas) }
+        let (around, all) = (p.rows_around(a, glass), p.screen.prints.area())
+        b.above = std.num.min(around, a.y0)
+        let rows = b.above + a.y1 - a.y0 + std.num.min(around, all.y1 - a.y1)
+        if (b.canvas.bitmap.width, b.canvas.bitmap.height) != (a.width().to_u32(), rows.to_u32()) { b.canvas = paint.Canvas.new(a.width().to_u32(), rows.to_u32()) }
+        b.canvas.picture = .Some(paint.Area { x0: -a.x0, y0: b.above - a.y0, x1: all.x1 - a.x0, y1: all.y1 - a.y0 + b.above })
+        p.screen.bands.push(move b)
+    }
+    p.screen.showing = .Some(Showing { state: move state, left, top, parts: parts.clone(), news })
+    true
+}
+
+/// Has a canvas drawn that a script has much to draw on: now, or in bands if that was quicker the last times. Answers whether there was one.
+fn Page.plan_canvas(mut p: Page) -> bool {
+    if std.mem.replace(mut p.screen.sketched, .None) is .Some((id, at, work)) { web.note_drawing(mut p, id, p.now - at, work) }
+    if p.near.hands < 2 || p.realm != 0 || p.opening.kind == .Frame || p.screen.picture == .None || p.fonts.weight() > MANY_LETTERS { return false }
+    let (id, all, shares) = web.busy_canvas(mut p) ?? return false
+    p.screen.sketched = .Some((id, p.now, .None))
+    if !shares {
+        web.draw_now(mut p, id)
+        return true
+    }
+    let n = p.near.hands.to_i32()
+    for k in 0..n {
+        let b = p.new_band(.Some(id), paint.Area { y0: all.y1 * k / n, y1: all.y1 * (k + 1) / n, ..all })
+        if p.screen.drafts.try_remove(0) is .Some(c) { b.canvas = c }
+        p.screen.sketches.push(move b)
+    }
+    true
+}
+
+/// A band with fonts as they are now, from an earlier one if there is one.
+priv fn Page.new_band(mut p: Page, board: Option<u32>, area: paint.Area) -> Band {
+    let stage = p.fonts.stage()
+    let (fonts, known) = p.screen.lent.try_remove(0) ?? (font.Fonts.nothing(), [std.u64.MAX; 8])
+    if known != stage { fonts = p.fonts.for_painters(move fonts) }
+    fonts.now = p.fonts.now
+    Band { board, area, canvas: paint.Canvas.new(0, 0), fonts: move fonts, stage }
+}
+
+/// Takes the fonts back. Answers whether something was missing in them.
+priv fn Page.lent_back(mut p: Page, mut bands: Vec<Band>) -> bool {
+    let lacks = false
+    for b in mut bands {
+        let is_same = b.fonts.stage() == b.stage
+        lacks = lacks || !is_same
+        p.screen.lent.push((std.mem.replace(mut b.fonts, font.Fonts.nothing()), if is_same { b.stage } else { [std.u64.MAX; 8] }))
+    }
+    lacks
+}
+
+/// The bands of a canvas or a picture that is due. Whoever takes them has each painted by `paint_band`, and gives them to `join_bands` before anything else
+/// happens to the page. Empty if there is none.
+pub fn Page.take_bands(mut p: Page) -> Vec<Band> { if p.screen.showing.is_some() { std.mem.take(mut p.screen.bands) } else { std.mem.take(mut p.screen.sketches) } }
+
+/// Paints one of them. Several threads can do that at once.
+pub fn Page.paint_band(p: Page, mut b: Band) {
+    if b.board is .Some(id) { return web.draw_rows(p, id, b.area, mut b.canvas, mut b.fonts) }
+    let .Some(x) = p.screen.showing else { return }
+    let (k, top, canvas) = (p.view.scale, b.area.y0 - b.above, std.mem.replace(mut b.canvas, paint.Canvas.new(0, 0)))
+    canvas.save()
+    canvas.transform(paint.Matrix { a: k, b: 0.0, c: 0.0, d: k, e: -x.left * k - b.area.x0.to_f32(), f: -x.top * k - top.to_f32() })
+    layout.paint_part(p.tree, p.dom, p.css, mut b.fonts, p.images, x.state, mut canvas)
+    canvas.restore()
+    b.canvas = move canvas
+    b.prints = if x.parts.is_none() { prints_of(b.canvas.bitmap, b.above.to_u32(), (b.above + b.area.y1 - b.area.y0).to_u32()) } else { [] }
+}
+
+/// Makes a picture of them, and sends what is new in it. Or a canvas, and the frame goes on after that.
+pub fn Page.join_bands(mut p: Page, move bands: Vec<Band>) {
+    let lacks = p.lent_back(mut bands)
+    if bands.get_view(0) is .Some(b) && b.board is .Some(id) {
+        if lacks { web.draw_now(mut p, id) } else {
+            web.join_rows(mut p, id, bands)
+            if p.screen.sketched is .Some((_, at, _)) { p.screen.sketched = .Some((id, at, .Some(bands.fold(0.0f64, { sum, b => sum + b.took })))) }
+        }
+        for b in mut bands { p.screen.drafts.push(std.mem.replace(mut b.canvas, paint.Canvas.new(0, 0))) }
+        return
+    }
+    let x = std.mem.replace(mut p.screen.showing, .None) ?? return
+    let Showing { state, left, top, parts, news } = move x
+    p.screen.lit = std.mem.replace(mut state.lit, layout.Lights {})
+    let files: Vec<u32> = []
+    for b in mut bands {
+        for f in std.mem.take(mut b.canvas.files) { if !files.contains(f) { files.push(f) } }
+        lacks = lacks || !b.canvas.wishes.is_empty()
+        b.canvas.wishes.clear()
+    }
+    p.screen.bands = move bands
+    if p.screen.bands.all({ b => b.took > 0.0 }) {
+        let (longest, most) = (0.0f64, 0.0f64)
+        for b in p.screen.bands {
+            longest = longest.max(b.took)
+            most = most.max(b.took / b.area.height().to_f64())
+        }
+        // Some work belongs to every row.
+        p.screen.efforts = [Effort { from: b.area.y0, to: b.area.y1, each: b.took / b.area.height().to_f64() + 0.05 * most } for b in p.screen.bands]
+        // Several threads are for a picture that they make quicker: in some each band is as much work as all of it.
+        if longest > 0.9 * p.screen.alone { p.stay_alone() } else { p.screen.fails = 0 }
+    }
+    if p.wake_drawn(files, true) || lacks {
+        // That was in vain, and may be so next time.
+        p.stay_alone()
+        return p.show_alone(parts, left, top, state.caret, .None, news)
+    }
+    for i in 0..p.screen.bands.len() { for (n, size) in std.mem.take(mut p.screen.bands[i].canvas.films) { if p.films.of(n) is .Some(k) { p.films.players[k].size = size } } }
+    // Pixels of the last picture stay nowhere else.
+    p.screen.canvas = paint.Canvas.new(0, 0)
+    p.screen.painted = p.now
+    let changes = if move parts is .Some(areas) {
+        for a in areas { p.screen.prints.forget(a) }
+        move areas
+    } else {
+        let now: Vec<u64> = []
+        for b in p.screen.bands { now.append_copy(b.prints) }
+        p.screen.prints.take_over(now)
+    }
+    let pieces: Vec<paint.Area> = []
+    for a in changes { for b in p.screen.bands { if !a.meet(b.area).is_empty() { pieces.push(a.meet(b.area)) } } }
+    p.screen.banded = true
+    p.hand_over(pieces, news)
+}
+
+/// Where the pixels at a place of the last picture are, and which place its first one has.
+pub fn Page.painted_at(p: Page, x: u32, y: u32) -> (view paint.Bitmap, u32, u32) from { p } {
+    if p.screen.banded { for b in p.screen.bands {
+        let a = b.area
+        if x >= a.x0.to_u32() && x < a.x1.to_u32() && y >= a.y0.to_u32() && y < a.y1.to_u32() { return (b.canvas.bitmap, a.x0.to_u32(), (a.y0 - b.above).to_u32()) }
+    } }
+    (p.screen.canvas.bitmap, 0, 0)
+}

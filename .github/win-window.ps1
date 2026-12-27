@@ -110,6 +110,8 @@ if (part Restore) {
         $r = [Hands]::Place(); hands click ($r.Width - 115) 18 wait 1000; $away = [Hands]::State(); [Hands]::Restore(); hands wait 1000; "after $before`: $([Hands]::State())  ($away)"
     }
     shot restored; hands down 300 18 drag 400 70 drag 600 80 up 600 80 wait 800; "pulled off the edge: $(place)"
+    # The parts after this one click on things at its left.
+    $r = [Hands]::Place(); hands down 500 18 drag (550 - $r.X) (85 - $r.Y) up 0 0 wait 500; "and back: $(place)"
 }
 if (part Keyboards) {
     # The keys by their places: german = q+AltGr, ' then e, y, sz; french = the row of digits; us-international = ' then e, ' then space
@@ -139,7 +141,7 @@ if (part Notices) {
 }
 if (part Touch) {
     hands fingers 1 400 500 400 300 wait 1000; title 'a finger scrolls'; hands fingers 1 400 300 400 500 wait 1000
-    hands fingers 1 $at.link $at.link wait 1000; title 'a tap on a link'; hands key alt+left wait 800
+    hands key ctrl+home wait 500 fingers 1 $at.link $at.link wait 1000; title 'a tap on a link'; hands key alt+left wait 800
     hands fingers 2 400 400 300 400 500 400 600 400 wait 1000; title 'two fingers apart'; shot pinched; hands fingers 2 300 400 440 400 600 400 460 400 wait 1000 key ctrl+0 wait 500; title 'and together'
 }
 if (part Emoji) {

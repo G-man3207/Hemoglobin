@@ -13,6 +13,9 @@ pub struct Events {
     priv trusted: js.Value
     /// The name under which an object keeps its listeners. No script can say it.
     priv listeners: js.Key
+    /// Broadcast channels, and signals by the source they follow. Listeners or abort steps keep them alive.
+    channels: js.Object = js.NO_OBJECT
+    followers: js.Object = js.NO_OBJECT
     /// Events on their way, the innermost last.
     priv sending: Vec<Sending>
     /// `window.event`
@@ -283,8 +286,7 @@ const STOPPED: u32 = 64
 const HALTED: u32 = 128
 const CANCELED: u32 = 256
 
-/// `items` of a listener: the type, the function or object, its bits, and one more value. For a
-/// handler that is the text of the attribute when we last looked, for `CUT` whose listener it is.
+/// `items` of a listener: the type, the function or object, its bits and, for an attribute, the last text we saw on it.
 const LISTENER_TYPE: u64 = 0
 const LISTENER_CALL: u64 = 1
 const LISTENER_BITS: u64 = 2
@@ -297,7 +299,7 @@ const REMOVED: u32 = 8
 /// `onclick` in one of its forms. A text in place of the function isn't compiled yet, and null
 /// means that there is none now.
 const HANDLER: u32 = 16
-/// Hidden, on an AbortSignal: once it aborts, the listener in `LISTENER_CALL` goes.
+/// Hidden, on an AbortSignal: a weak map from each listener to its target, so neither stays for the signal alone.
 const CUT: u32 = 32
 
 const MOUSE_FLAGS: u32 = 7
@@ -393,6 +395,8 @@ pub fn Events.trace(e: Events, mut m: js.Marker) {
     }
     m.value(e.trusted)
     m.key(e.listeners)
+    m.object(e.channels)
+    m.object(e.followers)
     m.value(e.current)
     for s in e.sending {
         m.object(s.event)
@@ -1114,6 +1118,48 @@ pub fn hears(mut p: page.Page, type: str) -> bool {
     false
 }
 
+/// As `listeners_of`, for readers which can't fill the lookup cache.
+priv fn listener_list(p: page.Page, o: js.Object) -> js.Object {
+    let i = p.vm.shapes[p.vm.objs[o.id].shape].props.find_index({ x => x.key == p.web.events.listeners }) ?? return js.NO_OBJECT
+    p.vm.slots[p.vm.objs[o.id].base.to_u64() + i].obj_or_none()
+}
+
+priv fn still_heard(p: page.Page, o: js.Object, type: str, m: js.Marker) -> bool {
+    for l in p.vm.objs[listener_list(p, o).id].items {
+        let id = l.as_obj().id
+        let call = p.vm.objs[id].items[LISTENER_CALL]
+        if call == js.NULL { continue }
+        let .Ascii(name) = p.vm.strs[p.vm.objs[id].items[LISTENER_TYPE].as_str().id].chars else { continue }
+        if name != type && !(type == "message" && name == "messageerror") { continue }
+        if listener_bits(p, l.as_obj()) & CUT == 0 { return true }
+        let map = p.vm.table_of(call.as_obj(), .WeakMap)
+        for e in p.vm.tables.cells[map].entries { if e.key != js.EMPTY && m.has(e.key.as_obj()) { return true } }
+    }
+    false
+}
+
+priv fn trace_heard(p: page.Page, mut m: js.Marker) {
+    if p.vm.objs[p.web.events.channels.id].kind is .WeakMap(id) {
+        for e in p.vm.tables.cells[id].entries {
+            if e.key != js.EMPTY && !m.has(e.key.as_obj()) && still_heard(p, e.key.as_obj(), "message", m) { m.object(e.key.as_obj()) }
+        }
+    }
+    trace_followers(p, p.web.events.followers, "abort", mut m)
+}
+
+priv fn trace_followers(p: page.Page, sources: js.Object, type: str, mut m: js.Marker) {
+    let .WeakMap(id) = p.vm.objs[sources.id].kind else { return }
+    for e in p.vm.tables.cells[id].entries {
+        if e.key == js.EMPTY || !m.has(e.key.as_obj()) { continue }
+        let map = p.vm.table_of(e.value.as_obj(), .WeakMap)
+        for f in p.vm.tables.cells[map].entries {
+            if f.key == js.EMPTY || m.has(f.key.as_obj()) { continue }
+            let runs = p.vm.objs[f.value.obj_or_none().id].kind is .Set(steps) && p.vm.tables.cells[steps].live > 0
+            if runs || still_heard(p, f.key.as_obj(), type, m) { m.object(f.key.as_obj()) }
+        }
+    }
+}
+
 /// Whether scripts listen right at this element to what a mouse button does.
 pub fn hears_clicks(p: page.Page, n: dom.NodeId) -> bool {
     for i in 0..p.dom.nodes[n.i].attrs.len() {
@@ -1122,9 +1168,7 @@ pub fn hears_clicks(p: page.Page, n: dom.NodeId) -> bool {
     }
     let o = js.Object { id: p.dom.nodes[n.i].wrapper }
     if o.is_none() { return false }
-    let i = p.vm.shapes[p.vm.objs[o.id].shape].props.find_index({ x => x.key == p.web.events.listeners }) ?? return false
-    let list = p.vm.slots[p.vm.objs[o.id].base.to_u64() + i].obj_or_none()
-    for l in p.vm.objs[list.id].items {
+    for l in p.vm.objs[listener_list(p, o).id].items {
         let type = p.vm.objs[l.obj_or_none().id].items.get_cloned(LISTENER_TYPE) ?? js.UNDEFINED
         if type.is_str() && p.vm.strs[type.as_str().id].chars is .Ascii(text) && is_press(text) { return true }
     }
@@ -1238,7 +1282,13 @@ priv fn listen(mut p: page.Page, f: ListenFn, this: js.Value, a: js.Args) fails 
     if !signal.is_undefined() {
         let l = find_listener(mut p, o, type, .Some(call), bits & CAPTURE)
         let abort = p.vm.new_str("abort")
-        add_listener(mut p, signal.as_obj(), abort, l.value(), CUT, o.value())
+        let cut = find_listener(mut p, signal.as_obj(), abort, .None, CUT)
+        let map = if cut.is_some() { p.vm.objs[cut.id].items[LISTENER_CALL].as_obj() } else {
+            let made = p.vm.new_table(.WeakMap, js.NO_OBJECT)
+            add_listener(mut p, signal.as_obj(), abort, made.value(), CUT, js.UNDEFINED)
+            made
+        }
+        let _ = p.vm.table_set(p.vm.table_of(map, .WeakMap), l.value(), o.value())
     }
 }
 
@@ -1857,7 +1907,11 @@ priv fn listeners_at(mut p: page.Page, o: js.Object, type: js.Str, is_down: bool
         if bits & CUT != 0 { cut.push(l) } else { out.push(l) }
     }
     for l in cut {
-        drop_listener(mut p, p.vm.objs[l.id].items[LISTENER_MORE].as_obj(), p.vm.objs[l.id].items[LISTENER_CALL].as_obj())
+        let id = p.vm.table_of(p.vm.objs[l.id].items[LISTENER_CALL].as_obj(), .WeakMap)
+        for i in 0..p.vm.tables.cells[id].entries.len() {
+            let e = p.vm.tables.cells[id].entries[i]
+            if e.key != js.EMPTY { drop_listener(mut p, e.value.as_obj(), e.key.as_obj()) }
+        }
         drop_listener(mut p, o, l)
     }
     out

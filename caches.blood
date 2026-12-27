@@ -1,5 +1,5 @@
 /// `caches`: answers that the scripts of an origin keep for later. What they are is in memory, and the bodies are in files if the
-/// profile has a name.
+/// profile has a name. Threads write and read those: `chores.blood`.
 namespace hemo
 
 struct CacheStore {
@@ -23,7 +23,7 @@ struct StoredCache {
 
 @derive(bind.Pack)
 struct StoredEntry {
-    /// Without its body, if that is in a file.
+    /// Without its body, once that is in a file.
     about: page.CacheEntry
     size: u64
     file: u64 = 0
@@ -47,9 +47,23 @@ fn Browser.ask_cache(mut b: Browser, number: u32, id: u32, move ask: page.CacheA
     let fresh = b.last + 1
     let (folder, room) = (b.cache_folder(k), b.cache_room(k))
     if ask is .Open(_) { let _ = b.take_number() }
-    let answer = b.caches[k].answer(move ask, fresh, folder, room)
+    let (before, todo, bodies): (u64, Vec<(str, Vec<u8>)>, Vec<(u64, str)>) = (b.caches[k].last, [], [])
+    let answer = b.caches[k].answer(move ask, fresh, folder, room, mut todo, mut bodies)
+    for (file, data) in move todo { b.keep(file, move data) }
     if b.caches[k].changed { b.save_soon() }
-    if b.page(number) is .Some(i) { b.pages[i].send(.Cached { id, answer }) }
+    let (owner, last) = (b.caches[k].owner.clone(), b.caches[k].last)
+    if last != before {
+        // It hears of that once it is on the disk.
+        let _ = b.keeper.jobs.send(.Tell { number, say: .Cached { id, answer }, or_else: .Some(.Cached { id, answer: .Full }), kept: .Some((owner, last)) })
+    } else if answer is .Entries(entries) && !bodies.is_empty() {
+        let _ = b.chores.jobs.send(.Bodies { number, id, entries: entries.clone(), files: move bodies })
+    } else { b.send(number, .Cached { id, answer }) }
+}
+
+/// The bodies of the caches of an origin are in files up to that one, so they go from memory.
+fn Browser.let_bodies_go(mut b: Browser, owner: str, last: u64) {
+    let k = b.caches.find_index({ s => s.owner == owner }) ?? return
+    for c in mut b.caches[k].caches { for e in mut c.entries { if e.file != 0 && e.file <= last { e.about.body = [] } } }
 }
 
 /// How much more an origin can keep.
@@ -95,8 +109,9 @@ fn Browser.cache_folder(b: Browser, k: u64) -> str {
     if folder == "" { "" } else { "$folder/caches/${file_name(b.caches[k].owner)}" }
 }
 
-/// Does what a script asks. `fresh` is the number for a new cache, and `room` how many more bytes fit.
-priv fn CacheStore.answer(mut s: CacheStore, move ask: page.CacheAsk, fresh: u32, folder: str, room: u64) -> page.CacheAnswer needs { std.sys.Fs, std.os.Libc } {
+/// Does what a script asks. `fresh` is the number for a new cache, and `room` how many more bytes fit. `todo`: files to write, or to take away without
+/// data. `bodies`: for which entries the body is in which file.
+priv fn CacheStore.answer(mut s: CacheStore, move ask: page.CacheAsk, fresh: u32, folder: str, room: u64, mut todo: Vec<(str, Vec<u8>)>, mut bodies: Vec<(u64, str)>) -> page.CacheAnswer {
     match move ask {
         .Open(name) => {
             if s.named(name) is .Some(i) { return .Number(s.caches[i].id) }
@@ -109,14 +124,14 @@ priv fn CacheStore.answer(mut s: CacheStore, move ask: page.CacheAsk, fresh: u32
         .Has(name) => .Number(if s.named(name) is .Some(i) { s.caches[i].id } else { 0 })
         .Delete(name) => {
             let i = s.named(name) ?? return .Number(0)
-            s.remove(i, page.CacheMatch { url: .None }, folder)
+            s.remove(i, page.CacheMatch { url: .None }, folder, mut todo)
             let _ = s.caches.try_remove(i)
             s.size -= name.len()
             s.changed = true
             .Number(1)
         }
         .Names => .Names([c.name.clone() for c in s.caches])
-        .Find { cache, name, like, all, bodies } => {
+        .Find { cache, name, like, all, bodies: wants } => {
             let out: Vec<page.CacheEntry> = []
             let size: u64 = 0
             for c in s.caches {
@@ -124,11 +139,10 @@ priv fn CacheStore.answer(mut s: CacheStore, move ask: page.CacheAsk, fresh: u32
                 for e in c.entries {
                     if !is_answer(e.about, like) { continue }
                     let about = e.about.clone()
-                    if !bodies { about.body = [] }
-                    size += if bodies { e.size } else { weight_of(about) }
+                    if !wants { about.body = [] }
+                    size += if wants { e.size } else { weight_of(about) }
                     if size > MAX_FOUND { return .Full }
-                    // Somebody may have cleaned up.
-                    if bodies && e.file != 0 { about.body = std.sys.Fs.read("$folder/${e.file}") ?? continue }
+                    if wants && e.file != 0 && about.body.is_empty() { bodies.push((out.len(), "$folder/${e.file}")) }
                     out.push(move about)
                     if !all { return .Entries(move out) }
                 }
@@ -140,15 +154,13 @@ priv fn CacheStore.answer(mut s: CacheStore, move ask: page.CacheAsk, fresh: u32
             let size: u64 = 0
             for e in entries { size += weight_of(e) }
             if size > room { return .Full }
-            if folder != "" { make_private(folder) }
             for e in move entries {
-                s.remove(i, page.CacheMatch { url: .Some(e.url.clone()), headers: e.asked.clone() }, folder)
+                s.remove(i, page.CacheMatch { url: .Some(e.url.clone()), headers: e.asked.clone() }, folder, mut todo)
                 let stored = StoredEntry { size: weight_of(e), about: move e }
                 if folder != "" && !stored.about.body.is_empty() {
                     s.last += 1
-                    if (try std.sys.Fs.write_atomic("$folder/${s.last}", stored.about.body)).is_err() { return .Full }
                     stored.file = s.last
-                    stored.about.body = []
+                    todo.push(("$folder/${s.last}", stored.about.body.clone()))
                 }
                 s.size += stored.size
                 s.caches[i].entries.push(move stored)
@@ -158,7 +170,7 @@ priv fn CacheStore.answer(mut s: CacheStore, move ask: page.CacheAsk, fresh: u32
         }
         .Remove { cache, like } => {
             let i = s.caches.find_index({ c => c.id == cache }) ?? return .Number(0)
-            .Number(s.remove(i, like, folder).to_u32())
+            .Number(s.remove(i, like, folder, mut todo).to_u32())
         }
     }
 }
@@ -166,12 +178,12 @@ priv fn CacheStore.answer(mut s: CacheStore, move ask: page.CacheAsk, fresh: u32
 priv fn CacheStore.named(s: CacheStore, name: str) -> Option<u64> { s.caches.find_index({ c => c.name == name }) }
 
 /// Takes what is kept for such requests out of a cache. Answers how many that were.
-priv fn CacheStore.remove(mut s: CacheStore, i: u64, like: page.CacheMatch, folder: str) -> u64 needs { std.sys.Fs } {
+priv fn CacheStore.remove(mut s: CacheStore, i: u64, like: page.CacheMatch, folder: str, mut todo: Vec<(str, Vec<u8>)>) -> u64 {
     let before = s.caches[i].entries.len()
     for e in s.caches[i].entries {
         if !is_answer(e.about, like) { continue }
         s.size -= e.size
-        if e.file != 0 { std.sys.Fs.remove("$folder/${e.file}") ?? () }
+        if e.file != 0 { todo.push(("$folder/${e.file}", [])) }
     }
     s.caches[i].entries.retain { e => !is_answer(e.about, like) }
     let count = before - s.caches[i].entries.len()
@@ -225,19 +237,23 @@ test "what counts as the same request" {
 
 // --- On the disk --------------------------------------------------------------------------------
 
+/// The same without what is in its file, or on its way there.
+priv fn StoredEntry.without_file(e: StoredEntry) -> StoredEntry {
+    let out = e.clone()
+    if e.file != 0 { out.about.body = [] }
+    out
+}
+
 /// Writes down what is in the caches that changed.
-fn Browser.save_caches(mut b: Browser) needs { std.sys.Fs, std.os.Libc } {
+fn Browser.save_caches(mut b: Browser) needs { Machine } {
     for k in 0..b.caches.len() {
         let folder = b.cache_folder(k)
         if !b.caches[k].changed || folder == "" { continue }
         b.caches[k].changed = false
-        if b.caches[k].caches.is_empty() && b.caches[k].files.is_empty() {
-            std.sys.Fs.remove_tree(folder) ?? ()
-            continue
-        }
-        make_private(folder)
-        let index = CacheIndex { format: CACHE_FORMAT, owner: b.caches[k].owner.clone(), last: b.caches[k].last, caches: [(c.name.clone(), c.entries.clone()) for c in b.caches[k].caches] }
-        std.sys.Fs.write_atomic("$folder/index", pack(index)) ?? ()
-        b.caches[k].save_files(folder)
+        let is_empty = b.caches[k].caches.is_empty() && b.caches[k].files.is_empty()
+        let index = CacheIndex { format: CACHE_FORMAT, owner: b.caches[k].owner.clone(), last: b.caches[k].last, caches: [(c.name.clone(), [e.without_file() for e in c.entries]) for c in b.caches[k].caches] }
+        b.keep("$folder/index", if is_empty { [] } else { pack(index) })
+        b.keep("$folder/files", b.caches[k].index_of_files())
+        if is_empty { b.keep(folder, []) }
     }
 }

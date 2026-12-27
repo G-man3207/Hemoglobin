@@ -56,8 +56,9 @@ pub struct Loader {
     before: dom.NodeId = dom.NONE
     makes: bool = false
     any_order: Vec<AsyncScript>
-    /// Since when there is a body.
+    /// Since when there is a body, and since when all of the document is there.
     opened: f64 = std.f64.INFINITY
+    over: f64 = std.f64.INFINITY
     /// Modules by kind and address, what each one needs, and who waits for a whole graph of them.
     modules: Map<str, ModuleState>
     needs: Map<u32, Vec<str>>
@@ -216,6 +217,8 @@ fn Loader.new() -> Loader {
 /// Marks the script values the loader holds on to.
 pub fn Loader.trace(l: Loader, mut m: js.Marker) {
     for i in 0..l.roots.len() { if l.roots[i].who is .Import(promise) | .Worklet(promise) { m.object(promise) } }
+    // A worklet may be known to nobody until its modules run.
+    for i in 0..l.roots.len() { if l.roots[i].key != "" { m.realm(key_parts(l.roots[i].key).0) } }
     l.modules.for_each { _, s => if s is .Failed(e) { m.value(e) } }
     l.sources.for_each { _, s => if s is .Broken(e) { m.value(e) } }
 }
@@ -457,16 +460,20 @@ fn Page.load(mut p: Page, wanted: str, purpose: Purpose, move what: What, how: M
     let address = p.upgraded(parts[0])
     // The same file with other modifiers is another one.
     let asked = "$address${wanted[parts[0].len()..]}"
+    let ask = PolicyAsk { directive: directive_for(purpose), address: address.clone(), integrity: integrity.clone(), by_script: how.by_script, node: node_in(what) }
+    ask.nonce = p.nonce_of(ask.node)
+    // Whoever wants a script has asked already.
+    let is_let = what is .Script(_, _) | .Module(_, _, _) | .Ahead { .. } | .Map(_) || p.allows(ask)
     let same: What = .Ahead { purpose, mode: how.mode, credentials: how.credentials, integrity: integrity.clone() }
     let is_early = what is .Ahead { .. }
-    if p.loader.loads.find_index({ l => l.asked == asked && (is_early || l.what == same) }) is .Some(i) {
+    if is_let && p.loader.loads.find_index({ l => l.asked == asked && (is_early || l.what == same) }) is .Some(i) {
         if how.link.is_some() { p.loader.loads[i].links.push(how.link) }
         if is_early { return }
         p.loader.loads[i].what = move what
         p.loader.loads[i].holds = how.holds
         return
     }
-    if p.loader.ahead.find_index({ l => l.asked == asked && l.what == same }) is .Some(i) {
+    if is_let && p.loader.ahead.find_index({ l => l.asked == asked && l.what == same }) is .Some(i) {
         if is_early {
             if how.link.is_some() { p.tell(how.link, if p.loader.ahead[i].problem.is_none() { "load" } else { "error" }) }
             return
@@ -478,10 +485,6 @@ fn Page.load(mut p: Page, wanted: str, purpose: Purpose, move what: What, how: M
         return
     }
     let id = p.take_id()
-    let ask = PolicyAsk { directive: directive_for(purpose), address: address.clone(), integrity: integrity.clone(), by_script: how.by_script, node: node_in(what) }
-    ask.nonce = p.nonce_of(ask.node)
-    // Whoever wants a script has asked already.
-    let is_let = what is .Script(_, _) | .Module(_, _, _) | .Ahead { .. } | .Map(_) || p.allows(ask)
     let load = Load { id, what: move what, asked: move asked, url: address.clone(), head: .None, data: [], problem: .None, holds: how.holds, links: if how.link.is_some() { [how.link] } else { [] } }
     if !is_let {
         load.problem = .Some("")
@@ -517,6 +520,7 @@ fn Page.load(mut p: Page, wanted: str, purpose: Purpose, move what: What, how: M
     p.loader.loads.push(move load)
     p.out.push(.Fetch(Request {
         id, url: address.clone(), method: "GET", headers: [], body: [], purpose, mode: how.mode, credentials: how.credentials,
+        from_set: purpose == .Image && p.uses_srcset(how.by),
         redirect: .Follow, cache: .Default, referrer, referrer_policy: REFERRER_POLICIES[policy].clone(), integrity: integrity.clone(), rules: p.rules_for(ask),
     }))
 }
@@ -541,13 +545,15 @@ pub fn Page.load_track(mut p: Page, n: dom.NodeId, address: str) -> u32 {
     id
 }
 
-/// While the document waits for a script, asks for the scripts and stylesheets after it. One after the other they would
-/// take as long as all of them together.
-// shortcut: no pictures. They hold nobody up, so they can wait until the document goes on
+/// While a script holds up the parser, ask for scripts, stylesheets and pictures marked as important.
 fn Page.look_ahead(mut p: Page) {
     for f in p.loader.scout.look(p.loader.parser) {
         let how = manner_in(f.attr("crossorigin"))
-        let wanted = if f.is_script {
+        let purpose: Purpose = match f.name { "img" => .Image, "script" => .Script, _ => .Style }
+        let wanted = if purpose == .Image {
+            // The script itself may be inside a picture whose start the scout never saw.
+            !(f.attr("loading") ?? "").eq_ignore_ascii_case("lazy") && !p.loader.parser.holds().any({ n => p.dom.is_tag(n, .Picture) })
+        } else if purpose == .Script {
             let kind = script_kind(f.attr("type"), f.attr("language"))
             if kind == .Module { how = Manner { mode: .Cors, credentials: if how.mode == .Cors { how.credentials } else { .SameOrigin } } }
             kind == .Module || kind == .Classic && f.attr("nomodule").is_none()
@@ -555,14 +561,21 @@ fn Page.look_ahead(mut p: Page) {
             let (rel, media) = ((f.attr("rel") ?? "").ascii_lower_str().split_whitespace(), f.attr("media") ?? "")
             rel.contains("stylesheet") && !rel.contains("alternate") && f.attr("disabled").is_none() && (media == "" || p.css.media_matches(media, p.viewport()))
         }
-        let address = (f.attr(if f.is_script { "src" } else { "href" }) ?? "").trim()
-        if !wanted || address == "" { continue }
-        let u = p.upgraded((web.resolve(p, address) ?? continue).text())
-        let integrity = f.attr("integrity") ?? if how.mode == .Cors { p.loader.map.hashes.get_cloned(u) ?? "" } else { "" }
-        if !p.would_allow(PolicyAsk { directive: if f.is_script { "script-src-elem" } else { "style-src-elem" }, address: u.clone(), nonce: f.attr("nonce") ?? "", integrity: integrity.clone() }) { continue }
+        if !wanted { continue }
+        let address = (f.attr(if purpose == .Style { "href" } else { "src" }) ?? "").trim()
+        let u = if purpose == .Image {
+            let (source, _) = web.best_choice(mut p, dom.NONE, f.attr("srcset") ?? "", f.attr("sizes") ?? "", address) ?? continue
+            if p.loader.pictures.contains(source) || source.starts_with("http:") && web.known_address(p).starts_with("https:") { continue }
+            p.upgraded(source)
+        } else {
+            if address == "" { continue }
+            p.upgraded((web.resolve(p, address) ?? continue).text())
+        }
+        let integrity = if purpose == .Image { "" } else { f.attr("integrity") ?? if how.mode == .Cors { p.loader.map.hashes.get_cloned(u) ?? "" } else { "" } }
+        if !p.would_allow(PolicyAsk { directive: directive_for(purpose), address: u.clone(), nonce: f.attr("nonce") ?? "", integrity: integrity.clone() }) { continue }
         if u.starts_with("data:") || u.starts_with("blob:") || p.loader.loads.any({ l => l.asked == u }) || p.loader.ahead.any({ l => l.asked == u }) { continue }
-        let what: What = .Ahead { purpose: if f.is_script { .Script } else { .Style }, mode: how.mode, credentials: how.credentials, integrity: integrity.clone() }
-        p.load(u, if f.is_script { .Script } else { .Style }, move what, Manner { holds: false, ..how }, integrity)
+        let what: What = .Ahead { purpose, mode: how.mode, credentials: how.credentials, integrity: integrity.clone() }
+        p.load(u, purpose, move what, Manner { holds: false, policy: referrer_policy_in(f.attr("referrerpolicy") ?? ""), ..how }, integrity)
     }
 }
 
@@ -910,6 +923,7 @@ fn Page.took_news(mut p: Page, by_parser: bool) {
 
 priv fn Page.document_over(mut p: Page) {
     p.loader.stage = .Late
+    p.loader.over = p.now
     p.ready = .Interactive
     web.note_moment(mut p, .Interactive)
     p.fire(dom.DOCUMENT, "readystatechange")
@@ -1268,11 +1282,13 @@ pub fn Page.react(mut p: Page, styles: [dom.NodeId]) fails { js.Throw } {
     // What runs here can cause more.
     let news = std.mem.take(mut p.dom.news)
     let again = std.mem.take(mut p.dom.again)
+    let after = p.out.len()
     for i in 0..news.len() {
         let n = news[i]
         // Nothing loads in documents without a window, nor in templates.
         if p.dom.kind(n) != .Element || p.dom.nodes[n.i].doc != dom.DOCUMENT || p.dom.is_frame(n) && news[i + 1..].any({ x => x == n }) { continue }
         let on = p.dom.is_connected(n)
+        let before = p.out.len()
         match p.dom.nodes[n.i].tag {
             // The parser hands its own over when they are complete.
             .Script => { if on && !by_parser && !web.is_streamed(p, n) { p.prepare(n, false) } }
@@ -1304,6 +1320,17 @@ pub fn Page.react(mut p: Page, styles: [dom.NodeId]) fails { js.Throw } {
             .Other if p.dom.tag_name(n) is "image" | "use" | "feImage" => p.took_picture(n, false)
             .Other if p.dom.tag_name(n) == "script" => { if on && !by_parser && !web.is_streamed(p, n) { p.prepare(n, false) } }
             _ => {}
+        }
+        // Of the pictures found together, ask first for the important ones and for what holds up the page.
+        // Never pass a different message, such as a change of policy.
+        if !by_parser || p.out.len() <= before { continue }
+        let at = p.out.len() - 1
+        if p.out[at] is .Fetch(r) && (r.purpose == .Style || r.purpose == .Image && p.dom.attr_or_empty(n, "fetchpriority").eq_ignore_ascii_case("high")) {
+            while at > after && p.out[at - 1] is .Fetch(other) && other.purpose == .Image {
+                p.out.swap(at - 1, at)
+                at -= 1
+            }
+            after = at + 1
         }
     }
     p.fetch_imports()

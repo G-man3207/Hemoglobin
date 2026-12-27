@@ -63,6 +63,8 @@ struct State {
     jars: Vec<(u32, Jar)> = []
     cache: Cache = Cache {}
     strict: Vec<Strict> = []
+    /// Hosts for which trying HTTPS first didn't work, only until the browser ends.
+    plain: Vec<(str, i64)> = []
     consents: Vec<Consent> = []
     logins: Vec<Login> = []
     /// The certificates we trust. The first secure connection loads them. And those that count besides what the system has.
@@ -113,8 +115,8 @@ struct Tab {
     /// The job that may decode something in one go.
     turn: u64 = 0
     log: Vec<Entry> = []
-    /// `document.cookie` as the page knows it.
-    cookies: str = ""
+    /// What the page knows of its cookies.
+    cookies: page.SeenCookies = page.SeenCookies {}
     /// Where the answers lead that this page only knows as `Visibility.OpaqueRedirect`: request, status, address and `Referrer-Policy`.
     leads: Vec<(u32, u16, str, str)> = []
 }
@@ -158,11 +160,16 @@ enum Work {
 }
 
 /// A host that wants `https:` only (`Strict-Transport-Security`).
-struct Strict {
-    host: str
-    below: bool
-    until: i64
+@derive(bind.Pack)
+pub struct Strict {
+    pub host: str
+    pub below: bool
+    /// When it asked and when that ends, in seconds since 1970.
+    pub since: i64
+    pub until: i64
 }
+
+priv const MAX_STRICT: u64 = 2000
 
 /// A request in the log of a page.
 @derive(Eq, Show)
@@ -247,9 +254,11 @@ pub fn Net.new(move waker: std.sys.Waker, user_agent: str, languages: [str]) -> 
 pub fn Net.run(n: Net) needs { Outside, std.tasks.Tasks } {
     scope {
         let hands: Vec<Working> = Vec.new_linear()
+        let due = 0u64
         loop {
             match n.orders.recv() ?? .Stop {
                 .Start(key) => {
+                    if std.os.target() is .Windows { n.ask_windows(mut due) }
                     let task: std.tasks.Task<(), std.tasks.NoError> = fork { n.work(key) }
                     hands.push_linear(Working { key, task: move task })
                 }
@@ -302,12 +311,12 @@ pub fn Net.close(move n: Net) needs { Outside } {
 /// Loads the document of page `tab`, a number that the caller picks. The answer comes as request 0.
 /// `from` is the page that leads there; `None` when the user typed the address, or an agent asked.
 /// `t.by_user` must be what the browser saw, not what a page claims. `is_inside`: `Quest.is_inside`.
-pub fn Net.navigate(n: Net, tab: u32, from: Option<u32>, move t: page.Navigation, who: Who = Who {}, is_inside: bool = false) {
+pub fn Net.navigate(n: Net, tab: u32, from: Option<u32>, move t: page.Navigation, who: Who = Who {}, is_inside: bool = false, https_first: bool = false) {
     let source: Option<Document> = if from is .Some(f) && n.key(f) is .Some(k) { n.document(k) } else { .None }
     let key = n.add_page(tab, who)
     let (method, address, size) = (t.method.clone(), t.url.clone(), t.body.len() + t.url.len())
     let lost = from.is_some() && source.is_none()
-    let made = if lost { Result<Quest, Error>.Err(.Failed("The page that leads there is gone")) } else { try { n.take_login(Quest { is_inside, ..Quest.document(move t, move source, .None)? }, who.user) } }
+    let made = if lost { Result<Quest, Error>.Err(.Failed("The page that leads there is gone")) } else { try { n.take_login(Quest { is_inside, ..Quest.document(move t, move source, .None, https_first)? }, who.user) } }
     n.begin(key, 0, method, address, size, move made)
 }
 
@@ -522,18 +531,19 @@ pub fn Net.log_since(n: Net, tab: u32, turn: u64) -> Vec<Entry> {
     std.sync.Shared.with_mutex(n.state, { mut s => if s.tab(key) is .Some(i) { [Entry { sent: "", got: "", messages: [], ..e.clone() } for e in s.pages[i].log if e.turn > turn] } else { [] } })
 }
 
-/// `document.cookie` for the document of page `tab`.
-pub fn Net.page_cookies(n: Net, tab: u32) -> str {
-    let key = n.key(tab) ?? return ""
-    std.sync.Shared.with_mutex(n.state, { mut s => if s.tab(key) is .Some(i) { s.pages[i].cookies.clone() } else { "" } })
+/// What scripts see of the cookies of page `tab`.
+pub fn Net.page_cookies(n: Net, tab: u32) -> page.SeenCookies {
+    let key = n.key(tab) ?? return page.SeenCookies {}
+    std.sync.Shared.with_mutex(n.state, { mut s => if s.tab(key) is .Some(i) { s.pages[i].cookies.clone() } else { page.SeenCookies {} } })
 }
 
-/// A script of page `tab` assigned to `document.cookie`.
+/// A script of page `tab` assigned to `document.cookie`. The page hears what became of it, also when that is nothing.
 pub fn Net.set_page_cookie(n: Net, tab: u32, line: str) needs { std.sys.Clock } {
-    let d = n.document(n.key(tab) ?? return) ?? return
+    let key = n.key(tab) ?? return
+    let d = n.document(key) ?? return
     if !d.has_cookies() { return }
     let (now, top, open) = (wall_seconds(), d.guest_of(), !(d.reach() is .Strict))
-    n.change_cookies(n.who_of(tab).user, now, .Some(top.clone()), { mut j => j.receive(d.cookie_url(), line, true, now, top, open) })
+    n.change_cookies(n.who_of(tab).user, now, .Some(top.clone()), { mut j => j.receive(d.cookie_url(), line, true, now, top, open) }, key)
 }
 
 /// The cookies that the page of an address gets from its own site, also those that scripts don't see.
@@ -634,11 +644,11 @@ pub fn Net.load_cookies(n: Net, bytes: [u8], user: u32 = 0) needs { std.sys.Cloc
 
 /// Changes the cookies of a user and tells the pages that see another `document.cookie` afterwards. `top`: only those that are kept for this site,
 /// or, if it is empty, those that websites have for themselves.
-priv fn Net.change_cookies(n: Net, user: u32, now: i64, top: Option<str>, change: (mut Jar) -> ()) {
+priv fn Net.change_cookies(n: Net, user: u32, now: i64, top: Option<str>, change: (mut Jar) -> (), by: u64 = 0) {
     let heard = std.sync.Shared.with_mutex(n.state, { mut s =>
         let k = s.jar(user)
         change(mut s.jars[k].1)
-        s.tell_cookies(now, user, top)
+        s.tell_cookies(now, user, top, by)
     })
     if heard { n.waker.wake() }
 }
@@ -752,8 +762,7 @@ fn Net.set_document(n: Net, tab: u64, d: Document) needs { std.sys.Clock } {
     let now = wall_seconds()
     std.sync.Shared.with_mutex(n.state, { mut s =>
         if s.tab(tab) is .Some(i) {
-            let k = s.jar(s.pages[i].who.user)
-            s.pages[i].cookies = if d.has_cookies() { s.jars[k].1.header(d.cookie_url(), d.reach(), true, now, d.guest_of()) } else { "" }
+            s.pages[i].cookies = s.seen_cookies(i, d, now)
             s.pages[i].document = .Some(d.clone())
         }
     })
@@ -836,7 +845,7 @@ fn Net.cookie_header(n: Net, q: Quest, now: i64) -> str {
     let (reach, top) = q.cookie_reach() ?? return ""
     std.sync.Shared.with_mutex(n.state, { mut s =>
         let k = s.jar(q.who.user)
-        s.jars[k].1.header(q.to, reach, false, now, top)
+        s.jars[k].1.header(q.to, reach, false, now, top, q.lenient_since(now))
     })
 }
 
@@ -850,12 +859,14 @@ fn Net.take_cookies(n: Net, q: Quest, a: Answer, now: i64) {
 }
 
 /// Takes in `Strict-Transport-Security`.
-fn Net.take_strictness(n: Net, host: str, a: Answer, now: i64) {
-    let value = header(a.headers, "strict-transport-security") ?? return
-    if http.parse_ip(bare_host(host)).is_some() || is_here(host) { return }
+fn Net.take_strictness(n: Net, u: url.Url, a: Answer, now: i64, space: Space) {
+    // Only the first field counts, not a comma-separated list (RFC 6797, 8.1).
+    let i = a.headers.find_index({ h => h.0 == "strict-transport-security" }) ?? return
+    let host = u.host ?? return
+    if !can_be_strict(host) || n.let_in_at(u).is_some() { return }
     let age: Option<i64> = .None
     let below = false
-    for part in value.split(";") {
+    for part in a.headers[i].1.split(";") {
         let (name, text) = split_pair(part)
         match std.text.lower(name) {
             "max-age" => age = (try std.num.parse_i64(text.replace("\"", ""))).ok()
@@ -865,14 +876,60 @@ fn Net.take_strictness(n: Net, host: str, a: Answer, now: i64) {
     }
     let seconds = std.num.clamp(age ?? return, 0, 730 * 86400)
     std.sync.Shared.with_mutex(n.state, { mut s =>
+        if space is .Local && s.trusts_here { return }
         s.strict.retain({ x => x.host != host && x.until > now })
-        if s.strict.len() < 2000 { s.strict.push(Strict { host: host.clone(), below, until: now + seconds }) }
+        if seconds > 0 && s.strict.len() < MAX_STRICT { s.strict.push(Strict { host: host.clone(), below, since: now, until: now + seconds }) }
+    })
+}
+
+priv fn can_be_strict(host: str) -> bool { !host.is_empty() && host.len() <= 254 && http.parse_ip(bare_host(host)).is_none() && !is_here(host) }
+
+/// Even a private window respects what the profile knows.
+pub fn Net.load_strict(n: Net, hosts: [Strict]) needs { std.sys.Clock } {
+    let now = wall_seconds()
+    std.sync.Shared.with_mutex(n.state, { mut s =>
+        s.strict = [x.clone() for x in hosts[..std.num.min(MAX_STRICT, hosts.len())] if x.until > now && can_be_strict(x.host)]
+    })
+}
+
+pub fn Net.strict_hosts(n: Net) -> Vec<Strict> needs { std.sys.Clock } {
+    let now = wall_seconds()
+    std.sync.Shared.with_mutex(n.state, { mut s => [x.clone() for x in s.strict if x.until > now] })
+}
+
+/// When the user clears what sites keep.
+pub fn Net.clear_https(n: Net, host: str, since: i64 = 0) {
+    std.sync.Shared.with_mutex(n.state, { mut s =>
+        s.strict.retain({ x => x.since < since || host != "" && !is_within(x.host, host) })
+        s.plain.retain({ x => x.1 < since || host != "" && !is_within(x.0, host) })
     })
 }
 
 fn Net.is_strict(n: Net, host: str) -> bool needs { std.sys.Clock } {
     let now = wall_seconds()
-    std.sync.Shared.with_mutex(n.state, { mut s => s.strict.any({ x => x.until > now && (x.host == host || x.below && host.ends_with(".${x.host}")) }) })
+    std.sync.Shared.with_mutex(n.state, { mut s => s.strict.any({ x => x.until > now && (if x.below { is_within(host, x.host) } else { host == x.host }) }) })
+}
+
+/// Tries the same address over HTTPS. Only this upgrade may go back to HTTP, with the original relation to the page that led there.
+fn Net.try_https(n: Net, mut q: Quest) -> Option<Relation> needs { std.sys.Clock } {
+    if !q.https_first || q.to.scheme != "http" || q.to.port.is_some() { return .None }
+    let host = q.to.host ?? return .None
+    let name = if host.ends_with(".") { host[..host.len() - 1].clone() } else { host.clone() }
+    if !name.contains(".") || !can_be_strict(name) || name.ends_with(".local") || name.ends_with(".internal") || name.ends_with(".home.arpa") || n.is_strict(host) { return .None }
+    if std.sync.Shared.with_mutex(n.state, { mut s => s.plain.any({ x => x.0 == host }) }) { return .None }
+    // HTTPS itself sent us back here.
+    if q.led_by.any({ x => x.0 == "https://$host" }) { n.allow_http(host); return .None }
+    q.to.scheme = "https"
+    .Some(q.relation)
+}
+
+fn Net.allow_http(n: Net, host: str) needs { std.sys.Clock } {
+    let now = wall_seconds()
+    std.sync.Shared.with_mutex(n.state, { mut s =>
+        s.plain.retain({ x => x.0 != host })
+        if s.plain.len() >= MAX_STRICT { let _ = s.plain.try_remove(0) }
+        s.plain.push((host.clone(), now))
+    })
 }
 
 fn Net.remembered(n: Net, owner: str, address: str, sent: [(str, str)]) -> Option<Stored> { std.sync.Shared.with_mutex(n.state, { mut s => s.cache.find(owner, address, sent) }) }
@@ -932,7 +989,7 @@ fn Net.store_consent(n: Net, move c: Consent, now: i64) {
 
 /// A connection that is open already, at most `age` old in its idleness.
 fn Net.idle_conn(n: Net, u: url.Url, from: Space, age: u64) -> Option<Conn> from {} needs { Outside } {
-    let to = destination(u)
+    let to = n.destination(u)
     let now = wall_now()
     loop {
         let found = std.sync.Shared.with_mutex(n.state, { mut s => s.take_idle(to, from, now - std.num.min(now, age)) })
@@ -1134,21 +1191,31 @@ priv fn State.move_page(mut s: State, tab: u64, to: url.Url) -> bool {
     true
 }
 
-/// Queues `document.cookie` for the pages of a user where it changed. Answers whether there are any. `top`: as in `change_cookies`.
-priv fn State.tell_cookies(mut s: State, now: i64, user: u32, top: Option<str>) -> bool {
+/// What scripts of page `i` see of its cookies when it has this document.
+priv fn State.seen_cookies(mut s: State, i: u64, d: Document, now: i64) -> page.SeenCookies {
+    let seen = page.SeenCookies { heard: s.pages[i].cookies.heard }
+    if d.has_cookies() {
+        let k = s.jar(s.pages[i].who.user)
+        seen.text = s.jars[k].1.header(d.cookie_url(), d.reach(), true, now, d.guest_of())
+        seen.homes = s.jars[k].1.homes(d.cookie_url(), d.reach(), d.guest_of())
+    }
+    seen
+}
+
+/// Queues the cookies for the pages of a user that know others, and for page `by`, which set one. Answers whether there are any. `top`: as in
+/// `change_cookies`.
+priv fn State.tell_cookies(mut s: State, now: i64, user: u32, top: Option<str>, by: u64) -> bool {
     let any = false
     for i in 0..s.pages.len() {
         if s.pages[i].who.user != user { continue }
         let d = s.pages[i].document.clone() ?? continue
-        let host = d.guest_of()
-        if !d.has_cookies() || top is .Some(t) && t != host { continue }
-        let k = s.jar(user)
-        let text = s.jars[k].1.header(d.cookie_url(), d.reach(), true, now, host)
-        if text != s.pages[i].cookies {
-            s.news.push((s.pages[i].key, .Cookies(text.clone())))
-            s.pages[i].cookies = move text
-            any = true
-        }
+        if !d.has_cookies() || top is .Some(t) && t != d.guest_of() { continue }
+        let seen = s.seen_cookies(i, d, now)
+        if s.pages[i].key == by { seen.heard += 1 }
+        if seen == s.pages[i].cookies { continue }
+        s.news.push((s.pages[i].key, .Cookies(seen.clone())))
+        s.pages[i].cookies = move seen
+        any = true
     }
     any
 }

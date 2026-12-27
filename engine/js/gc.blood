@@ -74,6 +74,8 @@ pub struct Marker {
     /// The highest numbers of codes and of names in use.
     code: u32 = 0
     names: u32 = 0
+    /// The scripts that something in use has code of, counted from 1.
+    seen_sources: Bits
     /// The bytes of the objects that it visited, of the strings, and of ArrayBuffers.
     size: u64 = 0
     text: u64 = 0
@@ -105,12 +107,28 @@ pub fn Marker.maybe(mut m: Marker, vm: Vm, bits: u64) {
 @inline(always)
 pub fn Marker.object(mut m: Marker, o: Object) { if m.seen_objs.put(o.id) { m.objs.push(o) } }
 
+/// Something can still run this code, so what its script mentions stays: texts, BigInts and the arrays of tagged templates.
+fn Marker.uses(mut m: Marker, vm: Vm, code: u32) {
+    m.code = std.num.max(m.code, code)
+    m.source(vm, vm.exec.codes[code].source.to_u64())
+}
+
+fn Marker.source(mut m: Marker, vm: Vm, s: u64) {
+    if !m.seen_sources.put(s.to_u32() + 1) { return }
+    let (from, to) = (vm.exec.sources[s].before, if s + 1 < vm.exec.sources.len() { vm.exec.sources[s + 1].before } else { vm.exec.extent() })
+    m.values(vm.exec.consts[from.consts..to.consts])
+    m.values(vm.exec.templates[from.templates..to.templates])
+}
+
 @inline(always)
 pub fn Marker.str(mut m: Marker, s: Str) { if m.seen_strs.put(s.id) { m.strs.push(s) } }
 
 pub fn Marker.key(mut m: Marker, k: Key) { if !k.is_index() && m.seen_atoms.put(k.bits) { m.atoms.push(k) } }
 
 pub fn Marker.values(mut m: Marker, vs: [Value]) { for v in vs { m.value(v) } }
+
+/// Something is about to happen in this realm, whoever knows an object of it.
+pub fn Marker.realm(mut m: Marker, r: u8) { m.reached[r] = true }
 
 /// Whether there is something new since the last round, that it still has to visit.
 pub fn Marker.has_more(m: Marker) -> bool { !m.objs.is_empty() }
@@ -186,6 +204,9 @@ pub fn collect(mut p: page.Page) { collect_from(mut p, true) }
 /// over the memory, only to read them one after the other.
 pub fn collect_new(mut p: page.Page) { collect_from(mut p, p.vm.live > p.vm.live_limit) }
 
+/// Has the next collection look at everything, and come before anything else happens.
+pub fn Vm.look_at_all(mut vm: Vm) { if vm.live_limit != 0 { vm.live_limit = 1 } }
+
 priv fn collect_from(mut p: page.Page, whole: bool) {
     let roams = stay(mut p)
     let waits = p.vm.exec.nesting > 0
@@ -194,7 +215,7 @@ priv fn collect_from(mut p: page.Page, whole: bool) {
         seen_objs: if whole { Bits.new(p.vm.objs.len(), false) } else { std.mem.replace(mut p.vm.kept_objs, Bits { words: [] }) },
         seen_strs: if whole { Bits.new(p.vm.strs.len(), false) } else { std.mem.replace(mut p.vm.kept_strs, Bits { words: [] }) },
         seen_atoms: Bits.new(p.vm.atoms.len(), !whole), seen_shapes: Bits.new(p.vm.shapes.len(), !whole),
-        waiting: Map.new(), reached: Vec.filled(n, false),
+        waiting: Map.new(), reached: Vec.filled(n, false), seen_sources: Bits.new(p.vm.exec.sources.len() + 1, false),
     }
     m.seen_objs.reach(p.vm.objs.len())
     m.seen_strs.reach(p.vm.strs.len())
@@ -225,6 +246,7 @@ priv fn collect_from(mut p: page.Page, whole: bool) {
     p.vm.forget_dead(m)
     if waits { forget_fresh(mut p.vm, m) }
     for x in p.vm.modules { m.names = std.num.max(m.names, x.names) }
+    if !waits { p.vm.exec.forget_scripts(m.seen_sources) }
     p.vm.exec.drop_scripts(m.code, m.names)
     // While a builtin waits, everything that is older than its script seems to be in use.
     if !waits { p.vm.exec.code_kept = p.vm.exec.code_size() }
@@ -235,6 +257,7 @@ priv fn collect_from(mut p: page.Page, whole: bool) {
         if p.vm.realms[i].free { continue }
         if !kept[i] {
             p.vm.realms[i] = Realm { free: true, ..Realm.new() }
+            p.vm.forget_modules(r)
             page.drop_realm(mut p, r)
             continue
         }
@@ -293,6 +316,13 @@ priv fn mark_realm(vm: Vm, mut m: Marker) {
     m.values([vm.exec.from_sync, vm.exec.using, vm.exec.run_modules])
     // Or a page could get the number of a function it replaced for one of its own.
     for (_, f) in vm.regexp.methods { m.value(f) }
+    for i in 0..vm.modules.len() {
+        if vm.modules[i].realm != vm.realm { continue }
+        vm.modules[i].trace(mut m)
+        let first = vm.modules[i].first_import.to_u64()
+        for (cell, _) in vm.exec.imports[first..first + vm.modules[i].imports.len()] { m.object(cell) }
+        m.uses(vm, vm.modules[i].code)
+    }
 }
 
 /// What all realms share.
@@ -300,11 +330,15 @@ priv fn mark_roots(vm: Vm, mut m: Marker) {
     m.object(vm.shared_symbols)
     m.str(vm.empty)
     for i in 0..vm.jobs.len() { if vm.jobs.get(i) is .Some(j) { j.trace(mut m) } }
-    for i in 0..vm.modules.len() { vm.modules[i].trace(mut m) }
     for s in vm.ascii_strs { m.str(s) }
-    for f in vm.exec.running() { m.reached[f.realm] = true }
+    for f in vm.exec.running() {
+        m.reached[f.realm] = true
+        m.uses(vm, f.code)
+    }
+    // While a builtin waits it may have any of them in its hands. Those of the engine are good for all realms.
+    for i in 0..vm.exec.sources.len() { if vm.exec.nesting > 0 || vm.exec.sources[i].builtin { m.source(vm, i) } }
     m.values(vm.roots)
-    for i in 0..vm.strands.len() { vm.strands[i].trace(mut m) }
+    for i in 0..vm.strands.len() { vm.strands[i].trace(vm, mut m) }
     for w in vm.waiters {
         m.object(w.buffer)
         m.object(w.promise)
@@ -387,7 +421,8 @@ priv fn visit_some(vm: Vm, ids: [u32], mut m: Marker) {
 @inline(never)
 priv fn visit(vm: Vm, o: Object, mut m: Marker) {
     if vm.objs[o.id].kind is .Free { return }
-    m.reached[vm.objs[o.id].realm] = true
+    // The first is a value like a string, wherever it was made, and the second only a list for the engine.
+    if !(vm.objs[o.id].kind is .BigInt(_) | .Values) { m.reached[vm.objs[o.id].realm] = true }
     let shape = vm.objs[o.id].shape
     if m.seen_shapes.put(shape) { m.shapes.push(shape) }
     let base = vm.objs[o.id].base.to_u64()
@@ -400,7 +435,7 @@ priv fn visit(vm: Vm, o: Object, mut m: Marker) {
     m.size += 64 + (room + vm.objs[o.id].items.len()) * 8
     match vm.objs[o.id].kind {
         .Function(f) => {
-            m.code = std.num.max(m.code, f.code)
+            m.uses(vm, f.code)
             f.trace(vm, mut m)
         }
         .Native(f) => m.value(f.data)
@@ -439,7 +474,7 @@ priv fn visit(vm: Vm, o: Object, mut m: Marker) {
         .View(v) => m.object(v.buffer)
         .RegExp(id) => vm.regexps.cells[id].trace(mut m)
         .Generator(id) => {
-            m.code = std.num.max(m.code, vm.suspended.cells[id].code)
+            m.uses(vm, vm.suspended.cells[id].code)
             vm.suspended.cells[id].trace(mut m)
         }
         .Accessor { get, set } => {

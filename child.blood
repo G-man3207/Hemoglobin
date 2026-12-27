@@ -4,6 +4,12 @@ namespace hemo
 
 /// How long a page works before it looks for messages, in nanoseconds.
 const TURN: u64 = 2_000_000
+/// So many threads paint a large picture at the most. More wait for memory.
+const MANY_PAINTERS: u64 = 4
+
+/// From this size of the heap on, in bytes, and with each quarter of it more, the collector looks at everything: it doesn't know what styles and
+/// layout take, and at `MAX_MEMORY` the page is gone.
+const MUCH: u64 = MAX_MEMORY / 4
 
 priv const BROWSER: std.sys.Token = std.sys.Token { raw: 0 }
 priv const HANDS: std.sys.Token = std.sys.Token { raw: 1 }
@@ -47,6 +53,7 @@ priv fn live(mut poll: std.sys.Poller, move bell: Option<std.sys.Waker>, sheet: 
     let heap = if std.os.target() is .Linux { Jail.sbrk(0) } else { 0u64 }
     let p = page.Page.new()
     p.near.has_hands = true
+    p.near.hands = std.num.min(std.tasks.Tasks.width(), MANY_PAINTERS).to_u32()
     if is_roomy { p.vm.parse_depth = 4500 }
     let (sheet, trays) = (Sheet { fd: sheet }, Sheet { fd: trays })
     let inbox = std.bytes.Bytes.new()
@@ -54,6 +61,7 @@ priv fn live(mut poll: std.sys.Poller, move bell: Option<std.sys.Waker>, sheet: 
     let ahead = std.sys.Clock.wall().ns - std.sys.Clock.now().to_i64()
     let status = page.Status.Busy
     let rests = false
+    let full = MUCH
     // Only one thread at a time has what is in the last of these.
     let packed: std.sync.Channel<page.FilmWord> = std.sync.Channel.new(0)
     let unpacked: std.sync.Channel<Option<page.Unpacked>> = std.sync.Channel.new(0)
@@ -118,6 +126,15 @@ priv fn live(mut poll: std.sys.Poller, move bell: Option<std.sys.Waker>, sheet: 
             let until = std.sys.Clock.now() + TURN
             loop {
                 status = p.work(page_time(ahead))
+                let bands = p.take_bands()
+                if !bands.is_empty() {
+                    std.tasks.par_for_chunks_mut(mut bands, 1, { _, one =>
+                        let from = std.sys.Clock.now()
+                        p.paint_band(mut one[0])
+                        one[0].took = (std.sys.Clock.now() - from).to_f64() / 1.0e6
+                    })
+                    p.join_bands(move bands)
+                }
                 is_heard = tell_browser(mut p, mut sheet, ahead, pen)
                 if p.near.take_tidied() {
                     give_back(p.vm.exec)
@@ -128,6 +145,11 @@ priv fn live(mut poll: std.sys.Poller, move bell: Option<std.sys.Waker>, sheet: 
                     rests = false
                 }
                 if !is_heard || !(status is .Busy) || std.sys.Clock.now() >= until { break }
+            }
+            // shortcut: only on Linux, ask the C library elsewhere once a page there comes to its end that way
+            if std.os.target() is .Linux && Jail.sbrk(0) - heap > full {
+                full = Jail.sbrk(0) - heap + MUCH / 4
+                p.vm.look_at_all()
             }
             if std.mem.replace(mut p.near.film_aim, .None) is .Some(a) {
                 put_aim(aim, a)
@@ -648,6 +670,7 @@ priv fn hear_browser(mut p: page.Page, mut sheet: Sheet, mut trays: Sheet, door:
                 if p.near.hearing == 0 { sheet.forget_old() }
                 if beat > 0.0 { m = .Taken(beat + ahead.to_f64() / 1.0e6) }
             }
+            .Wheel { x, y, dx, dy, mods, at } if at > 0.0 => { m = .Wheel { x, y, dx, dy, mods, at: at + ahead.to_f64() / 1.0e6 } }
             _ => {}
         }
         p.hear(move m, now)
@@ -677,18 +700,27 @@ priv fn pack_out(mut p: page.Page, mut sheet: Sheet, ahead: i64) -> std.bytes.By
     for said in move std.mem.take(mut p.out) {
         let m = by_our_clock(move said, ahead)
         // The browser may ask for a picture of a page and let it go right after that, and then another document has its number.
-        if m is .Frame { x, y, width, height } && !(p.has_number(by) && p.of_number(by).has_pixels(x + width, y + height)) { continue }
+        if m is .Frame { x, y, width, height } && !(p.has_number(by) && p.of_number(by).has_pixels(x, y, width, height)) { continue }
+        if m is .Beyond { y, rows, .. } {
+            let strip = std.mem.replace(mut p.near.strip, blank_picture())
+            if !(by == 0 && sheet.put_beyond(strip, y)) { continue }
+        }
         add_message(mut bytes, mut body, m)
         if m is .From(number) { by = number }
-        // The sheet is for the first page of the process.
-        if m is .Shift { x, y, but } { (if by == 0 && sheet.slide(x, y, but) { sheet.lies } else { Lies {} }).write(mut bytes) }
+        // The sheet is for the first page of the process. A shift that goes nowhere is for the sake of its room.
+        if m is .Shift { x, y, but } {
+            if by == 0 && x == 0 && y == 0 { sheet.make_spare(p.near.wants_spare) }
+            (if by == 0 && sheet.slide(x, y, but) { sheet.lies } else { Lies {} }).write(mut bytes)
+        }
         if m is .Frame { x, y, width, height } {
             let o = p.of_number(by)
-            let is_there = by == 0 && sheet.put(o.picture(), x, y, width, height)
+            let (b, left, top) = o.painted_at(x, y)
+            let is_there = by == 0 && sheet.put(b, left, top, o.picture_size(), x, y, width, height)
             (if is_there { sheet.lies } else { Lies {} }).write(mut bytes)
             if !is_there { o.frame_pixels(x, y, width, height, mut bytes) }
         }
     }
+    p.near.spare = sheet.lies.spare
     bytes
 }
 
@@ -732,6 +764,7 @@ priv fn by_our_clock(move m: page.Out, ahead: i64) -> page.Out {
         .Media(what) => .Media(if move what is .Some(x) { .Some(page.Media { since: x.since - ahead.to_f64() / 1.0e6, ..x }) } else { .None })
         .Sound { id, rate, at, haste, volume, samples } => .Sound { id, rate, at: at - ahead.to_f64() / 1.0e6, haste, volume, samples }
         .Runs(c) => .Runs(page.FilmClock { since: c.since - ahead.to_f64() / 1.0e6, ..c })
+        .Coast(c) => .Coast(page.Coast { at: c.at - ahead.to_f64() / 1.0e6, heard: c.heard - ahead.to_f64() / 1.0e6, ..move c })
         other => other
     }
 }

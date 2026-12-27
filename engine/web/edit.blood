@@ -77,6 +77,8 @@ pub enum EditHelper {
     /// `(element, all)`: who hears `selectstart` when the keyboard begins to select there, everything
     /// or from the caret on. Null when something is selected that only changes.
     SelectStart
+    /// Whether something is selected on the page, and the focus isn't elsewhere.
+    IsStretchable
     /// `(field)`: selects its text for a script. Answers whether it can have the focus.
     SelectField
     /// `(element)`: whether the user can type into it now.
@@ -180,6 +182,7 @@ priv fn edit_help(mut p: page.Page, f: EditHelper, a: js.Args) -> js.Value fails
             if p.dom.is_text_field(n) { move_in_field(mut p, n, by, back, extend) } else { move_in_host(mut p, n, by, back, extend) }
             js.UNDEFINED
         }
+        .IsStretchable => js.Value.bool(ends(p) is .Some(s) && s.0 != s.1 && (p.dom.focus.is_none() || p.dom.is_inside(s.0.node, p.dom.focus)))
         .SelectField => {
             if n.is_none() || !(p.dom.nodes[n.i].tag is .Input | .Textarea) { fail illegal(mut p) }
             if !p.dom.is_text_field(n) && !has_selection(p.dom, n) { return js.FALSE }
@@ -783,7 +786,8 @@ priv fn move_in_field(mut p: page.Page, n: dom.NodeId, by: str, back: bool, exte
     let backward = p.dom.controls[c].backward
     if by == "character" && !extend && from != to {
         // The first arrow only gives up the selection, on the side it points to. All other keys start where the selection went to.
-        let units = dom.unit_of(text, if back { from } else { to })
+        let (a, b) = (dom.unit_of(text, from), dom.unit_of(text, to))
+        let units = if back != run_against_line(p, dom.Point { node: n, at: a }, dom.Point { node: n, at: b }).is_some() { a } else { b }
         select_field(mut p, n, units, units, false)
         return
     }
@@ -848,18 +852,15 @@ priv fn state_now(mut p: page.Page, n: dom.NodeId) -> Step {
     let (from, to) = host_range(p, n, flat)
     let copy = p.dom.add(.Fragment)
     for c in p.dom.children(n) { p.dom.append(copy, p.dom.clone_node(c, true, dom.DOCUMENT)) }
-    p.held.push(copy)
     let (size, at) = (flat.text.len(), p.dom.following(copy, copy))
     while at.is_some() {
         size += NODE_BYTES
         at = p.dom.following(at, copy)
     }
-    // The collector frees it once the step is forgotten.
+    // `undo_copies` keeps this tree until the step or the editor goes.
     p.vm.debt += size
     Step { text: flat.text, from: from.to_u32(), to: to.to_u32(), end: (from.to_u32(), to.to_u32()), copy, size }
 }
-
-priv fn forget_step(mut p: page.Page, s: Step) { if s.copy.is_some() { p.held.retain { n => n != s.copy } } }
 
 /// Called before a change: the state now is one to come back to, unless this goes on with the same typing.
 priv fn remember(mut p: page.Page, n: dom.NodeId, run: Run) {
@@ -868,23 +869,20 @@ priv fn remember(mut p: page.Page, n: dom.NodeId, run: Run) {
     let h = p.web.input.undo.remove(n.i) ?? History { steps: [], at: 0, typing: .Alone, ends: (dom.NONE, dom.NONE) }
     let is_same = h.at < h.steps.len() && h.steps[h.at].text == now.text && (now.copy.is_none() || p.dom.is_equal(h.steps[h.at].copy, now.copy))
     if is_same {
-        while h.steps.len() > h.at + 1 { if h.steps.try_pop() is .Some(s) { forget_step(mut p, s) } }
+        h.steps.truncate(h.at + 1)
         let goes_on = if run == .Dropped { h.typing == .Taken } else {
             run is .Typed | .Erased && h.typing is .Typed | .Erased && !(run == .Erased && h.typing == .Typed) && h.steps[h.at].from == now.from && now.from == now.to
         }
         if goes_on && h.steps.len() > 1 {
             // The state after the last letter gives way to the one after this letter.
-            if h.steps.try_pop() is .Some(s) { forget_step(mut p, s) }
+            let _ = h.steps.try_pop()
             h.at -= 1
-            forget_step(mut p, now)
         } else {
             h.steps[h.at].from = now.from
             h.steps[h.at].to = now.to
-            forget_step(mut p, now)
         }
     } else {
         // Someone else changed the text in between.
-        for s in h.steps { forget_step(mut p, s) }
         h.steps = [now]
         h.at = 0
     }
@@ -903,7 +901,6 @@ priv fn keep(mut p: page.Page, n: dom.NodeId) {
     while h.steps.len() > UNDO_STEPS || size > UNDO_BYTES && h.steps.len() > 2 {
         let old = h.steps.try_remove(0) ?? break
         size -= old.size
-        forget_step(mut p, old)
     }
     h.at = h.steps.len() - 1
     h.ends = (p.dom.nodes[n.i].first, p.dom.nodes[n.i].last)
@@ -920,10 +917,7 @@ priv fn is_replaced(p: page.Page, n: dom.NodeId, h: History) -> bool {
 /// Undoes a step, or does it again.
 priv fn go_back(mut p: page.Page, n: dom.NodeId, again: bool) -> bool {
     let h = p.web.input.undo.remove(n.i) ?? return false
-    if is_replaced(p, n, h) {
-        for s in h.steps { forget_step(mut p, s) }
-        return false
-    }
+    if is_replaced(p, n, h) { return false }
     let can = if again { h.at + 1 < h.steps.len() } else { h.at > 0 && h.at < h.steps.len() }
     let done = false
     if can {
@@ -1065,6 +1059,9 @@ priv fn pick(mut p: page.Page, x: f32, y: f32, by: Unit, extend: bool) {
             let anchor = if p.dom.controls[c].backward { p.dom.controls[c].to } else { p.dom.controls[c].from }
             from = dom.Point { node: field, at: anchor }
         } else if ends(p) is .Some(s) {
+            // After a double click it goes on by words, and those of the double click stay.
+            let first = p.web.input.picking
+            if first.by != .Character && s.0 != s.1 && (s.0 == first.from || s.0 == first.to) { return pick_to(mut p, x, y) }
             from = s.0
         }
         to = from
@@ -1082,7 +1079,32 @@ priv fn pick_to(mut p: page.Page, x: f32, y: f32) {
     // What begins in an editing host stays there.
     let at = place_at(mut p, if p.dom.is_text_field(first.from.node) { first.from.node } else { editing_host(p, first.from.node) }, x, y) ?? return
     let (from, to) = unit_around(p, at, first.by)
-    if p.dom.cmp_points(from, first.from) == .Less { select_places(mut p, first.to, from) } else { select_places(mut p, first.from, to) }
+    let ways = if p.dom.cmp_points(from, first.from) == .Less { (first.to, from) } else { (first.from, to) }
+    let (anchor, focus) = if first.by == .Character { along_run(p, ways.0, ways.1) } else { ways }
+    select_places(mut p, anchor, focus)
+}
+
+/// What is pulled in letters that run against their line goes by these letters. A caret at their edge stands where the line goes on, which is behind
+/// all of them, so everything that wasn't pulled would be selected.
+priv fn along_run(p: page.Page, a: dom.Point, b: dom.Point) -> (dom.Point, dom.Point) {
+    let .Some((from, to)) = run_against_line(p, a, b) else { return (a, b) }
+    let (is_a_inside, is_b_inside) = (from < a.at && a.at < to, from < b.at && b.at < to)
+    if is_a_inside == is_b_inside { (a, b) } else if is_b_inside { (dom.Point { at: from + to - a.at, ..a }, b) } else { (a, dom.Point { at: from + to - b.at, ..b }) }
+}
+
+/// Where the letters begin and end that two places in text are in, if these run against their line.
+priv fn run_against_line(p: page.Page, a: dom.Point, b: dom.Point) -> Option<(u32, u32)> {
+    let is_field = p.dom.is_text_field(a.node)
+    if a.node != b.node || !is_field && p.dom.kind(a.node) != .Text { return .None }
+    let (root, is_back) = (if is_field { a.node } else { block_around(p, a.node) }, is_read_back(p, a.node))
+    if root.is_none() { return .None }
+    let text = if is_field { layout.shown_value(p.dom, p.css, a.node) } else { p.dom.nodes[a.node.i].text.clone() }
+    for s in spots(p, root) {
+        if s.node != a.node || s.back == is_back { continue }
+        let (from, to) = (dom.unit_of(text, s.from.to_u64()), dom.unit_of(text, s.to.to_u64()))
+        if from <= std.num.min(a.at, b.at) && std.num.max(a.at, b.at) <= to { return .Some((from, to)) }
+    }
+    .None
 }
 
 /// Selects from `anchor` to `focus`, both in the same field or both on the page.
@@ -1167,7 +1189,7 @@ priv fn selected_text(mut p: page.Page) -> str {
         let (from, to) = field_range(p, field, text)
         return text[from..to].clone()
     }
-    text_on_page(mut p, selected(p) ?? return "")
+    text_on_page(mut p, selected(p) ?? return "", true)
 }
 
 /// What people have selected, and the element that this is in.
@@ -1200,7 +1222,10 @@ priv fn selected_html(mut p: page.Page) -> str {
         if p.dom.is_element(n) { to.push(n) }
         n = p.dom.following(n, made)
     }
-    if from.len() == to.len() { for i in 0..from.len() { if p.dom.nodes[from[i].i].tag == p.dom.nodes[to[i].i].tag { write_look(mut p, from[i], to[i]) } } }
+    if [p.dom.nodes[x.i].tag for x in from] == [p.dom.nodes[x.i].tag for x in to] {
+        for i in 0..from.len() { write_look(mut p, from[i], to[i]) }
+        for i in 0..from.len() { copy_what_shows(mut p, from[i], to[i], 0) }
+    }
     // The parts of a table need all of it. Items need their list, but one item alone is only its text.
     let whole = false
     while at.is_some() && (whole || !is_block(p, at) || p.dom.nodes[at.i].tag is .H1 | .H2 | .H3 | .H4 | .H5 | .H6 | .Pre | .Ul | .Ol | .Table | .Thead | .Tbody | .Tfoot | .Tr) {
@@ -1224,6 +1249,30 @@ priv fn selected_html(mut p: page.Page) -> str {
         n = p.dom.following(n, made)
     }
     htm.serialize(p.dom, made, false)
+}
+
+/// Takes from the copy of an element what nobody sees or can select, and puts in what is in its shadow tree: other programs know neither the rules
+/// of the page nor such trees.
+priv fn copy_what_shows(mut p: page.Page, n: dom.NodeId, copy: dom.NodeId, depth: u32) {
+    if is_left_out(p, n) || !is_selectable(p, n) && p.css.style(n).visibility == .Visible || p.dom.is_tag(n, .Title) { return p.dom.remove(copy) }
+    if p.css.style(n).visibility != .Visible { for x in p.dom.children(copy) { if p.dom.kind(x) == .Text { p.dom.remove(x) } } }
+    let (given, had) = (p.dom.children(n), p.dom.children(copy))
+    if p.dom.nodes[n.i].shadow.is_none() || given.len() != had.len() { return }
+    for x in had { p.dom.remove(x) }
+    for x in css.flat_children(p.dom, n) { copy_shadow(mut p, x, copy, given, had, depth + 1) }
+}
+
+/// Copies what a shadow tree shows into `to`. `given` stands in front of the tree, and `had` are the copies of that.
+priv fn copy_shadow(mut p: page.Page, n: dom.NodeId, to: dom.NodeId, given: Vec<dom.NodeId>, had: Vec<dom.NodeId>, depth: u32) {
+    if given.find_index({ x => x == n }) is .Some(i) { return p.dom.append(to, had[i]) }
+    // shortcut: what is deeper stays out, copy it without recursion once a page has that
+    if depth > 100 || is_left_out(p, n) { return }
+    let copy = p.dom.clone_node(n, false, p.dom.nodes[to.i].doc)
+    p.dom.append(to, copy)
+    if !p.dom.is_element(n) { return }
+    write_look(mut p, n, copy)
+    for x in css.flat_children(p.dom, n) { copy_shadow(mut p, x, copy, given, had, depth + 1) }
+    if !is_selectable(p, n) { p.dom.remove(copy) }
 }
 
 /// Whether rules of the page say how text in an element looks.

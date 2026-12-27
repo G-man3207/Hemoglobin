@@ -1,58 +1,53 @@
-# Contrast themes and "Make text bigger": what Chrome and Edge make of them, live and after a new start, and ours, if there is a build in next/.
-$env:ONLY = 'ours'
-$env:PART = 'text'
-mkdir out -Force | Out-Null
-Add-Type -AssemblyName System.Drawing, System.Windows.Forms, UIAutomationClient, UIAutomationTypes
+# What a window costs when nobody touches it, as tools/rest/run.py on Linux: SCENES='quiet spinner minimize:spinner ...', ours (next/) and Chrome in turns, after WARM seconds for TAKE seconds.
+param([string]$Scenes = 'quiet spinner', [int]$Warm = 120, [int]$Take = 60, [string]$Who = 'ours Chrome')
+mkdir out, site -Force | Out-Null
+Add-Type -AssemblyName System.Drawing, System.Windows.Forms
 Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
+Add-Type -Path .github\probe\count.cs -ReferencedAssemblies System.Core
 Add-Type @"
 using System; using System.Runtime.InteropServices; using System.Text;
-public static class L {
-  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct Contrast { public int size, flags; public IntPtr scheme; }
-  [DllImport("user32", CharSet = CharSet.Unicode)] static extern bool SystemParametersInfoW(int what, int a, ref Contrast c, int how); [DllImport("user32")] static extern uint GetSysColor(int i);
-  [DllImport("user32", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(string k, string t); [DllImport("user32")] public static extern bool SetForegroundWindow(IntPtr w); [DllImport("user32")] public static extern bool MoveWindow(IntPtr w, int x, int y, int a, int b, bool r);
-  [DllImport("user32")] public static extern uint GetDpiForWindow(IntPtr w); [DllImport("user32")] public static extern bool ShowWindow(IntPtr w, int how);
-  public static string Says() { var c = new Contrast { size = 16 }; SystemParametersInfoW(0x42, 16, ref c, 0); var s = new StringBuilder("contrast flags " + c.flags.ToString("x") + " scheme '" + (c.scheme == IntPtr.Zero ? "" : Marshal.PtrToStringUni(c.scheme)) + "', colours");
-    string[] n = { "window", "windowtext", "hotlight", "graytext", "highlight", "highlighttext", "3dface", "btntext" }; int[] i = { 5, 8, 26, 17, 13, 14, 15, 18 }; for (int k = 0; k < i.Length; k++) { uint v = GetSysColor(i[k]); s.AppendFormat(" {0}=#{1:x2}{2:x2}{3:x2}", n[k], v & 255, v >> 8 & 255, v >> 16 & 255); } return s.ToString(); }
+public static class W {
+  delegate bool Each(IntPtr w, IntPtr m); [DllImport("user32")] static extern bool EnumWindows(Each f, IntPtr m); [DllImport("user32")] static extern bool IsWindowVisible(IntPtr w); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr w, StringBuilder t, int n); [DllImport("user32")] static extern uint GetWindowThreadProcessId(IntPtr w, out int p);
+  [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr w, StringBuilder t, int n); [DllImport("user32")] public static extern bool ShowWindow(IntPtr w, int how); [DllImport("user32")] public static extern bool SetForegroundWindow(IntPtr w); [DllImport("user32")] public static extern bool MoveWindow(IntPtr w, int x, int y, int a, int b, bool r);
+  public static IntPtr Find(string kind, bool exact) { IntPtr found = IntPtr.Zero; EnumWindows((w, m) => { var t = new StringBuilder(100); GetClassNameW(w, t, 100); if (IsWindowVisible(w) && t.ToString() == kind) { var n = new StringBuilder(300); GetWindowTextW(w, n, 300); if (n.Length > 0) { found = w; return false; } } return true; }, IntPtr.Zero); return found; }
+  public static string Title(IntPtr w) { var n = new StringBuilder(300); GetWindowTextW(w, n, 300); return n.ToString(); }
 }
 "@
-[Hands]::Sharp(); $n = 0
-function shot($name) { $script:n++; [Hands]::Shot("$PWD\out\$('{0:00}' -f $script:n)-$name.png") }
-$log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding utf8
-$server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2
-$browsers = @(@('Chrome', 'C:\Program Files\Google\Chrome\Application\chrome.exe', 'Chrome_WidgetWin_1'), @('Edge', 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe', 'Chrome_WidgetWin_1'))
+[Hands]::Sharp(); Copy-Item .github\probe\rest.html site\rest.html
+@'
+import http.server
+class H(http.server.SimpleHTTPRequestHandler):
+    def log_message(s, *a): pass
+http.server.ThreadingHTTPServer(('127.0.0.1', 8123), lambda *a: H(*a, directory='site')).serve_forever()
+'@ | Set-Content site\serve.py -Encoding ascii
+$server = Start-Process python site\serve.py -PassThru -WindowStyle Hidden; Start-Sleep 2
 $zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1
-if ($zip) { & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; $browsers += , @('ours', "$PWD\hemo.exe", 'Hemoglobin') }
-if ($env:ONLY) { $browsers = @($browsers | Where-Object { $_[0] -match $env:ONLY }) }
-function said { $script:from = if ($script:from) { $script:from } else { 0 }; $all = @(Get-Content $log -Encoding utf8); $all | Select-Object -Skip $from | ForEach-Object { "    $_" }; $script:from = $all.Count }
-$open = @{}
-function opens($b) { $a = if ($b[0] -eq 'ours') { "http://127.0.0.1:8765/looks.html?$($b[0])" } else { "--user-data-dir=$env:TEMP\looks-$($b[0]) --no-first-run --no-default-browser-check --window-position=40,20 --window-size=900,680 http://127.0.0.1:8765/looks.html?$($b[0])" }; $open[$b[0]] = Start-Process $b[1] $a -PassThru; Start-Sleep 7 }
-function ends($b) { if ($b[0] -eq 'ours') { Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force } else { Get-Process chrome, msedge -ErrorAction SilentlyContinue | Stop-Process -Force }; Start-Sleep 1 }
-function away { Get-Process SystemSettings, ApplicationFrameHost -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep 1 }
-function theme($path) { Start-Process $path; Start-Sleep 6; away; "  Windows: $([L]::Says())" }
-$eases = 'C:\Windows\Resources\Ease of Access Themes'; "themes: $((Get-ChildItem $eases).Name -join ' ')"
-if ($env:PART -ne 'text') { foreach ($b in $browsers) {
-    "=== $($b[0]) $(if ($b[0] -eq 'ours') { & $b[1] --version } else { (Get-Item $b[1]).VersionInfo.ProductVersion })"
-    "--- as usual: $([L]::Says())"; opens $b; said; shot "$($b[0])-usual"
-    foreach ($t in 'hcblack', 'hcwhite', 'hc1') { "--- $t while it runs"; theme "$eases\$t.theme"; Start-Sleep 1; said; shot "$($b[0])-$t" }
-    '--- none again'; theme 'C:\Windows\Resources\Themes\aero.theme'; said; shot "$($b[0])-again"
-    ends $b; '--- hcblack before it starts'; theme "$eases\hcblack.theme"; opens $b; said; shot "$($b[0])-hcblack-start"; ends $b; theme 'C:\Windows\Resources\Themes\aero.theme'; said
-} }
-# "Make text bigger" as people do it: the slider and the button in the settings of Windows, and what that leaves in the registry.
-$A = [System.Windows.Automation.AutomationElement]; $S = [System.Windows.Automation.TreeScope]
-function find($type, $name) {
-    $any = [System.Windows.Automation.Condition]::TrueCondition; $kind = New-Object System.Windows.Automation.PropertyCondition ($A::ControlTypeProperty, [System.Windows.Automation.ControlType]::$type)
-    foreach ($w in $A::RootElement.FindAll($S::Children, $any)) { if ($w.Current.Name -notmatch 'Settings') { continue }; foreach ($e in $w.FindAll($S::Descendants, $kind)) { if ($e.Current.Name -match $name) { return $e } } }
-}
-function bigger($percent) {
-    Start-Process 'ms-settings:easeofaccess-display'; Start-Sleep 5; if (-not (find 'Slider' 'text|Text')) { Start-Process 'ms-settings:easeofaccess-textsize'; Start-Sleep 4 }
-    $it = find 'Slider' 'text|Text'; if (-not $it) { '    no slider for text'; shot 'settings'; away; return }
-    $it.GetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern).SetValue($percent); Start-Sleep 1; $k = find 'Button' '^Apply'; if ($k) { $k.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() } else { '    no Apply' }
-    Start-Sleep 5; shot "settings-$percent"; away
-    "  Windows: TextScaleFactor $((Get-ItemProperty 'HKCU:\Software\Microsoft\Accessibility' -ErrorAction SilentlyContinue).TextScaleFactor)"
-}
-if ($env:PART -ne 'contrast') { foreach ($b in $browsers) {
-    "=== $($b[0]): text"; opens $b; shot "$($b[0])-text-100"; said; '--- 150 % while it runs'; bigger 150; $w = [L]::FindWindowW($b[2], $null); "  dpi of its window: $([L]::GetDpiForWindow($w))"; [L]::SetForegroundWindow($w) | Out-Null; [Hands]::Do(@('wait', '500')); said; shot "$($b[0])-text-150"
-    ends $b; '--- 150 % before it starts'; opens $b; said; shot "$($b[0])-text-150-start"; ends $b; '--- 100 % again'; bigger 100; said
+if ($zip) { & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe }
+$chrome = 'C:\Program Files\Google\Chrome\Application\chrome.exe'; $url = 'http://127.0.0.1:8123/rest.html?'
+"--- ours $(if ($zip) { .\hemo.exe --version }), Chrome $((Get-Item $chrome).VersionInfo.ProductVersion), $((Get-CimInstance Win32_Processor | Select-Object -First 1).Name) x $env:NUMBER_OF_PROCESSORS; $Warm s of rest, then $Take s"
+function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }
+$role = [Func[int, string]] { param($id) $l = (Get-CimInstance Win32_Process -Filter "ProcessId=$id").CommandLine; if ($l -match '--type=([a-z-]+)') { if ($l -match 'utility-sub-type=(\w+)') { $Matches[1] } else { $Matches[1] } } elseif ($l -match '--(page|user32)') { $Matches[1] } else { 'browser' } }
+$both = $Who -split ' '
+foreach ($scene in $Scenes -split ' ') { foreach ($who in $both) {
+    if ($who -eq 'ours' -and -not $zip) { continue }
+    $mode, $kind = if ($scene -match ':') { $scene -split ':' } else { '', $scene }
+    $urls = if ($kind -eq 'empty') { @() } elseif ($kind -eq 'twenty') { @("${url}quiet&vis") + @(0..4 | ForEach-Object { $i = $_; 'news', 'mail', 'shop', 'chat' | ForEach-Object { "$url$_&$i" } }) } else { @("$url$kind&vis") }
+    $dir = "$env:TEMP\rest-$(Get-Random)"; $env:LOCALAPPDATA_WAS = $env:LOCALAPPDATA
+    if ($who -eq 'ours') { $env:LOCALAPPDATA = $dir; mkdir $dir | Out-Null; $p = if ($urls) { Start-Process .\hemo.exe $urls -PassThru -NoNewWindow } else { Start-Process .\hemo.exe '--window' -PassThru -NoNewWindow }; $env:LOCALAPPDATA = $env:LOCALAPPDATA_WAS; $class = 'Hemoglobin' }
+    else { $p = Start-Process $chrome (@("--user-data-dir=$dir", '--no-first-run', '--no-default-browser-check', '--window-position=20,20', '--window-size=980,680') + $urls) -PassThru; $class = 'Chrome_WidgetWin_1' }
+    $w = [IntPtr]::Zero; foreach ($i in 1..100) { $w = [W]::Find($class, $true); if ($w -ne [IntPtr]::Zero) { break }; Start-Sleep -Milliseconds 100 }
+    Start-Sleep 3; [W]::MoveWindow($w, 20, 20, 980, 680, $true) | Out-Null; [W]::SetForegroundWindow($w) | Out-Null; Start-Sleep 1
+    if ($kind -eq 'twenty') { hands key ctrl+1 wait 1000 }
+    if ($mode -eq 'behind') { hands key ctrl+t wait 800 type "${url}quiet" key enter wait 2000 }
+    # The mouse lies where nothing of the window hears it.
+    [System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point 1015, 760
+    $cover = $null
+    if ($mode -eq 'minimize') { [W]::ShowWindow($w, 6) | Out-Null }
+    if ($mode -eq 'cover') { $cover = Start-Process notepad -PassThru; Start-Sleep 3; $n = [W]::Find('Notepad', $true); [W]::ShowWindow($n, 3) | Out-Null; [W]::SetForegroundWindow($n) | Out-Null }
+    Start-Sleep $Warm; $before = [W]::Title($w); [Hands]::Shot("$PWD\out\$($scene -replace ':', '-')-$who.png")
+    $said = [Count]::Of($p.Id, $Take, $role); "$($scene.PadRight(17)) $($who.PadRight(6)) $said; title '$before' -> '$([W]::Title($w))'"
+    if ($mode -match 'minimize|cover') { if ($cover) { Get-Process notepad -ErrorAction SilentlyContinue | Stop-Process -Force } else { [W]::ShowWindow($w, 9) | Out-Null }; Start-Sleep 2; "    back: '$([W]::Title($w))'" }
+    Get-Process hemo, chrome, notepad -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2
 } }
 Stop-Process $server -Force
 exit 0

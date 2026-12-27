@@ -58,3 +58,17 @@ public static class Glass {
   public static int Largest() { var m = new Mode { size = (short)Marshal.SizeOf(typeof(Mode)) }; var best = m; for (int i = 0; EnumDisplaySettingsW(null, i, ref m); i++) if ((long)m.width * m.height >= (long)best.width * best.height) best = m; return ChangeDisplaySettingsW(ref best, 0); }
 }
 "@
+# What DirectWrite goes by when it draws letters, new for each question.
+Add-Type @"
+using System; using System.Runtime.InteropServices;
+public static class Write {
+  [DllImport("dwrite")] static extern int DWriteCreateFactory(int kind, ref Guid iid, out IntPtr f);
+  [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int Make(IntPtr me, out IntPtr p);
+  [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate float Number(IntPtr me);
+  [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int Whole(IntPtr me);
+  static Delegate At(IntPtr o, int i, Type t) { return Marshal.GetDelegateForFunctionPointer(Marshal.ReadIntPtr(Marshal.ReadIntPtr(o), i * IntPtr.Size), t); }
+  public static string Says() { var iid = new Guid("b859ee5a-d838-4b5b-a2e8-1adc7d93db48"); IntPtr f, p; if (DWriteCreateFactory(1, ref iid, out f) != 0) return "no factory"; ((Make)At(f, 10, typeof(Make)))(f, out p);
+    Func<int, string> n = i => ((Number)At(p, i, typeof(Number)))(p).ToString("0.###"), w = i => ((Whole)At(p, i, typeof(Whole)))(p).ToString();
+    return "gamma " + n(3) + ", contrast " + n(4) + ", level " + n(5) + ", geometry " + w(6) + ", mode " + w(7); }
+}
+"@

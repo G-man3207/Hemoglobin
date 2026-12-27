@@ -30,7 +30,8 @@ for (const type of ['scroll', 'resize', 'fullscreenchange', 'focus', 'blur']) ad
 document.addEventListener('visibilitychange', () => say(document.visibilityState))
 document.addEventListener('pointerlockchange', () => say(document.pointerLockElement ? 'held' : 'free'))
 addEventListener('mousemove', e => { if (document.pointerLockElement) say(`${e.movementX},${e.movementY}`) })
-onload = () => document.title = 'at ' + [...document.querySelectorAll('[id]')].map(e => { const r = e.getBoundingClientRect(); return `${e.id} ${Math.round(r.x + Math.min(r.width / 2, 40))} ${Math.round(r.y + r.height / 2)}` }).join(' ')
+// For the script that tries all this: F9 asks where everything is.
+addEventListener('keydown', e => e.key === 'F9' && setTimeout(() => document.title = 'at ' + [...document.querySelectorAll('[id]')].map(e => { const r = e.getBoundingClientRect(); return `${e.id} ${Math.round(r.x + Math.min(r.width / 2, 40))} ${Math.round(r.y + r.height / 2)}` }).join(' '), 200))
 </script>
 '@ | Set-Content site\index.html -Encoding utf8
 '<!doctype html><title>Second</title><h1>Second</h1>' | Set-Content site\second.html -Encoding utf8
@@ -58,8 +59,8 @@ foreach ($start in 'first', 'again', 'last') {
 }
 "There are $((Get-ChildItem C:\Windows\Fonts -Include *.ttf, *.ttc, *.otf -Recurse).Count) fonts"
 "It is at $(place)"
-# The page has said where its parts are. The bar of the window lies over it.
-$said = [Hands]::Title() -split ' '; $at = @{}
+# The bar of the window lies over the page.
+hands key f9 wait 800; $said = [Hands]::Title() -split ' '; $at = @{}
 for ($i = 1; $i + 2 -lt $said.Count; $i += 3) { $at[$said[$i]] = @([int]$said[$i + 1], ([int]$said[$i + 2] + 81)) }
 $at.Keys | Sort-Object | ForEach-Object { "$_ $($at[$_])" } | Out-String | ForEach-Object { $_ -replace "`r?`n", ', ' }
 Get-CimInstance Win32_Process -Filter "Name='hemo.exe'" | Format-Table ProcessId, ParentProcessId, @{n='private MB';e={[int]($_.PrivatePageCount/1MB)}}, @{n='working MB';e={[int]($_.WorkingSetSize/1MB)}}, CommandLine | Out-String -Width 200
@@ -130,6 +131,12 @@ if (part Others) {
     hands click $at.mail wait 1000; shot mailto; hands key escape
     $was = [Hands]::Title(); Start-Process .\hemo.exe 'http://127.0.0.1:8765/second.html' -NoNewWindow; hands wait 1500; "a link from another program: $([Hands]::Title())"; hands key ctrl+w wait 500
     Start-Process notepad; hands wait 2000; shot notepad; Start-Process .\hemo.exe 'http://127.0.0.1:8765/second.html' -NoNewWindow; hands wait 1500; shot 'before-notepad'; Get-Process notepad | Stop-Process; hands key ctrl+w wait 500
+}
+if (part Print) {
+    # A printer that writes into a file.
+    $printed = 'C:\Users\Public\printed.pdf'
+    Add-PrinterPort $printed; Add-Printer 'Into a file' -DriverName 'Microsoft Print To PDF' -PortName $printed; (New-Object -ComObject WScript.Network).SetDefaultPrinter('Into a file')
+    hands key ctrl+p wait 3000; shot 'before-print'; hands key enter wait 5000; shot printed; "printed: $((Get-Item $printed).Length) bytes"; Copy-Item $printed out
 }
 if (part Window) {
     $was = place

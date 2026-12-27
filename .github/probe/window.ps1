@@ -469,11 +469,18 @@ if (part Names) {
     foreach ($n in 'one', 'two') { $null = & .\hemo.exe --session $n quit 2>&1 }
 }
 if (part Devices) {
-    # The microphone, which hears what the pretend sound card plays, and the camera, if somebody started one (C:\vcam, see probe-camera): the question, what comes of it, what Windows notes about who uses them, and its own no.
+    # The microphone, which hears what the pretend sound card plays, and a camera that only pretends (github.com/smourier/VCamSample, for Windows 11 and Server 2025): the question, what comes of it, what Windows notes about who uses them, and its own no.
     . .github\probe\reader.ps1
+    if ([Environment]::OSVersion.Version.Build -ge 26100) {
+        git clone -q --depth 1 https://github.com/smourier/VCamSample C:\vcam 2>&1 | Out-Null
+        $ms = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -requires Microsoft.Component.MSBuild -find 'MSBuild\**\Bin\MSBuild.exe' | Select-Object -First 1
+        & $ms C:\vcam\VCamSample.sln -t:restore -p:RestorePackagesConfig=true -v:minimal 2>&1 | Out-File out\vcam-build.txt; & $ms C:\vcam\VCamSample.sln -p:Configuration=Release -p:Platform=x64 -m -v:minimal 2>&1 | Out-File out\vcam-build.txt -Append
+        $null = Start-Process regsvr32 '/s C:\vcam\x64\Release\VCamSampleSource.dll' -Wait -PassThru; Start-Process C:\vcam\x64\Release\VCamSample.exe -WindowStyle Minimized; Start-Sleep 6; [Hands]::Restore(); hands wait 600
+        "the camera: $((Get-Process VCamSample -ErrorAction SilentlyContinue).MainWindowTitle)"
+    }
     @'
 <!doctype html><html lang=en><meta charset=utf-8><title>Devices</title><style>body { font: 16px system-ui; margin: 24px } video { width: 480px; height: 270px; background: #ddd }</style>
-<p><button id=ear>Hear me</button> <button id=eye>See me</button> <button id=stop>End it</button></p><video id=v autoplay muted playsinline></video><canvas id=c width=16 height=9 hidden></canvas><pre id=out></pre>
+<p><button id=ear>Hear me</button> <button id=eye>See me</button> <button id=over>End it</button></p><video id=v autoplay muted playsinline></video><canvas id=c width=16 height=9 hidden></canvas><pre id=out></pre>
 <script>
 let s; const say = x => { out.textContent += x + '\n'; document.title = x }, wait = ms => new Promise(d => setTimeout(d, ms))
 const get = async what => { const from = performance.now(); s = await navigator.mediaDevices.getUserMedia(what); const t = s.getTracks()[0]; t.onended = () => say(t.kind + ' ended'); out.textContent += `${t.label} ${JSON.stringify(t.getSettings())} after ${Math.round(performance.now() - from)} ms\n` }
@@ -491,7 +498,7 @@ eye.onclick = tries(async () => {
   const g = c.getContext('2d'); g.drawImage(v, 0, 0, 16, 9); const d = g.getImageData(0, 0, 16, 9).data, sum = [0, 0, 0]; for (let i = 0; i < d.length; i++) if (i % 4 < 3) sum[i % 4] += d[i] / 144
   say(`saw ${v.videoWidth}x${v.videoHeight}, ${(n * 1000 / (performance.now() - from)).toFixed(1)} a second, mean ${sum.map(Math.round)}`)
 })
-stop.onclick = () => { s.getTracks().forEach(t => t.stop()); v.srcObject = null; say('ended') }
+over.onclick = () => { s.getTracks().forEach(t => t.stop()); v.srcObject = null; say('ended') }
 </script>
 '@ | Set-Content site\devices.html -Encoding utf8
     function press($name) { $e = one $name; if ($e) { $e.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() } else { "there is no $name" } }

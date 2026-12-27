@@ -23,17 +23,17 @@ if ($zip) { & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; $br
 if ($env:ONLY) { $browsers = @($browsers | Where-Object { $_[0] -match $env:ONLY }) }
 function said { $script:from = if ($script:from) { $script:from } else { 0 }; $all = @(Get-Content $log -Encoding utf8); $all | Select-Object -Skip $from | ForEach-Object { "    $_" }; $script:from = $all.Count }
 $open = @{}
-function start($b) { $a = if ($b[0] -eq 'ours') { "http://127.0.0.1:8765/looks.html?$($b[0])" } else { "--user-data-dir=$env:TEMP\looks-$($b[0]) --no-first-run --no-default-browser-check --window-position=40,20 --window-size=900,680 http://127.0.0.1:8765/looks.html?$($b[0])" }; $open[$b[0]] = Start-Process $b[1] $a -PassThru; Start-Sleep 7 }
-function stop($b) { if ($b[0] -eq 'ours') { Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force } else { Get-Process chrome, msedge -ErrorAction SilentlyContinue | Stop-Process -Force }; Start-Sleep 1 }
+function opens($b) { $a = if ($b[0] -eq 'ours') { "http://127.0.0.1:8765/looks.html?$($b[0])" } else { "--user-data-dir=$env:TEMP\looks-$($b[0]) --no-first-run --no-default-browser-check --window-position=40,20 --window-size=900,680 http://127.0.0.1:8765/looks.html?$($b[0])" }; $open[$b[0]] = Start-Process $b[1] $a -PassThru; Start-Sleep 7 }
+function ends($b) { if ($b[0] -eq 'ours') { Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force } else { Get-Process chrome, msedge -ErrorAction SilentlyContinue | Stop-Process -Force }; Start-Sleep 1 }
 function away { Get-Process SystemSettings, ApplicationFrameHost -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep 1 }
 function theme($path) { Start-Process $path; Start-Sleep 6; away; "  Windows: $([L]::Says())" }
 $eases = 'C:\Windows\Resources\Ease of Access Themes'; "themes: $((Get-ChildItem $eases).Name -join ' ')"
 foreach ($b in $browsers) {
     "=== $($b[0]) $(if ($b[0] -eq 'ours') { & $b[1] --version } else { (Get-Item $b[1]).VersionInfo.ProductVersion })"
-    "--- as usual: $([L]::Says())"; start $b; said; shot "$($b[0])-usual"
+    "--- as usual: $([L]::Says())"; opens $b; said; shot "$($b[0])-usual"
     foreach ($t in 'hcblack', 'hcwhite', 'hc1') { "--- $t while it runs"; theme "$eases\$t.theme"; Start-Sleep 1; said; shot "$($b[0])-$t" }
     '--- none again'; theme 'C:\Windows\Resources\Themes\aero.theme'; said; shot "$($b[0])-again"
-    stop $b; '--- hcblack before it starts'; theme "$eases\hcblack.theme"; start $b; said; shot "$($b[0])-hcblack-start"; stop $b; theme 'C:\Windows\Resources\Themes\aero.theme'; said
+    ends $b; '--- hcblack before it starts'; theme "$eases\hcblack.theme"; opens $b; said; shot "$($b[0])-hcblack-start"; ends $b; theme 'C:\Windows\Resources\Themes\aero.theme'; said
 }
 # "Make text bigger" as people do it: the slider and the button in the settings of Windows, and what that leaves in the registry.
 $A = [System.Windows.Automation.AutomationElement]; $S = [System.Windows.Automation.TreeScope]
@@ -46,8 +46,8 @@ function bigger($percent) {
     "  Windows: TextScaleFactor $((Get-ItemProperty 'HKCU:\Software\Microsoft\Accessibility' -ErrorAction SilentlyContinue).TextScaleFactor)"
 }
 foreach ($b in $browsers) {
-    "=== $($b[0]): text"; start $b; shot "$($b[0])-text-100"; said; '--- 150 % while it runs'; bigger 150; $w = [L]::FindWindowW($b[2], $null); "  dpi of its window: $([L]::GetDpiForWindow($w))"; [L]::SetForegroundWindow($w) | Out-Null; [Hands]::Do(@('wait', '500')); said; shot "$($b[0])-text-150"
-    stop $b; '--- 150 % before it starts'; start $b; said; shot "$($b[0])-text-150-start"; stop $b; '--- 100 % again'; bigger 100; said
+    "=== $($b[0]): text"; opens $b; shot "$($b[0])-text-100"; said; '--- 150 % while it runs'; bigger 150; $w = [L]::FindWindowW($b[2], $null); "  dpi of its window: $([L]::GetDpiForWindow($w))"; [L]::SetForegroundWindow($w) | Out-Null; [Hands]::Do(@('wait', '500')); said; shot "$($b[0])-text-150"
+    ends $b; '--- 150 % before it starts'; opens $b; said; shot "$($b[0])-text-150-start"; ends $b; '--- 100 % again'; bigger 100; said
 }
 Stop-Process $server -Force
 exit 0

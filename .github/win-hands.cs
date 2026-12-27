@@ -77,11 +77,24 @@ public static class Hands {
     }
     public static void Restore() { ShowWindow(Ours(), 9); SetForegroundWindow(Ours()); }
     public static void Changed() { IntPtr r; SendMessageTimeoutW((IntPtr)0xFFFF, 0x1A, IntPtr.Zero, "ImmersiveColorSet", 2, 2000, out r); }
+    /// Windows move and grow with all that is in them, as people have it, and not as an outline.
+    public static void WholeWindows() { SystemParametersInfoW(0x25, 1, IntPtr.Zero, 2); }
     /// So many steps larger than Windows recommends: 125 %, 150 %.
     public static void Scale(int steps) { SystemParametersInfoW(0x9F, steps, IntPtr.Zero, 1); }
     public static void Shot(string file) {
         SetThreadDpiAwarenessContext((IntPtr)(-4));
-        using (var b = new Bitmap(GetSystemMetrics(78), GetSystemMetrics(79))) using (var g = Graphics.FromImage(b)) { g.CopyFromScreen(GetSystemMetrics(76), GetSystemMetrics(77), 0, 0, b.Size); b.Save(file, ImageFormat.Png); }
+        using (var b = new Bitmap(GetSystemMetrics(78), GetSystemMetrics(79))) using (var g = Graphics.FromImage(b)) { g.CopyFromScreen(GetSystemMetrics(76), GetSystemMetrics(77), 0, 0, b.Size); Pointer(g); b.Save(file, ImageFormat.Png); }
+    }
+    [StructLayout(LayoutKind.Sequential)] struct Arrow { public int size, flags; public IntPtr shape; public int x, y; }
+    [StructLayout(LayoutKind.Sequential)] struct Shape { public int isIcon, x, y; public IntPtr mask, colour; }
+    [DllImport("user32")] static extern bool GetCursorInfo(ref Arrow a);
+    [DllImport("user32")] static extern bool GetIconInfo(IntPtr i, out Shape s);
+    [DllImport("user32")] static extern bool DrawIconEx(IntPtr dc, int x, int y, IntPtr i, int w, int h, int step, IntPtr brush, int how);
+    /// Copies of the screen come without it.
+    static void Pointer(Graphics g) {
+        var a = new Arrow { size = Marshal.SizeOf(typeof(Arrow)) }; Shape s;
+        if (!GetCursorInfo(ref a) || a.flags != 1 || !GetIconInfo(a.shape, out s)) return;
+        var dc = g.GetHdc(); DrawIconEx(dc, a.x - s.x, a.y - s.y, a.shape, 0, 0, 0, IntPtr.Zero, 3); g.ReleaseHdc(dc);
     }
 
     /// Waits, but not as a program that hangs: whoever copies something waits for the one that did so before.
@@ -95,8 +108,14 @@ public static class Hands {
 
     static void Send(Input i) { SendInput(1, new[] { i }, Marshal.SizeOf(typeof(Input))); Thread.Sleep(15); }
     static void Press(uint flags, uint data = 0) { Send(new Input { kind = 0, it = new Either { mouse = new Mouse { flags = flags, data = data } } }); }
+    /// A terminal in front is the one that GitHub runs all this in, and Ctrl+W would end it.
+    static void MindTerminals() {
+        var kind = new StringBuilder(100); GetClassNameW(GetForegroundWindow(), kind, 100);
+        if (kind.ToString().StartsWith("CASCADIA") || kind.ToString() == "ConsoleWindowClass") throw new Exception("a terminal has the keyboard");
+    }
     /// From 0x10000 on it is the place on the keyboard that counts, whatever is there.
     static void Strike(uint key, bool up) {
+        if (!up) MindTerminals();
         if (key >= 0x10000) { Send(new Input { kind = 1, it = new Either { key = new Key { scan = (ushort)(key & 0xFF), flags = 8u | (up ? 2u : 0) | ((key & 0x100) != 0 ? 1u : 0) } } }); return; }
         bool more = key >= 0x21 && key <= 0x2E || key == 0x5B || key == 0xA3 || key == 0xA5;
         Send(new Input { kind = 1, it = new Either { key = new Key { key = (ushort)key, scan = (ushort)MapVirtualKeyW(key, 0), flags = (up ? 2u : 0) | (more ? 1u : 0) } } });

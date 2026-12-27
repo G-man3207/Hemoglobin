@@ -4,7 +4,7 @@ $ErrorActionPreference = 'Continue'
 mkdir out, site -Force | Out-Null
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms
 Add-Type -Path .github\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
-[Hands]::Sharp()
+[Hands]::Sharp(); [Hands]::WholeWindows()
 @'
 <!doctype html><html lang=en><title>Tasks</title><style>body { font: 16px system-ui; margin: 24px } p { margin: 6px 0 } .long { height: 3000px; background: linear-gradient(#fff, #9cf) }</style>
 <h1 id=lock onclick="this.requestPointerLock()">Tasks</h1><form onsubmit="event.preventDefault(); done.textContent = n.value; n.value = ''"><input id=n aria-label=New> <button>Add</button> <b id=done></b></form>
@@ -95,6 +95,11 @@ if (part Mouse) {
     hands right 500 560 wait 500; shot menu; hands key escape
     hands click $at.link wait 800; title 'a link'; hands xbutton 1 wait 800; title 'back by the mouse'; hands xbutton 2 wait 800; title 'and forward'; hands key alt+left wait 800; title 'back by the key'
 }
+if (part Tabs) {
+    hands middle $at.link wait 1000; shot 'link-in-a-tab'; hands down 100 18 drag 160 300 wait 500; shot 'tab-on-its-way'; hands up 160 300 wait 1500; shot 'tab-as-window'; title 'a tab as a window'
+    hands key ctrl+w wait 1000; title 'and it is gone'; hands key ctrl+t wait 800 type 'example.com' wait 600; shot address; hands key escape wait 100 key ctrl+w wait 500; title 'after a tab came and went'
+    hands key ctrl+n wait 2000; shot 'two-windows'; hands key ctrl+shift+w wait 1000; title 'after a window came and went'
+}
 if (part Restore) {
     # What a window is like when it comes back, after all sorts of things.
     foreach ($before in 'nothing', 'f11', 'double', 'win+left') {
@@ -113,7 +118,7 @@ if (part Sound) {
     hands click $at.sound; "the loudest that came to the ears: $([Hands]::Peak(2500))"; title sound; shot sound; hands wait 2500
 }
 if (part Notices) {
-    hands click $at.tell wait 1000; shot 'may-it'; hands key enter wait 1500; shot notice; title 'a notification'
+    hands click $at.tell wait 1000; shot 'may-it'; hands click 645 188 wait 2000; shot notice; title 'a notification'
 }
 if (part Touch) {
     hands fingers 1 400 500 400 300 wait 1000; title 'a finger scrolls'; hands fingers 1 400 300 400 500 wait 1000
@@ -149,11 +154,6 @@ if (part Window) {
     hands key alt+space wait 600; shot 'system-menu'; hands key escape right 500 18 wait 600; shot 'menu-of-bar'; hands key escape
     hands key win+left wait 1200; "Win+Left: $(place)"; shot left-half; hands key win+up wait 800 key win+down wait 800; "and Win+Up, Win+Down: $(place)"
     $r = [Hands]::Place(); hands click ($r.Width - 115) 18 wait 1000; "put away: $([Hands]::IsIconic()) $([Hands]::State())"; [Hands]::Restore(); foreach ($ms in 50, 200, 1000) { Start-Sleep -Milliseconds $ms; "back after $ms ms: $([Hands]::State())" }; title 'back again'
-}
-if (part Tabs) {
-    hands middle $at.link wait 800; shot 'link-in-a-tab'; hands down 350 18 drag 350 300 wait 300; shot 'tab-on-its-way'; hands up 350 300 wait 1500; shot 'tab-as-window'; title 'a tab as a window'; hands key ctrl+w wait 800
-    hands key ctrl+t wait 800 type 'example.com' wait 600; shot address; hands key escape wait 100 key ctrl+w wait 500; title 'after a tab came and went'
-    hands key ctrl+n wait 2000; shot 'two-windows'; hands key ctrl+shift+w wait 1000; title 'after a window came and went'
 }
 if (part Looks) {
     $themes = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'

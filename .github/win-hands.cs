@@ -156,6 +156,17 @@ public static class Hands {
         }
     }
     static Rectangle held;
+    [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")] class Devices { }
+    [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)] interface IDevices { int All(); [PreserveSig] int Default(int flow, int role, out IDevice device); }
+    [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)] interface IDevice { [PreserveSig] int Activate(ref Guid what, int where, IntPtr with, [MarshalAs(UnmanagedType.IUnknown)] out object made); }
+    [ComImport, Guid("C02216F6-8C67-4B5B-9D00-D008E73E0064"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)] interface IMeter { [PreserveSig] int Peak(out float value); }
+    /// The loudest that goes to the speakers during so many milliseconds, from 0 to 1. -1: there are none.
+    public static float Peak(int ms) {
+        IDevice device; object made; var meter = typeof(IMeter).GUID; float most = 0;
+        if (((IDevices)new Devices()).Default(0, 0, out device) != 0 || device.Activate(ref meter, 23, IntPtr.Zero, out made) != 0) return -1;
+        for (var until = DateTime.Now.AddMilliseconds(ms); DateTime.Now < until; Thread.Sleep(10)) { float now; ((IMeter)made).Peak(out now); most = Math.Max(most, now); }
+        return most;
+    }
     /// Drags files or a text from a window of another program to a place in ours.
     public static void Drop(string[] files, string text, int nx, int ny) {
         var r = Place();

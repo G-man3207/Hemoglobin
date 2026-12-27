@@ -7,9 +7,10 @@ Add-Type -Path .github\win-hands.cs -ReferencedAssemblies System.Drawing, System
 [Hands]::Sharp()
 @'
 <!doctype html><html lang=en><title>Tasks</title><style>body { font: 16px system-ui; margin: 24px } p { margin: 6px 0 } .long { height: 3000px; background: linear-gradient(#fff, #9cf) }</style>
-<h1 onclick="this.requestPointerLock()">Tasks</h1><form onsubmit="event.preventDefault(); done.textContent = n.value; n.value = ''"><input id=n aria-label=New> <button>Add</button> <b id=done></b></form>
-<textarea id=t cols=40 rows=3></textarea> <button onclick="document.documentElement.requestFullscreen()">Fill the screen</button> <a href="/second.html">A link</a> <a href="/second.html" download=second.txt>Keep it</a> <a href="mailto:me@example.com">Write</a> <input type=file id=pick multiple>
-<p style="font-size: 32px">&#x1F600; Gr&uuml;&szlig;e, &#x65E5;&#x672C;&#x8A9E;</p><div class=long></div>
+<h1 id=lock onclick="this.requestPointerLock()">Tasks</h1><form onsubmit="event.preventDefault(); done.textContent = n.value; n.value = ''"><input id=n aria-label=New> <button>Add</button> <b id=done></b></form>
+<textarea id=t cols=40 rows=3></textarea> <button id=fill onclick="document.documentElement.requestFullscreen()">Fill the screen</button> <a id=link href="/second.html">A link</a> <a id=keep href="/second.html" download=second.txt>Keep it</a> <a id=mail href="mailto:me@example.com">Write</a> <input type=file id=pick multiple>
+<p style="font-size: 32px">&#x1F600; Gr&uuml;&szlig;e, &#x65E5;&#x672C;&#x8A9E;</p>
+<p><button id=sound onclick="const c = new AudioContext, o = c.createOscillator(); o.connect(c.destination); o.start(); o.stop(c.currentTime + 4); say('sound ' + c.state)">Sound</button> <a id=blank target=_blank href="/second.html">In a tab</a> <span id=zoom style="cursor: zoom-in">zoom</span> <span id=grab style="cursor: grab">grab</span> <span id=move style="cursor: move">move</span></p><div class=long></div>
 <script>
 // The title of the window tells what the page has heard.
 let last = [], told = 0
@@ -28,6 +29,7 @@ for (const type of ['scroll', 'resize', 'fullscreenchange', 'focus', 'blur']) ad
 document.addEventListener('visibilitychange', () => say(document.visibilityState))
 document.addEventListener('pointerlockchange', () => say(document.pointerLockElement ? 'held' : 'free'))
 addEventListener('mousemove', e => { if (document.pointerLockElement) say(`${e.movementX},${e.movementY}`) })
+onload = () => document.title = 'at ' + [...document.querySelectorAll('[id]')].map(e => { const r = e.getBoundingClientRect(); return `${e.id} ${Math.round(r.x + Math.min(r.width / 2, 40))} ${Math.round(r.y + r.height / 2)}` }).join(' ')
 </script>
 '@ | Set-Content site\index.html -Encoding utf8
 '<!doctype html><title>Second</title><h1>Second</h1>' | Set-Content site\second.html -Encoding utf8
@@ -38,28 +40,33 @@ function shot($name) { $script:n++; [Hands]::Shot("$PWD\out\$('{0:00}' -f $scrip
 function title($what) { hands wait 400; "$what`: $([Hands]::Title() -replace ' \S+ Hemoglobin$')" }
 function place { $r = [Hands]::Place(); "$($r.X) $($r.Y) $($r.Width) $($r.Height)" }
 # Places count from the upper left of the window in front.
-function hands { [Hands]::Do($args) }
+function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }
 function part($name) { $script:is_on = -not $Only -or $Only -match $name; if ($script:is_on) { "--- $name" }; $script:is_on }
-# The first start has to look at all fonts, and the second one knows them.
-foreach ($start in 'first', 'second') {
+# The first start has to look at all fonts, once from the disk and once from memory, and the last one knows them.
+$fonts = "$env:LOCALAPPDATA\Hemoglobin\Cache\fonts"
+foreach ($start in 'first', 'again', 'last') {
+    if ($start -eq 'again') { Remove-Item $fonts }
     $from = Get-Date
     $hemo = Start-Process .\hemo.exe 'http://127.0.0.1:8765/' -PassThru -NoNewWindow -RedirectStandardOutput out\hemo.txt -RedirectStandardError out\hemo-errors.txt
     $null = $hemo.Handle
     foreach ($i in 1..1000) { if ([Hands]::Find('Hemoglobin')) { break }; Start-Sleep -Milliseconds 10 }
     "The $start window came after $([int]((Get-Date) - $from).TotalMilliseconds) ms"
     foreach ($ms in 300, 700, 1500, 4000) { Start-Sleep -Milliseconds ([Math]::Max(1, $ms - ((Get-Date) - $from).TotalMilliseconds)); shot "$start-$ms" }
-    "The $start start took $([int]((Get-Process -Id $hemo.Id).CPU * 1000)) ms of the processor"
-    if ($start -eq 'first') { $first = $from; $r = [Hands]::Place(); [Hands]::Do(@('click', ($r.Width - 23), 18)); "it ended: $($hemo.WaitForExit(5000)), status $($hemo.ExitCode)" }
+    "It took $([int]((Get-Process -Id $hemo.Id).CPU * 1000)) ms of the processor, and the list of fonts was there after $([int]((Get-Item $fonts).LastWriteTime - $from).TotalMilliseconds) ms"
+    if ($start -ne 'last') { $r = [Hands]::Place(); [Hands]::Do(@('click', ($r.Width - 23), 18)); "it ended: $($hemo.WaitForExit(5000)), status $($hemo.ExitCode)" }
 }
-"The list of fonts was there after $([int]((Get-Item $env:LOCALAPPDATA\Hemoglobin\Cache\fonts*).LastWriteTime - $first).TotalMilliseconds) ms"
 "There are $((Get-ChildItem C:\Windows\Fonts -Include *.ttf, *.ttc, *.otf -Recurse).Count) fonts"
-"It is at $(place)"; title 'at the start'
+"It is at $(place)"
+# The page has said where its parts are. The bar of the window lies over it.
+$said = [Hands]::Title() -split ' '; $at = @{}
+for ($i = 1; $i + 2 -lt $said.Count; $i += 3) { $at[$said[$i]] = @([int]$said[$i + 1], ([int]$said[$i + 2] + 81)) }
+$at.Keys | Sort-Object | ForEach-Object { "$_ $($at[$_])" } | Out-String | ForEach-Object { $_ -replace "`r?`n", ', ' }
 Get-CimInstance Win32_Process -Filter "Name='hemo.exe'" | Format-Table ProcessId, ParentProcessId, @{n='private MB';e={[int]($_.PrivatePageCount/1MB)}}, @{n='working MB';e={[int]($_.WorkingSetSize/1MB)}}, CommandLine | Out-String -Width 200
 Get-Content out\hemo.txt, out\hemo-errors.txt
 
 if (part Typing) {
-    hands click 100 174 type 'Buy bread'; title typed
-    hands key ctrl+a key ctrl+x wait 200 click 100 230 key ctrl+v wait 200 type ' and more'; title 'cut and pasted'; "clipboard: $(Get-Clipboard)"
+    hands click $at.n type 'Buy bread'; title typed
+    hands key ctrl+a key ctrl+x wait 200 click $at.t key ctrl+v wait 200 type ' and more'; title 'cut and pasted'; "clipboard: $(Get-Clipboard)"
     Set-Clipboard 'from elsewhere'; hands key ctrl+v; title pasted
     hands key enter type 'one two' key home type '<' key end type '>' key ctrl+left type '_'; title 'ends of lines'
     hands key num7 key shift+a key f13 key pause; title 'keys of all sorts'
@@ -68,44 +75,52 @@ if (part Clipboard) {
     $clip = [System.Windows.Forms.Clipboard]
     hands key escape click 500 600 key ctrl+a key ctrl+c; "clipboard: $([Hands]::ClipboardUsers(1500))"; "text: $($clip::GetText() -replace "`r`n", '\r\n')"; "html: $($clip::GetText('Html') -replace "`r?`n", ' ')"
     $data = New-Object System.Windows.Forms.DataObject; $data.SetText('bold'); $data.SetText("Version:0.9`r`nStartHTML:0000000105`r`nEndHTML:0000000160`r`nStartFragment:0000000105`r`nEndFragment:0000000116`r`n<b>bold</b>", 'Html'); $clip::SetDataObject($data, $true)
-    hands click 100 230 key ctrl+v; title 'text with HTML'
+    hands click $at.t key ctrl+v; title 'text with HTML'
     $clip::SetImage((New-Object System.Drawing.Bitmap 30, 20)); hands key ctrl+v wait 400; title 'a picture'
     hands move 500 640 right 500 640 wait 500 key escape
 }
 if (part Files) {
     'one' | Set-Content out\one.txt -Encoding ascii; 'two' | Set-Content 'out\two words.txt' -Encoding ascii
-    hands click 633 238 wait 2000; shot 'file-dialog'; hands type "$PWD\out\one.txt" key enter wait 1000; title 'a file'
-    hands click 633 238 wait 2000 type "`"$PWD\out\one.txt`" `"$PWD\out\two words.txt`"" key enter wait 1000; title 'two files'
+    hands click $at.pick wait 2000; shot 'file-dialog'; hands type "$PWD\out\one.txt" key enter wait 1000; title 'a file'
+    hands click $at.pick wait 2000 type "`"$PWD\out\one.txt`" `"$PWD\out\two words.txt`"" key enter wait 1000; title 'two files'
     [Hands]::Drop(@("$PWD\out\one.txt", "$PWD\out\two words.txt"), $null, 400, 500); Start-Sleep 1; title 'dropped files'; shot 'after-drop'
     [Hands]::Drop($null, 'some text', 400, 500); Start-Sleep 1; title 'a dropped text'
 }
 if (part Mouse) {
     hands move 500 500 wheel 0 -120 wait 600; title 'a notch'; hands wheel 0 360 wait 600; title 'and back'
     hands wheel 0 -30 wheel 0 -30 wheel 0 -30 wait 600; title 'a touchpad'; hands wheel 0 360 wait 400
-    hands move 100 230 wait 300; shot 'pointer-text'; hands move 466 237 wait 300; shot 'pointer-link'
+    foreach ($x in 't', 'link', 'zoom', 'grab', 'move') { hands move $at[$x] wait 300; shot "pointer-$x" }
     hands right 500 560 wait 500; shot menu; hands key escape
-    hands click 466 237 wait 800; title 'a link'; hands xbutton 1 wait 800; title 'back by the mouse'; hands xbutton 2 wait 800; title 'and forward'; hands key alt+left wait 800; title 'back by the key'
+    hands click $at.link wait 800; title 'a link'; hands xbutton 1 wait 800; title 'back by the mouse'; hands xbutton 2 wait 800; title 'and forward'; hands key alt+left wait 800; title 'back by the key'
 }
 if (part Restore) {
     # What a window is like when it comes back, after all sorts of things.
     foreach ($before in 'nothing', 'f11', 'double', 'win+left') {
         switch ($before) { 'f11' { hands key f11 wait 1000 key f11 wait 1000 } 'double' { hands click 600 18 2 wait 800 click 600 18 2 wait 800 } 'win+left' { hands key win+left wait 1500 key escape wait 500 } }
-        $r = [Hands]::Place(); hands click ($r.Width - 115) 18 wait 1000; $away = [Hands]::State(); [Hands]::Restore(); hands wait 1000; "after $before`: $([Hands]::State())  ($away)"
+        "--- trace of ${before}: " + ((Get-Content C:\Users\Public\trace.txt) -join ' | '); Remove-Item C:\Users\Public\trace.txt
+        $r = [Hands]::Place(); hands click ($r.Width - 115) 18 wait 1000; $away = [Hands]::State(); Add-Content C:\Users\Public\trace.txt 'RESTORE'; [Hands]::Restore(); hands wait 1000; "after $before`: $([Hands]::State())  ($away)"
+        "--- trace of away and back: " + ((Get-Content C:\Users\Public\trace.txt) -join ' | '); Remove-Item C:\Users\Public\trace.txt
     }
     shot restored; hands key win+down wait 500; [Hands]::Restore(); hands wait 500
 }
 if (part Keyboards) {
     # The keys by their places: german = q+AltGr, ' then e, y, sz; french = the row of digits; us-international = ' then e, ' then space
     foreach ($k in @('00000407', 'german', @('altgr+@10', '@0D', '@12', '@15', '@0C', 'shift+@03')), @('0000040C', 'french', @('@02', '@03', 'shift+@02', 'altgr+@0B', '@1A', '@12')), @('00020409', 'us-international', @('@28', '@12', '@28', 'space', 'altgr+@1F')), @('00000419', 'russian', @('@10', '@11', 'ctrl+@1E')), @('00000409', 'english', @('@10', '@28'))) {
-        hands click 100 210 key ctrl+a key delete; [Hands]::Keyboard($k[0]); foreach ($x in $k[2]) { hands key $x }; title $k[1]
+        hands click $at.t key ctrl+a key delete; [Hands]::Keyboard($k[0]); foreach ($x in $k[2]) { hands key $x }; title $k[1]
     }
 }
+if (part Sound) {
+    hands click $at.sound; "the loudest that came to the ears: $([Hands]::Peak(2500))"; title sound; shot sound; hands wait 2500
+}
+if (part Emoji) {
+    hands click $at.t key ctrl+a key delete key win+. wait 2500; shot emoji; hands type smile wait 1500 key enter wait 500 key escape wait 500; title emoji
+}
 if (part Locks) {
-    hands click 64 128 wait 500; title 'pointer lock'; hands by 30 10 by -5 7; title 'the mouse goes'; shot 'pointer-lock'; hands key escape wait 500; title 'no longer'
+    hands click $at.lock wait 500; title 'pointer lock'; hands by 30 10 by -5 7; title 'the mouse goes'; shot 'pointer-lock'; hands key escape wait 500; title 'no longer'
 }
 if (part Others) {
-    hands click 515 237 wait 1500; shot download; "downloads: $(Get-ChildItem ~\Downloads | ForEach-Object { "$($_.Name) $($_.Length)" })"; Get-Content ~\Downloads\second.txt -Stream Zone.Identifier
-    hands click 563 237 wait 1000; shot mailto; hands key escape
+    hands click $at.keep wait 1500; shot download; "downloads: $(Get-ChildItem ~\Downloads | ForEach-Object { "$($_.Name) $($_.Length)" })"; Get-Content ~\Downloads\second.txt -Stream Zone.Identifier
+    hands click $at.mail wait 1000; shot mailto; hands key escape
     $was = [Hands]::Title(); Start-Process .\hemo.exe 'http://127.0.0.1:8765/second.html' -NoNewWindow; hands wait 1500; "a link from another program: $([Hands]::Title())"; hands key ctrl+w wait 500
     Start-Process notepad; hands wait 2000; shot notepad; Start-Process .\hemo.exe 'http://127.0.0.1:8765/second.html' -NoNewWindow; hands wait 1500; shot 'before-notepad'; Get-Process notepad | Stop-Process; hands key ctrl+w wait 500
 }
@@ -122,6 +137,7 @@ if (part Window) {
     $r = [Hands]::Place(); hands click ($r.Width - 115) 18 wait 1000; "put away: $([Hands]::IsIconic()) $([Hands]::State())"; [Hands]::Restore(); foreach ($ms in 50, 200, 1000) { Start-Sleep -Milliseconds $ms; "back after $ms ms: $([Hands]::State())" }; title 'back again'
 }
 if (part Tabs) {
+    hands middle $at.link wait 800; shot 'link-in-a-tab'; hands down 350 18 drag 350 300 wait 300; shot 'tab-on-its-way'; hands up 350 300 wait 1500; shot 'tab-as-window'; title 'a tab as a window'; hands key ctrl+w wait 800
     hands key ctrl+t wait 800 type 'example.com' wait 600; shot address; hands key escape wait 100 key ctrl+w wait 500; title 'after a tab came and went'
     hands key ctrl+n wait 2000; shot 'two-windows'; hands key ctrl+shift+w wait 1000; title 'after a window came and went'
 }
@@ -131,6 +147,18 @@ if (part Looks) {
     Set-ItemProperty $themes AppsUseLightTheme 1; [Hands]::Changed(); Start-Sleep 1
     foreach ($k in 1, 2) { [Hands]::Scale($k); Start-Sleep 3; title "scale $k"; place; shot "scale-$k" }
     [Hands]::Scale(0); Start-Sleep 2; title 'as before'
+}
+if (part Japanese) {
+    # The input method of Windows, which GitHub's machines have to fetch first: its draft is in the page, and its words beside that.
+    Add-WindowsCapability -Online -Name Language.Basic~~~ja-JP~0.0.1.0 | Out-Null
+    $l = New-WinUserLanguageList ja-JP; $l.Add('en-US'); Set-WinUserLanguageList $l -Force; hands wait 3000
+    hands click $at.t key ctrl+a key delete; [Hands]::Keyboard('00000411')
+    hands key '#19' wait 1500 type nihongo wait 1000; shot draft; title 'a draft'
+    hands key space wait 1000 key space wait 1500; shot words; title 'words to pick from'; hands key enter wait 800; title 'written'
+    # Whoever goes elsewhere leaves it as it is.
+    hands type sushi wait 800 click $at.n wait 800; title 'left behind'; shot left; hands type kaki wait 800 key escape key escape wait 500; title 'given up'
+    hands click 300 58 wait 500 type tokyo wait 1000; shot 'draft-in-the-bar'; hands key enter wait 500 key escape key escape wait 300; hands key '#19'
+    Set-WinUserLanguageList en-US -Force; [Hands]::Keyboard('00000409'); hands wait 1000
 }
 if (part End) {
     Get-CimInstance Win32_Process -Filter "Name='hemo.exe'" | Format-Table ProcessId, ParentProcessId, @{n='private MB';e={[int]($_.PrivatePageCount/1MB)}}, @{n='working MB';e={[int]($_.WorkingSetSize/1MB)}}, @{n='ms';e={($_.KernelModeTime + $_.UserModeTime)/1e4}}, CommandLine | Out-String -Width 200

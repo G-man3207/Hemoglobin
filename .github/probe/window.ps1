@@ -138,10 +138,55 @@ if (part Others) {
     Start-Process notepad; hands wait 2000; shot notepad; Start-Process .\hemo.exe 'http://127.0.0.1:8765/second.html' -NoNewWindow; hands wait 1500; shot 'before-notepad'; Get-Process notepad | Stop-Process; hands key ctrl+w wait 500
 }
 if (part Print) {
-    # A printer that writes into a file.
+    Add-Type -ReferencedAssemblies System.Drawing @"
+using System; using System.Runtime.InteropServices; using System.Text;
+public static class Paper {
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct Doc { public int size; public string name, output, kind; public int more; }
+  [StructLayout(LayoutKind.Sequential)] struct Head { public int size, width, height; public short planes, bits; public int a, b, c, d, e, f; }
+  [DllImport("gdi32", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr CreateDCW(string driver, string name, IntPtr a, IntPtr b);
+  [DllImport("gdi32", CharSet = CharSet.Unicode, SetLastError = true)] static extern int StartDocW(IntPtr dc, ref Doc d);
+  [DllImport("gdi32", SetLastError = true)] static extern int StartPage(IntPtr dc);
+  [DllImport("gdi32", SetLastError = true)] static extern int EndPage(IntPtr dc);
+  [DllImport("gdi32", SetLastError = true)] static extern int EndDoc(IntPtr dc);
+  [DllImport("gdi32", SetLastError = true)] static extern int GetDeviceCaps(IntPtr dc, int which);
+  [DllImport("gdi32", SetLastError = true)] static extern int StretchDIBits(IntPtr dc, int x, int y, int w, int h, int sx, int sy, int sw, int sh, byte[] bits, ref Head how, uint use, uint op);
+  [DllImport("gdi32", SetLastError = true)] static extern int SetStretchBltMode(IntPtr dc, int how);
+  public static string Print(string driver, string name, string output) {
+    var said = new StringBuilder();
+    Action<string, long> say = (what, x) => said.Append(what + " " + x + (x <= 0 ? " (error " + Marshal.GetLastWin32Error() + ")" : "") + ", ");
+    var dc = CreateDCW(driver, name, IntPtr.Zero, IntPtr.Zero); say("CreateDCW", dc.ToInt64());
+    if (dc == IntPtr.Zero) return said.ToString();
+    foreach (var k in new[] { 110, 111, 112, 113, 88, 90, 8, 10 }) said.Append(k + "=" + GetDeviceCaps(dc, k) + " ");
+    var d = new Doc { size = Marshal.SizeOf(typeof(Doc)), name = "A page", output = output };
+    int job = StartDocW(dc, ref d); say("StartDocW", job);
+    if (job <= 0) return said.ToString();
+    say("StartPage", StartPage(dc));
+    var how = new Head { size = 40, width = 600, height = 800, planes = 1, bits = 32 }; var bits = new byte[600 * 800 * 4]; for (int i = 0; i < bits.Length; i++) bits[i] = (byte)(i / 9600);
+    SetStretchBltMode(dc, 4);
+    say("StretchDIBits", StretchDIBits(dc, 0, 0, 4000, 5000, 0, 0, 600, 800, bits, ref how, 0, 0xCC0020));
+    say("EndPage", EndPage(dc)); say("EndDoc", EndDoc(dc));
+    return said.ToString();
+  }
+}
+"@
+    wevtutil sl Microsoft-Windows-PrintService/Operational /e:true
+    Get-Service Spooler | Format-Table | Out-String
     $printed = 'C:\Users\Public\printed.pdf'
     Add-PrinterPort $printed; Add-Printer 'Into a file' -DriverName 'Microsoft Print To PDF' -PortName $printed; (New-Object -ComObject WScript.Network).SetDefaultPrinter('Into a file')
-    hands key ctrl+p wait 3000; shot 'before-print'; hands key enter wait 2000; shot printed; hands wait 5000; Get-PrintJob 'Into a file' | Format-Table; "printed: $((Get-Item $printed).Length) bytes"; Copy-Item $printed out
+    Get-Printer | Format-Table Name, DriverName, PortName, PrinterStatus | Out-String -Width 200
+    "usual: $((Get-ItemProperty 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Windows').Device)"; (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Devices' | Out-String).Trim()
+    foreach ($driver in 'WINSPOOL', $null) {
+        "by hand, driver '$driver': $([Paper]::Print($driver, 'Into a file', $null))"
+        foreach ($i in 1..20) { Start-Sleep -Milliseconds 500; if ((Test-Path $printed) -and (Get-Item $printed).Length) { break } }
+        "after $($i * 500) ms: $((Get-Item $printed -ErrorAction SilentlyContinue).Length) bytes; jobs: $((Get-PrintJob 'Into a file' | ForEach-Object { "$($_.Id) $($_.DocumentName) $($_.JobStatus)" }) -join ', ')"
+        Move-Item $printed "out\by-hand-$("$driver".Length).pdf" -ErrorAction SilentlyContinue
+    }
+    "by hand into another file: $([Paper]::Print($null, 'Microsoft Print to PDF', 'C:\Users\Public\other.pdf'))"; Start-Sleep 3; "other: $((Get-Item C:\Users\Public\other.pdf -ErrorAction SilentlyContinue).Length) bytes"
+    "--- now hemo"
+    hands key ctrl+p wait 3000; shot 'before-print'; hands key enter
+    $seen = @(); foreach ($i in 1..40) { $now = "jobs: $((Get-PrintJob 'Into a file' | ForEach-Object { "$($_.Id) $($_.DocumentName) $($_.JobStatus) $($_.Size)" }) -join ', '); file: $((Get-Item $printed -ErrorAction SilentlyContinue).Length)"; if ($seen[-1] -ne $now) { $seen += $now; "$($i): $now" }; if ($i -eq 8) { shot printed }; hands wait 100 }
+    "printed: $((Get-Item $printed -ErrorAction SilentlyContinue).Length) bytes"; Copy-Item $printed out -ErrorAction SilentlyContinue
+    Get-WinEvent -LogName Microsoft-Windows-PrintService/Operational, Microsoft-Windows-PrintService/Admin -ErrorAction SilentlyContinue | Sort-Object TimeCreated | ForEach-Object { "$($_.TimeCreated.ToString('HH:mm:ss.fff')) $($_.Id) $($_.Message -replace '\s+', ' ')" }
 }
 if (part Window) {
     $was = place

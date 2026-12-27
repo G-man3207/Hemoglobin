@@ -16,7 +16,7 @@ $near = 'corp.test;*.star.test;.dot.test;10.*;192.168.*;172.16.0.0/12;port.test:
 $images = ($all | ForEach-Object { '<img src="' + $_ + '">' }) -join ''; "<!doctype html><title>all</title>$images" | Set-Content site\all.html -Encoding ascii
 $server = Start-Process python '-m http.server 8765 --bind 127.0.0.1 --directory site' -PassThru -WindowStyle Hidden; Start-Sleep 1
 function who_asks($name, $servers) {
-    $null = [Way]::Set(3, $servers, $near, '')
+    $set = [Way]::Set(3, $servers, $near, ''); $says = [Way]::Says(); "$name`: $set, $says"; if ($set -ne 'set' -or $says -notmatch [regex]::Escape($servers)) { '    NOT TRIED: Windows did not take it'; return }
     foreach ($b in @('Chrome', 'C:\Program Files\Google\Chrome\Application\chrome.exe'), @('Edge', 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe')) {
         $from = @(Get-Content $log).Count; $dir = "$env:TEMP\$($b[0])-$(Get-Random)"
         $p = Start-Process $b[1] '--headless=new', "--user-data-dir=$dir", '--no-first-run', '--disable-component-update', '--enable-logging=stderr', '--dump-dom', '--timeout=9000', 'http://127.0.0.1:8765/all.html' -PassThru -RedirectStandardOutput "out\$($b[0]).html" -RedirectStandardError "out\$($b[0]).txt"
@@ -25,15 +25,16 @@ function who_asks($name, $servers) {
         "$name, $($b[0]) $((Get-Item $b[1]).VersionInfo.ProductVersion), a page of $((Get-Item "out\$($b[0]).html").Length) bytes:"; "    by a proxy: $(($got | Sort-Object -Unique) -join '; ')"
     }
 }
+"--- which exceptions the settings of Windows take, each alone"
+foreach ($x in 'corp.test', '*.star.test', '.dot.test', '10.*', '192.168.*', '172.16.0.0/12', 'port.test:8080', '*mid*', 'https://scheme.test', 'UPPER.test', '<local>', '<-loopback>', 'space.test tab.test', '*') { $set = [Way]::Set(3, '127.0.0.1:3128', $x, ''); "    '$x': $set, $([Way]::Says())"; none }
+"  and what stands in the registry without being asked"
+Set-ItemProperty $K ProxyServer '127.0.0.1:3128'; Set-ItemProperty $K ProxyOverride $near; Set-ItemProperty $K ProxyEnable 1 -Type DWord; "    $([Way]::Says())"; none
+$near = 'corp.test;*.star.test;10.*;192.168.*;port.test:8080;*mid*;UPPER.test;<local> space.test'
 "--- which addresses browsers send to the proxy, with '$near'"; "asked: $($all -join ' ')"
-
-$null = [Way]::Set(3, '127.0.0.1:3128', $near, ''); [Way]::Says(); kept
-$C = 'C:\Program Files\Google\Chrome\Application\chrome.exe'
-foreach ($how in @('headless', '--headless=new'), @('window', '--start-maximized'), @('told', '--headless=new', '--proxy-server=127.0.0.1:3128')) {
-    $from = @(Get-Content $log).Count; $more = $how[1..5]
-    $p = Start-Process $C ($more + @("--user-data-dir=$env:TEMP\x-$($how[0])", '--no-first-run', "--log-net-log=$PWD\out\$($how[0]).json", 'http://127.0.0.1:8765/all.html')) -PassThru; Start-Sleep 12
-    Get-Process chrome -ErrorAction SilentlyContinue | ForEach-Object { $null = $_.CloseMainWindow() }; Start-Sleep 2; Get-Process chrome -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1
-    "$($how[0]): $((@(Get-Content $log) | Select-Object -Skip $from | Sort-Object -Unique) -join '; ')"
-}
+who_asks 'one for all' '127.0.0.1:3128'
+who_asks 'each its own' 'http=127.0.0.1:3128;https=127.0.0.1:3129'
+who_asks 'only for http' 'http=127.0.0.1:3128'
+who_asks 'socks' 'socks=127.0.0.1:1080'
+who_asks 'http and socks' 'http=127.0.0.1:3128;socks=127.0.0.1:1080'
 none; Stop-Process $proxy, $server -Force
 exit 0

@@ -78,6 +78,8 @@ priv struct Builder {
     most: u64 = 0
     /// Where the last instruction starts if it just made the value on top, and where the code ended then.
     fresh: Span = Span {}
+    /// Where the code ended when the last word was an instruction of its own, that the next one can go along with.
+    whole: u64 = std.u64.MAX
     cond: Option<Test> = .None
     /// Only what start values may have.
     constant: bool = false
@@ -90,7 +92,30 @@ priv const MAX_PLACES: u64 = 65_536
 
 fn Builder.is_dead(b: Builder) -> bool { b.blocks[b.blocks.len() - 1].dead }
 
-fn Builder.emit(mut b: Builder, op: Op, x: u64, y: u64, z: u64) { if !b.is_dead() { b.code.push(Op.index(op) | x << 16 | y << 32 | z << 48) } }
+fn Builder.emit(mut b: Builder, op: Op, x: u64, y: u64, z: u64) {
+    if b.is_dead() { return }
+    let n = b.code.len()
+    if b.whole == n && both(Op.at(b.code[n - 1] & 0xFF), op) is .Some(two) { b.code[n - 1] = b.code[n - 1] & ~0xFF | Op.index(two) }
+    b.code.push(Op.index(op) | x << 16 | y << 32 | z << 48)
+    b.whole = n + 1
+}
+
+/// The instruction that does these two in one go.
+priv fn both(x: Op, y: Op) -> Option<Op> {
+    let two: Op = match x {
+        .Load32U => match y { .Load32U => .LoadLoad, .Move => .LoadMove, .JumpIfNot => .LoadJumpIfNot, _ => return .None }
+        .Move => match y { .Move => .MoveMove, .Small => .MoveSmall, .Call => .MoveCall, _ => return .None }
+        .Small => match y { .Select => .SmallSelect, .I32And => .SmallAnd, .Store32 => .SmallStore, _ => return .None }
+        .I32AddK => match y { .I32AddK => .AddKAddK, .Load32U => .AddKLoad, .JumpIf => .AddKJumpIf, .SetGlobal => .AddKSetGlobal, _ => return .None }
+        .I32Add => if y == .Load32U { .AddLoad } else { return .None }
+        .I32ShlK => if y == .I32Add { .ShlKAdd } else { return .None }
+        .Load8U => if y == .Store8 { .Load8Store8 } else { return .None }
+        .Store8 => if y == .I32AddK { .Store8AddK } else { return .None }
+        .Store32 => if y == .I32AddK { .StoreAddK } else { return .None }
+        _ => return .None
+    }
+    .Some(two)
+}
 
 fn Builder.word(mut b: Builder, w: u64) { if !b.is_dead() { b.code.push(w) } }
 
@@ -258,9 +283,22 @@ fn Builder.target(mut b: Builder, block: u64) {
     b.word(0)
 }
 
+/// The end of a call. A single value goes along with the instruction.
+fn Builder.give_back(mut b: Builder, n: u64) {
+    if b.is_dead() { return }
+    if n == 1 && b.stack[b.stack.len() - 1].kind != .Some(.V128) {
+        let x = b.stack[b.stack.len() - 1]
+        if x.spot is .Constant(v) && v <= 0xFFFF_FFFF { return b.emit(.ReturnSmall, 0, v & 0xFFFF, v >> 16) }
+        let place = b.read(x)
+        return b.emit(.Return, 0, place, 0)
+    }
+    b.move_out(0, n)
+    b.emit(.Return, 0, 0, 0)
+}
+
 fn Builder.jump(mut b: Builder, block: u64, n: u64) {
+    if block == 0 { return b.give_back(n) }
     b.move_out(block, n)
-    if block == 0 { return b.emit(.Return, 0, 0, 0) }
     b.emit(.Jump, 0, 0, 0)
     b.target(block)
 }
@@ -376,7 +414,8 @@ fn Builder.body(mut b: Builder, mut s: Store, mut r: Reader, m: Module, counted:
                 let (params, results) = (s.signature(b.blocks[k].signature).params.clone(), s.signature(b.blocks[k].signature).results.clone())
                 if b.blocks[k].opener == .If && !s.all_fit(params, results) { fail r.bad("type mismatch: an if without else must give what it takes") }
                 let end = b.code.len()
-                b.move_out(k, n)
+                // Nobody jumps to the end of a body with a result: `must_move`.
+                if k == 0 && n != 0 { b.give_back(n) } else { b.move_out(k, n) }
                 let .Some(old) = b.blocks.try_pop() else { return }
                 while b.stack.len() > old.floor() { b.off() }
                 b.guard(old, if old.end != 0 { old.end } else { end }, .None)
@@ -385,8 +424,7 @@ fn Builder.body(mut b: Builder, mut s: Store, mut r: Reader, m: Module, counted:
                     for at in old.exits { b.code[at] = b.code.len() }
                 }
                 if b.blocks.is_empty() {
-                    // Jumps to the end of the body bring the results along, too.
-                    b.code.push(Op.index(.Return))
+                    if n == 0 { b.code.push(Op.index(.Return)) }
                     return
                 }
                 for t in results { b.push(t, .Own) }
@@ -747,8 +785,8 @@ fn Builder.numeric(mut b: Builder, s: Store, r: Reader, code: u8) fails { Bad } 
     let y = b.pop(s, r, .Some(takes))?
     let jumps = !b.is_dead() && r.jump_follows()
     if count == 1 {
-        // These only call the same bits something else.
-        if op is .I64ExtendI32U | .I32ReinterpretF32 | .I64ReinterpretF64 | .F32ReinterpretI32 | .F64ReinterpretI64 { return b.push(gives, y.spot) }
+        // `i64.extend_i32_u` and the four of `reinterpret` only call the same bits something else.
+        if code is 0xAD | 0xBC | 0xBD | 0xBE | 0xBF { return b.push(gives, y.spot) }
         if op == .I32Eqz && std.mem.replace(mut b.cond, .None) is .Some(t) {
             b.cond = .Some(Test { yes: t.no, no: t.yes, ..t })
             return b.push(.I32, .Own)
@@ -852,10 +890,17 @@ fn Builder.memory(mut b: Builder, s: Store, mut r: Reader, m: Module, code: u8) 
         let v = b.pop(s, r, .Some(kind))?
         value = b.read(v)
     }
+    if k == 0 && op is .Load32U | .Store32 && !b.stack.is_empty() && b.stack[b.stack.len() - 1].spot is .Constant(v) && v + offset <= 0xFFFF_FFFF && !m.memories[k].wide {
+        let _ = b.pop(s, r, .Some(.I32))?
+        let at = v + offset
+        if stores { b.emit(.StoreAt, value, at & 0xFFFF, at >> 16) } else { b.make(.LoadAt, at & 0xFFFF, at >> 16, kind) }
+        return
+    }
     let (address, rest) = b.address(s, r, m.memories[k], offset)?
     // The first one is always at hand.
     if k != 0 { b.emit(.Elsewhere, k, 0, 0) }
     if stores { b.emit(op, value, address, rest) } else { b.make(op, address, rest, kind) }
+    if k != 0 { b.whole = std.u64.MAX }
 }
 
 // --- Exceptions ---------------------------------------------------------------------------------

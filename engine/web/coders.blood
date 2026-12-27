@@ -1,0 +1,329 @@
+/// Packs and unpacks pictures and sound for scripts: the classes of WebCodecs, which are in `script/coders.blood` and `script/stills.blood`.
+/// Pictures are unpacked by the thread that does it for films, and packed by the one that makes recordings. Sound is quick enough to do it here.
+namespace web
+
+/// In `js.Kind.Host`: one of these, by its number. When nobody has the object any more it is gone, whether a script closed it or not.
+pub const CODER: u16 = 62
+
+pub struct Coders {
+    readers: Vec<FilmReader> = []
+    voices: Vec<(u32, VoiceReader)> = []
+    /// Their numbers in `page.Recordings`.
+    pub writers: Vec<u32> = []
+    speakers: Vec<(u32, rtc.SoundOut)> = []
+    books: Vec<(u32, ImageBook)> = []
+}
+
+/// A VideoDecoder. Its samples go where those of films do, and it has a number there that they don't use: `Page.film_round`. Pictures come back in the order in which they
+/// were packed, and wait here until it is their turn to be seen.
+priv struct FilmReader {
+    id: u32
+    round: u32
+    /// For its first sample.
+    track: Option<media.Track>
+    held: Vec<media.Picture> = []
+    /// What the last one says that was seen, and by how much the next one is higher at the most.
+    last: i64 = BEFORE_ALL
+    step: i64 = 2
+    /// Units of H.264 come with marks between them, and not with their length in front.
+    has_marks: bool = false
+}
+
+priv const BEFORE_ALL: i64 = -4_611_686_018_427_387_904
+
+/// An AudioDecoder. Without a voice, the first packet of AAC says what it is.
+priv struct VoiceReader { voice: Vec<media.Voice>, is_marked: bool }
+
+/// An ImageDecoder: the file, and one that moves with the picture that it is at.
+priv struct ImageBook { file: Vec<u8>, book: Option<(paint.Flipbook, paint.Bitmap)>, at: u64 }
+
+/// What the collector takes one for, in bytes.
+priv const CODER_SIZE: u64 = 2_000_000
+
+@derive(Copy, js.Builtins)
+pub enum CoderHelper {
+    /// `(codec, setup)`: a decoder for pictures, by the place of its codec in `CODERS`: `[coder, round]`, or nothing if it can't be.
+    MakeReader
+    /// `(coder, serial, bytes)`: unpacks a sample. The hook `read` hears `(round, serial, isBroken, pictures)` of it, as `FrameHelper.FilmFrame` has those, with the
+    /// serial of their samples instead of a time.
+    ReadFilm
+    /// `(coder)`: the pictures that still wait for others.
+    LastOnes
+    /// `(codec, bytes, setup)`: whether pictures can begin with this sample.
+    IsKeySample
+    /// `(codec, setup, rate, channels)`: a coder, or nothing. And `(coder, bytes, isPlanar)`: `[numbers from -1 to 1, how many channels, their rate or 0]`, or nothing if it is broken.
+    /// The channels come in turns, or one after the other.
+    MakeVoice
+    ReadVoice
+    /// `(profile, level, layers)` of H.264, or with 0 for both of VP8: `[coder, number]`. And `(coder, raw, width, height, bits, isKey, inPieces)`: whether that can be. The hook `packed`
+    /// hears `(number, bytes, isKey, setup, layer)` of it. With `inPieces` units of H.264 have their length in front, and `setup` is what files say before the first of them.
+    MakeWriter
+    WriteFilm
+    /// `(channels)`: `[coder, what files say of it]`. And `(coder, numbers from -1 to 1 for each channel in turns, rate, bits a second, per)`: packets of Opus. Without numbers
+    /// the rest, with silence behind it, so that there are `per` packets in all, or that times something.
+    MakeSpeaker
+    WriteSound
+    /// `(packets)`: one that lasts as long as all of them.
+    JoinOpus
+    /// `(bytes, isAll)` of an image file: `[coder, for how many milliseconds each of its pictures shows, how often it repeats them]`, or nothing. And `(coder, i)`: one of them, as
+    /// `FrameHelper.ImageFrame` has it, or nothing if it is broken.
+    MakeBook
+    OpenPage
+    /// `(coder)`: nobody needs it any more.
+    DropCoder
+}
+
+priv const CODERS: [media.Codec; 9] = [.H264, .Vp8, .Vp9, .Aac, .Mp3, .Opus, .Vorbis, .Flac, .Pcm]
+
+priv fn coder_help(mut p: page.Page, f: CoderHelper, a: js.Args) -> js.Value fails { js.Throw } {
+    let first = p.vm.arg(a, 0)
+    // The number of a coder, or what there is instead of one.
+    let id = if p.vm.objs[first.obj_or_none().id].kind is .Host { class: CODER, id } { id } else if first.is_num() { js.to_uint32(mut p, first)? } else { 0u32 }
+    match f {
+        .MakeReader => {
+            let track = plain_track(CODERS[std.num.min(id, 8).to_u64()], need_bytes(mut p, p.vm.arg(a, 1))?, 0, 0)
+            let has_marks = id == 0 && track.setup.is_empty()
+            if (try media.FilmReader.new(track)) is .Err(_) { return js.UNDEFINED }
+            let (coder, number, round) = new_coder(mut p)
+            p.web.api.coders.readers.push(FilmReader { id: number, round, track: .Some(move track), has_marks })
+            return p.vm.new_array([coder, js.Value.int(round.to_u64())]).value()
+        }
+        .ReadFilm => {
+            let (serial, bytes) = (js.to_number(mut p, p.vm.arg(a, 1))?, need_bytes(mut p, p.vm.arg(a, 2))?)
+            let i = p.web.api.coders.readers.find_index({ r => r.id == id }) ?? return js.UNDEFINED
+            let track = std.mem.replace(mut p.web.api.coders.readers[i].track, .None)
+            if p.web.api.coders.readers[i].has_marks {
+                // Without a picture in it, it is broken, like a unit that isn't as long as it says.
+                bytes = if rtc.marked_units(bytes).any({ u => bytes[u.0] & 31 is 1 | 5 }) { rtc.with_lengths(bytes) } else { [0, 0, 0, 1] }
+            }
+            p.unpack_one(p.web.api.coders.readers[i].round, move track, serial, move bytes)
+        }
+        .LastOnes => {
+            let i = p.web.api.coders.readers.find_index({ r => r.id == id }) ?? return js.UNDEFINED
+            let rest = std.mem.take(mut p.web.api.coders.readers[i].held)
+            p.web.api.coders.readers[i].last = BEFORE_ALL
+            return pictures_value(mut p, move rest)
+        }
+        .IsKeySample => {
+            let (bytes, has_marks) = (need_bytes(mut p, p.vm.arg(a, 1))?, need_bytes(mut p, p.vm.arg(a, 2))?.is_empty())
+            return js.Value.bool(is_key_sample(CODERS[std.num.min(id, 8).to_u64()], if id == 0 && has_marks { rtc.with_lengths(bytes) } else { bytes }))
+        }
+        .MakeVoice => {
+            let (setup, rate, channels) = (need_bytes(mut p, p.vm.arg(a, 1))?, js.to_uint32(mut p, p.vm.arg(a, 2))?, js.to_uint32(mut p, p.vm.arg(a, 3))?)
+            let v = VoiceReader { voice: [], is_marked: id == 3 && setup.is_empty() }
+            if !v.is_marked {
+                let made = try media.Voice.new(plain_track(CODERS[std.num.min(id, 8).to_u64()], setup, rate, channels))
+                let .Ok(voice) = move made else { return js.UNDEFINED }
+                v.voice.push(move voice)
+            }
+            let (coder, number, _) = new_coder(mut p)
+            p.web.api.coders.voices.push((number, move v))
+            return coder
+        }
+        .ReadVoice => {
+            let bytes = need_bytes(mut p, p.vm.arg(a, 1))?
+            let i = p.web.api.coders.voices.find_index({ v => v.0 == id }) ?? return js.UNDEFINED
+            let .Some((numbers, channels, rate)) = p.web.api.coders.voices[i].1.read(bytes, p.vm.to_bool(p.vm.arg(a, 2))) else { return js.UNDEFINED }
+            return p.vm.new_array([buffer_of(mut p, numbers), js.Value.int(channels.to_u64()), js.Value.int(rate.to_u64())]).value()
+        }
+        .MakeWriter => {
+            let (level, layers) = (js.to_uint32(mut p, p.vm.arg(a, 1))?, js.to_uint32(mut p, p.vm.arg(a, 2))?)
+            let (coder, number, _) = new_coder(mut p)
+            p.web.api.coders.writers.push(number)
+            p.tape(number, .Packs { profile: id, level, layers })
+            return p.vm.new_array([coder, js.Value.int(number.to_u64())]).value()
+        }
+        .WriteFilm => {
+            let (width, height, bits, is_key) = (js.to_uint32(mut p, p.vm.arg(a, 2))?, js.to_uint32(mut p, p.vm.arg(a, 3))?, js.to_number(mut p, p.vm.arg(a, 4))?, p.vm.to_bool(p.vm.arg(a, 5)))
+            let in_pieces = p.vm.to_bool(p.vm.arg(a, 6))
+            let .Some(raw) = raw_of(mut p, p.vm.arg(a, 1).obj_or_none())? else { return js.Value.bool(false) }
+            p.tape(id, .One { raw: move raw, width, height, bits: bits.clamp(100.0, 1.0e9).to_u64(), is_key, in_pieces })
+            return js.Value.bool(true)
+        }
+        .MakeSpeaker => {
+            let (coder, number, _) = new_coder(mut p)
+            p.web.api.coders.speakers.push((number, rtc.SoundOut.new(.Opus, id, 0)))
+            let head = buffer_of(mut p, media.opus_head(id))
+            return p.vm.new_array([coder, head]).value()
+        }
+        .WriteSound => {
+            let (some, rate, bits) = (floats_in(p, p.vm.arg(a, 1)), js.to_uint32(mut p, p.vm.arg(a, 2))?, js.to_uint32(mut p, p.vm.arg(a, 3))?)
+            let per = js.to_uint32(mut p, p.vm.arg(a, 4))?.to_u64()
+            let i = p.web.api.coders.speakers.find_index({ s => s.0 == id }) ?? return js.UNDEFINED
+            let (made, all) = (if p.vm.arg(a, 1).is_undefined() { p.web.api.coders.speakers[i].1.finish(bits.to_u64(), per) } else { p.web.api.coders.speakers[i].1.push(some, std.num.clamp(rate, 3000, 768_000), bits.to_u64()) }, Vec<js.Value>.new())
+            for (_, data) in move made { all.push(buffer_of(mut p, move data)) }
+            return p.vm.new_array(move all).value()
+        }
+        .JoinOpus => {
+            let (list, all) = (first.obj_or_none(), Vec<Vec<u8>>.new())
+            for i in 0..p.vm.objs[list.id].items.len() { all.push(need_bytes(mut p, p.vm.element(list, i))?) }
+            return buffer_of(mut p, media.join_opus(all))
+        }
+        .MakeBook => {
+            let file = need_bytes(mut p, first)?
+            let book = paint.Flipbook.open(file)
+            if book.is_none() && paint.Bitmap.measure(file).is_none() { return js.UNDEFINED }
+            let (times, again): (Vec<f64>, f64) = if book is .Some((b, _)) { (b.times(), if b.runs() is .Some(n) { n.to_f64() - 1.0 } else { std.f64.INFINITY }) } else { ([0.0], 0.0) }
+            if times.len() < 2 { again = 0.0 }
+            // The last one may not be whole yet. In a GIF an empty block says that it is.
+            if !p.vm.to_bool(p.vm.arg(a, 1)) && (file[0] != 'G' || file[file.len() - 1] != 0) { times.truncate(times.len() - 1) }
+            let all = p.vm.new_array([js.Value.num(x) for x in times]).value()
+            let (coder, number, _) = new_coder(mut p)
+            p.web.api.coders.books.push((number, ImageBook { file: move file, book: move book, at: 0 }))
+            return p.vm.new_array([coder, all, js.Value.num(again)]).value()
+        }
+        .OpenPage => {
+            let wanted = js.to_uint32(mut p, p.vm.arg(a, 1))?.to_u64()
+            let i = p.web.api.coders.books.find_index({ b => b.0 == id }) ?? return js.UNDEFINED
+            let (width, height, is_opaque, bytes) = p.web.api.coders.books[i].1.open(wanted) ?? return js.UNDEFINED
+            return p.vm.new_array([buffer_of(mut p, bytes), js.Value.int(width.to_u64()), js.Value.int(height.to_u64()), js.Value.bool(is_opaque)]).value()
+        }
+        .DropCoder => drop_coder(mut p, id)
+    }
+    js.UNDEFINED
+}
+
+/// An object for one, its number, and one for its samples.
+priv fn new_coder(mut p: page.Page) -> (js.Value, u32, u32) {
+    let (id, round) = (p.take_id(), p.film_round())
+    p.vm.debt += CODER_SIZE
+    (p.vm.add_obj(js.NO_OBJECT, .Host { class: CODER, id }, 0).value(), id, round)
+}
+
+/// Nobody needs it any more, or has it.
+fn drop_coder(mut p: page.Page, id: u32) {
+    if p.web.api.coders.readers.find_index({ r => r.id == id }) is .Some(i) && p.web.api.coders.readers.try_remove(i) is .Some(r) { p.forget_film(r.round) }
+    p.web.api.coders.voices.retain { v => v.0 != id }
+    if p.web.api.coders.writers.contains(id) {
+        p.web.api.coders.writers.retain { w => w != id }
+        p.near.drop_tape(id)
+    }
+    p.web.api.coders.speakers.retain { s => s.0 != id }
+    p.web.api.coders.books.retain { b => b.0 != id }
+}
+
+/// One of the pictures of a file: its width and height, whether nothing shows through it, and its colours. Those of a file that moves are made one after the other, so
+/// whoever wants an earlier one begins anew.
+priv fn ImageBook.open(mut b: ImageBook, wanted: u64) -> Option<(u32, u32, bool, Vec<u8>)> {
+    if b.book.is_none() {
+        let x = if wanted == 0 { paint.read_image(b.file)? } else { return .None }
+        let is_opaque = true
+        for i in 0..x.pixels.len() / 4 { is_opaque = is_opaque && x.pixels[i * 4 + 3] == 255 }
+        return .Some((x.w, x.h, is_opaque, x.pixels.clone()))
+    }
+    if wanted < b.at {
+        b.book = paint.Flipbook.open(b.file)
+        b.at = 0
+    }
+    let (book, shown) = std.mem.replace(mut b.book, .None)?
+    while b.at < wanted {
+        let _ = book.turn(b.file, mut shown)
+        b.at += 1
+    }
+    let out = (shown.width, shown.height, shown.pixels.all({ c => c >> 24 == 255 }), rgba_bytes(unmultiplied(shown.pixels), false))
+    b.book = .Some((book, shown))
+    .Some(out)
+}
+
+priv fn plain_track(codec: media.Codec, move setup: Vec<u8>, rate: u32, channels: u32) -> media.Track {
+    media.Track { id: 1, codec, name: "", is_video: codec is .H264 | .Vp8 | .Vp9, width: 0, height: 0, aspect: 1.0, turn: 0, rate, channels, setup: move setup, duration: 0.0, language: "" }
+}
+
+/// Whether pictures can begin with a sample. Units of H.264 have their length in front, in four bytes or as many as there can be.
+priv fn is_key_sample(codec: media.Codec, d: [u8]) -> bool {
+    if d.is_empty() { return false }
+    match codec {
+        .Vp8 => d[0] & 1 == 0
+        // Neither one that shows another picture again, nor one that goes by others.
+        .Vp9 => d[0] >> 6 == 2 && d[0] & 0b1100 == 0
+        _ => {
+            for prefix in [4u64, 2, 1] {
+                let (i, found, fits) = (0u64, false, true)
+                while i + prefix < d.len {
+                    let size: u64 = 0
+                    for k in 0..prefix { size = size << 8 | d[i + k].to_u64() }
+                    fits = size > 0 && size <= d.len - i - prefix
+                    if !fits { break }
+                    // One after which nothing before it matters, or a message that says so of another: clause D.1.8.
+                    found = found || d[i + prefix] & 31 == 5 || d[i + prefix] & 31 == 6 && size > 1 && d[i + prefix + 1] == 6
+                    i += prefix + size
+                }
+                if fits && i == d.len { return found }
+            }
+            false
+        }
+    }
+}
+
+/// Unpacks a packet: numbers from -1 to 1 as bytes, how many channels there are, and their rate if that is known.
+priv fn VoiceReader.read(mut v: VoiceReader, bytes: [u8], is_planar: bool) -> Option<(Vec<u8>, u32, u32)> {
+    let from: u64 = 0
+    if v.is_marked {
+        let (setup, head) = media.adts_setup(bytes)?
+        if v.voice.is_empty() { v.voice.push((try media.Voice.new(plain_track(.Aac, setup, 0, 0))).ok()?) }
+        from = head
+    }
+    let pcm = (try v.voice[0].push(bytes[from..])).ok()?
+    let (channels, out) = (v.voice[0].channels().to_u64(), Vec<u8>.with_capacity(pcm.len() * 4))
+    if channels == 0 { return .Some(([], 0, 0)) }
+    if is_planar { for c in 0..channels { for i in 0..pcm.len() / channels { out.push_u32_le(pcm[i * channels + c].to_bits()) } } } else { for x in pcm { out.push_u32_le(x.to_bits()) } }
+    .Some((move out, channels.to_u32(), v.voice[0].rate()))
+}
+
+/// Whether a VideoDecoder of this page has that number.
+pub fn has_reader(p: page.Page, round: u32) -> bool { p.web.api.coders.readers.any({ r => r.round == round }) }
+
+/// The numbers of all of them.
+pub fn reader_rounds(p: page.Page) -> Vec<u32> { [r.round for r in p.web.api.coders.readers] }
+
+/// What became of the sample with this serial.
+pub fn film_was_read(mut p: page.Page, round: u32, serial: f64, move made: Option<media.Picture>, is_broken: bool) {
+    let i = p.web.api.coders.readers.find_index({ r => r.round == round }) ?? return
+    let ready: Vec<media.Picture> = if move made is .Some(x) { p.web.api.coders.readers[i].sort(move x) } else { [] }
+    let all = pictures_value(mut p, move ready)
+    tell_hook(mut p, .Read, [js.Value.int(round.to_u64()), js.Value.num(serial), js.Value.bool(is_broken), all])
+}
+
+priv fn pictures_value(mut p: page.Page, move all: Vec<media.Picture>) -> js.Value {
+    let out: Vec<js.Value> = []
+    for x in move all { out.push(planes_value(mut p, x)) }
+    p.vm.new_array(move out).value()
+}
+
+/// Puts a picture to those that wait, and takes out all whose turn it is: the one that comes right after the last, those before a new start, and those behind which more
+/// wait than the film says there can be.
+priv fn FilmReader.sort(mut f: FilmReader, move p: media.Picture) -> Vec<media.Picture> {
+    let (start, out): (i64, Vec<media.Picture>) = (p.order >> 32, [])
+    // Some count by ones.
+    if p.order < f.last && start == f.last >> 32 { f.step = 1 }
+    let at = f.held.find_index({ x => x.order > p.order }) ?? f.held.len()
+    f.held.insert(at, move p) ?? ()
+    while !f.held.is_empty() {
+        let (order, holds) = (f.held[0].order, f.held[0].holds.to_u64())
+        if holds > 0 && order >> 32 == start && order - f.last > f.step && f.held.len() <= holds { break }
+        f.last = order
+        out.push(f.held.try_remove(0) ?? break)
+    }
+    out
+}
+
+/// Pictures as `Picture.order` and `Picture.holds` have them, each after this start: which one is seen, and with which sample that was clear.
+priv fn when_seen(all: [(i64, u8)], start: i64) -> Vec<(i64, u64)> {
+    let (f, out): (FilmReader, Vec<(i64, u64)>) = (FilmReader { id: 1, round: 1, track: .None }, [])
+    for n in 0..all.len {
+        let (order, holds) = all[n]
+        for x in f.sort(media.Picture { width: 1, height: 1, time: 0.0, y: [], u: [], v: [], is_full: false, matrix: 2, order: start + order, holds }) { out.push((x.order - start, n)) }
+    }
+    out
+}
+
+test "pictures are seen in their order, as soon as it is clear that none comes before them" {
+    assert when_seen([(0, 0), (0, 0)], 0) == [(0i64, 0u64), (0, 1)]
+    let start = (3i64 << 32) + (1 << 30)
+    assert when_seen([(0, 0), (2, 4), (4, 4)], start) == [(0i64, 0u64), (2, 1), (4, 2)]
+    assert when_seen([(0, 0), (8, 4), (4, 4), (2, 4), (6, 4), (16, 4)], start) == [(0i64, 0u64), (2, 3), (4, 3), (6, 4), (8, 4)]
+    // One that never comes holds up the others only for as long as the film says.
+    assert when_seen([(0, 0), (8, 2), (10, 2), (12, 2)], start) == [(0i64, 0u64), (8, 3), (10, 3), (12, 3)]
+    // Those before a new start come before it.
+    assert when_seen([(0, 0), (8, 4), (1i64 << 32, 0)], start) == [(0i64, 0u64), (8, 2), (1i64 << 32, 2)]
+}

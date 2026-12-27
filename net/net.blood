@@ -119,6 +119,8 @@ struct Tab {
     cookies: page.SeenCookies = page.SeenCookies {}
     /// Where the answers lead that this page only knows as `Visibility.OpaqueRedirect`: request, status, address and `Referrer-Policy`.
     leads: Vec<(u32, u16, str, str)> = []
+    /// The destinations for which this page already asked for a connection in advance.
+    hinted: Vec<str> = []
 }
 
 /// A request or a socket, waiting or at work.
@@ -135,6 +137,7 @@ struct Job {
     /// It goes on when the page is gone.
     outlives: bool = false
     is_socket: bool = false
+    warming: bool = false
     started: bool = false
     stopped: bool = false
     waker: Option<std.sys.Waker> = .None
@@ -157,6 +160,7 @@ enum Work {
     Find { ask: u32, host: str, port: u16, from: Space }
     /// `Net.open_line`
     Line { call: u32, to: url.Url, from: Space }
+    Warm { to: url.Url, from: Space }
 }
 
 /// A host that wants `https:` only (`Strict-Transport-Security`).
@@ -387,6 +391,33 @@ pub fn Net.fetch(n: Net, tab: u32, move r: page.Request, passes_on: bool = false
     let from = n.document(key)
     let made = if from is .Some(d) { try { Quest { passes_on, hops, ..Quest.of(move r, d)? } } } else { Result<Quest, Error>.Err(.Failed("This page has no document yet")) }
     n.begin(key, id, method, address, size, move made)
+}
+
+/// A hint may open a connection but never sends a request. The same rules apply as for a request of this page.
+pub fn Net.preconnect(n: Net, tab: u32, move address: str) needs { std.sys.Clock } {
+    let key = n.key(tab) ?? return
+    let from = n.document(key) ?? return
+    let size = address.len()
+    let q = Quest.of(page.Request {
+        id: 0, url: move address, method: "GET", headers: [], body: [], purpose: .Other, mode: .NoCors, credentials: .Omit,
+        redirect: .Follow, cache: .Default, referrer: "", referrer_policy: "", integrity: "",
+    }, from) ?? return
+    q.who = n.who_of(tab)
+    if q.who.is_offline || !is_network(q.to) || !q.to.username.is_empty() || !q.to.password.is_empty() { return }
+    n.route(mut q) ?? return
+    let to = destination(q.to)
+    let fits = std.sync.Shared.with_mutex(n.state, { mut s =>
+        let i = s.tab(key) ?? return false
+        if s.pages[i].hinted.len() >= 6 || s.pages[i].hinted.contains(to) { return false }
+        let waiting: u64 = 0
+        for j in s.jobs.view_linear() { if j.warming { waiting += 1 } }
+        for t in s.trunks.view_linear() { if t.unused { waiting += 1 } }
+        if waiting >= 3 { return false }
+        if s.trunk_to(to, from.space).is_some() || s.idle.view_linear().any({ c => c.to == to && c.space >= from.space }) { return false }
+        s.pages[i].hinted.push(to.clone())
+        s.add(Job { key: std.sync.next_unique_id(), tab: key, id: 0, host: q.to.authority(), lasting: false, size, warming: true, work: .Some(.Warm { to: q.to, from: from.space }) })
+    })
+    if fits { n.schedule() }
 }
 
 /// About how much of our memory a request takes.
@@ -674,7 +705,11 @@ priv fn Net.work(n: Net, key: u64) needs { Outside } {
 }
 
 priv fn Net.serve(n: Net, key: u64, tab: u64, id: u32, move work: Work) needs { Outside } {
-    let poll = std.sys.Poll.open() catch { std.sys.IoError { .. } => return n.refuse(tab, id, "The system has no room for more connections") }
+    let quiet = work is .Warm { .. }
+    let poll = std.sys.Poll.open() catch { std.sys.IoError { .. } => {
+        if !quiet { n.refuse(tab, id, "The system has no room for more connections") }
+        return
+    } }
     let h = Hand { key, tab, id, poll: move poll }
     match try h.poll.waker(CALL) {
         .Ok(w) => {
@@ -686,9 +721,10 @@ priv fn Net.serve(n: Net, key: u64, tab: u64, id: u32, move work: Work) needs { 
                 .Carry => n.carry(mut h)
                 .Find { ask, host, port, from } => n.look_up(mut h, ask, host, port, from)
                 .Line { call, to, from } => n.hold_line(mut h, call, to, from)
+                .Warm { to, from } => n.warm(mut h, to, from)
             }
         }
-        .Err(_) => n.refuse(tab, id, "The system has no room for more connections")
+        .Err(_) => if !quiet { n.refuse(tab, id, "The system has no room for more connections") }
     }
     std.sys.Poll.close(mut h.poll) ?? ()
 }
@@ -987,6 +1023,25 @@ fn Net.store_consent(n: Net, move c: Consent, now: i64) {
     })
 }
 
+const HINT_TIME: u64 = 10 * SECOND
+
+priv fn Net.warm(n: Net, mut h: Hand, to: url.Url, from: Space) needs { Outside } {
+    let c = n.connect(mut h, to, from, true, HINT_TIME) ?? return
+    // A trunk has a thread and an idle timeout of its own.
+    if c.line is .Stream(_, _) { return c.close() }
+    c.warmer = h.key
+    n.keep_conn(move c)
+    let until = std.sys.Clock.now() + HINT_TIME
+    while (h.pause(n, until) ?? .Late) is .Called {
+        if !std.sync.Shared.with_mutex(n.state, { mut s => s.idle.view_linear().any({ x => x.warmer == h.key }) }) { return }
+    }
+    let left: Option<Conn> = std.sync.Shared.with_mutex(n.state, { mut s =>
+        let i = s.idle.view_linear().find_index({ x => x.warmer == h.key }) ?? return .None
+        s.pop_idle(i)
+    })
+    if move left is .Some(old) { old.close() }
+}
+
 /// A connection that is open already, at most `age` old in its idleness.
 fn Net.idle_conn(n: Net, u: url.Url, from: Space, age: u64) -> Option<Conn> from {} needs { Outside } {
     let to = n.destination(u)
@@ -994,6 +1049,11 @@ fn Net.idle_conn(n: Net, u: url.Url, from: Space, age: u64) -> Option<Conn> from
     loop {
         let found = std.sync.Shared.with_mutex(n.state, { mut s => s.take_idle(to, from, now - std.num.min(now, age)) })
         let .Some(c) = move found else { return .None }
+        if c.warmer != 0 {
+            n.wake(c.warmer)
+            c.warmer = 0
+            if now.saturating_sub(c.since) > HINT_TIME { c.close(); continue }
+        }
         if c.is_quiet(n) { return .Some(move c) }
         c.close()
     }
@@ -1004,7 +1064,10 @@ fn Net.keep_conn(n: Net, move c: Conn) needs { Outside } {
     c.used = true
     c.since = wall_now()
     let old = std.sync.Shared.with_mutex(n.state, { mut s => s.put_idle(move c) })
-    for o in move old { o.close() }
+    for o in move old {
+        if o.warmer != 0 { n.wake(o.warmer) }
+        o.close()
+    }
 }
 
 fn Net.trusted_here(n: Net) -> tls.TrustStore needs { std.sys.TlsRoots } fails { Error } {
@@ -1233,7 +1296,10 @@ priv fn State.take_idle(mut s: State, to: str, from: Space, oldest: u64) -> Opti
     let found: Option<u64> = .None
     let idle = s.idle.view_linear()
     for i in 0..idle.len() { if idle[i].to == to && idle[i].space >= from && idle[i].since >= oldest { found = .Some(i) } }
-    let i = found ?? return .None
+    s.pop_idle(found ?? return .None)
+}
+
+priv fn State.pop_idle(mut s: State, i: u64) -> Option<Conn> {
     s.idle.items.swap(i, s.idle.len_linear() - 1)
     (try s.idle.pop_linear()).ok()
 }
@@ -1256,8 +1322,7 @@ priv fn State.put_idle(mut s: State, move c: Conn) -> Vec<Conn> {
         let o = oldest ?? return out
         let late = idle[o].since + 60 * SECOND < now
         if !late && idle.len() <= 48 && same <= 2 * MAX_HOST_WORKING { return out }
-        s.idle.items.swap(o, idle.len() - 1)
-        if move (try s.idle.pop_linear()).ok() is .Some(old) { out.push_linear(move old) }
+        if move s.pop_idle(o) is .Some(old) { out.push_linear(move old) }
     }
 }
 

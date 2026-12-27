@@ -1,0 +1,379 @@
+namespace media
+
+// What the writers of pictures for calls have in common: how they take a picture in, where they look for its blocks in the last one, and how coarse they pack them.
+
+/// One picture, packed.
+pub struct Written {
+    pub data: Vec<u8>
+    /// Nobody needs an earlier one to read it.
+    pub is_key: bool
+    /// How coarse it had to be, from 0 to 127. Above 100 a smaller picture would look better.
+    pub coarse: u32
+    pub layer: Layer
+}
+
+/// The layer in time of a picture, 0 for the lowest, and how many there are. None goes by one of a higher layer, so whoever passes a film on can leave those out where
+/// there is no room for all.
+@derive(Copy, Eq)
+pub struct Layer {
+    pub id: u32 = 0
+    pub of: u32 = 1
+    /// It goes by the middle one of three, and not by the last one of the lowest.
+    pub is_second: bool = false
+}
+
+/// No other picture goes by it.
+pub fn Layer.is_free(l: Layer) -> bool { l.id > 0 && l.id + 1 == l.of }
+
+/// In which layers pictures are, in turns, for each number of layers.
+priv const LAYERS: [[u32; 4]; 3] = [[0; 4], [0, 1, 0, 1], [0, 2, 1, 2]]
+/// What part of the bits they get then. The lowest have to say the most, as theirs is the longest way, and all others gain when they are good.
+priv const LAYER_BITS: [[f64; 4]; 3] = [[1.0; 4], [1.3, 0.7, 1.3, 0.7], [1.9, 0.6, 0.9, 0.6]]
+
+/// A picture on its way to a writer.
+struct Draft {
+    /// Its size, in samples and in blocks of 16 by 16.
+    wide: u64
+    high: u64
+    cols: u64
+    rows: u64
+    /// The picture in whole blocks, and the last one of the lowest layer before it.
+    given: [Vec<u8>; 3]
+    before: [Vec<u8>; 3]
+    is_key: bool
+    /// The picture's place since the last key picture, and its layer.
+    turn: u64
+    layer: Layer
+    /// Where each block was in the last picture, how much it differs from that, and from what was in its place.
+    moves: Vec<Vp8Move>
+    left_over: Vec<u32>
+    still: Vec<u32>
+    /// How coarse it gets, as a place in `VP8_STEPS`.
+    coarse: u64
+    /// Blocks that are as they were given before rest, as most of a screen does while a film goes on in a part of it. In turns they get finer steps than what
+    /// moves, as far as there are bits for that, and all of them the same before the first one gets the next. So letters become sharp however coarse the film has
+    /// to be. `fine`: how coarse a block was made since it rests, or 0, `good`: how much it lacked then, or `UNSEEN`, and `aim`: how coarse those are to be now.
+    rests: Vec<bool>
+    fine: Vec<u8>
+    good: Vec<u32>
+    aim: u64
+    /// How many bits there were for them, and how many are left.
+    extra: f64
+    spare: f64
+    /// How many bits a picture took in proportion to how much it differed and how coarse it was: those of each layer, and key pictures.
+    takes: [f64; 4]
+    /// How many this one should take, how much it differs, and bits that were spent beyond what was given.
+    wants: f64
+    effort: f64
+    owed: f64
+}
+
+/// What becomes of a block: it is packed as coarse as the others, or finer, or it is good enough as it is.
+@derive(Copy, Eq)
+enum Care { Usual, Finer, Stays }
+
+/// How coarse blocks are in the end that rest, and what part of the bits is for them.
+priv const FINEST: u64 = 12
+priv const FOR_RESTING: f64 = 0.3
+priv const UNSEEN: u32 = std.u32.MAX
+
+fn Draft.new() -> Draft {
+    Draft {
+        wide: 0, high: 0, cols: 0, rows: 0, given: [[], [], []], before: [[], [], []], is_key: true, turn: 0, layer: Layer {}, moves: [], left_over: [], still: [], coarse: 40, rests: [], fine: [], good: [], aim: FINEST, extra: 0.0, spare: 0.0,
+        takes: [1.0; 4], wants: 0.0, effort: 0.0, owed: 0.0,
+    }
+}
+
+/// From the next picture on there are so many layers. That one is a key picture, if this is news.
+fn Draft.set_layers(mut w: Draft, count: u32) {
+    let of = std.num.clamp(count, 1, 3)
+    if of != w.layer.of { w.wide = 0 }
+    w.layer.of = of
+}
+
+/// Takes a picture, in whole blocks. Answers whether it has another size than the last one. Then it is a key picture in any case.
+@overflow(wrap)
+fn Draft.take_in(mut w: Draft, p: Picture, is_key: bool) -> bool {
+    let (wide, high) = (std.num.clamp(p.width, 1, VP8_SIDE).to_u64(), std.num.clamp(p.height, 1, VP8_SIDE).to_u64())
+    let is_other = wide != w.wide || high != w.high
+    if is_other {
+        w.wide = wide
+        w.high = high
+        w.cols = wide + 15 >> 4
+        w.rows = high + 15 >> 4
+        let n = w.cols * w.rows
+        // Samples are read by 16, so there are some more at the end.
+        w.given = [Vec.filled(n * 256 + 16, 16u8), Vec.filled(n * 64 + 16, 128u8), Vec.filled(n * 64 + 16, 128u8)]
+        w.moves = Vec.filled(n, VP8_STILL)
+        w.left_over = Vec.filled(n, 0u32)
+        w.still = Vec.filled(n, 0u32)
+        w.rests = Vec.filled(n, false)
+        w.fine = Vec.filled(n, 0u8)
+        w.good = Vec.filled(n, UNSEEN)
+        w.takes = [1.0; 4]
+        w.owed = 0.0
+    }
+    let was_lowest = w.layer.id == 0
+    w.is_key = is_other || is_key
+    w.turn = if w.is_key { 0 } else { w.turn + 1 & 3 }
+    w.layer = Layer { id: LAYERS[w.layer.of.to_u64() - 1][w.turn], of: w.layer.of, is_second: w.layer.of == 3 && w.turn == 3 }
+    for i in 0..3u64 {
+        if was_lowest || is_other {
+            let old = std.mem.take(mut w.before[i])
+            if old.len() != w.given[i].len() { old = Vec.filled(w.given[i].len(), 0u8) }
+            w.before[i] = std.mem.replace(mut w.given[i], move old)
+        }
+        let half = one_if(i > 0)
+        let plane = if i == 0 { p.y.view_of() } else if i == 1 { p.u.view_of() } else { p.v.view_of() }
+        let (across, down) = (wide + half >> half, high + half >> half)
+        let (stride, tall) = (w.cols * 16 >> half, w.rows * 16 >> half)
+        if plane.len < across * down { continue }
+        for y in 0..tall {
+            let from = std.num.min(y, down - 1) * across
+            let to = y * stride
+            w.given[i].copy_from_slice(to, plane, from, across)
+            for x in across..stride { w.given[i][to + x] = plane[from + across - 1] }
+        }
+    }
+    is_other
+}
+
+/// Chooses how coarse the picture gets, which should take about so many bits. A key picture takes more, and those behind it make up for that.
+fn Draft.begin(mut w: Draft, bits: u64) {
+    w.wants = bits.to_f64() * if w.is_key { 1.0 } else { LAYER_BITS[w.layer.of.to_u64() - 1][w.turn] }
+    let (wants, kind) = (w.wants, w.kind())
+    let most = if w.is_key { wants * 6.0 } else { std.num.clamp(wants - w.owed / 8.0, wants / 3.0, wants * 1.2) }
+    w.extra = if w.has_more() { (wants * FOR_RESTING).max(-w.owed / 2.0) } else { 0.0 }
+    w.spare = w.extra
+    w.choose_steps(w.takes[kind] * w.effort / (if w.extra > 0.0 { most * (1.0 - FOR_RESTING) } else { most }).max(1.0))
+}
+
+/// It took so many.
+fn Draft.end(mut w: Draft, used: f64) {
+    let (took, kind) = ((used - w.extra + w.spare).max(used / 8.0) * VP8_STEPS[w.coarse].to_f64() / w.effort, w.kind())
+    w.takes[kind] = if w.is_key { took } else { (w.takes[kind] + took) / 2.0 }
+    w.owed = (w.owed + used - w.wants).max(-4.0 * w.wants)
+}
+
+/// Its place in `takes`.
+priv fn Draft.kind(w: Draft) -> u64 { if w.is_key { 3 } else { w.layer.id.to_u64() } }
+
+/// Whether some blocks have steps of their own. Where the whole picture is as fine as that, none do.
+fn Draft.may_mix(w: Draft) -> bool { !w.is_key && w.coarse > w.aim }
+
+/// What becomes of the next block.
+fn Draft.care(mut w: Draft, i: u64) -> Care {
+    if w.layer.id > 0 { return if w.rests[i] && w.fine[i] > 0 && w.may_mix() { .Stays } else { .Usual } }
+    let (may_mix, was) = (w.may_mix(), if w.is_key { 0 } else { w.fine[i].to_u64() })
+    let is_next = may_mix && w.rests[i] && (was == 0 || was > w.aim) && w.spare > 0.0
+    w.fine[i] = if w.is_key || !w.rests[i] { 0 } else if is_next { w.aim.to_u8() } else if may_mix { was.to_u8() } else { w.coarse.to_u8() }
+    let has_own = may_mix && w.fine[i] > 0
+    if has_own && !is_next { return .Stays }
+    w.good[i] = UNSEEN
+    if has_own { .Finer } else { .Usual }
+}
+
+/// Whether blocks that rest could be better. Chooses how good they are to be now.
+priv fn Draft.has_more(mut w: Draft) -> bool {
+    if w.is_key || w.layer.id > 0 { return false }
+    let (new, old) = (0u64, 0u64)
+    for i in 0..w.rests.len() { if w.rests[i] { if w.fine[i] == 0 { new += 1 } else if w.fine[i].to_u64() > w.aim { old += 1 } } }
+    // After a change of the whole picture they begin once more.
+    if new * 4 > w.rests.len() { w.aim = w.coarse } else if new + old > 0 { return true }
+    if w.aim > FINEST { w.aim = std.num.max(w.aim * 3 / 5, FINEST) } else if new == 0 { return false }
+    true
+}
+
+/// How coarse the picture gets, for steps of about this size.
+priv fn Draft.choose_steps(mut w: Draft, step: f64) {
+    let q: u64 = 4
+    while q < 124 && VP8_STEPS[q].to_f64() < step { q += 1 }
+    // It gets better slowly, or one would see it breathe.
+    if !w.is_key && q + 6 < w.coarse { q = w.coarse - 6 }
+    w.coarse = q
+}
+
+// --- Where blocks come from ---------------------------------------------------------------------
+
+@inline(always)
+priv fn far_apart(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> { std.simd.u8x16.max(std.simd.u8x16.sat_sub(a, b), std.simd.u8x16.sat_sub(b, a)) }
+
+@inline(always)
+priv fn added_up(v: simd<i16, 16>) -> u32 { std.simd.i32x8.reduce_add(std.simd.i16x16.madd(v, many(1))).to_u32() }
+
+/// How much 16 by 16 samples differ from others.
+@inline
+@overflow(wrap)
+priv fn differs(a: [u8], at: u64, a_stride: u64, b: [u8], from: u64, b_stride: u64) -> u32 {
+    let sum = many(0)
+    for y in 0..16u64 { sum = sum + wide16(far_apart(std.simd.u8x16.load(a, at + y * a_stride), std.simd.u8x16.load(b, from + y * b_stride))) }
+    added_up(sum)
+}
+
+/// The same with what is between those others, `x` and `y` quarters behind: the mean of the four around it. What a reader puts there is a little sharper.
+@inline
+@overflow(wrap)
+priv fn differs_between(a: [u8], at: u64, a_stride: u64, b: [u8], from: u64, b_stride: u64, x: i32, y: i32) -> u32 {
+    if x == 0 && y == 0 { return differs(a, at, a_stride, b, from, b_stride) }
+    let (left, right, up, down) = (many(4 - x), many(x), many(4 - y), many(y))
+    let sum = many(0)
+    let above = row(b, from) * left + row(b, from + 1) * right
+    for k in 1..17u64 {
+        let below = row(b, from + k * b_stride) * left + row(b, from + k * b_stride + 1) * right
+        sum = sum + apart(row(a, at + (k - 1) * a_stride), above * up + below * down + many(8) >> 4)
+        above = below
+    }
+    added_up(sum)
+}
+
+/// About how many bits it takes to say this change of a move.
+@inline
+@overflow(wrap)
+priv fn bits_of(x: i32) -> u32 { (32 - x.abs().to_u32().leading_zeros()) * 2 + 1 }
+
+/// How much a key picture has to say.
+@overflow(wrap)
+fn Draft.look_around(mut w: Draft) {
+    let (sum, wide) = (0u64, w.cols * 16)
+    for row in 1..w.rows { for col in 0..w.cols { sum += differs(w.given[0], row * 16 * wide + col * 16, wide, w.given[0], (row * 16 - 1) * wide + col * 16, wide).to_u64() } }
+    w.effort = sum.to_f64().max(256.0)
+}
+
+/// Looks where each block was in the picture that this one goes by, the first one of which is at `first`, and how much all of them differ from that.
+@overflow(wrap)
+fn Draft.search(mut w: Draft, last: [u8], first: u64, stride: u64) {
+    let (cols, wide) = (w.cols, w.cols * 16)
+    // What a bit is worth, in samples that differ by one.
+    let thrift = (VP8_STEPS[w.coarse] / 8).to_u32() + 1
+    let sum: u64 = 0
+    for row in 0..w.rows {
+        for col in 0..cols {
+            let (i, at, here) = (row * cols + col, first + row * 16 * stride + col * 16, row * 16 * wide + col * 16)
+            let still = differs(w.given[0], here, wide, last, at, stride)
+            let (best, least) = (VP8_STILL, still)
+            // What goes by the middle picture rests only if that did, too.
+            w.rests[i] = (!w.layer.is_second || w.rests[i]) && w.is_same(row, col)
+            // The edges of a film that ends there spoil it a little with each picture.
+            if w.layer.id > 0 {} else if !w.rests[i] { w.fine[i] = 0 } else if w.good[i] == UNSEEN { w.good[i] = still } else if still > w.good[i] / 4 * 5 + 64 && w.fine[i] > 0 { w.fine[i] = 127 }
+            // Less than that is only noise.
+            if still > 384 && !w.rests[i] {
+                let up = if row > 0 { w.moves[i - cols] } else { VP8_STILL }
+                let near = if col > 0 { w.moves[i - 1] } else { up }
+                let guesses = [w.moves[i], near, up, if row > 0 && col + 1 < cols { w.moves[i - cols + 1] } else { up }]
+                let edges = [
+                    std.num.max(-(col.to_i32() * 16 + 24), -FARTHEST), std.num.min((wide - col * 16).to_i32() - 8, FARTHEST),
+                    std.num.max(-(row.to_i32() * 16 + 24), -FARTHEST), std.num.min(((w.rows - row) * 16).to_i32() - 8, FARTHEST),
+                ]
+                let found = find_move(w.given[0], here, wide, last, at, stride, edges, guesses, near, thrift, still)
+                best = found.0
+                least = found.1
+            }
+            w.moves[i] = best
+            w.left_over[i] = least
+            w.still[i] = still
+            sum += least.to_u64()
+        }
+    }
+    w.effort = sum.to_f64().max(256.0)
+}
+
+/// Whether a block is as it was given in the last picture of the lowest layer.
+@overflow(wrap)
+priv fn Draft.is_same(w: Draft, row: u64, col: u64) -> bool {
+    let wide = w.cols * 16
+    let here = row * 16 * wide + col * 16
+    if differs(w.given[0], here, wide, w.before[0], here, wide) != 0 { return false }
+    for p in 1..3u64 { for y in 0..8u64 {
+        let at = (row * 8 + y) * wide / 2 + col * 8
+        if w.given[p][at..at + 8] != w.before[p][at..at + 8] { return false }
+    } }
+    true
+}
+
+/// So many samples a block may have come from. VP8 says moves by how much they differ from others, at most by 1023 quarters of a sample, and H.264 has a limit for how
+/// far they go down in its lower levels.
+priv const FARTHEST: i32 = 127
+
+/// Finds where a block was: from the best of some guesses in steps that get smaller, and then between samples. A move that takes longer to say has to be better.
+/// `edges`: how far away it may be, in samples.
+@overflow(wrap)
+priv fn find_move(given: [u8], here: u64, wide: u64, last: [u8], at: u64, stride: u64, edges: [i32; 4], guesses: [Vp8Move; 4], near: Vp8Move, thrift: u32, still: u32) -> (Vp8Move, u32) {
+    let (x, y, least) = (0i32, 0i32, still)
+    let cost = still + thrift * (bits_of(near.x) + bits_of(near.y))
+    for step in [0i32, 8, 4, 2, 1] {
+        for _ in 0..12 {
+            let from = (x, y)
+            let around = [(x + step, y), (x - step, y), (x, y + step), (x, y - step)]
+            if step == 0 { for k in 0..4 { around[k] = (guesses[k].x + 2 >> 2, guesses[k].y + 2 >> 2) } }
+            for (tx, ty) in around {
+                if tx < edges[0] || tx > edges[1] || ty < edges[2] || ty > edges[3] || (tx, ty) == (x, y) { continue }
+                let d = differs(given, here, wide, last, (at.to_i64() + ty.to_i64() * stride.to_i64() + tx.to_i64()).to_u64(), stride)
+                let c = d + thrift * (bits_of(tx * 4 - near.x) + bits_of(ty * 4 - near.y))
+                if c >= cost { continue }
+                cost = c
+                least = d
+                x = tx
+                y = ty
+            }
+            if step == 0 || (x, y) == from { break }
+        }
+    }
+    x *= 4
+    y *= 4
+    for step in [2i32, 1] {
+        for (dx, dy) in [(-1i32, 0i32), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)] {
+            // Around the best one so far of this step.
+            let (tx, ty) = (x + dx * step, y + dy * step)
+            let d = differs_between(given, here, wide, last, (at.to_i64() + (ty >> 2).to_i64() * stride.to_i64() + (tx >> 2).to_i64()).to_u64(), stride, tx & 3, ty & 3)
+            let c = d + thrift * (bits_of(tx - near.x) + bits_of(ty - near.y))
+            if c >= cost { continue }
+            cost = c
+            least = d
+            x = tx
+            y = ty
+        }
+    }
+    (Vp8Move { x, y }, least)
+}
+
+/// How much a block differs from where `by` points to in the last picture.
+@overflow(wrap)
+fn Draft.differs_at(w: Draft, last: [u8], first: u64, stride: u64, row: u64, col: u64, by: Vp8Move) -> u32 {
+    let (i, wide) = (row * w.cols + col, w.cols * 16)
+    if by == VP8_STILL { return w.still[i] }
+    if by == w.moves[i] { return w.left_over[i] }
+    let at = (first + (row * stride + col) * 16).to_i64() + (by.y >> 2).to_i64() * stride.to_i64() + (by.x >> 2).to_i64()
+    differs_between(w.given[0], row * 16 * wide + col * 16, wide, last, at.to_u64(), stride, by.x & 3, by.y & 3)
+}
+
+/// How much 4 by 4 samples differ from others.
+@inline
+@overflow(wrap)
+priv fn differs_square(a: [u8], at: u64, a_stride: u64, b: [u8], from: u64, b_stride: u64) -> u32 {
+    let sum: i32 = 0
+    for y in 0..4u64 { for x in 0..4u64 { sum += (a[at + y * a_stride + x].to_i32() - b[from + y * b_stride + x].to_i32()).abs() } }
+    sum.to_u32()
+}
+
+/// The first half of turning what four squares that are side by side have more than their guesses, of which these are the rows: along each row. `by` and `more` make
+/// the first two and the last two coefficients of the sums of the outer and the inner two samples, and of what the inner and the outer ones differ by. First there
+/// are the first two of all four squares, for each row, and then the last two.
+@inline(always)
+@overflow(wrap)
+priv fn turned_rows(a: [simd<u8, 16>; 4], b: [simd<u8, 16>; 4], by: [i16; 4], more: [i16; 4]) -> [simd<i32, 8>; 8] {
+    let back = std.simd.u8x16.from_array([3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12])
+    let ends = std.simd.u8x16.from_array([0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3]) < std.simd.u8x16.splat(2)
+    let (first, last) = ([0i16; 16], [0i16; 16])
+    for i in 0..16u64 {
+        first[i] = by[i & 3]
+        last[i] = more[i & 3]
+    }
+    let (first, last, rows) = (std.simd.i16x16.from_array(first), std.simd.i16x16.from_array(last), [std.simd.i32x8.splat(0); 8])
+    for y in 0..4u64 {
+        let (x, z) = (wide16(a[y]) - wide16(b[y]), wide16(std.simd.u8x16.swizzle(a[y], back)) - wide16(std.simd.u8x16.swizzle(b[y], back)))
+        let v = choose(ends, x + z, x - z)
+        rows[y] = std.simd.i16x16.madd(v, first)
+        rows[4 + y] = std.simd.i16x16.madd(v, last)
+    }
+    rows
+}

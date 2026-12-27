@@ -480,7 +480,7 @@ if (part Devices) {
     }
     @'
 <!doctype html><html lang=en><meta charset=utf-8><title>Devices</title><style>body { font: 16px system-ui; margin: 24px } video { width: 480px; height: 270px; background: #ddd }</style>
-<p><button id=ear>Hear me</button> <button id=eye>See me</button> <button id=over>End it</button></p><video id=v autoplay muted playsinline></video><canvas id=c width=16 height=9 hidden></canvas><pre id=out></pre>
+<p><button id=ear>Hear me</button> <button id=eye>See me</button> <button id=over>End it</button> <button id=both>Both, twice</button></p><video id=v autoplay muted playsinline></video><canvas id=c width=16 height=9 hidden></canvas><pre id=out></pre>
 <script>
 let s; const say = x => { out.textContent += x + '\n'; document.title = x }, wait = ms => new Promise(d => setTimeout(d, ms))
 const get = async what => { const from = performance.now(); s = await navigator.mediaDevices.getUserMedia(what); const t = s.getTracks()[0]; t.onended = () => say(t.kind + ' ended'); out.textContent += `${t.label} ${JSON.stringify(t.getSettings())} after ${Math.round(performance.now() - from)} ms\n` }
@@ -498,20 +498,37 @@ eye.onclick = tries(async () => {
   const g = c.getContext('2d'); g.drawImage(v, 0, 0, 16, 9); const d = g.getImageData(0, 0, 16, 9).data, sum = [0, 0, 0]; for (let i = 0; i < d.length; i++) if (i % 4 < 3) sum[i % 4] += d[i] / 144
   say(`saw ${v.videoWidth}x${v.videoHeight}, ${(n * 1000 / (performance.now() - from)).toFixed(1)} a second, mean ${sum.map(Math.round)}`)
 })
+both.onclick = tries(async () => {
+  const what = { audio: true, video: { width: 640, height: 480 } }, came = []
+  for (const x of [1, 2, 3]) { const from = performance.now(); s = await navigator.mediaDevices.getUserMedia(what); came.push(`${s.getTracks().map(t => t.kind)} after ${Math.round(performance.now() - from)} ms`); if (x < 3) s.getTracks().forEach(t => t.stop()) }
+  v.srcObject = s; await new Promise(d => v.onplaying = d); say(`both: ${came.join(', ')}; plays ${v.videoWidth}x${v.videoHeight}`)
+})
 over.onclick = () => { s.getTracks().forEach(t => t.stop()); v.srcObject = null; say('ended') }
 </script>
 '@ | Set-Content site\devices.html -Encoding utf8
     function press($name) { $e = one $name; if ($e) { $e.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() } else { "there is no $name" } }
     function users($what) { "Windows on who uses the $what`: $((Get-ChildItem "HKCU:\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\$what\NonPackaged" -ErrorAction SilentlyContinue | ForEach-Object { $p = Get-ItemProperty $_.PSPath; "$(($_.PSChildName -split '#')[-1]) since $($p.LastUsedTimeStart -gt 0), $(if ($p.LastUsedTimeStop -eq 0) { 'now' } else { 'no longer' })" }) -join '; ')" }
-    function lets($what, $value) { foreach ($k in $what, "$what\NonPackaged") { $p = "HKCU:\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\$k"; if (-not (Test-Path $p)) { New-Item $p -Force | Out-Null }; Set-ItemProperty $p Value $value } }
     function said { ((one 'Devices' (window_of)) | Out-Null); hands key ctrl+a wait 200 key ctrl+c wait 400; (Get-Clipboard -Raw) -replace "`r?`n", ' | ' }
+    # The switches on the page of the settings that is open now, as somebody finds them who came there by our button.
+    function switches($what, $to) {
+        $w = $A::RootElement.FindFirst($Scope::Children, (New-Object System.Windows.Automation.PropertyCondition $A::NameProperty, 'Settings')); if (-not $w) { return 'there are no settings' }
+        foreach ($round in 1, 2) {
+            foreach ($e in $w.FindAll($Scope::Descendants, (New-Object System.Windows.Automation.PropertyCondition $A::IsTogglePatternAvailableProperty, $true))) {
+                if ($e.Current.Name -notmatch 'apps (to )?access' -or -not $e.Current.IsEnabled) { continue }
+                $t = $e.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern); if ("$($t.Current.ToggleState)" -ne $to -and ($to -eq 'On' -or $e.Current.Name -match 'desktop')) { $t.Toggle(); Start-Sleep -Milliseconds 900; "  $($e.Current.Name): $($t.Current.ToggleState)" }
+            }
+        }
+    }
+    function away { Get-Process SystemSettings -ErrorAction SilentlyContinue | Stop-Process -Force; [Hands]::Restore(); hands wait 700 }
     hands key ctrl+l type 'http://127.0.0.1:8765/devices.html' key enter wait 1500
     foreach ($x in @('Hear me', 'microphone', 'microphone', 6500), @('See me', 'camera', 'webcam', 8000)) {
-        press $x[0]; hands wait 2500; shot "$($x[1])-question"; title "$($x[1]), before the answer"; press 'Allow'; hands wait $x[3]; shot "$($x[1])-runs"; title $x[1]; users $x[2]
-        press 'End it'; hands wait 1500; users $x[2]; shot "$($x[1])-over"
-        lets $x[2] 'Deny'; press $x[0]; hands wait 5000; shot "$($x[1])-refused"; title "$($x[1]) while Windows says no"; press 'Open its settings'; hands wait 4000; shot "$($x[1])-settings"; Get-Process SystemSettings -ErrorAction SilentlyContinue | Stop-Process -Force
-        lets $x[2] 'Allow'; [Hands]::Restore(); hands wait 500; press $x[0]; hands wait $x[3]; title "$($x[1]) once Windows says yes again"; press 'End it'; hands wait 1000
+        press $x[0]; hands wait 2500; press 'Allow'; hands wait 2500; title "$($x[1]), as Windows has it"; shot "$($x[1])-first"
+        press 'Open its settings'; hands wait 4000; switches $x[2] 'On'; shot "$($x[1])-settings"; away
+        press $x[0]; hands wait $x[3]; title "$($x[1]), once Windows lets us"; shot "$($x[1])-runs"; users $x[2]
+        Start-Process "ms-settings:privacy-$($x[2])"; hands wait 4000; switches $x[2] 'Off'; hands wait 3000; shot "$($x[1])-taken"; title "$($x[1]), taken away while it runs"; users $x[2]; switches $x[2] 'On'; away
+        press 'End it'; hands wait 700; press $x[0]; hands wait $x[3]; title "$($x[1]), given again"; press 'End it'; hands wait 1500; users $x[2]; shot "$($x[1])-over"
     }
+    press 'Both, twice'; hands wait 9000; title 'both'; shot 'both'; press 'End it'; hands wait 1500; foreach ($x in 'microphone', 'webcam') { users $x }
     "the page: $(said)"; "it has $([Hands]::Things())"; Get-Content out\hemo-errors.txt
 }
 if (part Signed) {

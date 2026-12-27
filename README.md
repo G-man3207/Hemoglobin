@@ -51,6 +51,7 @@ Say "Fill in that form behind my window, and show it to me when I have to sign."
 - `Show` brings one into your window as it is: the same page with all that stands in it, its history and its connections. `Put behind` sends it back, and the agent goes on there.
 - Where only a person can go on, with a sign-in, a payment or a decision, it runs `show "Please sign in here"`. Your window tells you once and leaves the keyboard to you. The agent waits until you give the tab back, and then hears what is on the page, but not what you typed into its fields or what the page sent.
 - These tabs have cookies and storage of their own, which end with the agent and are never written down, so nobody is signed in there just because you are. None of your other tabs is in its reach.
+- Where it needs your sign-in it asks for a tab as you, and your window says which agent wants to work at which website. Nothing loads before you allow it. Your yes is for that one tab at that one website, also when a page or a server leads it on, and the toolbar says "as you" for as long as there is such a tab. It never gets your saved passwords, and can't read out your cookies.
 - At a terminal that is `hemo --behind open localhost:3000`, with tabs of its own for each `--session NAME`.
 
 ## Next to Chrome

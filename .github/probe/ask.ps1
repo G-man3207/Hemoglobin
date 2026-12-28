@@ -1,42 +1,49 @@
-# The very first start of a program that Windows has never seen, step by step: when each process begins, when the window comes, and when the page is there. Then again, as another copy, with another profile, and without the watching of Defender.
+# Copies and both sides of the paper: what comes out at printers that write into files, PDF, PostScript and PCL 6, all of Windows itself.
 mkdir out -Force | Out-Null
-Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+Add-Type -AssemblyName System.Drawing, System.Windows.Forms, UIAutomationClient, UIAutomationTypes
 Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
-Add-Type @"
-using System; using System.Runtime.InteropServices; using System.Text;
-public static class C { [DllImport("user32", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowW(string k, string t); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr w, StringBuilder t, int n); [DllImport("user32")] static extern bool IsWindowVisible(IntPtr w);
-  public static string Title() { var w = FindWindowW("Hemoglobin", null); if (w == IntPtr.Zero || !IsWindowVisible(w)) return null; var t = new StringBuilder(300); GetWindowTextW(w, t, 300); return t.ToString(); } }
-"@
-$n = 0; function shot($name) { $script:n++; [Hands]::Shot("$PWD\out\$('{0:00}' -f $script:n)-$name.png") }
-$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1
-"Defender: $((Get-MpComputerStatus -ErrorAction SilentlyContinue | Select-Object RealTimeProtectionEnabled, AntivirusEnabled, IoavProtectionEnabled, BehaviorMonitorEnabled | ConvertTo-Json -Compress)), exclusions: $((Get-MpPreference -ErrorAction SilentlyContinue).ExclusionPath -join ', ')"
-$page = 'file:///' + ("$PWD\.github\probe\cold.html" -replace '\\', '/')
-function begin_it($name, $exe, $profile) {
-  $a = @(); if ($profile) { $a += '--profile', $profile }; $a += $page
-  $t0 = Get-Date; Start-Process $exe $a; $w = $null; $l = $null; $seen = @{}
-  foreach ($k in 1..1200) {
-    $ms = [int]((Get-Date) - $t0).TotalMilliseconds; $t = [C]::Title(); if ($t -and -not $w) { $w = $ms }
-    if ($t -match 'Loaded') { $l = $ms; break }; if ($ms -gt 40000) { break }; Start-Sleep -Milliseconds 20
-  }
-  $all = Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^hemo|^Hemoglobin' } | Sort-Object CreationDate | ForEach-Object { $p = Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue; "$(if ($_.CommandLine -match '--(page|user32|serve|share)') { $matches[1] } else { 'browser' }) at $([int]($_.CreationDate - $t0).TotalMilliseconds) ($([int]$p.TotalProcessorTime.TotalMilliseconds) ms of processor)" }
-  "${name}: window after $w ms, page after $l ms; $($all -join ', ')"
-  $d = Get-Process MsMpEng -ErrorAction SilentlyContinue; if ($d) { "    Defender has used $([int]$d.TotalProcessorTime.TotalSeconds) s so far" }
-  Get-Process hemo*, Hemoglobin* -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 3
+[Hands]::Sharp(); $n = 0
+function shot($name) { $script:n++; [Hands]::Shot("$PWD\out\$('{0:00}' -f $script:n)-$name.png") }
+function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }
+$server = Start-Process python ".github\probe\serve.py `"$PWD\out\said.txt`"" -PassThru -WindowStyle Hidden; Start-Sleep 2
+$A = [System.Windows.Automation.AutomationElement]; $S = [System.Windows.Automation.TreeScope]; $any = [System.Windows.Automation.Condition]::TrueCondition
+function ours { $A::RootElement.FindAll($S::Children, (New-Object System.Windows.Automation.PropertyCondition $A::ClassNameProperty, 'Hemoglobin')) }
+function named($name) { foreach ($w in ours) { foreach ($e in $w.FindAll($S::Descendants, $any)) { if ($e.Current.Name -match $name) { $e } } } }
+function point($name) { $e = named $name | Where-Object { -not $_.Current.IsOffscreen -and $_.Current.BoundingRectangle.Width -gt 0 } | Select-Object -First 1; if (-not $e) { "  not there: $name"; return }; $b = $e.Current.BoundingRectangle; $r = [Hands]::Place(); hands click ([int]($b.X + $b.Width / 2 - $r.X)) ([int]($b.Y + $b.Height / 2 - $r.Y)) wait 300 }
+$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe
+$usual = New-Object -ComObject WScript.Network; $all = @()
+foreach ($p in @('To PDF', 'Microsoft Print To PDF', 'pdf'), @('To PostScript', 'Microsoft PS Class Driver', 'ps'), @('To PCL', 'Microsoft PCL6 Class Driver', 'pcl')) {
+  $f = "C:\Users\Public\paper.$($p[2])"
+  try { if (-not (Get-PrinterDriver $p[1] -ErrorAction SilentlyContinue)) { Add-PrinterDriver $p[1] -ErrorAction Stop }; Add-PrinterPort $f -ErrorAction Stop; Add-Printer $p[0] -DriverName $p[1] -PortName $f -ErrorAction Stop; $all += , @($p[0], $f); "$($p[0]): $((Get-PrintConfiguration $p[0] | Select-Object DuplexingMode, Collate, PaperSize | ConvertTo-Json -Compress))" } catch { "$($p[0]): $_" }
 }
-mkdir C:\one, C:\two, C:\three -Force | Out-Null
-& "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C C:\one hemo.exe
-$f = Get-ChildItem "$env:SystemRoot\Fonts" -Include *.ttf, *.ttc, *.otf -Recurse; "fonts: $($f.Count) files, $([int](($f | Measure-Object Length -Sum).Sum / 1MB)) MB"
-# ONLY=fonts: whoever starts after somebody has read all fonts.
-if ($env:ONLY -eq 'fonts') { $t = Get-Date; foreach ($x in $f) { $null = [IO.File]::ReadAllBytes($x.FullName) }; "read in $([int]((Get-Date) - $t).TotalMilliseconds) ms" }
-begin_it 'the first time' C:\one\hemo.exe
-begin_it 'the second time' C:\one\hemo.exe
-begin_it 'with a new profile' C:\one\hemo.exe 'fresh'
-& "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C C:\two hemo.exe
-begin_it 'another copy of the same' C:\two\hemo.exe 'fresh2'
-$b = [IO.File]::ReadAllBytes('C:\two\hemo.exe'); $b = $b + [byte[]](1, 2, 3, 4); [IO.File]::WriteAllBytes('C:\three\hemo.exe', $b)
-begin_it 'a copy that is another program for whoever looks at its bytes' C:\three\hemo.exe 'fresh3'
-begin_it 'that again' C:\three\hemo.exe 'fresh3'
-try { Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop; Start-Sleep 3; "Defender off: $((Get-MpComputerStatus).RealTimeProtectionEnabled)" } catch { "Defender stays: $_" }
-$b = $b + [byte[]](9, 8, 7); mkdir C:\four -Force | Out-Null; [IO.File]::WriteAllBytes('C:\four\hemo.exe', $b)
-begin_it 'and one more of these without Defender' C:\four\hemo.exe 'fresh4'
+foreach ($p in $all) {
+  "--- $($p[0]) can: $((Get-PrinterProperty $p[0] -ErrorAction SilentlyContinue | Where-Object { $_.PropertyName -match 'Duplex|Config' } | ForEach-Object { "$($_.PropertyName)=$($_.Value)" }) -join ', ')"
+  foreach ($q in Get-PrinterProperty $p[0] -ErrorAction SilentlyContinue | Where-Object { $_.PropertyName -match 'Duplex' }) { foreach ($v in 'Installed', 'TRUE', 'True', '1') { try { Set-PrinterProperty $p[0] -PropertyName $q.PropertyName -Value $v -ErrorAction Stop; "  $($q.PropertyName) is $v"; break } catch { } } }
+  try { Set-PrintConfiguration $p[0] -DuplexingMode TwoSidedLongEdge -ErrorAction Stop; "  set up for both sides: $((Get-PrintConfiguration $p[0]).DuplexingMode)"; Set-PrintConfiguration $p[0] -DuplexingMode OneSided } catch { "  $_" }
+}
+Add-Type -Name Dev -Namespace W -MemberDefinition '[DllImport("winspool.drv", CharSet = CharSet.Unicode)] public static extern int DeviceCapabilitiesW(string device, string port, ushort what, System.IntPtr output, System.IntPtr mode);'
+foreach ($p in $all) { "--- $($p[0]): Windows says of both sides $([W.Dev]::DeviceCapabilitiesW($p[0], $p[1], 7, [IntPtr]::Zero, [IntPtr]::Zero)), most copies $([W.Dev]::DeviceCapabilitiesW($p[0], $p[1], 18, [IntPtr]::Zero, [IntPtr]::Zero))" }
+Start-Process .\hemo.exe 'http://127.0.0.1:8765/paper.html'; Start-Sleep 5; hands by 1 1 click 500 500 wait 500
+foreach ($p in $all) {
+  "=== $($p[0])"; $usual.SetDefaultPrinter($p[0])
+  foreach ($how in 'as it is', 'both sides', '3 copies, both sides, landscape') {
+    Remove-Item $p[1] -ErrorAction SilentlyContinue
+    hands key ctrl+p wait 2500
+    if ($how -match '3 copies') { point '^Copies'; hands key ctrl+a wait 100 text '3' wait 200 }
+    if ($how -match 'both sides') { point '^Both sides' }; if ($how -match 'landscape') { point '^Landscape'; hands wait 800 }
+    if ($how -ne 'as it is') { shot "$($p[0])-$how" }
+    $e = named '^Print$' | Where-Object { $_.Current.ControlType.ProgrammaticName -match 'Button' } | Select-Object -Last 1; if ($e) { try { $e.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() } catch { "  $_" } } else { '  no button' }; hands wait 1500
+    foreach ($k in 1..40) { $l = (Get-Item $p[1] -ErrorAction SilentlyContinue).Length; Start-Sleep -Milliseconds 500; if ($l -and $l -eq (Get-Item $p[1]).Length -and -not (Get-PrintJob $p[0] -ErrorAction SilentlyContinue)) { break } }
+    if (-not (Test-Path $p[1])) { "  ${how}: nothing came"; shot "nothing-$how"; hands key escape wait 500; continue }
+    $b = [IO.File]::ReadAllBytes($p[1]); $t = [Text.Encoding]::GetEncoding(28591).GetString($b)
+    $said = switch -regex ($p[0]) {
+      'PDF' { "$([regex]::Matches($t, '/Type\s*/Page[^s]').Count) pages" }
+      'PostScript' { "pages $(([regex]::Matches($t, '%%Pages:[^\r\n]*') | ForEach-Object { $_.Value }) -join ' '), page marks $([regex]::Matches($t, '(?m)^%%Page:').Count), $((([regex]::Matches($t, '(?i)[^\r\n]*(Duplex|Tumble|NumCopies|Collate|#copies)[^\r\n]*') | ForEach-Object { $_.Value.Trim() }) | Select-Object -Unique -First 12) -join ' | ')" }
+      'PCL' { "simplex marks $([regex]::Matches($t, '\xF8\x34').Count), duplex marks $([regex]::Matches($t, '\xF8\x35').Count) " + (([regex]::Matches($t, '@PJL[^\r\n]*') | ForEach-Object { $_.Value }) | Where-Object { $_ -match 'DUPLEX|BINDING|COPIES|QTY|COLLATE' } | Select-Object -Unique) -join ' | ' }
+    }
+    "  ${how}: $($b.Length) bytes, $said"; Copy-Item $p[1] "out\$($p[0] -replace ' ', '-')-$($how -replace '\W+', '-')$([IO.Path]::GetExtension($p[1]))"
+    hands wait 500
+  }
+}
+Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; Stop-Process $server -Force
 exit 0

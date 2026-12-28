@@ -38,7 +38,7 @@
 - Nothing is blocked for you: you see ads and trackers as a website has them. Only in the tab of a user who wants none of them, and where you work as them, are they missing. `hemo --window network` says there which requests were blocked, and by which name of the list.
 - In a sandbox whose only way out is a proxy, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` count, and `SSL_CERT_FILE` for the certificate of a proxy that reads along. Without them the proxy from the settings of Windows or macOS does.
 - `hemo open URL then pdf page.pdf` prints, with what `@media print` and `@page` say.
-- A PDF file is a page, too: `snapshot` gives its text, links and form fields, page by page. `fill`, `check` and `select` work on those fields, and `pdf` saves the file itself with what stands in them.
+- A PDF file is a page, too: `snapshot` gives its text, links and form fields, page by page. `fill`, `check` and `choose` work on those fields, and `pdf` saves the file itself with what stands in them.
 - `hemo mcp` offers the same over MCP. `hemo help` lists all commands.
 
 ## Playwright, Puppeteer, Selenium and WebdriverIO

@@ -1,0 +1,621 @@
+namespace media
+
+// Where the blocks of an AV1 picture come from: clauses 7.9 and 7.10. Motion is told as what it differs by from that of blocks around, or of
+// the same place in the pictures before.
+
+/// Where the block that is read may come from: `RefStackMv`, from the likeliest on, and what was found on the way there.
+@derive(Copy)
+struct Stack {
+    moves: [[Move; 2]; 8]
+    worth: [u32; 8]
+    count: u64
+    /// How the whole picture moves here: `GlobalMvs`.
+    whole: [Move; 2]
+    /// `FoundMatch`, and whether one nearby was new: `NewMvCount`.
+    is_found: bool
+    has_new: bool
+    /// `NewMvContext`, `RefMvContext` and `ZeroMvContext`
+    new_context: u64
+    near_context: u64
+    global_context: u64
+}
+
+priv const NO_STACK: Stack = Stack { moves: [[STILL; 2]; 8], worth: [0; 8], count: 0, whole: [STILL; 2], is_found: false, has_new: false, new_context: 0, near_context: 0, global_context: 0 }
+
+/// What is this close to the block counts for so much more.
+priv const NEARBY: u32 = 640
+
+/// Adds a motion, or lets it count more if it is there.
+@overflow(wrap)
+priv fn Stack.add(mut s: Stack, pair: [Move; 2], has_two: bool, worth: u32) {
+    for i in 0..s.count {
+        if s.moves[i][0] == pair[0] && (!has_two || s.moves[i][1] == pair[1]) {
+            s.worth[i] += worth
+            return
+        }
+    }
+    if s.count == 8 { return }
+    s.moves[s.count] = pair
+    s.worth[s.count] = worth
+    s.count += 1
+}
+
+/// Puts those that count more in front, and leaves the others in their order.
+@overflow(wrap)
+priv fn Stack.sort(mut s: Stack, from: u64, to: u64) {
+    for i in from + 1..to {
+        let k = i
+        while k > from && s.worth[k] > s.worth[k - 1] {
+            let (a, b) = (s.worth[k], s.moves[k])
+            s.worth[k] = s.worth[k - 1]
+            s.moves[k] = s.moves[k - 1]
+            s.worth[k - 1] = a
+            s.moves[k - 1] = b
+            k -= 1
+        }
+    }
+}
+
+/// `DrlCtxStack`: how likely it is that one behind this place is taken.
+fn Stack.which_context(s: Stack, i: u64) -> u64 { if i + 1 >= s.count { 0 } else if s.worth[i] < NEARBY { 2 } else if s.worth[i + 1] < NEARBY { 1 } else { 0 } }
+
+/// `lower_mv_precision`: motion as fine as this picture has it.
+@overflow(wrap)
+priv fn Av1Head.rounded(h: Av1Head, m: Move) -> Move { if h.is_exact { m } else { Move { x: h.rounded_way(m.x.to_i32()), y: h.rounded_way(m.y.to_i32()) } } }
+
+@inline
+@overflow(wrap)
+priv fn Av1Head.rounded_way(h: Av1Head, x: i32) -> i16 {
+    if h.is_whole {
+        let a = x.abs() + 3 >> 3 << 3
+        return (if x > 0 { a } else { -a }).to_i16()
+    }
+    (if x & 1 == 0 { x } else if x > 0 { x - 1 } else { x + 1 }).to_i16()
+}
+
+/// `Round2Signed`
+@inline
+@overflow(wrap)
+fn rounded_off(x: i64, bits: i64) -> i64 {
+    if bits == 0 { return x }
+    let half = 1i64 << (bits - 1)
+    if x < 0 { -(half - x >> bits) } else { x + half >> bits }
+}
+
+/// How the whole picture moves in the middle of a block: clause 7.10.2.1.
+@overflow(wrap)
+priv fn Av1Tile.whole_move(t: Av1Tile, v: Av1, from: u8) -> Move {
+    if v.h.warp_kinds[from] == 0 { return STILL }
+    let w = v.h.warps[from]
+    if v.h.warp_kinds[from] == 1 { return v.h.rounded(Move { x: (w[1] >> 13).to_i16(), y: (w[0] >> 13).to_i16() }) }
+    let (x, y) = ((t.now.col * 4 + t.now.across * 2).to_i64() - 1, (t.now.row * 4 + t.now.down * 2).to_i64() - 1)
+    let across = (w[2].to_i64() - 65536) * x + w[3].to_i64() * y + w[0].to_i64()
+    let down = w[4].to_i64() * x + (w[5].to_i64() - 65536) * y + w[1].to_i64()
+    let (bits, by) = if v.h.is_exact { (13i64, 1i64) } else { (14i64, 2i64) }
+    v.h.rounded(Move { x: std.num.clamp(rounded_off(across, bits) * by, -32768, 32767).to_i16(), y: std.num.clamp(rounded_off(down, bits) * by, -32768, 32767).to_i16() })
+}
+
+/// `find_mv_stack`: clause 7.10.2.
+@overflow(wrap)
+fn Av1Tile.find_moves(mut t: Av1Tile, v: Av1, has_two: bool) {
+    let s = NO_STACK
+    let (row, col, across, down) = (t.now.row.to_i64(), t.now.col.to_i64(), t.now.across, t.now.down)
+    s.whole = [t.whole_move(v, t.now.b.refs[0]), if has_two { t.whole_move(v, t.now.b.refs[1]) } else { STILL }]
+    // What is right beside it.
+    t.scan_row(v, mut s, -1, has_two)
+    let above = s.is_found
+    s.is_found = false
+    t.scan_col(v, mut s, -1, has_two)
+    let beside = s.is_found
+    s.is_found = false
+    if across <= 16 && down <= 16 { t.scan_place(v, mut s, row - 1, col + across.to_i64(), has_two) }
+    above = above || s.is_found
+    let (close, near, has_new) = ((if above { 1u64 } else { 0 }) + if beside { 1 } else { 0 }, s.count, s.has_new)
+    for i in 0..near { s.worth[i] += NEARBY }
+    if v.h.has_flow { t.scan_flow(v, mut s, has_two) }
+    // What is further off.
+    s.is_found = false
+    t.scan_place(v, mut s, row - 1, col - 1, has_two)
+    for by in [-3i64, -5] {
+        if by == -3 || down > 1 { t.scan_row(v, mut s, by, has_two) }
+        above = above || s.is_found
+        s.is_found = false
+        if by == -3 || across > 1 { t.scan_col(v, mut s, by, has_two) }
+        beside = beside || s.is_found
+        s.is_found = false
+    }
+    s.sort(0, near)
+    s.sort(near, s.count)
+    if s.count < 2 { t.scan_others(v, mut s, has_two) }
+    // Not much further out than the picture.
+    let (tall, wide) = (down.to_i64() * 32 + 128, across.to_i64() * 32 + 128)
+    let (top, bottom) = (-row * 32 - tall, (v.rows.to_i64() - down.to_i64() - row) * 32 + tall)
+    let (left, right) = (-col * 32 - wide, (v.cols.to_i64() - across.to_i64() - col) * 32 + wide)
+    for i in 0..s.count { for k in 0..(if has_two { 2u64 } else { 1 }) {
+        let m = s.moves[i][k]
+        s.moves[i][k] = Move { x: std.num.clamp(m.x.to_i64(), left, right).to_i16(), y: std.num.clamp(m.y.to_i64(), top, bottom).to_i16() }
+    } }
+    let all = (if above { 1u64 } else { 0 }) + if beside { 1 } else { 0 }
+    let less: u64 = if has_new { 1 } else { 0 }
+    s.new_context = match close { 0 => std.num.min(all, 1), 1 => 3 - less, _ => 5 - less }
+    s.near_context = match close { 0 => all, 1 => 2 + all, _ => 5 }
+    t.stack = s
+}
+
+/// The number of the block at a place, or 0 if that is outside of this tile or not there yet.
+@inline
+priv fn Av1Tile.number_in(t: Av1Tile, row: i64, col: i64) -> u64 {
+    if row < t.top.to_i64() || col < t.left.to_i64() || row >= t.bottom.to_i64() || col >= t.right.to_i64() { 0 } else { t.number_at(row.to_u64(), col.to_u64()) }
+}
+
+/// Clause 7.10.2.2: what blocks above say, from left to right.
+@overflow(wrap)
+priv fn Av1Tile.scan_row(t: Av1Tile, v: Av1, mut s: Stack, by: i64, has_two: bool) {
+    let across = t.now.across
+    let end = std.num.min(std.num.min(across, v.cols - t.now.col), 16)
+    let (row, col) = (t.now.row.to_i64() + by, t.now.col.to_i64())
+    if by < -1 {
+        row += (t.now.row & 1).to_i64()
+        col += 1 - (t.now.col & 1).to_i64()
+    }
+    let i: u64 = 0
+    while i < end {
+        let k = t.number_in(row, col + i.to_i64())
+        if k == 0 { return }
+        let size = std.num.min(across, 1u64 << (t.blocks[k].wide - 2).to_u64())
+        if by < -1 { size = std.num.max(size, 2) }
+        if across >= 16 { size = std.num.max(size, 4) }
+        t.consider(v, mut s, k, has_two, size.to_u32() * 2)
+        i += size
+    }
+}
+
+/// Clause 7.10.2.3: what blocks on the left say, from top to bottom.
+@overflow(wrap)
+priv fn Av1Tile.scan_col(t: Av1Tile, v: Av1, mut s: Stack, by: i64, has_two: bool) {
+    let down = t.now.down
+    let end = std.num.min(std.num.min(down, v.rows - t.now.row), 16)
+    let (row, col) = (t.now.row.to_i64(), t.now.col.to_i64() + by)
+    if by < -1 {
+        row += 1 - (t.now.row & 1).to_i64()
+        col += (t.now.col & 1).to_i64()
+    }
+    let i: u64 = 0
+    while i < end {
+        let k = t.number_in(row + i.to_i64(), col)
+        if k == 0 { return }
+        let size = std.num.min(down, 1u64 << (t.blocks[k].high - 2).to_u64())
+        if by < -1 { size = std.num.max(size, 2) }
+        if down >= 16 { size = std.num.max(size, 4) }
+        t.consider(v, mut s, k, has_two, size.to_u32() * 2)
+        i += size
+    }
+}
+
+priv fn Av1Tile.scan_place(t: Av1Tile, v: Av1, mut s: Stack, row: i64, col: i64, has_two: bool) {
+    let k = t.number_in(row, col)
+    if k != 0 { t.consider(v, mut s, k, has_two, 4) }
+}
+
+/// Clauses 7.10.2.7 to 7.10.2.9: takes the motion of a block if it is from the same pictures.
+@overflow(wrap)
+priv fn Av1Tile.consider(t: Av1Tile, v: Av1, mut s: Stack, k: u64, has_two: bool, worth: u32) {
+    let b: view Av1Block = t.blocks[k]
+    let refs = t.now.b.refs
+    if !b.is_inter { return }
+    let is_new = b.mode == MV_NEW || b.mode >= MV_BOTH_NEAREST + 2 && b.mode != MV_BOTH_GLOBAL
+    if has_two {
+        if b.refs != refs { return }
+        let pair = b.moves
+        for i in 0..2u64 { if b.mode == MV_BOTH_GLOBAL && v.h.warp_kinds[refs[i]] > 1 { pair[i] = s.whole[i] } }
+        s.is_found = true
+        s.has_new = s.has_new || is_new
+        return s.add([v.h.rounded(pair[0]), v.h.rounded(pair[1])], true, worth)
+    }
+    for i in 0..(if b.refs[1] > 0 { 2u64 } else { 1 }) {
+        if b.refs[i] != refs[0] { continue }
+        let is_whole = b.mode is MV_GLOBAL | MV_BOTH_GLOBAL && v.h.warp_kinds[refs[0]] > 1 && b.wide >= 3 && b.high >= 3
+        s.is_found = true
+        s.has_new = s.has_new || is_new
+        s.add([v.h.rounded(if is_whole { s.whole[0] } else { b.moves[i] }), STILL], false, worth)
+    }
+}
+
+/// Clause 7.10.2.5: what moved here in other pictures.
+@overflow(wrap)
+priv fn Av1Tile.scan_flow(t: Av1Tile, v: Av1, mut s: Stack, has_two: bool) {
+    let (across, down) = (t.now.across.to_i64(), t.now.down.to_i64())
+    let (step_x, step_y) = (if across >= 16 { 4i64 } else { 2 }, if down >= 16 { 4i64 } else { 2 })
+    let y: i64 = 0
+    while y < std.num.min(down, 16) {
+        let x: i64 = 0
+        while x < std.num.min(across, 16) {
+            t.consider_flow(v, mut s, y, x, has_two)
+            x += step_x
+        }
+        y += step_y
+    }
+    if across < 2 || down < 2 || across >= 16 || down >= 16 { return }
+    let (row, col) = ((t.now.row & 15).to_i64(), (t.now.col & 15).to_i64())
+    // Around it, but in the same square of 64 samples.
+    for (y, x) in [(down, -2i64), (down, across), (down - 2, across)] { if row + y < 16 && col + x >= 0 && col + x < 16 { t.consider_flow(v, mut s, y, x, has_two) } }
+}
+
+/// Clause 7.10.2.6
+@overflow(wrap)
+priv fn Av1Tile.consider_flow(t: Av1Tile, v: Av1, mut s: Stack, y: i64, x: i64, has_two: bool) {
+    let (row, col) = ((t.now.row.to_i64() + y | 1).to_u64(), (t.now.col.to_i64() + x | 1).to_u64())
+    if row >= t.bottom || col >= t.right || col < t.left { return }
+    let is_here = y == 0 && x == 0
+    if is_here { s.global_context = 1 }
+    let f = v.flow[(row >> 1) * (v.cols >> 1) + (col >> 1)]
+    if f.over == 0 { return }
+    let pair = [STILL; 2]
+    let is_far = false
+    for i in 0..(if has_two { 2u64 } else { 1 }) {
+        pair[i] = v.h.rounded(drawn_out(f.by, v.flow_shares[t.now.b.refs[i]][f.over]))
+        is_far = is_far || (pair[i].x.to_i32() - s.whole[i].x.to_i32()).abs() >= 16 || (pair[i].y.to_i32() - s.whole[i].y.to_i32()).abs() >= 16
+    }
+    if is_here && !is_far { s.global_context = 0 }
+    s.add(pair, has_two, 2)
+}
+
+/// By how much motion over `from` pictures has to be multiplied to be that over `to` of them, in 16384ths: clause 7.9.3.
+@overflow(wrap)
+priv fn share_of(to: i32, from: i32) -> i32 { std.num.clamp(to, -31, 31) * (16384 / std.num.clamp(from, 1, 31)) }
+
+@inline(always)
+@overflow(wrap)
+priv fn drawn_out(m: Move, by: i32) -> Move { Move { x: drawn_out_way(m.x, by), y: drawn_out_way(m.y, by) } }
+
+/// Motion is kept only up to 4095, so that this fits.
+@inline(always)
+@overflow(wrap)
+priv fn drawn_out_way(x: i16, by: i32) -> i16 {
+    let all = x.to_i32() * by
+    // `Round2Signed`
+    let whole = all + 8192 + (all >> 31) >> 14
+    (if whole > 16383 { 16383 } else if whole < -16383 { -16383 } else { whole }).to_i16()
+}
+
+/// Clause 7.10.2.12: if there is little to choose from, also motion from other pictures counts.
+@overflow(wrap)
+priv fn Av1Tile.scan_others(t: Av1Tile, v: Av1, mut s: Stack, has_two: bool) {
+    let refs = t.now.b.refs
+    // `RefIdMvs` and `RefDiffMvs`: by which of the two it is for, from the same picture and from others.
+    let (same, other) = ([[STILL; 2]; 2], [[STILL; 2]; 2])
+    let (count_same, count_other) = ([0u64; 2], [0u64; 2])
+    let end = std.num.min(std.num.min(std.num.min(t.now.across, v.cols - t.now.col), std.num.min(t.now.down, v.rows - t.now.row)), 16)
+    for pass in 0..2 {
+        let i: u64 = 0
+        while i < end && s.count < 2 {
+            let k = if pass == 0 { t.number_in(t.now.row.to_i64() - 1, (t.now.col + i).to_i64()) } else { t.number_in((t.now.row + i).to_i64(), t.now.col.to_i64() - 1) }
+            if k == 0 { break }
+            let b: view Av1Block = t.blocks[k]
+            for c in 0..2u64 {
+                let from = b.refs[c]
+                if from == 0 { continue }
+                let m = b.moves[c]
+                let back = Move { x: -m.x, y: -m.y }
+                if !has_two {
+                    let m = if v.h.after[from] != v.h.after[refs[0]] { back } else { m }
+                    let is_there = false
+                    for j in 0..s.count { is_there = is_there || s.moves[j][0] == m }
+                    if !is_there { s.add([m, STILL], false, 2) }
+                    continue
+                }
+                for j in 0..2u64 {
+                    if from == refs[j] && count_same[j] < 2 {
+                        same[j][count_same[j]] = m
+                        count_same[j] += 1
+                    } else if count_other[j] < 2 {
+                        other[j][count_other[j]] = if v.h.after[from] != v.h.after[refs[j]] { back } else { m }
+                        count_other[j] += 1
+                    }
+                }
+            }
+            i += 1u64 << (if pass == 0 { b.wide } else { b.high } - 2).to_u64()
+        }
+    }
+    if !has_two {
+        for i in s.count..2 { s.moves[i] = s.whole }
+        return
+    }
+    let both = [[STILL; 2]; 2]
+    for j in 0..2u64 {
+        for i in 0..2u64 { both[i][j] = if i < count_same[j] { same[j][i] } else if i - count_same[j] < count_other[j] { other[j][i - count_same[j]] } else { s.whole[j] } }
+    }
+    if s.count == 1 {
+        s.moves[1] = if both[0] == s.moves[0] { both[1] } else { both[0] }
+        s.worth[1] = 2
+    } else {
+        for i in 0..2u64 {
+            s.moves[i] = both[i]
+            s.worth[i] = 2
+        }
+    }
+    s.count = 2
+}
+
+// --- New motion ---------------------------------------------------------------------------------
+
+/// `read_mv`: how far it is from what was likely. `by` is where the chances are, for copies or for films.
+@overflow(wrap)
+fn Av1Tile.read_move(mut t: Av1Tile, v: Av1, near: Move, by: u64) -> Move fails { Broken } {
+    let kind = t.s.read(AT_MOVE + by, 4)
+    let (y, x) = (near.y.to_i32(), near.x.to_i32())
+    if kind >= 2 { y += t.read_way(v, by, 0) }
+    if kind is 1 | 3 { x += t.read_way(v, by, 1) }
+    if y.abs() >= 1 << 14 || x.abs() >= 1 << 14 { fail Broken { why: "motion from too far away" } }
+    Move { x: x.to_i16(), y: y.to_i16() }
+}
+
+/// `read_mv_component`
+@overflow(wrap)
+priv fn Av1Tile.read_way(mut t: Av1Tile, v: Av1, by: u64, k: u64) -> i32 {
+    let is_back = t.s.flag(AT_MOVE_SIGN + by + k * 2)
+    let class = t.s.read(AT_MOVE_CLASS + by + k * 11, 11)
+    let whole: u64 = 0
+    if class == 0 { whole = t.s.read(AT_MOVE_BIT + by + k * 2, 2) } else { for i in 0..class { whole |= t.s.read(AT_MOVE_BITS + by + (k * 10 + i) * 2, 2) << i } }
+    let part = if v.h.is_whole { 3 } else { t.s.read(if class == 0 { AT_MOVE_FIRST_PART + by + (k * 2 + whole) * 4 } else { AT_MOVE_PART + by + k * 4 }, 4) }
+    let fine = if !v.h.is_exact { 1 } else { t.s.read((if class == 0 { AT_MOVE_FIRST_FINE } else { AT_MOVE_FINE }) + by + k * 2, 2) }
+    let size = ((if class == 0 { 0 } else { 2u64 << (class + 2) }) + (whole << 3 | part << 1 | fine) + 1).to_i32()
+    if is_back { -size } else { size }
+}
+
+/// Where a copy comes from: `assign_mv` for this picture itself.
+@overflow(wrap)
+fn Av1Tile.read_copy(mut t: Av1Tile, v: Av1) fails { Broken } {
+    let near = if t.stack.moves[0][0] != STILL { t.stack.moves[0][0] } else { t.stack.moves[1][0] }
+    let (row, col, across, down) = (t.now.row.to_i64(), t.now.col.to_i64(), t.now.across.to_i64(), t.now.down.to_i64())
+    if near == STILL {
+        let size: i64 = if v.q.has_big_blocks { 32 } else { 16 }
+        near = if row - size < t.top.to_i64() { Move { x: (-(size * 4 + 256) * 8).to_i16(), y: 0 } } else { Move { x: 0, y: (-size * 32).to_i16() } }
+    }
+    let m = t.read_move(v, near, 0)?
+    // Only whole samples of this tile that are there already.
+    let (y, x) = (row * 4 + (m.y.to_i64() >> 3), col * 4 + (m.x.to_i64() >> 3))
+    let (top, left) = (y - if t.now.has_colour && down == 1 && v.q.sub_y == 1 { 4 } else { 0 }, x - if t.now.has_colour && across == 1 && v.q.sub_x == 1 { 4 } else { 0 })
+    if (m.y | m.x) & 7 != 0 || top < t.top.to_i64() * 4 || left < t.left.to_i64() * 4 || y + down * 4 > t.bottom.to_i64() * 4 || x + across * 4 > t.right.to_i64() * 4 || y + down * 4 > row * 4 && x + across * 4 > col * 4 {
+        fail Broken { why: "a copy from nowhere" }
+    }
+    t.now.b.moves[0] = m
+}
+
+/// `has_overlappable_candidates`: whether a block above or on the left comes from another picture.
+@overflow(wrap)
+fn Av1Tile.has_neighbours(t: Av1Tile, v: Av1) -> bool {
+    let (row, col) = (t.now.row, t.now.col)
+    if t.now.has_above {
+        let x = col
+        while x < std.num.min(v.cols, col + t.now.across) {
+            if t.block_at(row - 1, x | 1).refs[0] > 0 { return true }
+            x += 2
+        }
+    }
+    if t.now.has_left {
+        let y = row
+        while y < std.num.min(v.rows, row + t.now.down) {
+            if t.block_at(y | 1, col - 1).refs[0] > 0 { return true }
+            y += 2
+        }
+    }
+    false
+}
+
+// --- Warps --------------------------------------------------------------------------------------
+
+/// How a block is warped: six numbers for where each sample comes from, in 65536ths, and `alpha`, `beta`, `gamma` and `delta`, for the two
+/// steps that this is done in.
+@derive(Copy)
+struct Warp {
+    by: [i32; 6]
+    alpha: i32
+    beta: i32
+    gamma: i32
+    delta: i32
+}
+
+priv const NO_WARPING: Warp = Warp { by: NO_WARP, alpha: 0, beta: 0, gamma: 0, delta: 0 }
+
+/// Blocks around that come from the same picture: `find_warp_samples`. Where their middles are, down and across, and where these come from, in
+/// eighths of a sample; and how many there are.
+@overflow(wrap)
+fn Av1Tile.find_samples(t: Av1Tile, v: Av1) -> ([[i32; 4]; 8], u64) {
+    let (row, col, across, down) = (t.now.row.to_i64(), t.now.col.to_i64(), t.now.across, t.now.down)
+    let out = ([[0i32; 4]; 8], 0u64)
+    let seen: u64 = 0
+    let (has_corner, has_right) = (true, true)
+    if t.now.has_above {
+        let wide = 1u64 << (t.now.above.wide - 2).to_u64()
+        if across <= wide {
+            let before = t.now.col & wide - 1
+            if before > 0 { has_corner = false }
+            if wide - before > across { has_right = false }
+            t.add_sample(row - 1, col, mut out, mut seen)
+        } else {
+            let i: u64 = 0
+            while i < std.num.min(across, v.cols - t.now.col) {
+                t.add_sample(row - 1, col + i.to_i64(), mut out, mut seen)
+                i += std.num.min(across, 1u64 << (t.block_at(t.now.row - 1, t.now.col + i).wide - 2).to_u64())
+            }
+        }
+    }
+    if t.now.has_left {
+        let high = 1u64 << (t.now.beside.high - 2).to_u64()
+        if down <= high {
+            if t.now.row & high - 1 != 0 { has_corner = false }
+            t.add_sample(row, col - 1, mut out, mut seen)
+        } else {
+            let i: u64 = 0
+            while i < std.num.min(down, v.rows - t.now.row) {
+                t.add_sample(row + i.to_i64(), col - 1, mut out, mut seen)
+                i += std.num.min(down, 1u64 << (t.block_at(t.now.row + i, t.now.col - 1).high - 2).to_u64())
+            }
+        }
+    }
+    if has_corner { t.add_sample(row - 1, col - 1, mut out, mut seen) }
+    if has_right && across <= 16 && down <= 16 { t.add_sample(row - 1, col + across.to_i64(), mut out, mut seen) }
+    // If all are too different the first one has to do.
+    if out.1 == 0 && seen > 0 { out.1 = 1 }
+    out
+}
+
+/// Clause 7.10.4.2
+@overflow(wrap)
+priv fn Av1Tile.add_sample(t: Av1Tile, row: i64, col: i64, mut out: ([[i32; 4]; 8], u64), mut seen: u64) {
+    if seen >= 8 { return }
+    let k = t.number_in(row, col)
+    if k == 0 { return }
+    let b: view Av1Block = t.blocks[k]
+    if b.refs[0] != t.now.b.refs[0] || b.refs[1] != 0 || b.is_mixed { return }
+    let (y, x) = ((b.row.to_i32() * 4 + (1 << (b.high - 1).to_i32()) - 1) * 8, (b.col.to_i32() * 4 + (1 << (b.wide - 1).to_i32()) - 1) * 8)
+    let (a, m) = (b.moves[0], t.now.b.moves[0])
+    let far = (a.y.to_i32() - m.y.to_i32()).abs() + (a.x.to_i32() - m.x.to_i32()).abs()
+    let is_near = far <= std.num.clamp(1i32 << std.num.max(t.now.wide, t.now.high).to_i32(), 16, 112)
+    seen += 1
+    if !is_near && seen > 1 { return }
+    out.0[out.1] = [y, x, y + a.y.to_i32(), x + a.x.to_i32()]
+    if is_near { out.1 += 1 }
+}
+
+/// The warp that fits best to what blocks around say: clause 7.11.3.8. `None` if there is none.
+@overflow(wrap)
+priv fn warp_of(samples: [[i32; 4]], b: Av1Block) -> Option<Warp> {
+    let (mid_y, mid_x) = (b.row.to_i64() * 4 + (1i64 << (b.high - 1).to_i64()) - 1, b.col.to_i64() * 4 + (1i64 << (b.wide - 1).to_i64()) - 1)
+    let (my, mx) = (b.moves[0].y.to_i64(), b.moves[0].x.to_i64())
+    let (a, bx, by) = ([0i64; 3], [0i64; 2], [0i64; 2])
+    for s in samples {
+        let (sy, sx) = (s[0].to_i64() - mid_y * 8, s[1].to_i64() - mid_x * 8)
+        let (dy, dx) = (s[2].to_i64() - mid_y * 8 - my, s[3].to_i64() - mid_x * 8 - mx)
+        if (sx - dx).abs() >= 256 || (sy - dy).abs() >= 256 { continue }
+        a = [a[0] + product(sx, sx) + 8, a[1] + product(sx, sy) + 4, a[2] + product(sy, sy) + 8]
+        bx = [bx[0] + product(sx, dx) + 8, bx[1] + product(sy, dx) + 4]
+        by = [by[0] + product(sx, dy) + 4, by[1] + product(sy, dy) + 8]
+    }
+    let det = a[0] * a[2] - a[1] * a[1]
+    if det == 0 { return .None }
+    let (shift, factor) = divisor_of(det)
+    shift -= 16
+    if shift < 0 {
+        factor = factor << -shift
+        shift = 0
+    }
+    let w = [
+        0i64, 0, 65536 + small_part((a[2] * bx[0] - a[1] * bx[1]) * factor, shift, 65536), small_part((a[0] * bx[1] - a[1] * bx[0]) * factor, shift, 0),
+        small_part((a[2] * by[0] - a[1] * by[1]) * factor, shift, 0), 65536 + small_part((a[0] * by[1] - a[1] * by[0]) * factor, shift, 65536),
+    ]
+    let x = std.num.clamp(mx * 8192 - (mid_x * (w[2] - 65536) + mid_y * w[3]), -(1 << 23), (1 << 23) - 1)
+    let y = std.num.clamp(my * 8192 - (mid_x * w[4] + mid_y * (w[5] - 65536)), -(1 << 23), (1 << 23) - 1)
+    warping([x.to_i32(), y.to_i32(), w[2].to_i32(), w[3].to_i32(), w[4].to_i32(), w[5].to_i32()])
+}
+
+/// `ls_product`
+@inline(always)
+@overflow(wrap)
+priv fn product(a: i64, b: i64) -> i64 { (a * b >> 2) + a + b }
+
+/// `diag` and `nondiag`: how far a number of a warp is from `whole`, which isn't much.
+@overflow(wrap)
+priv fn small_part(x: i64, shift: i64, whole: i64) -> i64 { std.num.clamp(rounded_off(x, shift) - whole, -8191, 8191) }
+
+/// The two steps of a warp: clause 7.11.3.6. `None` if they would go too far.
+@overflow(wrap)
+fn warping(by: [i32; 6]) -> Option<Warp> {
+    let (shift, factor) = divisor_of(by[2].to_i64())
+    let (a, b) = (step_of(by[2].to_i64() - 65536), step_of(by[3].to_i64()))
+    let c = step_of(rounded_off((by[4].to_i64() << 16) * factor, shift))
+    let d = step_of(by[5].to_i64() - rounded_off(by[3].to_i64() * by[4].to_i64() * factor, shift) - 65536)
+    if 4 * a.abs() + 7 * b.abs() >= 65536 || 4 * c.abs() + 4 * d.abs() >= 65536 { .None } else { .Some(Warp { by, alpha: a, beta: b, gamma: c, delta: d }) }
+}
+
+@overflow(wrap)
+priv fn step_of(x: i64) -> i32 { (rounded_off(std.num.clamp(x, -32768, 32767), 6) << 6).to_i32() }
+
+/// Dividing by a number as multiplying and shifting: clause 7.11.3.7. Answers by how much to shift, and what to multiply with.
+@overflow(wrap)
+priv fn divisor_of(d: i64) -> (i64, i64) {
+    let size = std.num.max(d.abs(), 1)
+    let n = 63 - size.to_u64().leading_zeros().to_i64()
+    let rest = size - (1i64 << n)
+    let f = if n > 8 { rest + (1i64 << (n - 9)) >> n - 8 } else { rest << 8 - n }
+    // `Div_Lut`
+    let factor = ((1i64 << 22) + (256 + f) / 2) / (256 + f)
+    (n + 14, if d < 0 { -factor } else { factor })
+}
+
+// --- From picture to picture --------------------------------------------------------------------
+
+/// Notes where a block came from, for the next pictures: clause 7.19. Only motion from what shows earlier counts.
+@overflow(wrap)
+fn Av1Tile.note_past(mut t: Av1Tile, v: Av1) {
+    let past = Past { by: STILL, from: 0 }
+    for i in 0..2u64 {
+        let (from, m) = (t.now.b.refs[i], t.now.b.moves[i])
+        if from > 0 && v.q.distance(v.h.orders[from], v.h.order) < 0 && m.x.to_i32().abs() <= 4095 && m.y.to_i32().abs() <= 4095 { past = Past { by: m, from } }
+    }
+    if past.from == 0 { return }
+    let long = (t.right - t.left + 1) / 2
+    let (row, col) = (t.now.row - t.top, t.now.col - t.left)
+    let right = std.num.min(col + t.now.across, t.right - t.left) / 2
+    for y in row / 2..std.num.min(row + t.now.down, t.bottom - t.top) / 2 { for x in col / 2..right { t.past[y * long + x] = past } }
+}
+
+/// `motion_field_estimation`: where things go on to in this picture, if they moved as in others.
+@overflow(wrap)
+fn Av1.find_flow(mut v: Av1) {
+    refill(mut v.flow, (v.rows / 2) * (v.cols / 2), Flow { by: STILL, over: 0 })
+    for i in 1..8u64 { for n in 1..32u64 { v.flow_shares[i][n] = share_of(v.q.distance(v.h.order, v.h.orders[i]), n.to_i32()) } }
+    let last = v.slots[v.h.refs[1]]
+    if last != NO_PICTURE && v.kept[last].h.orders[7] != v.h.orders[4] { let _ = v.project(1, -1) }
+    let left: u64 = 2
+    if v.h.after[5] && v.project(5, 1) { left -= 1 }
+    if v.h.after[6] && v.project(6, 1) { left -= 1 }
+    if v.h.after[7] && left > 0 && v.project(7, 1) { left -= 1 }
+    if left > 0 { let _ = v.project(2, -1) }
+}
+
+/// Goes on with the motion of one of the pictures this one is made from: clause 7.9.2. `way` is 1 for one that shows later.
+@overflow(wrap)
+priv fn Av1.project(mut v: Av1, from: u64, way: i64) -> bool {
+    let i = v.slots[v.h.refs[from]]
+    if i == NO_PICTURE { return false }
+    let flow = std.mem.take(mut v.flow)
+    let k: view Kept1 = v.kept[i]
+    let is_fit = k.rows == v.rows && k.cols == v.cols && !k.h.is_intra && !k.past.is_empty()
+    if is_fit {
+        let order = v.h.orders[from]
+        let far = v.q.distance(order, v.h.order)
+        // By the picture that something came from: over how many pictures it moved, or 0 if that doesn't count.
+        let over = [0i32; 8]
+        for r in 1..8u64 {
+            let n = v.q.distance(order, k.h.orders[r])
+            over[r] = if far.abs() <= 31 && n > 0 && n <= 31 { n } else { 0 }
+        }
+        let (wide, high) = ((v.cols / 2).to_i32(), (v.rows / 2).to_i32())
+        // Many in a row are the same.
+        let (last, dy, dx) = (Past { by: STILL, from: 0 }, 0i32, 0i32)
+        for y in 0..high {
+            let (from, up, down) = (k.past.view_of()[(y * wide).to_u64()..(y * wide + wide).to_u64()], y & -8, std.num.min((y & -8) + 8, high))
+            for x in 0..wide {
+                let p = from[x.to_u64()]
+                if p.from == 0 { continue }
+                let n = over[p.from]
+                if n == 0 { continue }
+                if p.by != last.by || p.from != last.from {
+                    let m = drawn_out(p.by, share_of(far * way.to_i32(), n))
+                    // Whole squares of 8.
+                    dy = way.to_i32() * (m.y / 64).to_i32()
+                    dx = way.to_i32() * (m.x / 64).to_i32()
+                    last = p
+                }
+                // `project`: no other row of squares of 64, and at the most one more of these to the side.
+                let (to_y, to_x, left) = (y + dy, x + dx, (x & -8) - 8)
+                if to_y < up || to_y >= down || to_x < left || to_x < 0 || to_x >= left + 24 || to_x >= wide { continue }
+                flow[(to_y * wide + to_x).to_u64()] = Flow { by: p.by, over: n.to_u8() }
+            }
+        }
+    }
+    v.flow = move flow
+    is_fit
+}

@@ -1,41 +1,30 @@
-# Virtual desktops: somebody has the browser on the first one and clicks a link in another program on the second one. Where does the page open? And where are the windows after a restart?
-mkdir out -Force | Out-Null
+# Emoji by letter (pixels): the released build (old/) and the new one (next/). Are all 3,782 emoji the same, point by point; what does a page with one smile take while it paints and at rest; and how long does an emoji take that a script puts in later.
+mkdir out, one, two -Force | Out-Null
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms
 Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
-Add-Type @"
-using System; using System.Collections.Generic; using System.Runtime.InteropServices; using System.Text;
-[ComImport, Guid("a5cd92ff-29be-454c-8d04-d82879fb3f1b"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)] interface IDesks { [PreserveSig] int IsHere(IntPtr w, out int here); [PreserveSig] int Which(IntPtr w, out Guid id); [PreserveSig] int Move(IntPtr w, ref Guid id); }
-public static class D {
-  delegate bool Each(IntPtr w, IntPtr a); [DllImport("user32")] static extern bool EnumWindows(Each f, IntPtr a); [DllImport("user32")] static extern bool IsWindowVisible(IntPtr w); [DllImport("user32")] static extern bool IsIconic(IntPtr w);
-  [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr w, StringBuilder s, int n); [DllImport("user32")] static extern uint GetWindowThreadProcessId(IntPtr w, out uint p); [DllImport("user32")] static extern IntPtr GetForegroundWindow();
-  [DllImport("user32", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowW(string k, string t); [DllImport("user32")] static extern bool ShowWindow(IntPtr w, int how); [DllImport("dwmapi")] static extern int DwmGetWindowAttribute(IntPtr w, int a, out int v, int n);
-  public static void Hide() { foreach (var k in new[] { "CASCADIA_HOSTING_WINDOW_CLASS", "ConsoleWindowClass" }) { var t = FindWindowW(k, null); if (t != IntPtr.Zero) ShowWindow(t, 6); } }
-  static IDesks desks = (IDesks)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("aa509086-5ca9-4c25-8f95-589d3c07b48a"))); static List<Guid> known = new List<Guid>();
-  // All windows of these programs: on which desktop, whether that is the one that shows, and which is in front.
-  public static string All(string programs) { var s = ""; var names = new HashSet<string>(programs.Split(' ')); EnumWindows((w, a) => { uint p; GetWindowThreadProcessId(w, out p); string n; try { n = System.Diagnostics.Process.GetProcessById((int)p).ProcessName.ToLower(); } catch { return true; }
-      if (!IsWindowVisible(w) || !names.Contains(n)) return true; var t = new StringBuilder(200); GetWindowTextW(w, t, 200); if (t.Length == 0) return true; int here; Guid id; int bad = desks.IsHere(w, out here), worse = desks.Which(w, out id); int cloaked; DwmGetWindowAttribute(w, 14, out cloaked, 4);
-      if (worse == 0 && id != Guid.Empty && !known.Contains(id)) known.Add(id);
-      s += "\n      " + n + " '" + t + "': desktop " + (worse == 0 ? (known.IndexOf(id) + 1).ToString() : "? " + worse.ToString("x")) + (bad == 0 ? here != 0 ? ", the one that shows" : ", not the one that shows" : ", bad " + bad.ToString("x")) + (cloaked != 0 ? ", cloaked " + cloaked : "") + (IsIconic(w) ? ", put away" : "") + (GetForegroundWindow() == w ? ", IN FRONT" : ""); return true; }, IntPtr.Zero); return s; } }
+Add-Type -ReferencedAssemblies System.Drawing @"
+using System; using System.Collections.Generic; using System.Drawing; using System.Drawing.Imaging; using System.Runtime.InteropServices; using System.Diagnostics; using System.Linq;
+public static class E { [DllImport("user32", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowW(string k, string t); [DllImport("user32")] static extern bool ShowWindow(IntPtr w, int how); public static void Hide() { foreach (var k in new[] { "CASCADIA_HOSTING_WINDOW_CLASS", "ConsoleWindowClass" }) { var t = FindWindowW(k, null); if (t != IntPtr.Zero) ShowWindow(t, 6); } }
+  static int[] Pixels(Bitmap b) { var d = b.LockBits(new Rectangle(0, 0, b.Width, b.Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb); var p = new int[b.Width * b.Height]; Marshal.Copy(d.Scan0, p, 0, p.Length); b.UnlockBits(d); return p; }
+  /// How many points of two pictures differ, by how much at the most, and in which boxes of 32 (the page has 70 beside each other from 8 on).
+  public static string Compare(string f, string g) { using (var a = new Bitmap(f)) using (var b = new Bitmap(g)) { if (a.Size != b.Size) return "sizes " + a.Size + " and " + b.Size; var p = Pixels(a); var q = Pixels(b); int n = 0, most = 0; var boxes = new Dictionary<int, int>(); for (int i = 0; i < p.Length; i++) if (p[i] != q[i]) { n++; for (int s = 0; s < 24; s += 8) most = Math.Max(most, Math.Abs((p[i] >> s & 255) - (q[i] >> s & 255))); int box = (i / a.Width - 8) / 32 * 70 + (i % a.Width - 8) / 32; int c; boxes.TryGetValue(box, out c); boxes[box] = c + 1; }
+      return a.Width + "x" + a.Height + ": " + n + " points differ, by " + most + " at the most, in " + boxes.Count + " emoji" + (n > 0 ? ": " + string.Join(" ", boxes.OrderByDescending(x => x.Value).Take(25).Select(x => x.Key + ":" + x.Value)) : ""); } }
+  /// How many ms until there are colours in that part of the screen, or none any more.
+  public static double Until(int x, int y, int w, int h, bool colours, Action begin) { using (var b = new Bitmap(w, h, PixelFormat.Format32bppArgb)) using (var g = Graphics.FromImage(b)) { begin(); var t = Stopwatch.StartNew(); while (t.ElapsedMilliseconds < 4000) { g.CopyFromScreen(x, y, 0, 0, b.Size); int n = 0; foreach (var c in Pixels(b)) { int r = c >> 16 & 255, m = c >> 8 & 255, l = c & 255; if (Math.Max(r, Math.Max(m, l)) - Math.Min(r, Math.Min(m, l)) > 50) n++; } if (n > 200 == colours) return t.Elapsed.TotalMilliseconds; } return -1; } }
+}
 "@
 [Hands]::Sharp(); function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }
-$log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding utf8; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2; [D]::Hide()
-$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if ($zip) { & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; "ours: $(.\hemo.exe --version)" }
-$others = @{ edge = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"; chrome = "$env:ProgramFiles\Google\Chrome\Application\chrome.exe" }; $here = "$PWD"
-function start-one($who, $n, $more) { $url = "http://127.0.0.1:8765/desks.html?who=$who&n=$n"; if ($others[$who]) { Start-Process $others[$who] "--user-data-dir=$env:TEMP\desks-$who --no-first-run --no-default-browser-check --hide-crash-restore-bubble $more $(if ($n) { $url })" } else { Start-Process .\hemo.exe $(if ($n) { $url } else { '--window' }) -WindowStyle Normal } }
-# As the shell opens a link for a program that the user is in: by the box of Win+R, which has the keyboard then.
-function link($who, $n) { $url = "http://127.0.0.1:8765/desks.html?who=$who&n=$n"; $line = if ($others[$who]) { "`"$($others[$who])`" --user-data-dir=$env:TEMP\desks-$who `"$url`"" } else { "`"$here\hemo.exe`" `"$url`"" }
-    [System.Windows.Forms.Clipboard]::SetText($line); hands key win+r wait 1500 key ctrl+a key ctrl+v wait 500 key enter wait 6000 }
-function say($what) { "   $what$([D]::All('hemo msedge chrome notepad'))" }
-foreach ($who in $(if ($env:ONLY) { -split $env:ONLY } else { 'chrome', 'ours', 'edge' })) {
-    if ($who -eq 'ours' -and !$zip) { continue }
-    "=== $who"; [D]::Hide(); start-one $who 1; Start-Sleep 8; say 'one window, one desktop'
-    hands key win+ctrl+d wait 2500; Start-Process notepad; Start-Sleep 4; say 'a second desktop with a notepad'
-    link $who 2; say 'a link of another program there'; [Hands]::Shot("$PWD\out\$who-2.png")
-    hands key win+ctrl+left wait 2500; say 'back on the first desktop'
-    link $who 3; say 'a link of another program there'; [Hands]::Shot("$PWD\out\$who-3.png")
-    hands key win+ctrl+right wait 2500; say 'on the second desktop'
-    link $who 4; say 'a link of another program there'
-    "   the browser ends and starts again on the second desktop"; Get-Process $(@{ edge = 'msedge'; chrome = 'chrome'; ours = 'hemo' }[$who]) -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2; [D]::Hide(); hands click 5 5 key win+ctrl+right wait 2500; say 'without it'; start-one $who $null '--restore-last-session'; Start-Sleep 9; say 'after that'; [Hands]::Shot("$PWD\out\$who-4.png")
-    Get-Process hemo, msedge, chrome, notepad -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1; [D]::Hide(); hands click 5 5 key win+ctrl+f4 wait 2500
-}
-Get-Content $log | Where-Object { $_ -match '^### \d' }; Stop-Process $server -Force; exit 0
+$log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding utf8; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2; [E]::Hide()
+foreach ($x in @('old', 'one'), @('next', 'two')) { $zip = Get-ChildItem $x[0] -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if ($zip) { & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C $x[1] hemo.exe; "$($x[1]) ($($x[0])/): $(& ".\$($x[1])\hemo.exe" --version)" } }
+$here = 'http://127.0.0.1:8765'
+foreach ($x in 'one', 'two') { $t = Get-Date; $said = & ".\$x\hemo.exe" --session "e$x" --once open "$here/px-emoji.html" then screenshot "$PWD\out\all-$x.png" full 2>&1 | Out-String; "$x`: all emoji after $([int]((Get-Date) - $t).TotalMilliseconds) ms, $((Get-Item "$PWD\out\all-$x.png" -ErrorAction SilentlyContinue).Length) bytes $(if ($LASTEXITCODE) { $said })" }
+if ((Test-Path out\all-one.png) -and (Test-Path out\all-two.png)) { "all emoji: $([E]::Compare("$PWD\out\all-one.png", "$PWD\out\all-two.png"))" }
+function pages { @(Get-CimInstance Win32_Process -Filter "Name='hemo.exe'" | Where-Object { $_.CommandLine -match '--page' } | Sort-Object CreationDate) }
+foreach ($x in 'one', 'two', 'one', 'two') { $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\emoji-$(Get-Random)"; mkdir $env:LOCALAPPDATA | Out-Null; Start-Process ".\$x\hemo.exe" "$here/px-smile.html"; $env:LOCALAPPDATA = $was
+  $most = @{}; $t = Get-Date; while (((Get-Date) - $t).TotalSeconds -lt 6) { $k = 0; foreach ($p in Get-Process hemo -ErrorAction SilentlyContinue | Sort-Object StartTime) { $mb = $p.PrivateMemorySize64 / 1MB; if ($mb -gt [double]$most[$p.Id]) { $most[$p.Id] = $mb } } }
+  [E]::Hide(); [Hands]::Restore(); try { hands move 400 400; foreach ($i in 1..12) { hands wheel 0 -120 wait 60; foreach ($p in Get-Process hemo -ErrorAction SilentlyContinue) { $mb = $p.PrivateMemorySize64 / 1MB; if ($mb -gt [double]$most[$p.Id]) { $most[$p.Id] = $mb } } } } catch { "hands: $_" }
+  Start-Sleep 14; "$x, one smile, private MB, the interface, the page, the one in reserve: at the most $((pages | ForEach-Object { [int]$most[[int]$_.ProcessId] }) -join ' ' ), at rest $((pages | ForEach-Object { [int]($_.PrivatePageCount / 1MB) }) -join ' ')"; if ($x -eq 'two') { [Hands]::Shot("$PWD\out\smile.png") }; Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1 }
+foreach ($x in 'one', 'two', 'one', 'two') { $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\emoji-$(Get-Random)"; mkdir $env:LOCALAPPDATA | Out-Null; Start-Process ".\$x\hemo.exe" "$here/late.html"; $env:LOCALAPPDATA = $was; Start-Sleep 5; [E]::Hide(); [Hands]::Restore(); Start-Sleep 1; $r = [Hands]::Place(); hands click 500 400 wait 300
+  $all = foreach ($i in 1..20) { $ms = [E]::Until($r.X + 60, $r.Y + 141, 200, 180, $true, [Action]{ hands key f8 }); if ($i -in 1, 6) { [Hands]::Shot("$PWD\out\late-$x-$i.png") }; Start-Sleep -Milliseconds 200; $null = [E]::Until($r.X + 60, $r.Y + 141, 200, 180, $false, [Action]{ hands key f8 }); Start-Sleep -Milliseconds 300; [int]$ms }
+  "$x, an emoji put in later, ms after the key: $($all -join ' '); median $(($all | Sort-Object)[10])"; Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1 }
+Stop-Process $server -Force; exit 0

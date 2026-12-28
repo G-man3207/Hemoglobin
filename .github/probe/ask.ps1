@@ -1,29 +1,27 @@
-# How many pictures of a list that scrolls and grows are torn, how even the steps are, beat by beat, and what each picture costs, on screens with real beats that pretend (only Windows 2022 can do that): each
-$env:ONLY = 'cost=0&large 1920x1080@60*150,1920x1080@60*175'
-# picture as the compositor made it (eye.c), the old build (old/), the new one (next/) and Edge. ONLY='QUERY SCREENS': the query is for seams.html ('x' for none, 'cost=0' without scripts that compute for 25 ms
-# with each new row, 'still' rows keep their height, 'large' the windows fill the screen: 'cost=0&large'), the screens as 1280x720@60,1920x1080@60*150 (at 150 %), or 144+60: two of them, the windows on the second.
-$s = Get-Content .github\probe\roll.ps1 -Raw; Invoke-Expression $s.Substring(0, $s.IndexOf('foreach ($size in $sizes) {'))
-$page = "http://127.0.0.1:8765/seams.html$(if ($url -ne 'x') { "?$url" })"; $is_large = $url -match 'large'
-$s = (Get-Content .github\probe\seams.ps1 -Raw) -replace 'Add-Type -Path .*'; Invoke-Expression $s.Substring(0, $s.IndexOf("foreach (`$x in 'one', 'two', 'two', 'one')"))
-$vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
-cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && cl /nologo /O2 .\.github\probe\eye.c /Feeye.exe" | Select-String 'error|warning'
-[Seams]::Eye = "$PWD\eye.exe"; $left = 0
-if ($sizes -match '\+') { $left = 1280; Invoke-Expression "function pretended { $(${function:pretended}.ToString() -replace 'Set-Content C:', '$xml = $xml -replace ''<count>1</count>'', ''<count>2</count>''; Set-Content C:') }"; pretended; $both = @([regex]::Matches([Roll]::Devices(), '\\\\\.\\DISPLAY\d+(?= Virtual)') | ForEach-Object Value) }
-[Seams]::Left = $left
-# The window as large as it is asked for, and on the right screen.
-function put_window($kind) { $w = [Roll]::Find($kind); if ($left) { $null = [Roll]::MoveWindow($w, $left + 20, 10, 980, 660, $true) }; if ($is_large) { $null = [Roll]::ShowWindow($w, 3) }; Start-Sleep 1 }
-foreach ($size in $sizes) {
-  $where, $percent = $size -split '\*'; [Hands]::Scale(0)
-  if ($left) { $first, $rate = $where -split '\+'; "=== $size`: $([Roll]::Put($both[0], 0, 0, 1280, 720, [int]$first, $true)), $([Roll]::Put($both[1], 1280, 0, 1280, 720, [int]$rate, $false)), now $([Roll]::Devices())" }
-  else {
-    $part, $rate = $where -split '@'; $wide, $high = $part -split 'x' | ForEach-Object { [int]$_ }; if ($rate -and -not $has_one) { $has_one = $true; pretended }
-    "=== $size`: $([Roll]::Put([Roll]::First(), 0, 0, $wide, $high, [int]$rate, $false)), now $([Roll]::Devices())"
-  }
-  [Seams]::Hz = if ($rate) { [int]$rate } else { 64 }; Start-Sleep 3; if ($percent) { [Hands]::Scale([array]::IndexOf(@('100', '125', '150', '175', '200', '225'), $percent)); Start-Sleep 3 }
-  foreach ($x in 'one', 'two', 'one', 'two') { if (-not (Test-Path ".\$x\hemo.exe")) { continue }
-    $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\glass-$(Get-Random)"; mkdir $env:LOCALAPPDATA | Out-Null; Start-Process ".\$x\hemo.exe" $page; $env:LOCALAPPDATA = $was; Start-Sleep 5; [Hands]::Restore(); put_window 'Hemoglobin'; rounds $x $false
-    Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 }
-  Start-Process 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' "--user-data-dir=$env:TEMP\glass-edge", '--no-first-run', '--no-default-browser-check', '--window-size=960,680', '--window-position=20,20', $page; Start-Sleep 9; put_window 'Chrome_WidgetWin_1'; rounds 'Edge' $false
-  Get-Process msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2
-}
+# Windows 11 on ARM (ON=windows-11-arm), whose emulator runs our program for Intel: does the website's line install it, does it start, how quick is it beside Edge, which is made for that processor, and what does it take.
+mkdir out -Force | Out-Null
+Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
+[Hands]::Sharp(); $n = 0
+function shot($name) { $script:n++; [Hands]::Shot("$PWD\out\$('{0:00}' -f $script:n)-$name.png") }
+function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }
+$os = Get-CimInstance Win32_OperatingSystem; $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+"$($os.Caption) $($os.Version).$((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').UBR), $($os.OSArchitecture), $($cpu.Name) x $env:NUMBER_OF_PROCESSORS, this shell $env:PROCESSOR_ARCHITECTURE, $([int]($os.TotalVisibleMemorySize / 1MB)) GB"
+$log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding utf8
+$server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 3
+'--- the line of the website'; $t = Get-Date
+try { irm https://raw.githubusercontent.com/G-man3207/Hemoglobin/main/install.ps1 | iex } catch { "it says: $_" }; "  after $([int]((Get-Date) - $t).TotalSeconds) s"
+$hemo = "$env:LOCALAPPDATA\Programs\Hemoglobin\hemo.exe"
+if (-not (Test-Path $hemo)) { $zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; $hemo = "$PWD\hemo.exe" }
+'--- without a window'; foreach ($i in 1..3) { $t = Get-Date; $said = & $hemo --version 2>&1; "  $said after $([int]((Get-Date) - $t).TotalMilliseconds) ms, status $LASTEXITCODE" }
+foreach ($url in 'data:text/html,<h1>hello</h1>', 'https://example.com/', 'https://en.wikipedia.org/wiki/Stockholm') { $t = Get-Date; $said = (& $hemo --once open $url 2>&1 | Out-String) -split "`n" | Select-Object -First 3; "  $url after $([int]((Get-Date) - $t).TotalMilliseconds) ms: $(($said -join ' | ') -replace '\s+', ' ')" }
+'--- a window'; $exe = $hemo -replace 'hemo.exe$', 'Hemoglobin.exe'; if (-not (Test-Path $exe)) { $exe = $hemo }
+foreach ($i in 1..3) { $t = Get-Date; Start-Process $exe 'https://en.wikipedia.org/wiki/Stockholm'; foreach ($k in 1..1000) { if ([Hands]::Find('Hemoglobin')) { break }; Start-Sleep -Milliseconds 10 }; "  its window after $([int]((Get-Date) - $t).TotalMilliseconds) ms"
+  foreach ($k in 1..300) { if ([Hands]::Title() -match 'Stockholm') { break }; Start-Sleep -Milliseconds 50 }; "  its title after $([int]((Get-Date) - $t).TotalMilliseconds) ms: $([Hands]::Title())"; Start-Sleep 4; shot "wikipedia-$i"
+  if ($i -lt 3) { Get-Process hemo, Hemoglobin -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1 } }
+"  $((Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^(hemo|Hemoglobin)\.exe' } | ForEach-Object { "$(if ($_.CommandLine -match '--(page|user32)') { $Matches[1] } else { 'browser' }) $([int]($_.PrivatePageCount / 1MB)) MB" }) -join ', ')"
+hands key ctrl+t wait 800 type 'http://127.0.0.1:8765/speed.html?who=ours' key enter wait 25000; shot speed; Get-Process hemo, Hemoglobin -ErrorAction SilentlyContinue | Stop-Process -Force
+$edge = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"; "Edge $((Get-Item $edge).VersionInfo.ProductVersion)"; Start-Process $edge "--user-data-dir=$env:TEMP\arm-edge", '--no-first-run', '--no-default-browser-check', 'http://127.0.0.1:8765/speed.html?who=edge'; Start-Sleep 15
+Get-Content $log | Where-Object { $_ -match '^###' } | ForEach-Object { "  $_" }; Get-Process msedge -ErrorAction SilentlyContinue | Stop-Process -Force
+'--- Speedometer'; foreach ($i in 1..2) { $said = & $hemo --session "arm$i" --once open 'https://browserbench.org/Speedometer3.1/?iterationCount=3&startAutomatically' then wait 'script=benchmarkClient._hasResults' 400000 then eval 'document.getElementById(`"result-number`").textContent' 2>&1 | Select-Object -Last 1; "  $said" }
 Stop-Process $server -Force; exit 0

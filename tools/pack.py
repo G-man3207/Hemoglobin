@@ -79,6 +79,9 @@ def built(folder):
     if not MAC:
         options['BLOOD_CC'] = str(clang_for_windows(folder) if WINDOWS else clang_for_all(folder))
     subprocess.run(['blood', 'build', 'hemo.main', '--lto', 'thin', *trained(folder), '-o', hemo], check=True, cwd=HERE, env={**os.environ, **options})
+    if WINDOWS:
+        said = open(os.path.join(tempfile.gettempdir(), 'clang-said.txt'), encoding='utf-8', errors='replace').read().split('\n')
+        print(len(said), 'calls of clang,', sum('-emit-llvm' in x for x in said), 'with a first step'); print('\n'.join(x for x in said if '-c ' not in x)[:6000]); print('\n'.join([x for x in said if '-c ' in x][:4]), flush=True)
     return hemo
 
 
@@ -100,6 +103,7 @@ def clang_for_windows(folder):
     source, clang = folder / 'clang.c', folder / 'clang.exe'
     source.write_text(r'''
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <windows.h>
 static int run(const char *more, const char *out, const char *words, const char *in) {
@@ -110,6 +114,7 @@ static int run(const char *more, const char *out, const char *words, const char 
     snprintf(line, sizeof line, "\"%s\" %s%s%s%s", CLANG, more, out, words, in);
     GetStartupInfoA(&how);
     if (!CreateProcessA(CLANG, line, 0, 0, 1, 0, 0, 0, &how, &it)) return 1;
+    { char name[600]; GetTempPathA(500, name); strcat(name, "clang-said.txt"); FILE *f = fopen(name, "ab"); if (f) { fprintf(f, "%.700s\\n", line); fclose(f); } }
     WaitForSingleObject(it.hProcess, INFINITE);
     GetExitCodeProcess(it.hProcess, &code);
     return code;
@@ -124,6 +129,7 @@ int main(int count, char **all) {
     words += *words == '"' ? strcspn(words + 1, "\"") + 2 : strcspn(words, " ");
     if (!strstr(words, "-flto=thin")) return run("", "", words, "");
     if (!strstr(in, ".ll")) return run("-Wl,-mllvm:-pgso-cold-code-only", "", words, "");
+    { FILE *f = fopen(in, "rb"); fseek(f, 0, SEEK_END); long n = ftell(f); rewind(f); char *text = calloc(n + 1, 1); fread(text, 1, n, f); fclose(f); if (!strstr(text, " x i16>")) return run("", "", words, ""); }
     for (int i = 1; i < count; i++) if (!strcmp(all[i], "-o")) out = all[i + 1];
     snprintf(between, sizeof between, "%s.bc", out);
     strcpy(again, words);

@@ -1,11 +1,16 @@
-# The public line, as people type it.
-mkdir out -Force | Out-Null
-irm https://raw.githubusercontent.com/G-man3207/Hemoglobin/main/install.ps1 | iex
-"--- hemo by its name:"
-hemo --version
-hemo open https://example.com/
-hemo quit
-Get-ChildItem $env:LOCALAPPDATA\Programs\Hemoglobin | Format-Table Name, Length | Out-String
-"--- once more, over it:"
-irm https://raw.githubusercontent.com/G-man3207/Hemoglobin/main/install.ps1 | iex
+# How much of the cage of a page process the emulator of Windows on ARM can live with: cage.c (ON=windows-11-arm; elsewhere it shows what is right). Then what Windows wrote down about accesses it refused.
+$os = Get-CimInstance Win32_OperatingSystem; "$($os.Caption) $($os.Version), $((Get-CimInstance Win32_Processor | Select-Object -First 1).Name)"; mkdir out -Force | Out-Null
+$arm = $env:PROCESSOR_ARCHITECTURE -eq 'ARM64' -or $env:PROCESSOR_ARCHITEW6432 -eq 'ARM64'; "this shell is $env:PROCESSOR_ARCHITECTURE"
+if ($arm) {
+  '--- the emulator'; Get-Service XtaCache -ErrorAction SilentlyContinue | Format-Table Name, Status, StartType -AutoSize | Out-String | ForEach-Object Trim
+  Get-ChildItem C:\Windows\System32\xta*.dll, C:\Windows\System32\wow64*.dll -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Name) $($_.VersionInfo.FileVersion)"; ((icacls $_.FullName) -match 'APPLICATION PACKAGES') | ForEach-Object { "    $($_.Trim())" } }
+  icacls C:\Windows\XtaCache 2>&1 | Select-Object -First 8; reg query 'HKLM\SOFTWARE\Microsoft\Wow64' /s 2>&1 | Select-Object -First 60 }
+$vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+foreach ($for in $(if ($arm) { 'arm64_amd64', 'arm64' } else { 'amd64' })) { cmd /c "`"$vs\VC\Auxiliary\Build\vcvarsall.bat`" $for >nul && cl /nologo /O2 /guard:cf .\.github\probe\cage.c /Fecage-$for.exe /link /guard:cf /DYNAMICBASE /HIGHENTROPYVA shell32.lib" | Select-String 'error|warning' }
+if ($arm) { logman start learn -p '{A68CA8B7-004F-D7B6-A698-07E2DE0F1F5D}' 0xffffffffffffffff 0xff -o "$PWD\out\learn.etl" -ets | Select-Object -Last 1 }
+foreach ($for in $(if ($arm) { 'arm64_amd64', 'arm64' } else { 'amd64' })) { icacls ".\cage-$for.exe" /grant '*S-1-15-2-1:(RX)' '*S-1-15-2-2:(RX)' | Out-Null; "=== $for"; & ".\cage-$for.exe" }
+if ($arm) { logman stop learn -ets | Select-Object -Last 1; tracerpt "$PWD\out\learn.etl" -o "$PWD\out\learn.xml" -of XML -y | Select-Object -Last 2; $t = Get-Content out\learn.xml -Raw; "events: $(([regex]'<Event ').Matches($t).Count)"
+  $seen = @{}; foreach ($m in [regex]::Matches($t, '(?s)<Event .*?</Event>')) { $d = [regex]::Matches($m.Value, '<Data Name="([^"]*)">([^<]*)</Data>') | ForEach-Object { "$($_.Groups[1].Value)=$($_.Groups[2].Value.Trim())" }; $l = ($d | Where-Object { $_ -notmatch 'ProcessId|ThreadId|Time' }) -join ', '; if ($l -match 'cage|Object') { $seen[$l] = 1 + $seen[$l] } }; $seen.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 60 | ForEach-Object { "  $($_.Value) x $($_.Key.Substring(0, [Math]::Min(500, $_.Key.Length)))" }
+  try { Invoke-WebRequest https://download.sysinternals.com/files/ProcessMonitor.zip -OutFile pm.zip; Expand-Archive pm.zip pm -Force; $pm = Get-ChildItem pm\Procmon64a.exe; Start-Process $pm '/AcceptEula', '/Quiet', '/Minimized', '/BackingFile', "$PWD\pm\log.pml"; Start-Sleep 12; & '.\cage-arm64_amd64.exe' | Select-Object -First 4; Start-Sleep 2; Start-Process $pm '/Terminate' -Wait; Start-Process $pm '/AcceptEula', '/OpenLog', "$PWD\pm\log.pml", '/SaveAs', "$PWD\pm\log.csv" -Wait
+    $rows = Import-Csv pm\log.csv | Where-Object { $_.'Process Name' -like 'cage*' }; "Process Monitor: $($rows.Count) rows"; $rows | Group-Object PID | Select-Object -Skip 1 -First 3 | ForEach-Object { "  process $($_.Name), the last of $($_.Count)"; $_.Group | Select-Object -Last 45 | ForEach-Object { "    $($_.Operation) $($_.Path) $($_.Result) $($_.Detail -replace '\s+', ' ' | ForEach-Object { $_.Substring(0, [Math]::Min(120, $_.Length)) })" } } } catch { "Process Monitor: $_" } }
 exit 0

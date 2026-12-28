@@ -25,18 +25,37 @@ priv struct Unit {
 
 /// Parses and compiles a source, or takes over what another thread has made of it. Answers the number of its first `Code`.
 priv fn compile_unit(mut p: page.Page, move source: str, move unit: Unit, move made: Option<std.Box<Vm>> = .None) -> u32 fails { Throw } {
+    let terms = if unit.evaluated && p.vm.exec.running_source() is .Some(s) { p.vm.exec.sources[s].terms } else { unit.terms }
+    // A direct eval and the console compile against the particular scope around them.
+    // The instructions remember where to find global variables in their own realm.
+    let again: Repeatable = match unit.top {
+        .Script if !unit.around.is_some() && !unit.awaiting => .Script(p.vm.realm, source.len())
+        .Indirect => if unit.dynamic { .Dynamic(p.vm.realm, source.len()) } else { .Indirect(p.vm.realm, source.len()) }
+        _ => .Never
+    }
+    if again != .Never {
+        let i = p.vm.exec.sources.len()
+        while i > 0 {
+            i -= 1
+            let s: view Source = p.vm.exec.sources[i]
+            if s.again != again || s.line != unit.line || s.terms != terms || s.url != unit.url || s.base != unit.base { continue }
+            p.vm.exec.unpack(i)
+            if p.vm.exec.sources[i].text == source { return p.vm.exec.sources[i].before.codes.to_u32() }
+        }
+    }
     let before = p.vm.exec.extent()
     let size = p.vm.exec.code_size()
     if move made is .Some(from) {
         p.vm.take_over(from.take())
     } else if (try translate(mut p.vm, source, mut unit)) is .Err(e) {
-        fail syntax_error_at(mut p, e.message, source, unit, e.at)
+        fail syntax_error_at(mut p, e, source, unit)
     }
     p.vm.debt += source.len() + p.vm.exec.code_size() - size
-    let url = source_url(source) ?? unit.url.clone()
-    let terms = if unit.evaluated && p.vm.exec.running_source() is .Some(s) { p.vm.exec.sources[s].terms } else { unit.terms }
+    // Each tagged template site owns a distinct array, even in two identical scripts.
+    if p.vm.exec.templates.len() != before.templates { again = .Never }
+    let url = source_url(source, p.vm.exec.unit.source_url) ?? unit.url.clone()
     p.vm.exec.sources.push(Source {
-        text: move source, url: move url, line: unit.line, base: unit.base.clone(), terms, module: unit.module, evaluated: unit.evaluated, before, builtin: unit.top == .Builtin, lines: [],
+        text: move source, url: move url, line: unit.line, base: unit.base.clone(), terms, module: unit.module, evaluated: unit.evaluated, before, builtin: unit.top == .Builtin, again, lines: [],
     })
     before.codes.to_u32()
 }
@@ -83,34 +102,31 @@ priv fn translate(mut vm: Vm, source: str, mut unit: Unit) fails { SyntaxProblem
     vm.exec.handlers = std.mem.take(mut c.handlers)
     if c.problem != "" {
         vm.exec.cut(before)
-        fail SyntaxProblem { message: c.problem, at: 0 }
+        fail SyntaxProblem { message: c.problem, at: 0, source_url: a.source_url }
     }
     vm.exec.keys.append_copy(c.keys)
     for _ in 0..c.imported { vm.exec.imports.push((NO_OBJECT, 0)) }
-    vm.exec.unit = CompiledUnit { slots: c.slots, names: c.names, setup: c.first_code + c.setup, first_import: c.first_import }
+    vm.exec.unit = CompiledUnit { slots: c.slots, names: c.names, setup: c.first_code + c.setup, first_import: c.first_import, source_url: a.source_url }
     vm.exec.module_info = std.mem.take(mut a.module)
 }
 
 /// The address that `import()` in new text starts from: that of the script which made it.
 priv fn base_url(vm: Vm) -> str { if vm.exec.running_source() is .Some(s) { vm.exec.sources[s].base.clone() } else { "" } }
 
-/// The name that `//# sourceURL=` gives a source.
-priv fn source_url(source: str) -> Option<str> {
-    let from = source.len().saturating_sub(2000)
-    let tail = source[source.floor_char_boundary(from)..]
-    let at = tail.find("//# sourceURL=") ?? tail.len()
-    if at == tail.len() { return .None }
-    let rest = tail[(at + 14)..]
-    let end = rest.find("\n") ?? rest.len()
-    .Some(rest[..end].trim())
+/// Only the lexer knows whether `//# sourceURL=` is a comment or part of a string.
+priv fn source_url(source: str, span: Option<(u32, u32)>) -> Option<str> {
+    let .Some((from, end)) = span else { return .None }
+    if end <= from || end - from > 2000 || end.to_u64() > source.len() { return .None }
+    let name = source[from..end].trim()
+    if name == "" || name.contains(" ") || name.contains("\t") { .None } else { .Some(name) }
 }
 
 /// A SyntaxError whose stack starts where the source is wrong.
-priv fn syntax_error_at(mut p: page.Page, message: str, source: str, unit: Unit, at: u32) -> Throw {
-    let e = syntax_error(mut p, message)
-    let (line, column) = line_column(source, at)
+priv fn syntax_error_at(mut p: page.Page, problem: SyntaxProblem, source: str, unit: Unit) -> Throw {
+    let e = syntax_error(mut p, problem.message)
+    let (line, column) = line_column(source, problem.at)
     let frames = p.vm.text(p.vm.element(e.value.as_obj(), 0).as_str())
-    let url = source_url(source) ?? unit.url.clone()
+    let url = source_url(source, problem.source_url) ?? unit.url.clone()
     let place = p.vm.new_str("\n    at $url:${unit.line + line - 1}:$column$frames")
     p.vm.objs[e.value.index()].items = [place.value()]
     e
@@ -173,6 +189,16 @@ priv fn return_last(mut a: Ast) {
     }
 }
 
+/// What one realm has compiled is good for all, even if its text was packed in the meantime.
+priv fn Exec.builtin_code(mut x: Exec, url: str, source: str) -> Option<u32> {
+    for i in 0..x.sources.len() {
+        if !x.sources[i].builtin || x.sources[i].url != url { continue }
+        x.unpack(i)
+        if x.sources[i].text == source { return .Some(x.sources[i].before.codes.to_u32()) }
+    }
+    .None
+}
+
 /// Runs a script that is part of the engine. In it, `$.name(...)` calls the builtin that `helpers`
 /// or `core_helpers` has under that name, directly and out of reach for pages; `$.call(f, this,
 /// ...args)` calls any function. Its functions look like native code to pages.
@@ -187,10 +213,7 @@ pub fn try_builtin(mut p: page.Page, name: str, source: str, helpers: [(str, Nat
     // Most are loaded when a page first asks for what is in them, and that can be at the end of a recursion.
     let extra = std.mem.replace(mut p.vm.exec.extra, EXTRA)
     let r = try {
-        // What one realm has compiled is good for all.
-        let code = if p.vm.exec.sources.find_index({ s => s.builtin && s.url == url && s.text == source }) is .Some(i) {
-            p.vm.exec.sources[i].before.codes.to_u32()
-        } else {
+        let code = if p.vm.exec.builtin_code(url, source) is .Some(old) { old } else {
             let found: Map<u32, u32> = Map.new()
             for (word, f) in core_helpers() { p.vm.add_helper(mut found, word, f) }
             for (word, f) in helpers { p.vm.add_helper(mut found, word, f) }

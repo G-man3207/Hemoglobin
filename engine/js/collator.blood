@@ -86,8 +86,16 @@ priv fn order_value(x: Ordering) -> Value { Value.num(match x { .Less => -1.0, .
 /// `a.localeCompare(b, locales, options)`
 pub fn locale_compare(mut p: page.Page, a: Str, b: Str, locales: Value, options: Value) -> Value fails { Throw } {
     if locales.is_undefined() && options.is_undefined() { return order_value(collate(mut p.vm, a, b)) }
-    let c = collator_new(mut p, locales, options)?
-    order_value(p.vm.collate_with(a, b, c))
+    if !locales.is_str() || !options.is_undefined() {
+        let c = collator_new(mut p, locales, options)?
+        return order_value(p.vm.collate_with(a, b, c))
+    }
+    // Whoever sorts a list asks for the same language again and again.
+    let name = to_text(mut p, locales)?
+    let c = if p.vm.last_order is .Some((page, known, rules)) && page == p.vm.locale && known == name { rules.clone() } else { collator_new(mut p, locales, options)? }
+    let order = p.vm.collate_with(a, b, c)
+    p.vm.last_order = .Some((p.vm.locale.clone(), move name, move c))
+    order_value(order)
 }
 
 /// Orders strings as people of the page's locale expect: `a.localeCompare(b)`.
@@ -168,7 +176,11 @@ pub struct Sorting {
     script: (u32, u32, u32, u32)
     /// Where each of the Chinese characters from U+4E00 on stands in its order, starting with 1. 0: behind all of those.
     han: Vec<u16>
+    /// What characters weigh on their own, up to `LONERS`, once somebody asked: `Vm.single`.
+    singles: Vec<Weight>
 }
+
+impl std.Default for Sorting { fn default() -> Sorting { Sorting { tag: "", collation: "", letters: [], moves: false, script: (0, 0, 0, 0), han: [], singles: [] } } }
 
 /// A letter of up to three characters that stands elsewhere than in Unicode.
 @derive(Copy)
@@ -248,7 +260,7 @@ priv fn Sorting.of(tag: str, collation: str) -> Sorting {
     } else if language == "zh" { order = if is_sound { pinyin_order() } else { stroke_order() } }
     let han: Vec<u16> = Vec.filled(if order.is_empty() { 0 } else { 0x5200 }, 0)
     for i in 0..order.len() { if order[i] >= 0x4E00 && order[i] < 0xA000 { han[(order[i] - 0x4E00).to_u64()] = i.to_u16() + 1 } }
-    let s = Sorting { tag: tag.clone(), collation: collation.clone(), letters: [], moves: false, script: script_of(language), han }
+    let s = Sorting { tag: tag.clone(), collation: collation.clone(), letters: [], moves: false, script: script_of(language), han, singles: [] }
     s.read(table_value(OWN_LETTERS, if language is "nb" | "nn" { "no" } else if is_sound { "pinyin" } else { language }) ?? "")
     s.read(ALL_LETTERS)
     // A Turkish `I` is another letter than `i`.
@@ -380,8 +392,58 @@ pub fn Vm.collate_with(mut vm: Vm, a: Str, b: Str, c: Collator) -> Ordering {
     vm.sort_as(c.tag, c.collation)
     let plain = !c.numeric && !c.skips_punctuation && c.sensitivity == .Variant && c.case_first == .False && !vm.sorting.moves
     if plain && vm.strs[a.id].chars is .Ascii(x) && vm.strs[b.id].chars is .Ascii(y) { return collate_ascii(x, y) }
-    let x = vm.weights(a, c)
-    let y = vm.weights(b, c)
+    if !c.numeric && !c.skips_punctuation && vm.collate_singly(a, b, c) is .Some(x) { return x }
+    vm.collate_all(a, b, c)
+}
+
+/// The same for texts in which each character weighs something on its own, as in most of Europe. Nothing if there are others.
+fn Vm.collate_singly(mut vm: Vm, a: Str, b: Str, c: Collator) -> Option<Ordering> {
+    let (n, m) = (vm.str_len(a), vm.str_len(b))
+    let (flip, mask) = c.shapes()
+    let (by_accents, by_shape): (Ordering, Ordering) = (.Equal, .Equal)
+    for i in 0..std.num.max(n, m) {
+        // Behind its end a text weighs less than any other.
+        let x = if i < n { vm.single(vm.strs[a.id].chars.at(i), c) } else { NOTHING }
+        let y = if i < m { vm.single(vm.strs[b.id].chars.at(i), c) } else { NOTHING }
+        if x.letter == APART || y.letter == APART { return .None }
+        if x.letter != y.letter {
+            // An accent that follows can make another letter of it.
+            let is_open = i + 1 < n && vm.strs[a.id].chars.at(i + 1).to_u64() >= LONERS || i + 1 < m && vm.strs[b.id].chars.at(i + 1).to_u64() >= LONERS
+            return if is_open { .None } else { .Some(x.letter.cmp(y.letter)) }
+        }
+        if by_accents == .Equal { by_accents = x.accents.cmp(y.accents) }
+        if by_shape == .Equal { by_shape = ((x.shape ^ flip) & mask).cmp((y.shape ^ flip) & mask) }
+    }
+    if c.sensitivity is .Accent | .Variant && by_accents != .Equal { return .Some(by_accents) }
+    .Some(if c.sensitivity is .Case | .Variant { by_shape } else { .Equal })
+}
+
+priv const LONERS: u64 = 0x250
+priv const NOTHING: Weight = Weight { letter: 0, accents: 0, shape: 0 }
+/// `Weight.letter` of what goes together with its neighbours, or is more than one letter or none.
+priv const APART: u64 = std.u64.MAX
+
+/// What a character weighs on its own.
+priv fn Vm.single(mut vm: Vm, unit: u16, c: Collator) -> Weight {
+    let i = unit.to_u64()
+    if i >= LONERS { return Weight { letter: APART, ..NOTHING } }
+    if vm.sorting.singles.is_empty() { vm.sorting.singles = Vec.filled(LONERS, NOTHING) }
+    if vm.sorting.singles[i].letter != 0 { return vm.sorting.singles[i] }
+    let all = vm.weights([unit], Collator { skips_punctuation: false, numeric: false, ..c.clone() })
+    let lower: u32 = std.text.lower_char(std.text.Char(unit.to_u32()))
+    // Two letters in a row can be one in Hungarian: `ssz`.
+    let is_apart = all.len() != 1 || c.tag.starts_with("hu") || vm.sorting.letters.any({ x => x.len() > 1 && x.chars.0 == lower })
+    vm.sorting.singles[i] = if is_apart { Weight { letter: APART, ..NOTHING } } else { all[0] }
+    vm.sorting.singles[i]
+}
+
+/// What to turn in the shapes of letters, and which bits of them count. Turning the bit for capitals puts them first.
+priv fn Collator.shapes(c: Collator) -> (u32, u32) { (if c.case_first == .Upper { 2 } else { 0 }, if c.sensitivity == .Case { 2 } else { 3 }) }
+
+/// The same for all texts.
+fn Vm.collate_all(mut vm: Vm, a: Str, b: Str, c: Collator) -> Ordering {
+    let x = vm.weights(vm.composed(a), c)
+    let y = vm.weights(vm.composed(b), c)
     let n = std.num.min(x.len(), y.len())
     for i in 0..n { if x[i].letter != y[i].letter { return x[i].letter.cmp(y[i].letter) } }
     if x.len() != y.len() { return x.len().cmp(y.len()) }
@@ -389,9 +451,7 @@ pub fn Vm.collate_with(mut vm: Vm, a: Str, b: Str, c: Collator) -> Ordering {
         for i in 0..n { if x[i].accents != y[i].accents { return x[i].accents.cmp(y[i].accents) } }
     }
     if c.sensitivity is .Case | .Variant {
-        // Turning the bit for capitals puts them first.
-        let flip: u32 = if c.case_first == .Upper { 2 } else { 0 }
-        let mask: u32 = if c.sensitivity == .Case { 2 } else { 3 }
+        let (flip, mask) = c.shapes()
         for i in 0..n {
             let (s, t) = ((x[i].shape ^ flip) & mask, (y[i].shape ^ flip) & mask)
             if s != t { return s.cmp(t) }
@@ -423,9 +483,9 @@ priv fn collate_ascii(a: [u8], b: [u8]) -> Ordering {
     if i < a.len() { .Greater } else if k < b.len() { .Less } else { by_case }
 }
 
-priv fn Vm.weights(mut vm: Vm, s: Str, c: Collator) -> Vec<Weight> {
+/// What each letter of a composed text weighs.
+priv fn Vm.weights(mut vm: Vm, units: Vec<u16>, c: Collator) -> Vec<Weight> {
     let out: Vec<Weight> = []
-    let units = vm.composed(s)
     let (is_turkish, is_hungarian) = (c.tag.starts_with("tr"), c.tag.starts_with("hu"))
     // Each character, and the small letter for it.
     let text: Vec<(u32, u32)> = []

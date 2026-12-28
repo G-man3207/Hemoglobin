@@ -59,14 +59,14 @@ Say "Fill in that form behind my window, and show it to me when I have to sign."
 
 | | Hemoglobin | Chrome 158 |
 |---|---:|---:|
-| The program on the disk | 34 MB | 481 MB |
-| Start, read a page, end | 67 ms | 322 ms |
-| Memory with one page open | 39 MB | 333 MB |
-| Read a website of 597 pages in 4 tabs | 10.5 s | 26.3 s |
-| Most memory for that | 749 MB | 1,653 MB |
-| Speedometer 3.1, more is better | 17.1 | 26.3 |
+| The program on the disk | 36 MB | 481 MB |
+| Start, read a page, end | 74 ms | 405 ms |
+| Memory with one page open | 39 MB | 336 MB |
+| Read a website of 597 pages in 4 tabs | 15.8 s | 38.0 s |
+| Most memory for that | 745 MB | 1,655 MB |
+| Speedometer 3.1, more is better | 11.8 | 17.6 |
 
-Both ran without a window, driven by Puppeteer, one after the other on the same machine of GitHub: version 0.6.2, the middle of three runs for each number. `bench/browsers.mjs` does the same on yours. Chrome is ahead where scripts compute for long, since we have no JIT.
+Both ran without a window, driven by Puppeteer, one after the other on the same machine of GitHub: version 0.6.3, the middle of three runs for each number. Those machines differ, two of these three were slower ones, so compare the columns and not one version with another. `bench/browsers.mjs` does the same on yours. Chrome is ahead where scripts compute for long, since we have no JIT.
 
 We also visited 100 websites in turns, each with a new profile and all of its ads. The one in the middle shows its first content after 275 ms and is loaded after 1.03 seconds, and in Chrome 159 after 326 ms and 1.04 seconds.
 
@@ -95,8 +95,6 @@ Agents that looked for bugs hidden in three web apps found as many with `hemo mc
 An empty tab lists your bookmarks and where you often go, and after a start it can bring back the tabs of the last time. If others see your screen, "Show bookmarks and where I often go" in the settings turns that off. "Bookmarks" in the menu has all of them, and imports those of Safari, Chrome, Firefox and others. An empty tab is drawn by the window, so no website can open or read it, and so are the settings (`Ctrl+,`, or in the menu). PDF files open like pages, with their contents, the page number and buttons to save and print at the top, and what you print shows as sheets first. Forms in them can be filled in, printed and saved, so that other programs show what you wrote; scripts in such a file never run, so sums are yours to work out. Searches go to DuckDuckGo, or wherever you choose in the settings. There you can also have it offer words while you type, which is off at first: the search engine then hears what you type. What websites sent stays on the disk to have it at hand the next time, 256 MB at most, and goes with the history. A tab that you drag out of the strip gets a window of its own, or goes to the one where you let go of it. A private window (`hemo --private`) keeps nothing but downloads and bookmarks. As it starts, and every few hours, a window asks GitHub for the address of the newest release, without cookies. An empty tab and the menu say so if that is a newer version; the settings have a switch for it. "Update" there fetches it, puts it in the place of the old one and goes on with your tabs. The button at the front of the address says what a site keeps on your computer, and deletes it. A site that wants to show notifications or to see what you copied has to ask, and the same button takes that back, as do the settings, which list all sites with an answer of yours. A router or printer at home with a certificate of its own can be opened anyway, if you say so. Files and text from other programs can be dropped on pages, and the middle button pastes what was selected last. Input methods for Chinese, Japanese and Korean work through IBus or Fcitx. The window speaks both Wayland and X11 by itself: under Wayland it is sharp at any scale, also when it moves to another screen; `HEMO_X11=1` takes the X server all the same. The strip of tabs is its title bar and has the buttons where the desktop has them, but not where the desktop lays the windows out itself, as sway and i3 do. Where only a proxy leads out, `https_proxy`, `http_proxy`, `all_proxy` and `no_proxy` say which, as for curl: HTTP or SOCKS 5.
 
 If the environment names no proxy, Hemoglobin follows the settings of Windows, macOS, GNOME or Plasma. On Linux the desktop portal can also choose a proxy by script. When an HTTP proxy asks you to sign in with a name and a password (Basic), the window names the proxy and remembers your answer only until you quit. The connection to the proxy itself is not encrypted.
-
-On Windows, servers and proxies of your company can hear from Windows who you are (Kerberos and NTLM), and nobody asks you: proxies that the settings of Windows name, and websites that Windows counts as local intranet. Those that count only by a rule, such as every name without a dot, also have to be in a private network, and this computer in that of your company. Others you add in the internet options, under "Security", "Local intranet", "Sites". Private windows and agents tell no website. Everywhere else the window asks you for a name and a password, and the password stays in this computer.
 
 <a href="https://www.hemoglobin.io/#side"><img src="docs/assets/side.webp" alt="The Hemoglobin window with its tabs at the side: a favourite, a pinned tab and the tabs of today beside an article about salt marshes. At the bottom an agent that works at a tea shop asks: All filled in. Please check it, and pay. Below that are the buttons Not now and Show."></a>
 
@@ -132,7 +130,7 @@ Screen readers such as Orca read the pages and the window itself, over AT-SPI. N
 
 `F7` puts a caret in the page. Move it with the arrows, `Home`, `End`, `Page Up` and `Page Down`. Hold `Shift` as you go to select text. `Enter` opens the link at the caret. `F7` again turns it off. The first time it asks, and your profile remembers the choice.
 
-`F6` leads from the page to its address, on to the tabs, and back. Move between the tabs with the left and right arrows, or up and down at the side. `Enter` goes to one, `Shift+F10` opens its menu, and `Escape` goes back.
+`F6` leads from the page to its address, on to the tabs, and back. While a website waits for an answer, such as whether it may know where you are, it leads there first; the page goes on meanwhile. Move between the tabs with the left and right arrows, or up and down at the side. `Enter` goes to one, `Shift+F10` opens its menu, and `Escape` goes back.
 
 `Ctrl+L` address, `Ctrl+T` new tab, `Ctrl+W` close, `Ctrl+Shift+T` open it again, `Ctrl+N` new window, `Ctrl+Shift+N` private window, `Ctrl+F` find, `Ctrl+D` bookmark, `Ctrl+Shift+O` all bookmarks, `Ctrl+Shift+B` a bar of them, `Ctrl` with `+` and `-` zoom, `Alt+Left` back, `F5` reload, `F11` full screen, `Ctrl+P` print, `Ctrl+S` save, `Ctrl+Alt+S` a picture of the page, `Ctrl+Shift+S` tabs at the side, `Ctrl+O` open a file, `Ctrl+H` history, `Ctrl+J` downloads, `Ctrl+Shift+Delete` clear history and data, `Ctrl+,` settings, `F12` developer tools.
 

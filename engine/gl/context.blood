@@ -46,7 +46,10 @@ fn Shelf.add<T>(mut s: Shelf<T>, move x: T) -> u32 {
 pub enum Thing { Buffer, Texture, Framebuffer, Renderbuffer, Shader, Program, VertexArray, Sampler, Query, Sync, Feedback }
 
 struct Buffer {
+    /// Not here while others go through a pass that reads it: `is_away`. Its size is known all the time.
     data: Vec<u8>
+    size: u64
+    is_away: bool
     usage: u32
     /// What it was bound as first: indices, or anything else.
     target: u32
@@ -55,6 +58,10 @@ struct Buffer {
     uses: u32
     /// Counts what is written to it.
     version: u64
+    /// The last pass that reads it, and its place in the `stock` of that.
+    noted: (u64, u32)
+    /// For indices of so many bytes: whether one of them ends a strip.
+    breaks: Option<(u64, bool)>
 }
 
 /// Where a vertex attribute comes from.
@@ -102,7 +109,7 @@ struct SyncBox { is_deleted: bool, is_ready: bool }
 
 struct Feedback { buffers: [(u32, u32, u32); 4], is_active: bool, is_paused: bool, mode: u32, program: u32, written: [u32; 4], was_bound: bool, is_deleted: bool }
 
-impl std.Default for Buffer { fn default() -> Buffer { Buffer { data: [], usage: 0x88E4, target: 0, is_deleted: false, uses: 0, version: 0 } } }
+impl std.Default for Buffer { fn default() -> Buffer { Buffer { data: [], size: 0, is_away: false, usage: 0x88E4, target: 0, is_deleted: false, uses: 0, version: 0, noted: (0, 0), breaks: .None } } }
 impl std.Default for VertexArray { fn default() -> VertexArray { VertexArray { sources: [NO_SOURCE; 16], indices: 0, was_bound: false, is_deleted: false } } }
 impl std.Default for Framebuffer {
     fn default() -> Framebuffer { Framebuffer { colors: [.Nothing; 8], depth: .Nothing, stencil: .Nothing, both: .Nothing, draws: [0], reads: 0, was_bound: false, is_deleted: false } }
@@ -231,6 +238,8 @@ pub struct Gl {
     must_wipe: bool
     /// One that others paint, or none.
     away: Vec<Away>
+    /// What the last call was worked on with, unless that was left to others.
+    tools: Vec<(Draw, Walk)>
     /// Painting took too long. It is lost before the next draw.
     is_tired: bool
     /// Where others help to paint, or 0: `new_easel`. And whether that would have been worth it since somebody set this to `false`.
@@ -260,7 +269,7 @@ pub fn Gl.new(is_old: bool, wishes: Wishes, width: u32, height: u32) -> Gl {
         is_old, is_lost: false, wishes, extensions: std.Set.new(), smooth: (false, !is_old), draw_number: 0, spent: 0, fuel: FUEL, limits: CONTEXT_LIMITS, textures: [Texture.default()],
         is_texture_gone: [true], buffers: Shelf.new(), arrays: Shelf.new(), frames: Shelf.new(), renderbuffers: Shelf.new(), shaders: Shelf.new(), programs: Shelf.new(),
         samplers: Shelf.new(), queries: Shelf.new(), syncs: Shelf.new(), feedbacks: Shelf.new(), state: State.start(fitting(width, height)), errors: [], screen: Image.default(),
-        screen_depth: Image.default(), screen_draws: [0], screen_reads: 0, is_drawn: false, bytes: 0, pass: Pass.default(), spare: Pass.default(), must_wipe: false, away: [], is_tired: false, easel: 0, wants_help: false,
+        screen_depth: Image.default(), screen_draws: [0], screen_reads: 0, is_drawn: false, bytes: 0, pass: Pass.default(), spare: Pass.default(), must_wipe: false, away: [], tools: [], is_tired: false, easel: 0, wants_help: false,
     }
     g.resize(width, height)
     g
@@ -305,7 +314,7 @@ pub fn Gl.finish(mut g: Gl) -> bool {
 pub fn Gl.wipe(mut g: Gl) {
     let all: view Targets = g.pass.targets
     let is_canvas = all.depth.0 is .CanvasDepth | .Nobody && all.colors.all({ c => c.0 == .Canvas })
-    if is_canvas && !g.pass.strokes.any({ x => x is .Plan(p) && p.query != 0 }) { g.pass.clear() } else { g.start() }
+    if is_canvas && !g.pass.strokes.any({ x => match x { .Plan(p) => p.query != 0, .Raw(k) => g.pass.raws[k].plan.query != 0, .Clear(_) => false } }) { g.pass.clear() } else { g.start() }
     g.must_wipe = true
 }
 
@@ -725,8 +734,8 @@ priv fn Gl.unbind_buffer(mut g: Gl, i: u32) {
 /// Gives back what a deleted buffer held, once nothing uses it.
 priv fn Gl.drop_buffer(mut g: Gl, i: u32) {
     if i == 0 || !g.buffers.items[i].is_deleted || g.buffers.items[i].uses > 0 { return }
-    g.bytes -= std.num.min(g.bytes, g.buffers.items[i].data.len())
-    g.buffers.items[i].data = []
+    g.bytes -= std.num.min(g.bytes, g.buffers.items[i].size)
+    g.put_bytes(i, [])
 }
 
 fn Gl.release_buffer(mut g: Gl, i: u32) {
@@ -784,9 +793,17 @@ pub fn Gl.buffer_data(mut g: Gl, target: u32, size: i64, move data: Option<Vec<u
     if size < 0 { return g.wrong(INVALID_VALUE) }
     // One that waits to be written to keeps its size.
     if i == 0 || g.is_torn(i) || g.feedbacks.items.any({ f => f.is_active && f.buffers.any({ b => b.0 == i }) }) { return g.wrong(INVALID_OPERATION) }
-    if size.to_u64() > MAX_BYTES || !g.takes(g.buffers.items[i].data.len(), size.to_u64()) { return g.wrong(OUT_OF_MEMORY) }
-    g.buffers.items[i].data = if data is .Some(_) { data ?? [] } else { Vec.filled<u8>(size.to_u64(), 0) }
+    if size.to_u64() > MAX_BYTES || !g.takes(g.buffers.items[i].size, size.to_u64()) { return g.wrong(OUT_OF_MEMORY) }
+    g.put_bytes(i, if data is .Some(_) { data ?? [] } else { Vec.filled<u8>(size.to_u64(), 0) })
     g.buffers.items[i].usage = usage
+}
+
+/// A buffer has other bytes from now on.
+priv fn Gl.put_bytes(mut g: Gl, i: u32, move data: Vec<u8>) {
+    g.free_buffer(i, true)
+    g.buffers.items[i].size = data.len()
+    g.buffers.items[i].data = move data
+    g.buffers.items[i].is_away = false
     g.buffers.items[i].version += 1
 }
 
@@ -795,7 +812,8 @@ pub fn Gl.buffer_sub_data(mut g: Gl, target: u32, offset: i64, data: [u8]) {
     if offset < 0 { return g.wrong(INVALID_VALUE) }
     if i == 0 || g.is_torn(i) { return g.wrong(INVALID_OPERATION) }
     let from = offset.to_u64()
-    if from > g.buffers.items[i].data.len() || data.len > g.buffers.items[i].data.len() - from { return g.wrong(INVALID_VALUE) }
+    if from > g.buffers.items[i].size || data.len > g.buffers.items[i].size - from { return g.wrong(INVALID_VALUE) }
+    g.free_buffer(i, false)
     let _ = std.slice.copy_from(mut g.buffers.items[i].data.slice_mut(from, from + data.len), data)
     g.buffers.items[i].version += 1
 }
@@ -804,9 +822,11 @@ pub fn Gl.copy_buffer(mut g: Gl, from: u32, to: u32, at: i64, into: i64, size: i
     let (a, b) = (g.bound(from) ?? return g.wrong(INVALID_ENUM), g.bound(to) ?? return g.wrong(INVALID_ENUM))
     if at < 0 || into < 0 || size < 0 { return g.wrong(INVALID_VALUE) }
     if a == 0 || b == 0 || g.is_torn(a) || g.is_torn(b) { return g.wrong(INVALID_OPERATION) }
-    let (n, m) = (g.buffers.items[a].data.len().to_i64(), g.buffers.items[b].data.len().to_i64())
+    let (n, m) = (g.buffers.items[a].size.to_i64(), g.buffers.items[b].size.to_i64())
     if at > n || size > n - at || into > m || size > m - into || a == b && at < into + size && into < at + size { return g.wrong(INVALID_VALUE) }
     if (g.buffers.items[a].target == 0x8893) != (g.buffers.items[b].target == 0x8893) { return g.wrong(INVALID_OPERATION) }
+    g.free_buffer(b, false)
+    g.bring_buffer(a)
     let some = g.buffers.items[a].data.slice(at.to_u64(), (at + size).to_u64())
     let _ = std.slice.copy_from(mut g.buffers.items[b].data.slice_mut(into.to_u64(), (into + size).to_u64()), some)
     g.buffers.items[b].version += 1
@@ -816,7 +836,8 @@ pub fn Gl.copy_buffer(mut g: Gl, from: u32, to: u32, at: i64, into: i64, size: i
 pub fn Gl.read_buffer(mut g: Gl, target: u32, offset: i64, size: u64) -> Option<Vec<u8>> {
     let i = g.bound(target) ?? 0
     if g.bound(target).is_none() { g.wrong(INVALID_ENUM) } else if offset < 0 { g.wrong(INVALID_VALUE) } else if i == 0 || g.is_torn(i) || target == 0x8C8E && g.feedbacks.items[g.state.feedback].is_active { g.wrong(INVALID_OPERATION) } else {
-        let n = g.buffers.items[i].data.len()
+        g.bring_buffer(i)
+        let n = g.buffers.items[i].size
         let from = offset.to_u64()
         if from <= n && size <= n - from { return .Some(g.buffers.items[i].data.slice(from, from + size)) }
         g.wrong(INVALID_VALUE)

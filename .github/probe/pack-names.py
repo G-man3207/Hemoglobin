@@ -1,0 +1,352 @@
+#!/usr/bin/env python3
+"""Builds the browser and packs it for others: as an archive for ~/.local or /usr/local, and as an AppImage, one file that runs as it is.
+Both run on any Linux with glibc 2.34, from 2021, or later, and are for the processor that this runs on: x86-64 or arm64. On a Mac it makes
+Hemoglobin.app in a zip, for that version of macOS and later, and on Windows a zip with hemo.exe.
+
+    tools/pack.py [FOLDER]
+
+Needs blood, clang, and on Linux mksquashfs from the package squashfs-tools. The part of the AppImage that mounts the file and starts what
+is in it is the runtime of the AppImage project; it is downloaded, and only taken with the checksum below.
+"""
+import argparse
+import base64
+import hashlib
+import lzma
+import os
+import pathlib
+import platform
+import plistlib
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+import zipfile
+
+CPU = platform.machine()
+MAC, WINDOWS = platform.system() == 'Darwin', platform.system() == 'Windows'
+RUNTIME = f'https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-{CPU}'
+SHA256 = {'x86_64': '2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d', 'aarch64': '00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444'}.get(CPU)
+# The first version of glibc for it, and what the loader looks for in its place.
+OLDEST = {'x86_64': (b'GLIBC_2.2.5\0', 0x09691A75), 'aarch64': (b'GLIBC_2.17\0', 0x06969197)}.get(CPU)
+# What tools/train.py found out about the program, so that clang can put what runs all the time together. An older clang than this can't read it, and Apple counts its own.
+CLANG = 17 if MAC else 20
+PROFILE = 'https://github.com/G-man3207/Hemoglobin/releases/download/profile-11/'
+PROFILES = {
+    'hemo-linux-x86_64.profdata.xz': '6626a72a54a4c5e2df6c3c95832985836d4cfec2e3e259bd19d2f553f4522c51',
+    'hemo-linux-aarch64.profdata.xz': 'c4decfb27189781cc00c67adc33915ba6a534e701ca2de7ab2d08f969ca9e16f',
+    'hemo-darwin-arm64.profdata.xz': '58fbda1d46f0e9f18ba7c1c123635d457167d9b3818fbc66ed94bb0e9eaee1f2',
+}
+HERE = pathlib.Path(__file__).resolve().parent.parent
+SHARE = pathlib.Path('usr/share')
+LICENCES = [('doc/hemoglobin/LICENSE', 'LICENSE'), ('doc/hemoglobin/UNICODE-LICENSE.txt', 'UNICODE-LICENSE.txt'), ('doc/hemoglobin/HYPHENS-LICENSE.txt', 'HYPHENS-LICENSE.txt')]
+
+
+def runtime():
+    data = urllib.request.urlopen(RUNTIME).read()
+    if hashlib.sha256(data).hexdigest() != SHA256:
+        sys.exit(f'{RUNTIME} is not the file it was')
+    return data
+
+
+def trained(folder):
+    """The options for a build with a profile. Without one the program does the same, only slower."""
+    # What runs all the time on Windows is what does so on Linux.
+    name = 'hemo-linux-x86_64.profdata.xz' if WINDOWS else f'hemo-{platform.system()}-{CPU}.profdata.xz'.lower()
+    if not PROFILES.get(name):
+        return []
+    here = int(re.search(r'version (\d+)', subprocess.run(['clang', '--version'], check=True, capture_output=True, text=True).stdout)[1])
+    if here < CLANG:
+        print(f'Building without a profile: that takes clang {CLANG}, and this is {here}')
+        return []
+    try:
+        data = urllib.request.urlopen(PROFILE + name).read()
+    except OSError as error:
+        print(f'Building without a profile: {PROFILE}{name}: {error}')
+        return []
+    if hashlib.sha256(data).hexdigest() != PROFILES[name]:
+        sys.exit(f'{PROFILE}{name} is not the file it was')
+    (folder / 'profile').write_bytes(lzma.decompress(data))
+    return ['--pgo', f'use={folder / "profile"}']
+
+
+def built(folder):
+    """A release build. That for Linux has its relocations unpacked, as only glibc 2.36 and later can read them otherwise, and has in it what
+    it needs of libgcc, as that is from GCC 12. Its constants stay where they are used: the loop of the interpreter has no registers for them."""
+    hemo = folder / ('hemo.exe' if WINDOWS else 'hemo')
+    clang = clang_for_windows(folder) if WINDOWS else clang_for_all(folder)
+    build = subprocess.Popen(['blood', 'build', 'hemo.main', '--lto', 'thin', '--symbols', *trained(folder), '-o', hemo], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=HERE, env={**os.environ, 'BLOOD_CC': str(clang)})
+    said = b''
+    for line in build.stdout:
+        sys.stdout.buffer.write(line)
+        sys.stdout.flush()
+        said += line
+    if build.wait():
+        sys.exit(build.returncode)
+    # A function that changed since the profile was made is built as if there were none. Nothing breaks by that, so somebody has to be told.
+    lost = max(map(int, re.findall(rb'stale fn.*?up to (\d+) count', said)), default=0)
+    if lost > 300_000_000:
+        print(f'::warning::This build is slower than it could be: what changed since the profile was made ran {lost:,} times in it. Run tools/train.py again', flush=True)
+    return hemo
+
+
+def clang_for_all(folder):
+    clang = folder / 'clang'
+    # Of two such options the linker follows the last. And only what the profile knows to run seldom is made small: neither what it never saw, such as films,
+    # nor all that isn't among the hottest, which LLVM makes small as well once a profile has more than 12,500 hot places.
+    more = '-Wl,-mllvm,-pgso-cold-code-only' + ('' if MAC else ' -static-libgcc -Wl,-z,nopack-relative-relocs -Wl,-mllvm,-disable-constant-hoisting')
+    clang.write_text(f'''#!/bin/sh
+case " $* " in *" -c "*) exec clang "$@";; esac
+exec clang "$@" {more}
+''')
+    clang.chmod(0o755)
+    return clang
+
+
+def clang_for_windows(folder):
+    """Where all parts of the program are put together, LLVM leaves out for Windows, until version 22, what makes vectors of numbers that are handled one
+    beside the other: SLPVectorization in lld/COFF/LTO.cpp. Films took twice as long by that, and pictures longer, too. So the parts with vectors of 16 bits
+    are optimized as if each were all there is, and then once more with the others. The profile has never seen a film: only what it knows to run seldom is
+    made small, there and by the linker."""
+    source, clang = folder / 'clang.c', folder / 'clang.exe'
+    source.write_text(r'''
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <windows.h>
+static int run(const char *more, const char *out, const char *words, const char *in) {
+    static char line[65536];
+    STARTUPINFOA how;
+    PROCESS_INFORMATION it;
+    DWORD code = 1;
+    snprintf(line, sizeof line, "\"%s\" %s%s%s%s", CLANG, more, out, words, in);
+    GetStartupInfoA(&how);
+    if (!CreateProcessA(CLANG, line, 0, 0, 1, 0, 0, 0, &how, &it)) return 1;
+    WaitForSingleObject(it.hProcess, INFINITE);
+    GetExitCodeProcess(it.hProcess, &code);
+    return code;
+}
+static int has(const char *name, const char *what) {
+    FILE *file = strstr(name, ".ll") ? fopen(name, "rb") : 0;
+    if (!file) return 0;
+    fseek(file, 0, SEEK_END);
+    long size = ftell(file);
+    char *text = calloc(size + 1, 1);
+    rewind(file);
+    fread(text, 1, size, file);
+    fclose(file);
+    return strstr(text, what) != 0;
+}
+static void leave_out(char *words, const char *word) {
+    char *at = strstr(words, word);
+    if (at) memset(at, ' ', strcspn(at, " "));
+}
+int main(int count, char **all) {
+    static char again[65536], between[4096];
+    char *words = GetCommandLineA(), *in = all[count - 1], *out = "";
+    words += *words == '"' ? strcspn(words + 1, "\"") + 2 : strcspn(words, " ");
+    if (!strstr(words, " -c ")) return run("", "", words, " -Wl,/mllvm:-pgso-cold-code-only");
+    if (!strstr(words, "-flto=thin") || !has(in, " x i16>")) return run("", "", words, "");
+    for (int i = 1; i < count; i++) if (!strcmp(all[i], "-o")) out = all[i + 1];
+    snprintf(between, sizeof between, "%s.bc", out);
+    strcpy(again, words);
+    leave_out(again, "-fprofile-use=");
+    leave_out(again, in);
+    leave_out(words, "-flto=thin");
+    leave_out(words, "-o ");
+    leave_out(words, out);
+    int code = run("-mllvm -pgso-cold-code-only -emit-llvm -o ", between, words, "");
+    if (!code) code = run("", "", again, between);
+    DeleteFileA(between);
+    return code;
+}
+''')
+    real = pathlib.Path(shutil.which('clang')).as_posix()
+    subprocess.run(['clang', '-O1', '-Wno-deprecated-declarations', f'-DCLANG="{real}"', source, '-o', clang], check=True)
+    return clang
+
+
+def loosened(elf):
+    """The program without its need for glibc 2.38: that is only for a new version of fmod, and the old one gives the same."""
+    elf = bytearray(elf)
+    sections = [struct.unpack_from('<IIQQQQIIQQ', elf, struct.unpack_from('<Q', elf, 40)[0] + 64 * i) for i in range(struct.unpack_from('<H', elf, 60)[0])]
+    versions_needed = 0x6FFFFFFE
+    _, _, _, _, at, _, link, files, _, _ = next(s for s in sections if s[1] == versions_needed)
+    names, size = sections[link][4:6]
+    old = elf.index(OLDEST[0], names, names + size) - names
+    for _ in range(files):
+        _, count, library, first, following = struct.unpack_from('<HHIII', elf, at)
+        entry = at + first
+        for _ in range(count):
+            _, flags, number, name, more = struct.unpack_from('<IHHII', elf, entry)
+            if elf.startswith(b'libm.so.6\0', names + library) and elf.startswith(b'GLIBC_2.38\0', names + name):
+                # The hash that the loader looks for goes with the name.
+                struct.pack_into('<IHHII', elf, entry, OLDEST[1], flags, number, old, more)
+            entry += more
+        at += following
+    return elf
+
+
+def drawn(hemo, size, margin=0):
+    """The icon as a PNG of this size, drawn by the browser itself. With a margin it has the shadow of icons on macOS, too."""
+    svg = base64.b64encode((HERE / 'brand/icon.svg').read_bytes()).decode()
+    script = f'''(async () => {{
+        const image = new Image, canvas = document.createElement('canvas')
+        image.src = 'data:image/svg+xml;base64,{svg}'
+        await image.decode()
+        canvas.width = canvas.height = {size}
+        const c = canvas.getContext('2d')
+        if ({margin}) {{
+            c.shadowColor = 'rgba(0, 0, 0, 0.3)'
+            c.shadowOffsetY = {size} * 10 / 1024
+            c.shadowBlur = {size} * 24 / 1024
+        }}
+        c.drawImage(image, {margin}, {margin}, {size - 2 * margin}, {size - 2 * margin})
+        return canvas.toDataURL()
+    }})()'''
+    said = subprocess.run([hemo, '--once', 'open', 'about:blank', 'then', 'eval', script], check=True, capture_output=True, text=True).stdout
+    return base64.b64decode(re.search(r'data:image/png;base64,([\w+/=]+)', said)[1])
+
+
+def mac_app(folder, hemo):
+    """Hemoglobin.app, signed for itself: that is enough for whoever gets it with install.sh. For a download with a browser an account of Apple has
+    to sign it: .github/notarize.sh."""
+    app, icons = folder / 'Hemoglobin.app', folder / 'Hemoglobin.iconset'
+    for path in app / 'Contents/MacOS', app / 'Contents/Resources', icons:
+        path.mkdir(parents=True)
+    shutil.copy(hemo, app / 'Contents/MacOS/hemo')
+    for path, name in LICENCES:
+        shutil.copy(HERE / name, app / 'Contents/Resources')
+    # Apple's grid leaves 100 of 1024 pixels free on each side. Smaller icons are missing on purpose: macOS makes them from these, while since
+    # version 26 it puts any that it is given onto a pale plate.
+    for size, margin in (128, 12), (256, 25), (512, 50), (1024, 100):
+        picture = drawn(hemo, size, margin)
+        if size < 1024:
+            (icons / f'icon_{size}x{size}.png').write_bytes(picture)
+        if size > 128:
+            (icons / f'icon_{size // 2}x{size // 2}@2x.png').write_bytes(picture)
+    subprocess.run(['iconutil', '-c', 'icns', icons, '-o', app / 'Contents/Resources/Hemoglobin.icns'], check=True)
+    version = re.search(r'VERSION: str = "(.+)"', (HERE / 'browser.blood').read_text(encoding='utf-8'))[1]
+    kinds = [
+        ('Web page', 'Default', ['public.html', 'public.xhtml']), ('PDF document', 'Alternate', ['com.adobe.pdf']),
+        ('Picture', 'Alternate', ['public.svg-image', 'public.png', 'public.jpeg', 'com.compuserve.gif', 'org.webmproject.webp', 'public.avif', 'com.microsoft.bmp', 'com.microsoft.ico']),
+    ]
+    (app / 'Contents/Info.plist').write_bytes(plistlib.dumps({
+        'CFBundleDevelopmentRegion': 'en', 'CFBundleExecutable': 'hemo', 'CFBundleIconFile': 'Hemoglobin', 'CFBundleIdentifier': 'io.hemoglobin.hemo',
+        'CFBundleInfoDictionaryVersion': '6.0', 'CFBundleName': 'Hemoglobin', 'CFBundlePackageType': 'APPL', 'CFBundleShortVersionString': version, 'CFBundleVersion': version,
+        'LSMinimumSystemVersion': platform.mac_ver()[0].split('.')[0] + '.0', 'NSHighResolutionCapable': True, 'NSRequiresAquaSystemAppearance': False,
+        'NSLocalNetworkUsageDescription': 'Without it no website on your own network opens, such as that of your router.',
+        # macOS shows these when it asks. Without them it ends whoever wants to see or hear something.
+        'NSCameraUsageDescription': 'It goes to websites that you let use your camera, and to no others.',
+        'NSMicrophoneUsageDescription': 'It goes to websites that you let use your microphone, and to no others.',
+        'NSLocationUsageDescription': 'It goes to websites that you let know it, and to no others.',
+        'CFBundleURLTypes': [{'CFBundleURLName': 'Website', 'CFBundleTypeRole': 'Viewer', 'CFBundleURLSchemes': ['http', 'https']}],
+        'CFBundleDocumentTypes': [{'CFBundleTypeName': name, 'CFBundleTypeRole': 'Viewer', 'LSHandlerRank': rank, 'LSItemContentTypes': types} for name, rank, types in kinds],
+    }))
+    # Without these macOS doesn't even ask the user.
+    rights = folder / 'rights.plist'
+    rights.write_bytes(plistlib.dumps({'com.apple.security.device.camera': True, 'com.apple.security.device.audio-input': True, 'com.apple.security.personal-information.location': True}))
+    subprocess.run(['codesign', '--force', '--sign', '-', '--options', 'runtime', '--entitlements', rights, app], check=True)
+    return app
+
+
+def box(name, value=b'', inner=(), is_text=False):
+    """What the version of a program for Windows is made of: a name, a value, and more of these, each from a multiple of four on."""
+    out = b''
+    for part in (name + '\0').encode('utf-16le'), value, *inner:
+        out += bytes(-(6 + len(out)) % 4 if out else 0) + part
+    return struct.pack('<HHH', 6 + len(out), len(value) // 2 if is_text else len(value), is_text) + out
+
+
+def dress(hemo):
+    """Gives the program for Windows its icon, and a name for lists of programs."""
+    import ctypes
+    from ctypes import c_void_p, c_uint16, c_uint32
+    kernel = ctypes.WinDLL('kernel32')
+    kernel.BeginUpdateResourceW.restype = c_void_p
+    kernel.BeginUpdateResourceW.argtypes = [ctypes.c_wchar_p, c_uint32]
+    kernel.UpdateResourceW.argtypes = [c_void_p, c_void_p, c_void_p, c_uint16, ctypes.c_char_p, c_uint32]
+    kernel.EndUpdateResourceW.argtypes = [c_void_p, c_uint32]
+    version = re.search(r'VERSION: str = "(.+)"', (HERE / 'browser.blood').read_text(encoding='utf-8'))[1]
+    sizes = [16, 20, 24, 32, 40, 48, 64, 256]
+    pictures = [drawn(hemo, size) for size in sizes]
+    icons, group, about, any_language, english = 3, 14, 16, 0, 0x409
+    entries = b''.join(struct.pack('<BBBBHHIH', size % 256, size % 256, 0, 0, 1, 32, len(png), i + 1) for i, (size, png) in enumerate(zip(sizes, pictures)))
+    a, b, c = map(int, version.split('.'))
+    fixed = struct.pack('<13I', 0xFEEF04BD, 0x10000, a << 16 | b, c << 16, a << 16 | b, c << 16, 0x3F, 0, 0x40004, 1, 0, 0, 0)
+    words = {'FileDescription': 'Hemoglobin', 'ProductName': 'Hemoglobin', 'FileVersion': version, 'ProductVersion': version, 'OriginalFilename': 'hemo.exe'}
+    said = [box(name, (text + '\0').encode('utf-16le'), is_text=True) for name, text in words.items()]
+    everything = box('VS_VERSION_INFO', fixed, [box('StringFileInfo', inner=[box('040904B0', inner=said, is_text=True)], is_text=True), box('VarFileInfo', inner=[box('Translation', struct.pack('<HH', english, 1200))], is_text=True)])
+    parts = [*((icons, i + 1, png) for i, png in enumerate(pictures)), (group, 1, struct.pack('<HHH', 0, 1, len(sizes)) + entries), (about, 1, everything)]
+    # It has just run to draw those, and as long as that isn't quite over, or somebody looks for viruses in it, nobody can write there.
+    for _ in range(100):
+        update = kernel.BeginUpdateResourceW(str(hemo), 0)
+        if update and all(kernel.UpdateResourceW(update, kind, number, any_language, data, len(data)) for kind, number, data in parts) and kernel.EndUpdateResourceW(update, 0):
+            return
+        time.sleep(0.2)
+    sys.exit('Windows writes no icon into the program')
+
+
+def fill(app, hemo):
+    def put(path, data):
+        (app / path).parent.mkdir(parents=True, exist_ok=True)
+        (app / path).write_bytes(data)
+
+    put('usr/bin/hemo', loosened(hemo.read_bytes()))
+    (app / 'usr/bin/hemo').chmod(0o755)
+    for path, name in LICENCES:
+        put(SHARE / path, (HERE / name).read_bytes())
+    for size in 16, 24, 32, 48, 64, 128, 256, 512:
+        put(SHARE / f'icons/hicolor/{size}x{size}/apps/hemoglobin.png', drawn(hemo, size))
+    for path, name in [
+        ('icons/hicolor/scalable/apps/hemoglobin.svg', 'brand/icon.svg'), ('applications/hemoglobin.desktop', 'packaging/hemoglobin.desktop'),
+        ('metainfo/io.hemoglobin.hemo.metainfo.xml', 'packaging/io.hemoglobin.hemo.metainfo.xml'),
+    ]:
+        put(SHARE / path, (HERE / name).read_bytes())
+    # What the runtime starts, and what file managers and launchers look for.
+    (app / 'AppRun').symlink_to('usr/bin/hemo')
+    (app / 'hemoglobin.desktop').symlink_to(SHARE / 'applications/hemoglobin.desktop')
+    (app / 'hemoglobin.png').symlink_to(SHARE / 'icons/hicolor/256x256/apps/hemoglobin.png')
+    (app / '.DirIcon').symlink_to('hemoglobin.png')
+
+
+def main():
+    options = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    options.add_argument('folder', nargs='?', default='.')
+    out = pathlib.Path(options.parse_args().folder).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    if MAC:
+        archive = out / f'Hemoglobin-macos-{CPU}.zip'
+        with tempfile.TemporaryDirectory() as folder:
+            app = mac_app(pathlib.Path(folder), built(pathlib.Path(folder)))
+            subprocess.run(['ditto', '-c', '-k', '--norsrc', '--keepParent', app, archive], check=True)
+        print(f'{archive}: {archive.stat().st_size / 1e6:.1f} MB')
+        return
+    if WINDOWS:
+        archive = out / 'hemoglobin-windows-x86_64.zip'
+        with tempfile.TemporaryDirectory() as folder, zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as packed:
+            hemo = built(pathlib.Path(folder))
+            dress(hemo)
+            for pdb in pathlib.Path(folder).glob('*.pdb'): shutil.copy(pdb, out)
+            for file in hemo, HERE / 'packaging/remove.ps1', *(HERE / name for _, name in LICENCES):
+                packed.writestr(zipfile.ZipInfo(file.name), file.read_bytes(), zipfile.ZIP_DEFLATED, 9)
+        print(f'{archive}: {archive.stat().st_size / 1e6:.1f} MB')
+        return
+    archive, image = out / f'hemoglobin-linux-{CPU}.tar.gz', out / f'Hemoglobin-{CPU}.AppImage'
+    head = runtime()
+    with tempfile.TemporaryDirectory() as folder:
+        folder = pathlib.Path(folder)
+        app, packed = folder / 'app', folder / 'packed'
+        fill(app, built(folder))
+        subprocess.run(['tar', '--sort=name', '--owner=0', '--group=0', '--numeric-owner', '--mtime=@0', '-I', 'gzip -9n', '-C', app / 'usr', '-cf', archive, 'bin', 'share'], check=True)
+        subprocess.run(['mksquashfs', app, packed, '-root-owned', '-noappend', '-comp', 'zstd', '-Xcompression-level', '19', '-all-time', '0', '-mkfs-time', '0', '-quiet', '-no-progress'], check=True)
+        image.write_bytes(head + packed.read_bytes())
+    image.chmod(0o755)
+    for file in archive, image:
+        print(f'{file}: {file.stat().st_size / 1e6:.1f} MB')
+
+
+main()

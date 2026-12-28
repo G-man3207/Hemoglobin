@@ -81,8 +81,8 @@ pub struct Browser {
     /// The desktop lets programs show a screen or a window: `getDisplayMedia`.
     pub shows_screens: bool = false
     fonts: SystemFonts = SystemFonts {}
-    /// Where the list of fonts comes from.
-    installed: view std.sync.Channel<Vec<FontFile>>
+    /// Where the list of fonts comes from, and whether that is all of it.
+    installed: view std.sync.Channel<(Vec<FontFile>, bool)>
     unpacker: view Unpacker
     writer: view Writer
     chores: view Chores
@@ -134,6 +134,7 @@ pub struct Browser {
     speaker: sound.Speaker
     peers: Peers = Peers {}
     finder: Finder = Finder {}
+    routes: Routes
     /// The folder with the picture that the user dragged out last, or nothing: `file_to_give`.
     given: str = ""
     /// `Options.driver`, except while it works, and what pages answered it.
@@ -359,6 +360,8 @@ struct Page {
     bare: Option<(f32, f32)> = .None
     /// That is one of ours, which says why there is none.
     is_error: bool = false
+    /// Only a GET, and after failure only one lost while this computer was offline.
+    try_online: bool = false
     /// It is a PDF.
     is_pdf: bool = false
     /// How far that has come.
@@ -575,7 +578,7 @@ const MAX_ICON: u64 = 256 * 1024
 /// Pictures don't get larger than this, in device pixels.
 const MAX_SIDE: u32 = 16384
 
-pub const VERSION: str = "0.6.0"
+pub const VERSION: str = "0.6.1"
 
 /// Many sites serve only names they know: fonts.googleapis.com its good fonts, others anything at all. So this is the string of the
 /// browser that most know, as in all others, with our own name in the first brackets: at the end WhatsApp takes none that it doesn't know.
@@ -612,7 +615,7 @@ pub fn with_browser(move options: Options, body: (mut Browser) -> ())
                 clean_leftovers(answers)
                 network.keep_answers(answers)
             }
-            let installed: std.sync.Channel<Vec<FontFile>> = std.sync.Channel.new(1)
+            let installed: std.sync.Channel<(Vec<FontFile>, bool)> = std.sync.Channel.new(2)
             let (folders, list) = (font_folders(), "${cache_folder()}/fonts")
             let (host, unpacker, writer, chores, keeper) = (Host { listener: options.listener }, Unpacker.new(), Writer.new(), Chores.new(), Chores.new())
             let driver = std.mem.replace(mut options.driver, .None)
@@ -623,12 +626,17 @@ pub fn with_browser(move options: Options, body: (mut Browser) -> ())
             let b = Browser {
                 tabs: [], fronts: [Front { id: 1, view: options.view, is_behind: !options.window }], last: 1, options: move options, poll: move poll, net: network, installed: installed, unpacker: unpacker, writer: writer, chores: chores, keeper: keeper, pages: [], news: [], watched: [],
                 profile: move profile, languages: move languages, zone_name: system_zone(), runs: [], agents: [Agent {}], host,
+                routes: Routes.listen(),
                 speaker: sound.Speaker.new(), databases: Databases {}, secret: seed(), driver: move driver, is_driven, is_watched, all_shown, users: [(ANYBODY, Guise {}), (0, Guise {})], closed: move closed, grants: move grants,
             }
             scope {
                 let hands: std.tasks.Task<(), std.tasks.NoError> = fork { network.run() }
                 let finder: std.tasks.Task<(), std.tasks.NoError> = fork {
-                    let _ = installed.try_send(installed_fonts(folders, list))
+                    let all = installed_fonts(folders, list, { some =>
+                        let _ = installed.try_send((some.clone(), false))
+                        bell.wake()
+                    })
+                    let _ = installed.try_send((all, true))
                     bell.wake()
                 }
                 let packs: std.tasks.Task<(), std.tasks.NoError> = fork { unpacker.run() }
@@ -683,6 +691,7 @@ priv fn Browser.close(move b: Browser) needs { Machine } {
     for t in 0..b.tabs.len() { b.end_print(t) }
     for p in mut b.pages { p.stop() }
     b.speaker.close(0.0)
+    std.sys.close_raw(b.routes.fd)
     if b.host.listener >= 0 {
         // The file goes first: once nobody listens the next one puts theirs there.
         if b.options.door != "" { std.sys.Fs.remove(b.options.door) ?? () }
@@ -744,12 +753,15 @@ pub fn Browser.wait(mut b: Browser, also: [Watch], until: Option<u64>) -> Vec<Ne
     if b.speaker.fd >= 0 { all.push(Watch { fd: b.speaker.fd, write: b.speaker.wants_write() }) }
     for s in b.peers.sockets { all.push(Watch { fd: s.fd }) }
     if b.finder.fd >= 0 { all.push(Watch { fd: b.finder.fd }) }
+    if b.routes.fd >= 0 { all.push(Watch { fd: b.routes.fd }) }
     if b.driver is .Some(d) { all.push(Watch { fd: d.input }) }
     for w in b.captures.watches() { all.push(w) }
     for fd in b.key_fds() { all.push(Watch { fd }) }
     b.watch(all)
     b.flush()
     if b.show_shares() { b.flush() }
+    // Not when this ends, or whoever waits for them would never hear of it.
+    for number in [p.number for p in b.pages if p.is_full && p.waiting() > MAX_WAITING] { b.lose_page(number, "it stopped listening") }
     let now = std.sys.Clock.now()
     let due = std.num.min(until ?? std.u64.MAX, b.next_due())
     let busy = !b.news.is_empty() || b.pages.any({ p => p.is_behind && !p.is_ahead }) || !b.lends().is_empty() || !b.spelling.rest.is_empty()
@@ -763,6 +775,7 @@ pub fn Browser.wait(mut b: Browser, also: [Watch], until: Option<u64>) -> Vec<Ne
         } else if e.token.raw >= WATCHED {
             let fd = (e.token.raw - WATCHED).to_i32()
             if b.hear_device(fd) { continue }
+            if fd == b.routes.fd { b.hear_routes(); continue }
             if fd == b.speaker.fd { b.feed_speaker() } else if b.hears_peer(fd) { b.hear_peer(fd) } else if fd == b.finder.fd { b.hear_names() } else if b.hears_guest(fd) { b.hear_guest(fd) } else if b.key_fds().contains(fd) { b.hear_key(fd) } else if b.driver is .Some(d) && fd == d.input { driver.hear(mut b) } else { b.news.push(.Ready(fd)) }
         } else {
             b.hear_page((e.token.raw - PAGES).to_u32(), e)
@@ -838,14 +851,12 @@ priv fn Browser.watch(mut b: Browser, also: [Watch]) needs { Machine } {
 /// Sends what is waiting. A page that takes no more gets no more from the network either, until it
 /// does again.
 priv fn Browser.flush(mut b: Browser) needs { Machine } {
-    let deaf: Vec<u32> = []
     for p in mut b.pages { p.make_room() }
     for i in 0..b.pages.len() { b.hand_over(i) }
     for i in 0..b.pages.len() {
         if b.pages[i].process.is_none() { continue }
         let full = b.pages[i].flush()
         let (number, fd, ahead) = (b.pages[i].number, b.pages[i].fd(), b.pages[i].is_ahead)
-        if full && b.pages[i].waiting() > MAX_WAITING { deaf.push(number) }
         if full != b.pages[i].is_full { for n in b.living_in(number) { b.net.hold(n, full) } }
         if (full, ahead) == (b.pages[i].is_full, b.pages[i].was_ahead) { continue }
         b.pages[i].is_full = full
@@ -857,7 +868,6 @@ priv fn Browser.flush(mut b: Browser) needs { Machine } {
     }
     // A frame whose picture has reached the page around it may go on.
     for p in [p.number for p in b.pages if p.is_ahead && p.role is .Child(parent) && !b.is_full(parent)] { b.painted(p) }
-    for number in deaf { b.lose_page(number, "it stopped listening") }
 }
 
 // --- Page processes -----------------------------------------------------------------------------
@@ -1743,6 +1753,7 @@ fn Browser.load_now(mut b: Browser, id: u32, from: Option<u32>, move n: page.Nav
     let made_at = if n.reload && b.page(live) is .Some(o) { b.pages[o].made_at.clone() } else if from is .Some(f) && (n.referrer != "" || n.url.starts_with("about:")) { b.address_of(f) } else { "" }
     if b.page(number) is .Some(i) {
         b.pages[i].url = n.url.clone()
+        b.pages[i].try_online = n.method == "GET" && n.source.is_none() && (n.url.starts_with("https://") || n.url.starts_with("http://"))
         b.pages[i].made_at = made_at
         b.pages[i].sandbox = b.tabs[t].sandbox.clone()
         b.pages[i].came = if how is .To(at) { if at == b.tabs[t].at { .Again } else { .Back } } else { .Anew }
@@ -1772,6 +1783,7 @@ fn Browser.give_up(mut b: Browser, id: u32) -> bool needs { Machine } {
     let t = b.tab(id) ?? return false
     let found = b.tabs[t].going is .Some(_) || b.is_setting_out(t)
     let live = b.tabs[t].live
+    if b.page(live) is .Some(i) { b.pages[i].try_online = false }
     b.trips.retain { x => x.number != live }
     if b.tabs[t].going is .Some(g) {
         let number = g.page
@@ -1973,6 +1985,7 @@ fn Browser.arrive(mut b: Browser, number: u32, move m: page.In) needs { Machine 
                 b.tabs[t].origin_failed = true
                 b.tabs[t].trouble = message.clone()
             }
+            b.pages[i].try_online = b.pages[i].try_online && b.routes.offline && lost_connection(message)
             b.pages[i].origin = "null"
             b.pages[i].storage = ""
             // Tests and agents alone have nobody to ask.
@@ -2240,7 +2253,7 @@ fn Browser.costume(b: Browser, t: u64, i: u64) -> page.Costume {
     let path = if (try url.parse(b.pages[i].url, .None)) is .Ok(u) { u.path.clone() } else { "" }
     page.Costume {
         user_agent: g.agent ?? b.net.agent_at(origin, path), languages: if g.language is .Some(x) { [x.clone()] } else { b.languages.clone() }, zone_name: g.zone ?? b.zone_name,
-        touches: g.touches, turn: g.turn.clone(), features: g.features ?? [], is_offline: g.offline ?? false, is_mute: g.mute ?? false,
+        touches: g.touches, turn: g.turn.clone(), features: g.features ?? [], is_offline: g.offline ?? b.routes.offline, is_mute: g.mute ?? false,
         grants: if b.options.window && !b.is_driven { [(x.clone(), if x == PLACE && b.place_for(i).is_some() { "granted" } else if (is_capture(x) || x == PLACE) && !b.lets_use(b.pages[i].number, x) { "denied" } else { b.grant(t, origin, x) }) for x in WISHES] } else { [(x.2.clone(), x.3.clone()) for x in b.grants if x.0 == b.tabs[t].user && x.1 == origin] },
     }
 }

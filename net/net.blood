@@ -118,6 +118,8 @@ struct Tab {
     /// Nothing until the document's answer begins.
     document: Option<Document> = .None
     held: bool = false
+    /// Bytes of messages from sockets that the loop hasn't taken yet.
+    coming: u64 = 0
     /// The job that may decode something in one go.
     turn: u64 = 0
     log: Vec<Entry> = []
@@ -146,6 +148,8 @@ struct Job {
     warming: bool = false
     started: bool = false
     stopped: bool = false
+    /// Another script element of this page may want what this request puts in the cache.
+    script: Option<(str, page.RequestMode, page.Credentials, str)> = .None
     /// Until a request has a connection. A new trunk to that place can take it instead.
     dialing: Option<(str, Space)> = .None
     waker: Option<std.sys.Waker> = .None
@@ -245,6 +249,8 @@ const FEW_BYTES: u64 = 8 * 1024 * 1024
 pub const TOO_MUCH: str = "This page wants too much at once"
 /// Messages for the loop. Threads wait when it falls behind.
 const MAX_ANSWERS: u64 = 64
+/// How many bytes of messages from sockets may be among them for one page, and one more message.
+const MAX_COMING: u64 = 16 * 1024 * 1024
 /// So many websites are asked once more by our own name.
 const MOST_NAMED: u64 = 1000
 
@@ -565,15 +571,27 @@ pub fn Net.hold(n: Net, tab: u32, on: bool) {
 pub fn Net.take(n: Net) -> Vec<(u32, page.In)> {
     let got: Vec<(u64, page.In)> = []
     let _ = n.answers.drain(mut got)
-    std.sync.Shared.with_mutex(n.state, { mut s =>
+    let free: Vec<u64> = []
+    let out = std.sync.Shared.with_mutex(n.state, { mut s =>
         // A new cookie is news before the answer that brought it.
         let all = std.mem.take(mut s.news)
         all.append_move(move got)
         let out: Vec<(u32, page.In)> = []
-        for (key, m) in move all { if s.tab(key) is .Some(i) { out.push((s.pages[i].number, move m)) } }
+        for (key, m) in move all {
+            let i = s.tab(key) ?? continue
+            let was = s.pages[i].coming
+            s.pages[i].coming = was.saturating_sub(message_bytes(m))
+            if was > MAX_COMING && s.pages[i].coming <= MAX_COMING { free.push(key) }
+            out.push((s.pages[i].number, move m))
+        }
         out
     })
+    for key in free { call(std.sync.Shared.with_mutex(n.state, { mut s => s.wakers(key) })) }
+    out
 }
+
+/// Of a message from a socket. All others are small.
+priv fn message_bytes(m: page.In) -> u64 { match m { .SocketText { text, .. } => text.len(), .SocketData { data, .. } => data.len(), _ => 0 } }
 
 /// The document of page `tab` got another address, by `history.pushState` or a `#fragment`. Answers
 /// false, and changes nothing, when that address isn't the page's to take.
@@ -771,8 +789,22 @@ priv fn Net.serve(n: Net, key: u64, tab: u64, id: u32, move work: Work) needs { 
 /// Queues a job, or refuses it when the page has too many.
 fn Net.add(n: Net, tab: u64, id: u32, host: str, lasting: bool, size: u64, move work: Work) {
     let job = Job { key: std.sync.next_unique_id(), tab, id, outlives: work is .Load(q) && q.keepalive, is_socket: work is .Talk(_), work: .Some(work), host: host.clone(), lasting, size }
+    if job.work is .Some(.Load(q)) && q.purpose is .Script && q.method == "GET" && is_network(q.to) && q.cache is .Default && q.headers.is_empty() && !q.is_worker && !q.passes_on {
+        job.script = .Some((q.first.clone(), q.mode, q.credentials, q.integrity.clone()))
+    }
     let fits = std.sync.Shared.with_mutex(n.state, { mut s => s.add(move job) })
     if fits { n.schedule() } else { n.refuse(tab, id, TOO_MUCH) }
+}
+
+/// No answer to wait for: let a second request go out even before the first one ends.
+fn Net.not_kept(n: Net, key: u64) {
+    let waiting = std.sync.Shared.with_mutex(n.state, { mut s =>
+        let i = s.job(key) ?? return false
+        let tab = s.jobs[i].tab
+        let script = std.mem.replace(mut s.jobs[i].script, .None)
+        script.is_some() && s.jobs.view_linear().any({ j => !j.started && j.tab == tab && j.script == script })
+    })
+    if waiting { n.schedule() }
 }
 
 /// Lets jobs start for which there is room now.
@@ -789,9 +821,15 @@ fn Net.refuse(n: Net, tab: u64, id: u32, why: str) {
 
 /// Gives the loop a message for the page, once the page takes more.
 fn Net.tell(n: Net, mut h: Hand, move m: page.In) needs { Outside } fails { Error } {
-    while std.sync.Shared.with_mutex(n.state, { mut s => s.is_held(h.tab) }) { let _ = h.pause(n, FOREVER)? }
-    if n.is_stopped(h.key) || !(n.answers.send((h.tab, move m)) is .Ok(_)) { fail .Aborted }
+    if n.is_stopped(h.key) { fail .Aborted }
+    n.wait_for_page(mut h, message_bytes(m))?
+    if !(n.answers.send((h.tab, move m)) is .Ok(_)) { fail .Aborted }
     n.waker.wake()
+}
+
+/// Waits until the page takes more, and counts the bytes that it gets now.
+fn Net.wait_for_page(n: Net, mut h: Hand, bytes: u64) needs { Outside } fails { Error } {
+    while !std.sync.Shared.with_mutex(n.state, { mut s => s.takes(h.tab, bytes) }) { let _ = h.pause(n, FOREVER)? }
 }
 
 /// A dial can stop, too, when the request can go on a trunk instead.
@@ -1230,6 +1268,8 @@ priv fn State.choose(mut s: State) -> Vec<u64> {
         } else if !lasting && !host.is_empty() && of_host >= MAX_HOST_WORKING && !s.trunks.view_linear().any({ t => t.host == host && t.is_carried() }) {
             full.push((tab, move host, lasting))
         } else {
+            // Both requests run. The second can use the first answer only if the cache says so.
+            if s.jobs[i].script.is_some() && s.jobs.view_linear().any({ j => j.started && !j.stopped && j.tab == tab && j.script == s.jobs[i].script }) { continue }
             s.jobs[i].started = true
             ready.push(s.jobs[i].key)
         }
@@ -1282,17 +1322,23 @@ priv fn State.stop(mut s: State, tab: u64, id: Option<u32>) -> Vec<std.sys.Waker
 }
 
 priv fn State.hold(mut s: State, tab: u64, on: bool) -> Vec<std.sys.Waker> {
-    let wakers: Vec<std.sys.Waker> = Vec.new_linear()
-    let i = s.tab(tab) ?? return wakers
-    let was = s.pages[i].held
-    s.pages[i].held = on
-    if was && !on {
-        for j in s.jobs.view_linear() { if j.tab == tab && j.waker is .Some(w) { wakers.push_linear(w.share()) } }
-    }
-    wakers
+    let i = s.tab(tab) ?? return Vec.new_linear()
+    if std.mem.replace(mut s.pages[i].held, on) && !on { s.wakers(tab) } else { Vec.new_linear() }
 }
 
-fn State.is_held(s: State, tab: u64) -> bool { if s.tab(tab) is .Some(i) { s.pages[i].held } else { false } }
+/// Those of all jobs of a page.
+priv fn State.wakers(s: State, tab: u64) -> Vec<std.sys.Waker> {
+    let all: Vec<std.sys.Waker> = Vec.new_linear()
+    for j in s.jobs.view_linear() { if j.tab == tab && j.waker is .Some(w) { all.push_linear(w.share()) } }
+    all
+}
+
+priv fn State.takes(mut s: State, tab: u64, bytes: u64) -> bool {
+    let i = s.tab(tab) ?? return true
+    if s.pages[i].held || s.pages[i].coming > MAX_COMING { return false }
+    s.pages[i].coming += bytes
+    true
+}
 
 priv fn State.move_page(mut s: State, tab: u64, to: url.Url) -> bool {
     let i = s.tab(tab) ?? return false

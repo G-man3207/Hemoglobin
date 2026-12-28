@@ -38,9 +38,11 @@ fn Reply.memory(move answer: Answer, move bytes: Vec<u8>, space: Space) -> Reply
 
 /// Does what `q` wants and tells the page.
 fn Net.load(n: Net, mut h: Hand, move q: Quest) needs { Outside } {
+    // The page reads its own files, which is nothing for the log.
+    if q.to.scheme == "blob" && !q.body.files.is_empty() { return if (try n.read_blob(mut h, q)) is .Err(.Failed(message)) { n.tell(mut h, .Failed { id: h.id, message: message.clone() }) ?? () } }
     loop {
         let e = Entry {
-            method: q.method.clone(), url: short(q.to.text()), purpose: q.purpose, sent: if q.body.is_empty() { "" } else { kept_text(header(q.headers, "content-type") ?? "text/plain", q.body) },
+            method: q.method.clone(), url: short(q.to.text()), purpose: q.purpose, sent: if q.body.is_empty() { "" } else { kept_text(header(q.headers, "content-type") ?? "text/plain", q.body.bytes) },
             key: std.sync.next_unique_id(), begun: std.sys.Clock.now(), job: h.key, hop: q.hops,
         }
         n.note(h.tab, e)
@@ -152,7 +154,7 @@ fn Quest.follow(mut q: Quest, address: str, a: Answer) fails { Error } {
     }
     if a.status == 303 && q.method != "GET" && q.method != "HEAD" || (a.status == 301 || a.status == 302) && q.method == "POST" {
         q.method = "GET"
-        q.body = []
+        q.body = Load {}
         q.headers.retain({ x => !std.text.lower(x.0).starts_with("content-") })
     }
     if !same { q.headers.retain({ x => !std.text.eq_ignore_ascii_case(x.0, "authorization") }) }
@@ -231,7 +233,7 @@ priv fn Net.ask(n: Net, mut h: Hand, mut q: Quest, plain: Option<Relation> = .No
     sent = q.change(word, sent)?
     if word is .Change { .. } {
         h.wish = .Some(n.wish(q, sent, false))
-        n.keep_body(h.key, true, q.body)
+        n.keep_body(h.key, true, q.body.bytes)
     }
     let address = q.to.without_fragment()
     let from = if q.from is .Some(d) && !q.goes() { d.clone() } else { Document.of(q.to, .Local) }
@@ -369,7 +371,7 @@ priv fn Net.get_consent(n: Net, mut h: Hand, q: Quest) needs { Outside } fails {
         let headers: Vec<(str, str)> = [("Access-Control-Request-Method", q.method.clone())]
         let special = q.special_headers()
         if !special.is_empty() { headers.push(("Access-Control-Request-Headers", std.text.join(special, ","))) }
-        let p = Quest { method: "OPTIONS", headers: move headers, body: [], cache: .Default, ..q.clone() }
+        let p = Quest { method: "OPTIONS", headers: move headers, body: Load {}, cache: .Default, ..q.clone() }
         let _ = n.show_request(mut h, p, p.all_headers(n.agent_of(p), n.languages, ""), true)?
         let (conn, a) = n.exchange(mut h, p, from.space, p.all_headers(n.agent_of(p), n.languages, ""))?
         e.status = a.status
@@ -419,16 +421,22 @@ priv fn Net.exchange(n: Net, mut h: Hand, q: Quest, from: Space, sent: [(str, st
             }
         }
         h.steps.sent = wall_ms()
+        let lost: Option<Error> = .None
         let sending: Result<(), Error> = try {
             if c.line is .Stream(s, trunk) {
                 n.send_on(h.key, s, trunk, q, sent)
             } else {
                 c.send(n, mut h, head.view_of())?
-                c.send(n, mut h, q.body)?
+                lost = c.send_load(n, mut h, q)?
             }
         }
+        // That server waits for the rest.
+        if lost is .Some(why) {
+            n.hang_up(move c)
+            fail why.clone()
+        }
         // A server may refuse a long body before it has all of it, so listen even then.
-        let answer = if sending is .Err(.Aborted) { Result<Answer, Error>.Err(.Aborted) } else { try c.answer(n, mut h) }
+        let answer = if sending is .Err(.Aborted) { Result<Answer, Error>.Err(.Aborted) } else { try c.answer(n, mut h, if q.asks { q.body.len() } else { 0 }) }
         match answer {
             .Ok(a) => {
                 h.steps.came = wall_ms()
@@ -454,10 +462,35 @@ priv fn Net.exchange(n: Net, mut h: Hand, q: Quest, from: Space, sent: [(str, st
     }
 }
 
-/// Reads the start of the answer.
-fn Conn.answer(mut c: Conn, n: Net, mut h: Hand) -> Answer needs { Outside } fails { Error } {
+/// Sends the body. Answers why a file in it can't be read, if that is so.
+priv fn Conn.send_load(mut c: Conn, n: Net, mut h: Hand, q: Quest) -> Option<Error> needs { Outside } fails { Error } {
+    let (at, size) = (0u64, q.body.len())
+    while at < size {
+        let (piece, done) = (q.body.piece(at, 1024 * 1024) catch { why => return .Some(why) }, 0u64)
+        while done < piece.len() {
+            // Whoever shows on a slow line how much has left wants small steps.
+            let end = std.num.min(done + 64 * 1024, piece.len())
+            c.send(n, mut h, piece[done..end])?
+            done = end
+            if q.asks { n.say_sent(mut h, at + done, size)? }
+        }
+        at += piece.len()
+    }
+    .None
+}
+
+/// Tells the page how much of a body is on its way, but not more often than anybody can see.
+priv fn Net.say_sent(n: Net, mut h: Hand, sent: u64, size: u64) needs { Outside } fails { Error } {
+    let now = std.sys.Clock.now()
+    if sent < size && now < h.said_sent + SENT_TIME { return }
+    h.said_sent = now
+    n.tell(mut h, .Sent { id: h.id, sent })?
+}
+
+/// Reads the start of the answer. On a trunk the body still goes out meanwhile, and `size` is how large it is if the page wants to know how that gets on.
+fn Conn.answer(mut c: Conn, n: Net, mut h: Hand, size: u64 = 0) -> Answer needs { Outside } fails { Error } {
     let until = std.sys.Clock.now() + SILENCE
-    let seen: u64 = 0
+    let (seen, sent) = (0u64, 0u64)
     let is_stream = c.line is .Stream(_, _)
     loop {
         if !is_stream && !c.rx.is_empty() && read_answer(mut c.rx, mut seen)? is .Some(a) {
@@ -469,6 +502,12 @@ fn Conn.answer(mut c: Conn, n: Net, mut h: Hand) -> Answer needs { Outside } fai
         let got = try c.receive(n, mut h, until)
         // All of the answer may be here, up to its end.
         if is_stream && c.take_answer() is .Some(a) { return a }
+        if is_stream && c.has_sent() > sent {
+            sent = c.has_sent()
+            until = std.sys.Clock.now() + SILENCE
+            if size != 0 { n.say_sent(mut h, sent, size)? }
+            if got is .Ok(.Late) { continue }
+        }
         match got? {
             .Bytes | .Called => {}
             .End => {

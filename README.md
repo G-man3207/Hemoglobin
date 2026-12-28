@@ -192,6 +192,7 @@ One to use and to learn from is `plugin/examples/others`: copied there, or with 
 - Extensions of other browsers.
 - A graphics card: WebGL is drawn by the processor, in the process of the page.
 - Films with copy protection.
+- Websites that open a folder of yours or write into your files (`showDirectoryPicker`, `showSaveFilePicker`). A page could do too much with that, so Firefox and Safari leave it out, too. You can choose files and folders for a page to read, and what it makes is a download.
 - In calls: showing others your screen on Windows and Macs, the sound of what you show, AV1, and pictures of you in anything but VP8 and H.264.
 - More than one core for programs with threads. Workers can share memory with their page, in WebAssembly as well, if the website keeps itself apart from others as Chrome wants it (`Cross-Origin-Opener-Policy` and `Cross-Origin-Embedder-Policy`), but such workers take turns with it in one process. Other workers run at the same time.
 - Dates before the time zones of today: `Temporal` and `Intl` know only the rules that hold now, and `Temporal` no calendars but `iso8601`, `gregory`, `buddhist` and `persian`.

@@ -26,8 +26,12 @@ struct Lane {
     /// Who waits for the answer.
     job: u64
     head: Vec<http.H2Field>
-    body: Vec<u8>
+    body: Load = Load {}
+    /// How large that is, how much of it has left, and when the job heard of it last, which only one wants that `asks`.
+    size: u64 = 0
     sent: u64 = 0
+    said: u64 = 0
+    asks: bool = false
     stream: std.sync.Shared<std.sync.Mutex<Stream>>
     /// How many bytes of a body may still go out, and come in.
     out: i64 = 0
@@ -44,8 +48,9 @@ struct Lane {
 struct Stream {
     answer: Option<Answer> = .None
     rx: std.bytes.Bytes = std.bytes.Bytes.new()
-    /// How much the job took since the server last got room for more.
+    /// How much the job took since the server last got room for more, and how much of the body has left.
     taken: u64 = 0
+    sent: u64 = 0
     end: StreamEnd = .Open
 }
 
@@ -75,6 +80,8 @@ const MAX_TRUNKS: u64 = 24
 const DOUBT: u64 = 10 * SECOND
 const LONG_DOUBT: u64 = 45 * SECOND
 const ECHO_TIME: u64 = 8 * SECOND
+/// Behind a long body the question itself takes as long as a slow line needs for all that our system has taken already.
+const SLOW_ECHO_TIME: u64 = 90 * SECOND
 
 /// Whether a new connection to `to` may become a trunk.
 fn Net.has_trunk_room(n: Net, to: str) -> bool {
@@ -154,7 +161,7 @@ fn Net.send_on(n: Net, job: u64, stream: std.sync.Shared<std.sync.Mutex<Stream>>
         let name = std.text.lower(headers[i].0)
         if name != "connection" { head.push(http.H2Field.new(name, header_bytes(headers[i].0, headers[i].1))) }
     }
-    let lane = Lane { job, head: move head, body: q.body.clone(), stream: stream.share(), may_repeat: q.may_repeat() }
+    let lane = Lane { job, head: move head, body: q.body.clone(), size: q.body.len(), asks: q.asks, stream: stream.share(), may_repeat: q.may_repeat() }
     let left: Option<Lane> = std.sync.Shared.with_mutex(n.state, { mut s =>
         let i = s.trunk(trunk) ?? return .Some(lane)
         s.trunks[i].unused = false
@@ -200,6 +207,9 @@ fn Net.read_stream(n: Net, stream: std.sync.Shared<std.sync.Mutex<Stream>>, trun
 fn Conn.take_answer(c: Conn) -> Option<Answer> {
     if c.line is .Stream(s, _) { std.sync.Shared.with_mutex(s, { mut x => std.mem.replace(mut x.answer, .None) }) } else { .None }
 }
+
+/// How much of the body has left on a stream.
+fn Conn.has_sent(c: Conn) -> u64 { if c.line is .Stream(s, _) { std.sync.Shared.with_mutex(s, { mut x => x.sent }) } else { 0 } }
 
 /// The job doesn't need its line any more.
 fn Net.hang_up(n: Net, move c: Conn) needs { Outside } {
@@ -337,16 +347,18 @@ priv fn Traffic.run(mut t: Traffic, n: Net, mut h: Hand) needs { Outside } fails
         let idle = t.lanes.len_linear() == 0
         let now = std.sys.Clock.now()
         if !idle { until = now + TRUNK_TIME } else if t.leaves { return }
-        let due = if t.asked != 0 { t.asked + ECHO_TIME } else if idle { until } else { now + LONG_DOUBT }
+        let due = if t.asked != 0 { t.asked + t.echo_time() } else if idle { until } else { now + LONG_DOUBT }
         let want = std.sys.Interest.of(.Readable)
         let late = t.conn.wait(n, mut h, if clear { want } else { want.with(.Writable) }, due)? is .Late
         if late && idle && t.asked == 0 { return }
     }
 }
 
+priv fn Traffic.echo_time(t: Traffic) -> u64 { if t.lanes.view_linear().any({ l => l.sent > ROOM }) { SLOW_ECHO_TIME } else { ECHO_TIME } }
+
 /// Asks the server whether it is still there, if there is doubt. Answers whether it is gone.
 fn Traffic.is_lost(mut t: Traffic, now: u64, wall: u64) -> bool {
-    if t.asked != 0 { return now >= t.asked + ECHO_TIME }
+    if t.asked != 0 { return now >= t.asked + t.echo_time() }
     let quiet = wall.saturating_sub(t.heard)
     let is_new = false
     for l in t.lanes.view_linear() { if l.id == 0 { is_new = true } }
@@ -369,7 +381,7 @@ priv fn Traffic.flush(mut t: Traffic) -> bool needs { Outside } fails { Error } 
 }
 
 /// Opens new streams, goes on with bodies, and passes on what the jobs did meanwhile.
-fn Traffic.look_around(mut t: Traffic, n: Net) {
+fn Traffic.look_around(mut t: Traffic, n: Net) needs { std.sys.Fs, std.sys.Clock } {
     let i: u64 = 0
     while i < t.lanes.len_linear() {
         let (taken, dropped) = std.sync.Shared.with_mutex(t.lanes[i].stream, { mut s => (std.mem.replace(mut s.taken, 0), s.end is .Dropped) })
@@ -382,7 +394,12 @@ fn Traffic.look_around(mut t: Traffic, n: Net) {
         }
         if t.lanes[i].id != 0 {
             t.make_room(i)
-            t.send_body(i)
+            if (try t.send_body(n, i)) is .Err(why) {
+                // The job hears why, and the server that nothing more comes.
+                std.sync.Shared.with_mutex(t.lanes[i].stream, { mut s => if s.end is .Open { s.end = .Broken(if why is .Failed(text) { text.clone() } else { "" }) } })
+                t.end_at(n, i, .Dropped)
+                continue
+            }
         }
         i += 1
     }
@@ -397,7 +414,7 @@ priv fn Traffic.streams(t: Traffic) -> u64 {
 /// The lane is over. What the server still wants to send, or to hear, is no use.
 priv fn Traffic.end_at(mut t: Traffic, n: Net, i: u64, end: StreamEnd) {
     let id = t.lanes[i].id
-    if id != 0 && (end is .Dropped || end is .Done && t.lanes[i].sent < t.lanes[i].body.len()) { t.put_number(.RstStream, id, http.H2Code.to_u32(.Cancel)) }
+    if id != 0 && (end is .Dropped || end is .Done && t.lanes[i].sent < t.lanes[i].size) { t.put_number(.RstStream, id, http.H2Code.to_u32(.Cancel)) }
     t.lanes.items.swap(i, t.lanes.len_linear() - 1)
     let last = (try t.lanes.pop_linear()).ok()
     if move last is .Some(l) {
@@ -450,7 +467,7 @@ fn Traffic.open(mut t: Traffic, i: u64) {
     // Our headers never refer to those of earlier requests, and the server hears that once.
     if id == 1 { block.push_byte(0x20) }
     http.hpack_encode_stateless(t.lanes[i].head, mut block)
-    let end = if t.lanes[i].body.is_empty() { END } else { 0 }
+    let end = if t.lanes[i].size == 0 { END } else { 0 }
     let at: u64 = 0
     while at < block.len() {
         let to = std.num.min(at + t.frame, block.len())
@@ -473,7 +490,7 @@ priv fn Traffic.make_room(mut t: Traffic, i: u64) {
 /// How much of the body of a lane may go out now.
 priv fn Traffic.may_send(t: Traffic, i: u64) -> u64 {
     let l = t.lanes[i]
-    if l.id == 0 { 0 } else { std.num.max(std.num.min((l.body.len() - l.sent).to_i64(), std.num.min(l.out, t.out)), 0).to_u64() }
+    if l.id == 0 { 0 } else { std.num.max(std.num.min((l.size - l.sent).to_i64(), std.num.min(l.out, t.out)), 0).to_u64() }
 }
 
 priv fn Traffic.can_send(t: Traffic) -> bool {
@@ -481,16 +498,25 @@ priv fn Traffic.can_send(t: Traffic) -> bool {
     false
 }
 
-priv fn Traffic.send_body(mut t: Traffic, i: u64) {
+priv fn Traffic.send_body(mut t: Traffic, n: Net, i: u64) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let before = t.lanes[i].sent
     while t.tx.len() < ROOM {
-        let size = std.num.min(t.may_send(i), std.num.min(t.frame, ROOM))
-        if size == 0 { return }
         let from = t.lanes[i].sent
-        let data = t.lanes[i].body.slice(from, from + size)
-        t.put(.Data, if from + size == t.lanes[i].body.len() { END } else { 0 }, t.lanes[i].id, data)
+        let most = std.num.min(t.may_send(i), std.num.min(t.frame, ROOM))
+        if most == 0 { break }
+        let data = t.lanes[i].body.piece(from, most)?
+        let size = data.len()
+        t.put(.Data, if from + size == t.lanes[i].size { END } else { 0 }, t.lanes[i].id, data)
         t.lanes[i].sent += size
         t.lanes[i].out -= size.to_i64()
         t.out -= size.to_i64()
+    }
+    let (sent, now) = (t.lanes[i].sent, std.sys.Clock.now())
+    if sent == before { return }
+    std.sync.Shared.with_mutex(t.lanes[i].stream, { mut s => s.sent = sent })
+    if t.lanes[i].asks && (sent == t.lanes[i].size || now >= t.lanes[i].said + SENT_TIME) {
+        t.lanes[i].said = now
+        n.wake(t.lanes[i].job)
     }
 }
 

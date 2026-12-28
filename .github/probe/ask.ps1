@@ -1,5 +1,5 @@
-# Two builds of ours in turns on the same computer, the one in old/ and that in next/: starts, Speedometer without a window, and what films cost on the whole screen of 1920x1080, in milliseconds of the processor by cycles. ONLY=films, starts, pictures or speed: that alone.
-mkdir out, .github\probe\films, one, two -Force | Out-Null
+# Windows 11 on ARM (ON=windows-11-arm), whose emulator runs our program for Intel: do pages open, how quick is it beside Edge, which is made for that processor, what do films cost, what does it take. For each candidate. ONLY=released: does the website's line install what people get.
+mkdir out, .github\probe\films -Force | Out-Null; $ProgressPreference = 'SilentlyContinue'
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms
 Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
 Add-Type @"
@@ -27,39 +27,46 @@ public static class Glass {
   public static int Set(int w, int h) { var m = new Mode { size = (short)Marshal.SizeOf(typeof(Mode)) }; for (int i = 0; EnumDisplaySettingsW(null, i, ref m); i++) if (m.width == w && m.height == h) return ChangeDisplaySettingsW(ref m, 0); return -9; }
 }
 "@
-[Hands]::Sharp(); function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }
-$log = "$PWD\out\seen.txt"; '' | Set-Content $log -Encoding ascii
-foreach ($x in @('one', 'old'), @('two', 'next')) { $zip = Get-ChildItem $x[1] -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C $x[0] hemo.exe; "$($x[0]) ($($x[1])/): $(& ".\$($x[0])\hemo.exe" --version), $([int]((Get-Item ".\$($x[0])\hemo.exe").Length / 1000)) kB" }
-$name = 'Big_Buck_Bunny_1080_10s_5MB'; $films = '.github\probe\films'; $from = 'https://test-videos.co.uk/vids/bigbuckbunny'
-$server = Start-Process python ".github\probe\films.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 3
-"$((Get-CimInstance Win32_Processor | Select-Object -First 1).Name) x $env:NUMBER_OF_PROCESSORS, the screen: $([Glass]::Set(1920, 1080)); $([int][W]::PerMs()) cycles are a millisecond"
+[Hands]::Sharp(); $n = 0
+function shot($name) { $script:n++; [Hands]::Shot("$PWD\out\$('{0:00}' -f $script:n)-$name.png") }
+function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }
+function title { (Get-Process hemo, Hemoglobin -ErrorAction SilentlyContinue | Where-Object MainWindowTitle | Select-Object -First 1).MainWindowTitle }
+function front { [W]::SetForegroundWindow([W]::Find('Hemoglobin')) | Out-Null; Start-Sleep -Milliseconds 300 }
 function mid($all) { $s = @($all | Sort-Object); $s[[int][Math]::Floor($s.Count / 2)] }
-function stopped { Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; foreach ($i in 1..60) { if (-not (Get-Process hemo -ErrorAction SilentlyContinue)) { break }; Start-Sleep -Milliseconds 50 } }
-function begun($exe, $url) { $dir = "$env:TEMP\pair-$(Get-Random)"; $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = $dir; mkdir $dir | Out-Null; Start-Process ".\$exe\hemo.exe" $url; $env:LOCALAPPDATA = $was }
-# Milliseconds of the processor so far, by what a process is for.
-function costs { $all = @{}; foreach ($x in Get-CimInstance Win32_Process -Filter "Name='hemo.exe' OR Name='dwm.exe'") { $role = if ($x.Name -ne 'hemo.exe') { 'dwm' } elseif ($x.CommandLine -match '--(page|user32)') { $Matches[1] } else { 'browser' }; $all[$role] += [W]::Took($x.ProcessId) }; $all }
-if ($env:ONLY -in $null, '', 'starts') {
-  $t = @{ one = @(); two = @() }
-  foreach ($i in 1..16) { foreach ($x in $(if ($i % 2) { 'one', 'two' } else { 'two', 'one' })) { $n = (Get-Content $log | Measure-Object).Count; $a = Get-Date; begun $x "http://127.0.0.1:8767/start.html?$x"; while ((Get-Content $log | Measure-Object).Count -le $n -and ((Get-Date) - $a).TotalSeconds -lt 15) { Start-Sleep -Milliseconds 10 }; $t[$x] += [int]((Get-Date) - $a).TotalMilliseconds; Start-Sleep -Milliseconds 300; stopped } }
-  foreach ($x in 'one', 'two') { "starts, $x`: median $(mid $t[$x]) ms until its page has run a script ($(($t[$x] | Sort-Object) -join ' '))" }
-}
-if ($env:ONLY -in $null, '', 'pictures') {
-  foreach ($x in 'one', 'two', 'two', 'one') { $n = @(Select-String -Path $log -Pattern 'pictures-').Count; begun $x "http://127.0.0.1:8767/pictures.html?$x"; foreach ($i in 1..300) { if (@(Select-String -Path $log -Pattern 'pictures-').Count -gt $n) { break }; Start-Sleep -Milliseconds 100 }; "pictures, ms each: $((Get-Content $log | Where-Object { $_ -match 'pictures-' } | Select-Object -Last 1) -replace '^\S+ pictures-')"; stopped }
-}
-if ($env:ONLY -in $null, '', 'speed') {
-  $url = 'https://browserbench.org/Speedometer3.1/?iterationCount=3&startAutomatically'
-  $all = @{ one = @(); two = @() }
-  foreach ($x in $(if ($env:ONLY -eq 'speed') { @('one', 'two', 'two', 'one') * 5 } else { 'one', 'two', 'two', 'one' })) { $said = & ".\$x\hemo.exe" --session "pair$(Get-Random)" --once open $url then wait 'script=benchmarkClient._hasResults' 400000 then eval 'document.getElementById(`"result-number`").textContent' 2>&1 | Select-Object -Last 2
-    if ("$said" -match '([0-9.]+)') { $all[$x] += [double]$Matches[1] } else { "Speedometer, $x`: $said" } }
-  foreach ($x in 'one', 'two') { "Speedometer, $x`: median $(mid $all[$x]), the mean $([Math]::Round(($all[$x] | Measure-Object -Average).Average, 2)) ($($all[$x] -join ' '))" }
-}
-if ($env:ONLY -in $null, '', 'films') {
-  foreach ($x in @('h264.mp4', "mp4/h264/1080/$name.mp4"), @('vp9.webm', "webm/vp9/1080/$name.webm"), @('av1.mp4', "mp4/av1/1080/$name.mp4")) { curl.exe -sfL -m 120 -o "$films\$($x[0])" "$from/$($x[1])" }
-  foreach ($film in 'h264.mp4', 'vp9.webm', 'av1.mp4') { foreach ($x in 'one', 'two', 'two', 'one') {
-    begun $x "http://127.0.0.1:8767/cost.html?f=$film&rate=$(if ($film -eq 'h264.mp4') { 60 } else { 30 })&who=$x$film"; Start-Sleep 5; $w = [W]::Find('Hemoglobin'); [W]::SetForegroundWindow($w) | Out-Null; hands key f11 wait 5000
-    $a = costs; $t = Get-Date; Start-Sleep 10; $b = costs; $s = ((Get-Date) - $t).TotalSeconds; $each = $b.Keys | ForEach-Object { [pscustomobject]@{ role = $_; ms = [int](($b[$_] - $a[$_]) / $s) } } | Sort-Object ms -Descending
-    $l = @(Get-Content $log | Where-Object { $_ -match " $x$film&" } | Select-Object -Last 9 | ForEach-Object { , ($_ -split '[ &]') }); $rate = if ($l.Count -gt 1) { "$([Math]::Round(([int]$l[-1][5] - [int]$l[0][5]) / ([double]$l[-1][0] - [double]$l[0][0]), 1)) a second went to the screen, $([int]$l[-1][6] - [int]$l[0][6]) left out" } else { 'no word of it' }
-    "$film, $x`: $(($each | Measure-Object ms -Sum).Sum) ms a second ($(($each | ForEach-Object { "$($_.role) $($_.ms)" }) -join ', ')); $rate"
-    if ($film -eq 'h264.mp4') { [Hands]::Shot("$PWD\out\$x.png") }; stopped; Start-Sleep 1 } }
-}
-Stop-Process $server -Force; Remove-Item $films -Recurse -Force; exit 0
+function stopped { Get-Process hemo, Hemoglobin, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; foreach ($i in 1..60) { if (-not (Get-Process hemo, Hemoglobin -ErrorAction SilentlyContinue)) { break }; Start-Sleep -Milliseconds 50 } }
+$os = Get-CimInstance Win32_OperatingSystem; $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+"$($os.Caption) $($os.Version).$((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').UBR), $($os.OSArchitecture), $($cpu.Name) x $env:NUMBER_OF_PROCESSORS, this shell $env:PROCESSOR_ARCHITECTURE, $([int]($os.TotalVisibleMemorySize / 1MB)) GB"
+if ($env:ONLY -eq 'released') { '--- the line of the website'; $t = Get-Date; try { irm https://raw.githubusercontent.com/G-man3207/Hemoglobin/main/install.ps1 | iex } catch { "it says: $_" }; "  after $([int]((Get-Date) - $t).TotalSeconds) s"; exit 0 }
+$log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding utf8; $seen = "$PWD\out\seen.txt"; '' | Set-Content $seen -Encoding ascii
+$server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; $films = Start-Process python ".github\probe\films.py `"$seen`"" -PassThru -WindowStyle Hidden; Start-Sleep 3
+$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; $hemo = "$PWD\hemo.exe"
+# As install.ps1 does it.
+$program = [IO.File]::ReadAllBytes($hemo); $program[[BitConverter]::ToInt32($program, 60) + 92] = 2; $exe = "$PWD\Hemoglobin.exe"; [IO.File]::WriteAllBytes($exe, $program)
+'--- without a window'; foreach ($i in 1..3) { $t = Get-Date; $said = & $hemo --version 2>&1; "  $said after $([int]((Get-Date) - $t).TotalMilliseconds) ms, status $LASTEXITCODE" }
+"  what install.ps1 asks: $(& $hemo --once open 'data:text/html,hello' | Select-String hello -Quiet)"
+foreach ($url in 'data:text/html,<h1>hello</h1>', 'https://example.com/', 'https://en.wikipedia.org/wiki/Stockholm', 'https://github.com/', 'https://www.bbc.com/news') { $t = Get-Date; $said = (& $hemo --once open $url 2>&1 | Out-String) -split "`n" | Select-Object -First 3; "  $url after $([int]((Get-Date) - $t).TotalMilliseconds) ms: $((($said -join ' | ') -replace '\s+', ' ') | ForEach-Object { $_.Substring(0, [Math]::Min(160, $_.Length)) })" }
+'--- a window'
+foreach ($i in 1..3) { $t = Get-Date; Start-Process $exe 'https://en.wikipedia.org/wiki/Stockholm'; foreach ($k in 1..1000) { if ([Hands]::Find('Hemoglobin')) { break }; Start-Sleep -Milliseconds 10 }; "  its window after $([int]((Get-Date) - $t).TotalMilliseconds) ms"
+  foreach ($k in 1..300) { if ((title) -match 'Wikipedia') { break }; Start-Sleep -Milliseconds 50 }; "  its title after $([int]((Get-Date) - $t).TotalMilliseconds) ms: $(title)"; Start-Sleep 4; shot "wikipedia-$i"; if ($i -lt 3) { stopped; Start-Sleep 1 } }
+front; hands move 400 400 wait 100; foreach ($k in 1..10) { hands wheel 0 -120 wait 200 }; shot scrolled
+"  $((Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^(hemo|Hemoglobin)\.exe' } | ForEach-Object { "$(if ($_.CommandLine -match '--(page|user32)') { $Matches[1] } else { 'browser' }) $([int]($_.PrivatePageCount / 1MB)) MB, $([int](($_.KernelModeTime + $_.UserModeTime) / 10000)) ms" }) -join '; ')"
+stopped; Start-Process $exe 'http://127.0.0.1:8765/speed.html?who=ours'; Start-Sleep 25; shot speed; stopped
+$edge = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"; "Edge $((Get-Item $edge).VersionInfo.ProductVersion)"; $no = '--no-first-run', '--no-default-browser-check'
+Start-Process $edge (@("--user-data-dir=$env:TEMP\arm-edge", 'http://127.0.0.1:8765/speed.html?who=edge') + $no); Start-Sleep 15; Get-Content $log | Where-Object { $_ -match '^###.*numbers' } | ForEach-Object { "  $_" }; stopped
+'--- starts, until a page has run a script'
+foreach ($who in 'ours', 'edge') { $all = foreach ($i in 1..8) { $c = (Get-Content $seen | Measure-Object).Count; $t = Get-Date; $url = "http://127.0.0.1:8767/start.html?$who"
+    if ($who -eq 'ours') { $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\arm-$(Get-Random)"; mkdir $env:LOCALAPPDATA | Out-Null; Start-Process $exe $url; $env:LOCALAPPDATA = $was } else { Start-Process $edge (@("--user-data-dir=$env:TEMP\arm-edge", $url) + $no) }
+    while ((Get-Content $seen | Measure-Object).Count -le $c -and ((Get-Date) - $t).TotalSeconds -lt 20) { Start-Sleep -Milliseconds 10 }; [int]((Get-Date) - $t).TotalMilliseconds; Start-Sleep -Milliseconds 300; stopped }; "  $who`: median $(mid $all) ms ($(($all | Sort-Object) -join ' '))" }
+'--- films, on the whole screen'; "the screen: $([Glass]::Set(1920, 1080))"; $name = 'Big_Buck_Bunny_1080_10s_5MB'; $from = 'https://test-videos.co.uk/vids/bigbuckbunny'; $dir = '.github\probe\films'
+foreach ($x in @('h264.mp4', "mp4/h264/1080/$name.mp4"), @('vp9.webm', "webm/vp9/1080/$name.webm"), @('av1.mp4', "mp4/av1/1080/$name.mp4")) { curl.exe -sfL -m 120 -o "$dir\$($x[0])" "$from/$($x[1])" }
+function costs { $all = @{}; foreach ($x in Get-CimInstance Win32_Process -Filter "Name='hemo.exe' OR Name='Hemoglobin.exe' OR Name='msedge.exe'") { $role = if ($x.Name -eq 'msedge.exe') { if ($x.CommandLine -match '--type=([a-z-]+)') { $Matches[1] } else { 'browser' } } elseif ($x.CommandLine -match '--(page|user32)') { $Matches[1] } else { 'browser' }; $all[$role] += [W]::Took($x.ProcessId) }; $all }
+foreach ($film in 'h264.mp4', 'vp9.webm', 'av1.mp4') { foreach ($who in 'ours', 'edge') { $url = "http://127.0.0.1:8767/cost.html?f=$film&rate=$(if ($film -eq 'h264.mp4') { 60 } else { 30 })&who=$who$film"
+  if ($who -eq 'ours') { Start-Process $exe $url } else { Start-Process $edge (@("--user-data-dir=$env:TEMP\arm-edge", $url) + $no) }; Start-Sleep 6; if ($who -eq 'ours') { front }; hands key f11 wait 5000
+  $a = costs; $t = Get-Date; Start-Sleep 10; $b = costs; $s = ((Get-Date) - $t).TotalSeconds; $each = $b.Keys | ForEach-Object { [pscustomobject]@{ role = $_; ms = [int](($b[$_] - $a[$_]) / $s) } } | Sort-Object ms -Descending
+  $l = @(Get-Content $seen | Where-Object { $_ -match " $who$film&" } | Select-Object -Last 9 | ForEach-Object { , ($_ -split '[ &]') }); $rate = if ($l.Count -gt 1) { "$([Math]::Round(([int]$l[-1][5] - [int]$l[0][5]) / ([double]$l[-1][0] - [double]$l[0][0]), 1)) a second went to the screen, $([int]$l[-1][6] - [int]$l[0][6]) left out" } else { "no word of it: $((Get-Content $seen | Select-Object -Last 1))" }
+  "  $film, $who`: $(($each | Measure-Object ms -Sum).Sum) ms a second ($(($each | ForEach-Object { "$($_.role) $($_.ms)" }) -join ', ')); $rate"; shot "film-$who-$film"; stopped; Start-Sleep 1 } }
+'--- Speedometer, 3 rounds'; $url = 'https://browserbench.org/Speedometer3.1/?iterationCount=3&startAutomatically'
+foreach ($i in 1..2) { $said = & $hemo --session "arm$i" --once open $url then wait 'script=benchmarkClient._hasResults' 400000 then eval 'document.getElementById(`"result-number`").textContent' 2>&1 | Select-Object -Last 1; "  ours: $said" }
+Start-Process $edge (@('--user-data-dir=' + "$env:TEMP\arm-edge2", '--remote-debugging-port=9333', $url) + $no); Start-Sleep 5; "  edge: $(node .github\probe\ask.mjs 'window.benchmarkClient?._hasResults ? document.getElementById("result-number").textContent : null' 200)"; stopped
+$seenevents = Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Application Error' } -MaxEvents 5 -ErrorAction SilentlyContinue | Where-Object { $_.Message -match 'hemo' } | ForEach-Object { ($_.Message -split "`n" | Select-Object -First 5) -join ' | ' }; "--- what ended by itself: $(if ($seenevents) { $seenevents } else { 'nothing' })"
+Stop-Process $server, $films -Force; Remove-Item $dir -Recurse -Force; exit 0

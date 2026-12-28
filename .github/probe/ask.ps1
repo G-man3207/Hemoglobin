@@ -1,5 +1,4 @@
 # The very first start of a program that Windows has never seen, step by step: when each process begins, when the window comes, and when the page is there. Then again, as another copy, with another profile, and without the watching of Defender.
-$env:ONLY = 'fonts'
 mkdir out -Force | Out-Null
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms
 Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms

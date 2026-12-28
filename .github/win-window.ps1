@@ -142,7 +142,7 @@ if (part Notices) {
 if (part Touch) {
     hands fingers 1 400 500 400 300 wait 1000; title 'a finger scrolls'; hands fingers 1 400 300 400 500 wait 1000
     hands key ctrl+home wait 500 fingers 1 $at.link $at.link wait 1000; title 'a tap on a link'; hands key alt+left wait 800
-    hands fingers 2 400 400 300 400 500 400 600 400 wait 1000; title 'two fingers apart'; shot pinched; hands fingers 2 300 400 440 400 600 400 460 400 wait 1000 key ctrl+0 wait 500; title 'and together'; hands key ctrl+home wait 500
+    hands fingers 2 400 400 300 400 500 400 600 400 wait 1000; title 'two fingers apart'; shot pinched; hands fingers 2 300 400 440 400 600 400 460 400 wait 1000 key ctrl+0 wait 500; title 'and together'
 }
 if (part Emoji) {
     hands click $at.t key ctrl+a key delete key win+. wait 2500; shot emoji; hands type smile wait 1500 key enter wait 500 key escape wait 500; title emoji

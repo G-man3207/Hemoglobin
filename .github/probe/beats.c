@@ -6,6 +6,7 @@
 #include <math.h>
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "winmm.lib")
+#pragma comment(lib, "user32.lib")
 static double ms(LONGLONG t) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return t * 1000.0 / f.QuadPart; }
 static int less(const void *a, const void *b) { double d = *(double *)a - *(double *)b; return d < 0 ? -1 : d > 0; }
 static volatile int stop;

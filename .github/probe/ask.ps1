@@ -1,71 +1,73 @@
-# What people hear on Windows: the pages of tools/access-day with real screen readers. NVDA with ours (next/) and Chrome, each word that it says, and Narrator with ours.
-# With 'Debug' among the Readers NVDA writes down each event of UI Automation and what it makes of that: out/nvda-*.log.
-param([string]$Who = 'ours Chrome', [string]$Readers = 'NVDA Narrator', [string]$Pages = 'book live values')
-$both = $Who -split ' '; mkdir out, site -Force | Out-Null
-Add-Type -AssemblyName System.Drawing, System.Windows.Forms, UIAutomationClient, UIAutomationTypes, WindowsBase
-Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
-Add-Type @"
-using System; using System.Runtime.InteropServices; using System.Text;
-public static class W {
-  delegate bool Each(IntPtr w, IntPtr m); [DllImport("user32")] static extern bool EnumWindows(Each f, IntPtr m); [DllImport("user32")] static extern bool IsWindowVisible(IntPtr w); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr w, StringBuilder t, int n); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr w, StringBuilder t, int n);
-  [DllImport("user32")] public static extern bool SetForegroundWindow(IntPtr w); [DllImport("user32")] public static extern bool ShowWindow(IntPtr w, int how); [DllImport("user32")] public static extern void keybd_event(byte k, byte s, uint f, IntPtr m);
-  public static IntPtr Find(string kind) { IntPtr found = IntPtr.Zero; EnumWindows((w, m) => { var t = new StringBuilder(100); GetClassNameW(w, t, 100); if (IsWindowVisible(w) && t.ToString() == kind) { var n = new StringBuilder(300); GetWindowTextW(w, n, 300); if (n.Length > 0) { found = w; return false; } } return true; }, IntPtr.Zero); return found; }
+# What Windows says of a script for proxies that names several ways, one after the other: the usual call, and the newer one that tells each of them, also DIRECT. With a build in
+# next/: where ours and Edge go if nobody gets to the first one, how long that takes, and how long the next time.
+mkdir out -Force | Out-Null
+$src = (Get-Content .github\probe\way.cs -Raw); Add-Type -TypeDefinition $src
+Add-Type @'
+using System; using System.Runtime.InteropServices; using System.Threading;
+public static class More {
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct Options { public uint flags, detect; public string address; public IntPtr zero; public uint zero2; public bool logon; }
+  [StructLayout(LayoutKind.Sequential)] struct Result { public uint count; public IntPtr all; }
+  delegate void Done(IntPtr h, IntPtr about, uint what, IntPtr info, uint size);
+  [DllImport("winhttp", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr WinHttpOpen(string agent, uint how, IntPtr a, IntPtr b, uint flags);
+  [DllImport("winhttp")] static extern IntPtr WinHttpSetStatusCallback(IntPtr h, Done f, uint what, IntPtr zero);
+  [DllImport("winhttp")] static extern uint WinHttpCreateProxyResolver(IntPtr s, out IntPtr r);
+  [DllImport("winhttp", CharSet = CharSet.Unicode)] static extern uint WinHttpGetProxyForUrlEx(IntPtr r, string url, ref Options o, IntPtr about);
+  [DllImport("winhttp")] static extern uint WinHttpGetProxyResult(IntPtr r, out Result all);
+  static Done keep;
+  public static string For(string url, string script) {
+    var s = WinHttpOpen("x", 1, IntPtr.Zero, IntPtr.Zero, 0x10000000); var e = new ManualResetEvent(false); uint said = 0; keep = (h, a, what, i, n) => { said = what; e.Set(); }; WinHttpSetStatusCallback(s, keep, 0x1000000 | 0x200000, IntPtr.Zero);
+    IntPtr r; WinHttpCreateProxyResolver(s, out r); var o = new Options { flags = 2, address = script }; var c = WinHttpGetProxyForUrlEx(r, url, ref o, IntPtr.Zero); if (c != 997) return "error " + c; e.WaitOne(15000); if (said != 0x1000000) return "failed " + said.ToString("X");
+    Result all; WinHttpGetProxyResult(r, out all); var t = all.count + ":"; for (int k = 0; k < all.count; k++) { var at = all.all + k * 32; t += " [" + (Marshal.ReadInt32(at) != 0 ? "proxy" : "direct") + " " + Marshal.ReadInt32(at + 8) + " " + Marshal.PtrToStringUni(Marshal.ReadIntPtr(at + 16)) + ":" + Marshal.ReadInt16(at + 24) + "]"; } return t;
+  }
 }
-"@
-[Hands]::Sharp(); Copy-Item .github\probe\*.html site; $n = 0
-function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }
-function shot($name) { $script:n++; [Hands]::Shot("$PWD\out\$('{0:00}' -f $script:n)-$name.png") }
-$server = Start-Process python '-m http.server 8765 --bind 127.0.0.1 --directory site' -PassThru -WindowStyle Hidden; Start-Sleep 2
-$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1
-if ($zip) { & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe }
-$chrome = 'C:\Program Files\Google\Chrome\Application\chrome.exe'
-"--- ours $(.\hemo.exe --version), Chrome $((Get-Item $chrome).VersionInfo.ProductVersion), Windows $((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').CurrentBuild).$((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').UBR)"
-function opens($who, $page) {
-    $url = "http://127.0.0.1:8765/$page.html"
-    if ($who -eq 'ours') { $script:p = Start-Process .\hemo.exe $url -PassThru -NoNewWindow; $class = 'Hemoglobin' } else { $script:p = Start-Process $chrome "--user-data-dir=$env:TEMP\access-$(Get-Random) --no-first-run --no-default-browser-check --window-position=40,20 --window-size=940,700 $url" -PassThru; $class = 'Chrome_WidgetWin_1' }
-    foreach ($i in 1..100) { $script:w = [W]::Find($class); if ($script:w -ne [IntPtr]::Zero) { break }; Start-Sleep -Milliseconds 100 }; Start-Sleep 4; [W]::SetForegroundWindow($script:w) | Out-Null; Start-Sleep 1
+'@
+@'
+import http.server
+body = b'''function FindProxyForURL(url, host) {
+  if (host == "two.test") return "PROXY a.corp:8080; PROXY b.corp:3128";
+  if (host == "direct.test") return "PROXY a.corp:8080; DIRECT";
+  if (host == "first.test") return "DIRECT; PROXY a.corp:8080";
+  if (host == "mixed.test") return "HTTPS c.corp:443; SOCKS5 d.corp:1080; PROXY a.corp:8080; DIRECT";
+  if (host == "none.test") return "DIRECT";
+  if (host == "six.test") return "PROXY [fd00::1]:3128; SOCKS e.corp:1081";
+  if (host == "refused.test") return "PROXY 127.0.0.1:9; PROXY 127.0.0.1:3128";
+  if (host == "silent.test") return "PROXY 192.0.2.1:3128; DIRECT";
+  if (host == "unknown.test") return "PROXY proxy.nowhere.test:8080; DIRECT";
+  if (host == "lost.test") return "PROXY 127.0.0.1:10; PROXY 127.0.0.1:11";
+  if (host == "here.test") return "DIRECT";
+  return "PROXY a.corp:8080" }'''
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(s): s.send_response(200); s.send_header('Content-Type', 'application/x-ns-proxy-autoconfig'); s.end_headers(); s.wfile.write(body)
+    def log_message(s, *a): pass
+http.server.ThreadingHTTPServer(('127.0.0.1', 8770), H).serve_forever()
+'@ | Set-Content out\pacs.py -Encoding ascii
+$p = Start-Process python "`"$PWD\out\pacs.py`"" -PassThru -WindowStyle Hidden; Start-Sleep 2
+foreach ($h in 'two', 'direct', 'first', 'mixed', 'none', 'six', 'other') { "$h`: the usual call: $([Way]::For("http://$h.test/", 'http://127.0.0.1:8770/a.pac')) | the newer one: $([More]::For("http://$h.test/", 'http://127.0.0.1:8770/a.pac'))" }
+$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if (-not $zip) { Stop-Process $p; exit 0 }
+& "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; "ours: $(& .\hemo.exe --version), $((Get-CimInstance Win32_OperatingSystem).Caption)"
+"`r`n127.0.0.1 silent.test`r`n127.0.0.1 unknown.test`r`n127.0.0.1 here.test`r`n" | Add-Content "$env:SystemRoot\System32\drivers\etc\hosts"
+$log = "$PWD\out\proxy.txt"; '' | Set-Content $log -Encoding ascii; $proxy = Start-Process python "`"$PWD\.github\probe\proxy.py`" `"$log`"" -PassThru -WindowStyle Hidden
+mkdir site -Force | Out-Null; '<!doctype html><title>straight</title><h1>straight</h1>' | Set-Content site\a.html -Encoding ascii
+$web = Start-Process python '-m http.server 8765 --bind 127.0.0.1 --directory site' -PassThru -WindowStyle Hidden; Start-Sleep 2
+"the script is set: $([Way]::Set(5, '', '', 'http://127.0.0.1:8770/a.pac')), $([Way]::Says())"
+$ErrorActionPreference = 'Continue'; Add-Type -AssemblyName System.Drawing, System.Windows.Forms; Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms; [Hands]::Sharp()
+$w = Start-Process .\hemo.exe 'http://refused.test:8765/a.html' -PassThru -RedirectStandardError out\window-says.txt; $null = $w.Handle; $t = [Diagnostics.Stopwatch]::StartNew()
+while ($t.Elapsed.TotalSeconds -lt 20 -and -not $w.HasExited -and [Hands]::Title() -notmatch 'by 3128') { Start-Sleep -Milliseconds 100 }; "the window, refused.test: '$([Hands]::Title())' after $([int]$t.Elapsed.TotalMilliseconds) ms$(if ($w.HasExited) { ", and it is GONE with $($w.ExitCode)" })"
+Get-Content out\window-says.txt | Select-Object -First 40 | ForEach-Object { "    $_" }; Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Application Error' } -MaxEvents 3 -ErrorAction SilentlyContinue | ForEach-Object { "    $($_.Message -replace '\s+', ' ')" }
+Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1
+function log_from { $script:from = @(Get-Content $log).Count }
+function log_since { (@(Get-Content $log) | Select-Object -Skip $from | Where-Object { $_ -match 'test' } | Sort-Object -Unique) -join '; ' }
+$edge = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
+foreach ($h in 'refused.test', 'silent.test', 'unknown.test', 'lost.test', 'here.test') {
+  $u = "http://$($h):8765/a.html"
+  foreach ($i in 1, 2) { log_from; $t = [Diagnostics.Stopwatch]::StartNew(); $said = (& .\hemo.exe --session ways open "$u`?$i" 2>&1 | Out-String).Trim() -replace '\s+', ' '; "$h, ours, time $i`: $([int]$t.Elapsed.TotalMilliseconds) ms, $($said.Substring(0, [Math]::Min(260, $said.Length))) | the proxy: $(log_since)" }
+  log_from; $t = [Diagnostics.Stopwatch]::StartNew(); $q = Start-Process $edge "--headless=new --disable-gpu --user-data-dir=$env:TEMP\e$(Get-Random) --no-first-run --dump-dom $u" -RedirectStandardOutput out\edge.txt -RedirectStandardError out\edge-said.txt -PassThru; $null = $q.Handle; $in_time = $q.WaitForExit(60000); $ms = [int]$t.Elapsed.TotalMilliseconds
+  Get-Process msedge -ErrorAction SilentlyContinue | Stop-Process -Force; $text = Get-Content out\edge.txt -Raw; $title = if ($text -match '<title>([^<]*)') { $matches[1] } else { 'no title' }; if ($text -match 'ERR_[A-Z_]+') { $title += " $($matches[0])" }; "$h, Edge: $ms ms$(if (-not $in_time) { ' (ended)' }), $title | the proxy: $(log_since)"
 }
-function ends { Get-Process hemo, chrome -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 }
-# The steps that access wrote down, for each page: keys, and what they are about.
-$steps = @{
-    book = @(@('it came'), @('Tab to the reference', 'key', 'tab'), @('Enter, nothing in it', 'key', 'enter'), @('ab and Enter', 'type', 'ab', 'key', 'enter'), @('123', 'key', 'ctrl+a', 'type', '123'), @('Tab to the date', 'key', 'tab'), @('up', 'key', 'up'), @('right', 'key', 'right'), @('up', 'key', 'up'), @('right', 'key', 'right'), @('up', 'key', 'up'), @('Tab on', 'key', 'tab'), @('Space', 'key', 'space'), @('Escape', 'key', 'escape'), @('Tab to the seat', 'key', 'tab'), @('down', 'key', 'down'), @('Tab to the tick', 'key', 'tab'), @('Space', 'key', 'space'), @('Tab to the button', 'key', 'tab'), @('Enter', 'key', 'enter'))
-    live = @(@('it came'), @('Tab to the button', 'key', 'tab')) + @(1..9 | ForEach-Object { , @("Space $_", 'key', 'space', 'wait', '900') })
-    values = @(@('it came'), @('Tab 1', 'key', 'tab'), @('Tab 2', 'key', 'tab'), @('Tab 3', 'key', 'tab'))
-    # A website asks for something, in ours beside the page and not over it.
-    asks = @(@('it came'), @('Tab to the button', 'key', 'tab'), @('Space, it asks for the place', 'key', 'space', 'wait', '900'), @('F6', 'key', 'f6'), @('Tab', 'key', 'tab'), @('Tab again', 'key', 'tab'), @('Escape', 'key', 'escape', 'wait', '600'), @('F6 once more', 'key', 'f6'), @('Escape there', 'key', 'escape', 'wait', '600'), @('Tab to the other button', 'key', 'tab'), @('Space, it asks to notify', 'key', 'space', 'wait', '900'), @('F6 to that', 'key', 'f6'), @('Tab to the next', 'key', 'tab'), @('Space on it', 'key', 'space', 'wait', '900'))
-}
-if ($Readers -match 'NVDA') {
-    $by = if ($env:GH_TOKEN) { @{ Authorization = "Bearer $env:GH_TOKEN" } } else { @{} }
-    Invoke-WebRequest (((Invoke-RestMethod https://api.github.com/repos/nvaccess/nvda/releases/latest -Headers $by).assets | Where-Object name -like 'nvda_*.exe' | Select-Object -First 1).browser_download_url) -OutFile C:\nvda.exe -UseBasicParsing
-    Start-Process C:\nvda.exe '--create-portable-silent --portable-path=C:\nvda --minimal' -Wait
-    mkdir C:\nvda\userConfig -Force | Out-Null; "[general]`n`tshowWelcomeDialogAtStartup = False`n[update]`n`tautoCheck = False`n`taskedAllowUsageStats = True$(if ($Readers -match 'Debug') { "`n[debugLog]`n`tUIA = True`n`tevents = True" })" | Set-Content C:\nvda\userConfig\nvda.ini -Encoding ascii
-    $quoted = '''((?:[^''\\]|\\.)*)''|"((?:[^"\\]|\\.)*)"'
-    function says($what) {
-        hands wait 1100; $all = @(Get-Content C:\nvda.log -Encoding utf8); $new = @($all | Select-Object -Skip $script:read); $script:read = $all.Count
-        $words = @($new | Where-Object { $_ -like 'Speaking *' } | ForEach-Object { @([regex]::Matches($_, $script:quoted) | ForEach-Object { $_.Groups[1].Value + $_.Groups[2].Value } | Where-Object { $_ -notmatch '^en(_US)?$' }) -join ', ' })
-        "    $what`: " + ($words -join ' | '); $new | Where-Object { $_ -match '^(ERROR|CRITICAL)' } | Select-Object -First 2 | ForEach-Object { "      $_" }
-    }
-    foreach ($who in $both) { foreach ($page in $Pages -split ' ') {
-        "=== NVDA $([Diagnostics.FileVersionInfo]::GetVersionInfo('C:\nvda\nvda.exe').ProductVersion), $who, $page"
-        opens $who $page; Remove-Item C:\nvda.log -ErrorAction SilentlyContinue; Start-Process C:\nvda\nvda.exe "--log-level=$(if ($Readers -match 'Debug') { 10 } else { 12 }) --log-file=C:\nvda.log --minimal --disable-addons"; hands wait 9000; $script:read = 0; [W]::SetForegroundWindow($script:w) | Out-Null; hands wait 1500
-        foreach ($s in $steps[$page]) { if ($s.Count -gt 1) { hands $s[1..($s.Count - 1)] }; says $s[0] }
-        shot "nvda-$who-$page"; Copy-Item C:\nvda.log "out\nvda-$who-$page.log"; Start-Process C:\nvda\nvda.exe '--quit' -Wait; ends
-    } }
-}
-if ($Readers -match 'Narrator') {
-    New-Item HKCU:\Software\Microsoft\Narrator\NarratorHome -Force | Out-Null; Set-ItemProperty HKCU:\Software\Microsoft\Narrator\NarratorHome AutoStart 0; Set-ItemProperty HKCU:\Software\Microsoft\Narrator\NarratorHome MinimizeType 0
-    # All that it said since it began, from its own list (Narrator+Alt+X, Windows 2025), and otherwise what it said last (Narrator+Ctrl+X).
-    $A = [System.Windows.Automation.AutomationElement]
-    function recap { hands key caps+alt+x wait 1500; $found = foreach ($x in $A::RootElement.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)) { if ($x.Current.Name -match 'recap|Recap') { $x } }; if (-not $found) { return $null }
-        $texts = @(foreach ($e in $found.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)) { $v = $null; if ($e.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$v)) { $v.DocumentRange.GetText(-1) } elseif ($e.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$v)) { $v.Current.Value } elseif ($e.Current.ControlType -eq [System.Windows.Automation.ControlType]::Text) { $e.Current.Name } }); shot 'recap'; hands key alt+f4 wait 500; $texts }
-    # The first time it has a window of its own to show, somewhere in between.
-    Start-Process narrator; hands wait 25000 key enter wait 1000; Get-Process Narrator, *narrator* -ErrorAction SilentlyContinue | Stop-Process -Force; hands wait 1000
-    foreach ($page in $Pages -split ' ') {
-        "=== Narrator, ours, $page"; opens 'ours' $page; Start-Process narrator; hands wait 9000; Get-Process *narratorhome* -ErrorAction SilentlyContinue | Stop-Process; [W]::ShowWindow($script:w, 9) | Out-Null; [W]::SetForegroundWindow($script:w) | Out-Null; hands wait 2500
-        foreach ($s in $steps[$page]) { if ($s.Count -gt 1) { hands $s[1..($s.Count - 1)] }; hands wait 1700; Set-Clipboard '-'; hands key caps+ctrl+x wait 400; "    $($s[0]): $(Get-Clipboard)" }
-        shot "narrator-$page"; $all = recap; if ($all) { "    ALL THAT IT SAID:"; $all | ForEach-Object { $_ -split "`n" } | Where-Object { $_.Trim() } | Select-Object -Last 160 | ForEach-Object { "      $($_.Trim())" } } else { '    (it has no list of what it said here)' }
-        Get-Process Narrator, *narrator* -ErrorAction SilentlyContinue | Stop-Process -Force; ends
-    }
-}
-Stop-Process $server -Force
+"a way that wasn't there comes back: $([Way]::Set(1, '', '', ''))"
+& .\hemo.exe --session ways quit | Out-Null
+$null = [Way]::Set(5, '', '', 'http://127.0.0.1:8770/a.pac'); $null = Start-Process .\hemo.exe 'http://silent.test:8765/a.html'; $t = [Diagnostics.Stopwatch]::StartNew()
+while ($t.Elapsed.TotalSeconds -lt 40 -and [Hands]::Title() -notmatch 'straight') { Start-Sleep -Milliseconds 100 }; "the window, silent.test: $([Hands]::Title()) after $([int]$t.Elapsed.TotalMilliseconds) ms"
+[Hands]::Do(@('key', 'ctrl+l', 'wait', '300', 'text', 'http://lost.test:8765/a.html', 'key', 'enter', 'wait', '4000')); "the window, lost.test: $([Hands]::Title())"; [Hands]::Shot("$PWD\out\lost.png")
+Stop-Process $p, $proxy, $web -ErrorAction SilentlyContinue; Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force
 exit 0

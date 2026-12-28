@@ -1,19 +1,21 @@
-/// Game controllers, for pages that look for them: as the drivers of Linux give them (evdev), and only while somebody sees such a page. A page hears of one
-/// once somebody pressed a button or pushed a stick there, so that what is plugged in tells no website who that is.
+/// Game controllers, for pages that look for them: as the drivers of Linux give them (evdev), or XInput on Windows, and only while somebody sees such a page. A page
+/// hears of one once somebody pressed a button or pushed a stick there, so that what is plugged in tells no website who that is.
 /// https://docs.kernel.org/input/gamepad.html, https://www.w3.org/TR/gamepad/#remapping
 namespace hemo
 
-// shortcut: only Linux; on a Mac GameController knows them, on Windows XInput
+// shortcut: not on Macs, where GameController knows them; on Windows only those that XInput knows, which are nearly all for games there
 
 /// Those that were found, each in its place, and what tells that something was plugged in as long as somebody looks.
 struct Sticks {
     bell: i32 = -1
     all: Vec<Stick> = []
+    /// Windows: the beginning of what comes next.
+    rest: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
 /// Without an `event` nothing is in its place.
 struct Stick {
-    /// `event7`, and its file as long as somebody looks.
+    /// `event7`, and its file as long as somebody looks. On Windows there is none.
     event: str = ""
     fd: i32 = -1
     name: str = ""
@@ -197,7 +199,7 @@ priv fn Browser.tell_known_pads(mut b: Browser, i: u64) {
 
 /// Opens them once a page looks for them that somebody sees, and leaves them alone when there is none.
 fn Browser.tend_pads(mut b: Browser, now: u64) needs { Machine } {
-    if !(std.os.target() is .Linux) { return }
+    if std.os.target() is .MacOs { return }
     let is_wanted = b.pages.any({ p => p.pads_until > now && b.is_looked_at(p.number) })
     if is_wanted == (b.sticks.bell >= 0) { return }
     if !is_wanted {
@@ -207,6 +209,11 @@ fn Browser.tend_pads(mut b: Browser, now: u64) needs { Machine } {
         }
         b.sticks.bell = -1
         for k in 0..b.sticks.all.len() { b.sticks.all[k].fd = -1 }
+        return
+    }
+    if std.os.target() is .Windows {
+        b.sticks.bell = new_worker(Win32.pad_watcher()) ?? -1
+        b.sticks.rest = std.bytes.Bytes.new()
         return
     }
     b.sticks.bell = Paper.inotify_init1(std.os.O_NONBLOCK | std.os.O_CLOEXEC) catch { std.os.Errno { .. } => return }
@@ -262,6 +269,10 @@ priv fn Browser.lose_pad(mut b: Browser, k: u64) needs { Machine } {
 
 /// Something new from one of them, or one was plugged in. `false` if this is none of them.
 fn Browser.hear_pad(mut b: Browser, fd: i32) -> bool needs { Machine } {
+    if fd == b.sticks.bell && std.os.target() is .Windows {
+        b.hear_xbox()
+        return true
+    }
     if fd == b.sticks.bell {
         let some = Vec.zeroed_u8(4096)
         while (std.sys.read_raw(fd, mut some) ?? 0) > 0 {}
@@ -274,13 +285,111 @@ fn Browser.hear_pad(mut b: Browser, fd: i32) -> bool needs { Machine } {
         b.lose_pad(k)
         return true
     }
+    b.note_pad(k, was)
+    true
+}
+
+/// Tells pages what is new since `was`.
+priv fn Browser.note_pad(mut b: Browser, k: u64, was: page.Pad) needs { std.sys.Clock } {
     let now = b.sticks.all[k].now()
     let is_used = false
     for i in 0..now.buttons.len() { is_used = is_used || now.buttons[i] > 0.5 && was.buttons[i] <= 0.5 }
     for i in 0..now.axes.len() { is_used = is_used || now.axes[i].abs() > 0.5 && was.axes[i].abs() <= 0.5 }
     if now != was { b.tell_pad(k, now, is_used) }
-    true
 }
+
+// --- Windows ------------------------------------------------------------------------------------
+
+/// So long is what `watch_pads` says of one of the four places: its number, whether somebody is there, two bytes of nothing, and an `XINPUT_GAMEPAD`.
+priv const XBOX: u64 = 16
+
+/// It asks XInput how its places are, all of them at first and then whatever is new, until we hang up. As long as nothing is plugged in it asks once a second.
+/// https://learn.microsoft.com/windows/win32/xinput/getting-started-with-xinput
+@c_fn("hemo_watch_pads")
+priv fn watch_pads(socket: u64) -> u32 {
+    if !(std.os.target() is .Windows) { return 0 }
+    provide { std.Unsafe } { provide { Win32, Com, std.os.Libc } {
+        let (ask, sleep) = (function_in("xinput1_4.dll", c"XInputGetState"), function_in("kernel32.dll", c"Sleep"))
+        let (end, turns, known, heard): (std.os.Fd, u64, [Option<u64>; 4], [u8; 1]) = (std.os.from_raw(socket.to_i32()), 0, [.None; 4], [0])
+        std.os.set_nonblocking(end) ?? ()
+        loop {
+            let said = std.bytes.Bytes.new()
+            for i in 0..4u64 {
+                // To ask for one that isn't there takes long.
+                if known[i] == .None && turns % 128 != 0 && known.any({ x => x.is_some() }) { continue }
+                // `XINPUT_STATE`: a number that is another one after each change, and the rest.
+                let state: Vec<u64> = [0, 0]
+                let now: Option<u64> = if run_at(ask, [i, at_words(state)]) == 0 { .Some(state[0] & 0xFFFF_FFFF) } else { .None }
+                if turns > 0 && now == known[i] { continue }
+                known[i] = now
+                said.push_u32_le((i | if now.is_some() { 256 } else { 0 }).to_u32())
+                said.push_u32_le((state[0] >> 32).to_u32())
+                said.push_u64_le(state[1])
+            }
+            if (try std.os.send_all(end, said.view_of())).is_err() || !((try std.os.recv(end, mut heard)) is .Err(e) && e.code == std.os.EAGAIN) { break }
+            let _ = run_at(sleep, [if known.any({ x => x.is_some() }) { 8 } else { 1000 }])
+            turns += 1
+        }
+        std.os.close_quiet(move end)
+    } }
+    0
+}
+
+/// Takes what it says.
+priv fn Browser.hear_xbox(mut b: Browser) needs { Machine } {
+    let n = read_more(b.sticks.bell, mut b.sticks.rest) catch { std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { return } else { 0 } }
+    if n == 0 {
+        b.unwatch(b.sticks.bell)
+        std.sys.close_raw(b.sticks.bell)
+        b.sticks.bell = -1
+        return
+    }
+    while b.sticks.all.len() < MOST_STICKS { b.sticks.all.push(Stick {}) }
+    while b.sticks.rest.len() >= XBOX {
+        let said = b.sticks.rest.view_range(0, XBOX).to_vec()
+        b.sticks.rest.consume(XBOX)
+        let (k, is_new) = (said[0].to_u64() % MOST_STICKS, b.sticks.all[said[0].to_u64() % MOST_STICKS].event == "")
+        if said[1] == 0 {
+            if !is_new { b.lose_pad(k) }
+            continue
+        }
+        let was = if is_new { xbox_stick(Vec.zeroed_u8(XBOX)).now() } else { b.sticks.all[k].now() }
+        b.sticks.all[k] = xbox_stick(said)
+        b.note_pad(k, was)
+    }
+}
+
+/// As if its buttons were keys, by the number of their bit, and its sticks and triggers axes. Up is plus there, and minus for pages.
+priv fn xbox_stick(said: [u8]) -> Stick {
+    let (x, up, other_x, other_up) = (short_at(said, 8), short_at(said, 10), short_at(said, 12), short_at(said, 14))
+    let across = (x, -32768i32, 32767i32)
+    Stick {
+        event: "XInput", name: "Xbox 360 Controller (XInput STANDARD GAMEPAD)", down: said[4..6].to_vec(),
+        plan: StickPlan { is_standard: true, buttons: [.Key(12), .Key(13), .Key(14), .Key(15), .Key(8), .Key(9), .Pull(4), .Pull(5), .Key(5), .Key(4), .Key(6), .Key(7), .Key(0), .Key(1), .Key(2), .Key(3), .Key(10)], axes: [0, 1, 2, 3] },
+        axes: [across, (-up, -32767, 32768), (other_x, -32768, 32767), (-other_up, -32767, 32768), (said[6].to_i32(), 0, 255), (said[7].to_i32(), 0, 255)],
+    }
+}
+
+priv fn short_at(b: [u8], at: u64) -> i32 {
+    let x = std.bytes.load_u16_le(b, at).to_i32()
+    if x > 32767 { x - 65536 } else { x }
+}
+
+test "a controller of Windows has its buttons where pages expect them" {
+    // A, B, X, Y, the two above the triggers, back, start, the sticks, and the cross.
+    for (button, bit) in [(0u64, 0x1000u32), (1, 0x2000), (2, 0x4000), (3, 0x8000), (4, 0x100), (5, 0x200), (8, 0x20), (9, 0x10), (10, 0x40), (11, 0x80), (12, 1), (13, 2), (14, 4), (15, 8)] {
+        let said = Vec.zeroed_u8(XBOX)
+        said[4] = (bit & 0xFF).to_u8()
+        said[5] = (bit >> 8).to_u8()
+        let now = xbox_stick(said).now()
+        assert now.buttons.len() == 17 && now.buttons[button] == 1.0 && now.buttons.count({ x => x > 0.0 }) == 1 && !now.axes.any({ x => x.abs() > 0.001 })
+    }
+    // Both triggers, the left stick up and to the left, the right one down and to the right.
+    let now = xbox_stick([0, 1, 0, 0, 0, 0, 255, 51, 0, 0x80, 0xFF, 0x7F, 0xFF, 0x7F, 0, 0x80]).now()
+    assert now.buttons[6] == 1.0 && now.buttons[7] == 0.2 && now.axes == [-1.0f32, -1.0, 1.0, 1.0]
+}
+
+// --- All ----------------------------------------------------------------------------------------
 
 /// Tells the pages that look. One that doesn't know it yet has to wait until somebody uses it: presses a button or pushes a stick.
 priv fn Browser.tell_pad(mut b: Browser, k: u64, now: page.Pad, is_used: bool) needs { std.sys.Clock } {

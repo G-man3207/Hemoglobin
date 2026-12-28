@@ -8,7 +8,7 @@ You are on a page, and something about it is wrong. Tell Claude Code or Codex to
 
 Without a window the same program works for agents and scripts alone. It tests web apps, runs Playwright and Puppeteer suites, and reads websites. Pages come as short text, and every command says what it changed.
 
-Nothing in it comes from another browser. The HTML and CSS engines, layout, fonts, painting, JavaScript, WebAssembly, the video decoders, the network code and the window are our own, in one program of 37 MB that needs nothing but the C library.
+Nothing in it comes from another browser. The HTML and CSS engines, layout, fonts, painting, JavaScript, WebAssembly, the video decoders, the network code and the window are our own, in one program of 33 MB that needs nothing but the C library.
 
 **It is young.** Many sites work, some don't, and nobody has audited its security. Don't do your banking in it yet.
 
@@ -59,14 +59,14 @@ Say "Fill in that form behind my window, and show it to me when I have to sign."
 
 | | Hemoglobin | Chrome 158 |
 |---|---:|---:|
-| The program on the disk | 37 MB | 481 MB |
-| Start, read a page, end | 62 ms | 287 ms |
-| Memory with one page open | 41 MB | 332 MB |
-| Read a website of 597 pages in 4 tabs | 10.6 s | 24.7 s |
-| Most memory for that | 603 MB | 1,699 MB |
-| Speedometer 3.1, more is better | 17.1 | 26.5 |
+| The program on the disk | 36 MB | 481 MB |
+| Start, read a page, end | 74 ms | 405 ms |
+| Memory with one page open | 39 MB | 336 MB |
+| Read a website of 597 pages in 4 tabs | 15.8 s | 38.0 s |
+| Most memory for that | 745 MB | 1,655 MB |
+| Speedometer 3.1, more is better | 11.8 | 17.6 |
 
-Both ran without a window, driven by Puppeteer, one after the other on the same machine of GitHub: version 0.6.4, the middle of three runs for each number. Those machines differ, so compare the columns and not one version with another. `bench/browsers.mjs` does the same on yours. Chrome is ahead where scripts compute for long, since we have no JIT.
+Both ran without a window, driven by Puppeteer, one after the other on the same machine of GitHub: version 0.6.3, the middle of three runs for each number. Those machines differ, two of these three were slower ones, so compare the columns and not one version with another. `bench/browsers.mjs` does the same on yours. Chrome is ahead where scripts compute for long, since we have no JIT.
 
 We also visited 100 websites in turns, each with a new profile and all of its ads. The one in the middle shows its first content after 275 ms and is loaded after 1.03 seconds, and in Chrome 159 after 326 ms and 1.04 seconds.
 

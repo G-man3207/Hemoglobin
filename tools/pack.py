@@ -79,6 +79,9 @@ def built(folder):
     if not MAC:
         options['BLOOD_CC'] = str(clang_for_windows(folder) if WINDOWS else clang_for_all(folder))
     subprocess.run(['blood', 'build', 'hemo.main', '--lto', 'thin', *trained(folder), '-o', hemo], check=True, cwd=HERE, env={**os.environ, **options})
+    if WINDOWS:
+        said = open(os.path.join(tempfile.gettempdir(), 'clang-said.txt'), encoding='utf-8', errors='replace').read().split('\n')
+        print(len(said), 'calls of clang,', sum('-emit-llvm' in x for x in said), 'with a first step'); print('\n'.join(x for x in said if '-c ' not in x)[:6000]); print('\n'.join([x for x in said if '-c ' in x][:4]), flush=True)
     return hemo
 
 
@@ -110,6 +113,7 @@ static int run(const char *more, const char *out, const char *words, const char 
     snprintf(line, sizeof line, "\"%s\" %s%s%s%s", CLANG, more, out, words, in);
     GetStartupInfoA(&how);
     if (!CreateProcessA(CLANG, line, 0, 0, 1, 0, 0, 0, &how, &it)) return 1;
+    { char name[600]; GetTempPathA(500, name); strcat(name, "clang-said.txt"); FILE *f = fopen(name, "ab"); if (f) { fprintf(f, "%.700s\\n", line); fclose(f); } }
     WaitForSingleObject(it.hProcess, INFINITE);
     GetExitCodeProcess(it.hProcess, &code);
     return code;

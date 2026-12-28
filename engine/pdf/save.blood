@@ -1,0 +1,174 @@
+/// Keeping a file with what changed in it: the bytes that it came with stay as they are, and what is new goes behind them, with a table of its own
+/// (ISO 32000-1, 7.5.6). So whoever signed the file can still show what they signed.
+namespace pdf
+
+/// Puts another object in the place of one.
+fn File.put(mut f: File, id: u32, move o: Object) {
+    f.objects.insert(id, o.clone())
+    f.own.insert(id, o)
+}
+
+/// Takes away an object of ours. The next one gets its number.
+fn File.drop(mut f: File, id: u32) {
+    f.put(id, .Null)
+    f.spare.push(id)
+}
+
+/// Adds an object, and answers its number.
+fn File.add(mut f: File, move o: Object) -> u32 {
+    if f.spare.try_pop() is .Some(id) {
+        f.put(id, o)
+        return id
+    }
+    if f.next == 0 {
+        // Below those that the file says it has none is free.
+        let size = f.newest.2.raw("Size").number() ?? 0.0
+        let next: u32 = if size > 0.0 && size < MAX_OBJECTS { size.to_u32() } else { 1 }
+        for id in f.places.keys_view() { next = std.num.max(next, id + 1) }
+        f.next = next
+    }
+    let id = f.next
+    f.next += 1
+    f.put(id, o)
+    id
+}
+
+/// A stream of ours. `about` is its dictionary.
+// shortcut: whatever took its place later, it stays in memory until the page goes; drop old ones once somebody writes for a day in one file
+fn File.new_stream(mut f: File, about: Vec<(str, Object)>, data: [u8]) -> Object {
+    let from = f.data.len()
+    f.data.push_bytes(data)
+    f.streams.push(Extent { from, to: f.data.len(), id: 0, turn: 0 })
+    .Stream(about.clone(), (f.streams.len() - 1).to_u32())
+}
+
+/// Takes an object over from another file of ours, with all that it leads to. `known`: which numbers those have here.
+fn File.bring(mut f: File, mut from: File, o: Object, mut known: Map<u32, u32>) -> Object {
+    match o {
+        .Ref(id) => {
+            if known.get_cloned(id) is .Some(n) { return .Ref(n) }
+            let n = f.add(.Null)
+            known.insert(id, n)
+            let own = from.load(id)
+            let x = f.bring(mut from, own, mut known)
+            f.put(n, x)
+            .Ref(n)
+        }
+        .List(all) => .List([f.bring(mut from, x, mut known) for x in all])
+        .Dict(all) => .Dict([(e.0.clone(), f.bring(mut from, e.1, mut known)) for e in all])
+        .Stream(all, i) => {
+            let (about, x) = ([(e.0.clone(), f.bring(mut from, e.1, mut known)) for e in all], from.streams[i])
+            f.new_stream(about, from.data.view_of()[x.from..x.to])
+        }
+        _ => o.clone()
+    }
+}
+
+/// The second number of an object.
+priv fn File.turn_of(f: File, id: u32) -> u32 { if f.places.get_cloned(id) is .Some(.At { turn, .. }) { turn } else { 0 } }
+
+/// Bytes that nobody can guess, sixteen at a time, as long as nobody knows the seed.
+struct Chance {
+    seed: Vec<u8>
+    count: u32
+}
+
+fn Chance.next(mut c: Chance) -> Vec<u8> {
+    c.count += 1
+    let all = c.seed.clone()
+    all.push_u32_be(c.count)
+    std.crypto.sha256(all)[..16].to_vec()
+}
+
+/// What the end of a file says that only holds for its own table.
+priv const OF_TABLE: [str; 11] = ["Size", "Prev", "XRefStm", "Type", "W", "Index", "Length", "Filter", "DecodeParms", "DL", "F"]
+
+/// The file with what is new behind it. `seed`: bytes that nobody can guess, for what has to be locked as the rest is.
+pub fn File.saved(mut f: File, seed: [u8]) -> Vec<u8> {
+    let out = f.bytes()
+    if f.own.is_empty() { return out }
+    if !out.is_empty() && out[out.len() - 1] != '\n' { out.push('\n') }
+    let first_new = out.len()
+    // Where objects are from now on. If the tables of the file are no good, all of them get a place in a new one.
+    let rows: Vec<(u32, Place)> = []
+    if f.searched { for id in f.places.keys() { if !f.own.contains(id) && f.places.get_cloned(id) is .Some(x) { rows.push((id, x)) } } }
+    let is_packed = if f.searched { rows.any({ x => x.1 is .In { .. } }) } else { f.newest.1 }
+    let chance = Chance { seed: seed.to_vec(), count: 0 }
+    let ids = f.own.keys()
+    ids.sort()
+    for id in ids {
+        let turn = f.turn_of(id)
+        let who = Extent { from: 0, to: 0, id, turn }
+        rows.push((id, .At { from: out.len(), turn }))
+        out.push_str("$id $turn obj\n")
+        let o = f.own.get_cloned(id) ?? .Null
+        let data: Option<Vec<u8>> = .None
+        if o is .Stream(about, n) {
+            let d = f.data.view_of()[f.streams[n].from..f.streams[n].to].to_vec()
+            if f.lock is .Some(k) { d = k.close(k.streams, d, who, mut chance) }
+            o = Object.Dict(about.clone()).with("Length", .Number(d.len().to_f64()))
+            data = .Some(d)
+        }
+        if f.lock is .Some(k) { k.close_texts(mut o, who, mut chance) }
+        o.write({ x => f.turn_of(x) }, mut out)
+        if data is .Some(d) {
+            out.push_str("\nstream\n")
+            out.push_bytes(d)
+            out.push_str("\nendstream")
+        }
+        out.push_str("\nendobj\n")
+    }
+    let at = out.len()
+    js.sort_by(mut rows, { a, b => a.0.cmp(b.0) })
+    let size = std.num.max(f.next, rows[rows.len() - 1].0 + 1)
+    if is_packed {
+        // This table is an object itself.
+        rows.push((size, .At { from: at, turn: 0 }))
+        size += 1
+    }
+    let end: Vec<(str, Object)> = [("Size", .Number(size.to_f64()))]
+    if !f.searched { end.push(("Prev", .Number(f.newest.0.to_f64()))) }
+    for from in [if f.searched { Object.Null } else { f.newest.2.clone() }, f.about.clone()] {
+        let all: Vec<(str, Object)> = match from { .Dict(x) => x.clone(), .Stream(x, _) => x.clone(), _ => [] }
+        // Some have a name there that is none.
+        for e in all { if (e.0 != "ID" || e.1 is .List(_)) && OF_TABLE.find_index({ x => x == e.0 }).is_none() && !end.any({ x => x.0 == e.0 }) { end.push(e.clone()) } }
+    }
+    // The first of its two names is for the file as it once was, and the second one for this state of it.
+    if end.find_index({ e => e.0 == "ID" }) is .Some(i) && end[i].1.list().len() == 2 {
+        let news = end[i].1.list()[1].bytes()
+        news.push_bytes(out.view_of()[first_new..])
+        end[i].1 = .List([end[i].1.list()[0].clone(), .Text(std.crypto.md5(news).to_vec())])
+    }
+    // Neighbours stand together.
+    let groups: Vec<(u64, u64)> = []
+    for i in 0..rows.len() {
+        if i > 0 && rows[i].0 == rows[i - 1].0 + 1 { groups[groups.len() - 1].1 = i + 1 } else { groups.push((i, i + 1)) }
+    }
+    if is_packed {
+        let (d, index): (Vec<u8>, Vec<Object>) = ([], [])
+        for (from, to) in groups { for x in [rows[from].0.to_u64(), to - from] { index.push(.Number(x.to_f64())) } }
+        for (_, place) in rows {
+            let (kind, a, b): (u8, u32, u32) = match place { .At { from, turn } => (1, from.to_u32(), turn), .In { stream, index: n } => (2, stream, n) }
+            d.push(kind)
+            d.push_u32_be(a)
+            d.push_u32_be(b)
+        }
+        end.append_move([("Type", .Name("XRef")), ("W", .List([.Number(1.0), .Number(4.0), .Number(4.0)])), ("Index", .List(index)), ("Length", .Number(d.len().to_f64()))])
+        out.push_str("${size - 1} 0 obj\n")
+        Object.Dict(end).write({ x => f.turn_of(x) }, mut out)
+        out.push_str("\nstream\n")
+        out.push_bytes(d)
+        out.push_str("\nendstream\nendobj\n")
+    } else {
+        out.push_str(if f.searched { "xref\n0 1\n0000000000 65535 f \n" } else { "xref\n" })
+        for (from, to) in groups {
+            out.push_str("${rows[from].0} ${to - from}\n")
+            for i in from..to { if rows[i].1 is .At { from: place, turn } { out.push_str("${dom.pad(place.to_i64(), 10)} ${dom.pad(turn.to_i64(), 5)} n \n") } }
+        }
+        out.push_str("trailer\n")
+        Object.Dict(end).write({ x => f.turn_of(x) }, mut out)
+        out.push('\n')
+    }
+    out.push_str("startxref\n$at\n%%EOF\n")
+    out
+}

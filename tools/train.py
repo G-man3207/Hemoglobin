@@ -20,7 +20,7 @@ HERE = pathlib.Path(__file__).resolve().parent.parent
 # A page that is locked in can't write down what it counted, nor one that is stopped before its end. So these builds, in a copy of the source that
 # goes away again, do neither. Nothing in the program itself can turn that off.
 CHANGES = [
-    ('child.blood', 'let locked = try lock_in(has_trays)', 'let locked: Result<(), std.os.Errno> = .Ok(())'),
+    ('child.blood', '(try lock_in(has_trays)) is .Err(e)', 'Result<(), std.os.Errno>.Ok(()) is .Err(e)'),
     ('process.blood', '    let _ = std.sys.ProcSys.kill(c.pid, 9)\n', ''),
 ]
 SPEEDOMETER = 'https://browserbench.org/Speedometer3.1/?iterationCount=4&startAutomatically'

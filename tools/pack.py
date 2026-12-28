@@ -110,7 +110,7 @@ def clang_for_windows(folder):
     """Where all parts of the program are put together, LLVM leaves out for Windows, until version 22, what makes vectors of numbers that are handled one
     beside the other: SLPVectorization in lld/COFF/LTO.cpp. Films took twice as long by that, and pictures longer, too. So the parts with vectors of 16 bits
     are optimized as if each were all there is, and then once more with the others. The profile has never seen a film: only what it knows to run seldom is
-    made small there."""
+    made small, there and by the linker."""
     source, clang = folder / 'clang.c', folder / 'clang.exe'
     source.write_text(r'''
 #include <stdio.h>
@@ -148,6 +148,7 @@ int main(int count, char **all) {
     static char again[65536], between[4096];
     char *words = GetCommandLineA(), *in = all[count - 1], *out = "";
     words += *words == '"' ? strcspn(words + 1, "\"") + 2 : strcspn(words, " ");
+    if (!strstr(words, " -c ")) return run("", "", words, " -Wl,/mllvm:-pgso-cold-code-only");
     if (!strstr(words, "-flto=thin") || !has(in, " x i16>")) return run("", "", words, "");
     for (int i = 1; i < count; i++) if (!strcmp(all[i], "-o")) out = all[i + 1];
     snprintf(between, sizeof between, "%s.bc", out);

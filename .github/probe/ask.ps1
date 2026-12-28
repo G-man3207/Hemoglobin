@@ -1,57 +1,35 @@
-# Habits of Windows, in Chrome, Edge and ours (next/): how far words go for the caret and for a double click, copying with Insert, and scrolling by a press of the wheel.
-$env:ONLY = 'ours'
+# What people do each day on Windows around a browser: a path in the address bar, a second start, a download in its folder, a table for Excel, bookmarks of Chrome, Edge and Firefox, the menu keys.
 mkdir out -Force | Out-Null
-Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+Add-Type -AssemblyName System.Drawing, System.Windows.Forms, UIAutomationClient, UIAutomationTypes
 Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
-Add-Type @"
-using System; using System.Runtime.InteropServices;
-public static class L {
-  [DllImport("user32", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(string k, string t); [DllImport("user32")] static extern bool SetForegroundWindow(IntPtr w); [DllImport("user32")] static extern bool ShowWindow(IntPtr w, int how); [DllImport("user32")] static extern void keybd_event(byte k, byte s, uint f, IntPtr m);
-  public static void Front(IntPtr w) { foreach (var k in new[] { "CASCADIA_HOSTING_WINDOW_CLASS", "ConsoleWindowClass" }) { var t = FindWindowW(k, null); if (t != IntPtr.Zero) ShowWindow(t, 6); } keybd_event(0x12, 0, 0, IntPtr.Zero); ShowWindow(w, 9); SetForegroundWindow(w); keybd_event(0x12, 0, 2, IntPtr.Zero); System.Threading.Thread.Sleep(600); }
-  [DllImport("user32")] static extern bool SetCursorPos(int x, int y); [DllImport("user32")] static extern void mouse_event(uint f, int x, int y, uint d, IntPtr m);
-  public static void Go(int x, int y) { SetCursorPos(x, y); mouse_event(1, 1, 0, 0, IntPtr.Zero); System.Threading.Thread.Sleep(15); mouse_event(1, -1, 0, 0, IntPtr.Zero); System.Threading.Thread.Sleep(15); } public static void Button(uint f) { mouse_event(f, 0, 0, 0, IntPtr.Zero); System.Threading.Thread.Sleep(30); }
-}
-"@
 [Hands]::Sharp(); $n = 0
 function shot($name) { $script:n++; [Hands]::Shot("$PWD\out\$('{0:00}' -f $script:n)-$name.png") }
 function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }
 $log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding utf8
 $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2
-function said { Start-Sleep -Milliseconds 150; $script:from = if ($script:from) { $script:from } else { 0 }; $all = @(Get-Content $log -Encoding utf8 | Where-Object { $_ -and $_ -notmatch '^###' }); $o = $all | Select-Object -Skip $from; $script:from = $all.Count; $o }
-function state($what) { hands key f8 wait 120; "  ${what}: $((said) -join ' ')" }
-function went($what) { hands key f9 wait 200; $l = (said) -join ' '; $a = @(); try { $a = $l | ConvertFrom-Json } catch { }; "  ${what}: $($a.Count) steps: $l" }
-function at($x, $y) { [L]::Go($script:o[0] + $x, $script:o[1] + $y) }
-$browsers = @(@('Chrome', 'C:\Program Files\Google\Chrome\Application\chrome.exe', 'Chrome_WidgetWin_1'), @('Edge', 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe', 'Chrome_WidgetWin_1'))
-$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1
-if ($zip) { & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; $browsers += , @('ours', "$PWD\hemo.exe", 'Hemoglobin') }
-if ($env:ONLY) { $browsers = @($browsers | Where-Object { $_[0] -match $env:ONLY }) }
-foreach ($b in $browsers) {
-    "=== $($b[0]) $(if ($b[0] -eq 'ours') { & $b[1] --version } else { (Get-Item $b[1]).VersionInfo.ProductVersion })"
-    $page = "http://127.0.0.1:8765/habits.html?$($b[0])"
-    Start-Process $b[1] $(if ($b[0] -eq 'ours') { $page } else { "--user-data-dir=$env:TEMP\habits-$($b[0]) --no-first-run --no-default-browser-check --window-position=20,10 --window-size=960,700 $page" }); Start-Sleep 7; [L]::Front([L]::FindWindowW($b[2], $null))
-    $there = (said) | Select-Object -Last 1 | ConvertFrom-Json; if ($b[0] -eq 'ours') { $r = [Hands]::Place(); $script:o = @(($r.X + 1), ($r.Y + 81)) } else { $script:o = @([int]$there.x, [int]$there.y) }; "  the page is at $($script:o -join ','), $($there.view -join 'x')"
-    at 700 60; [L]::Button(2); [L]::Button(4); Start-Sleep -Milliseconds 400
-    '--- words'
-    foreach ($f in @('textarea', 'f2'), @('editor', 'f4')) {
-        hands key f7 key $f[1]; foreach ($i in 1..4) { hands key ctrl+right; state "$($f[0]), Ctrl+Right $i" }; hands key ctrl+left; state 'Ctrl+Left'; hands key ctrl+left; state 'Ctrl+Left again'
-        hands key f7 key $f[1] key ctrl+shift+right; state 'Ctrl+Shift+Right'; hands key ctrl+shift+right; state 'once more'; hands key f7 key $f[1] key ctrl+delete; state 'Ctrl+Delete'; hands key ctrl+delete; state 'once more'; hands key end key ctrl+backspace; state 'End, Ctrl+Backspace'
-    }
-    '--- a double click'
-    hands key f7; at 75 172; [L]::Button(2); [L]::Button(4); [L]::Button(2); [L]::Button(4); state 'on "beta"'; Start-Sleep -Milliseconds 600; at 130 172; [L]::Button(2); [L]::Button(4); [L]::Button(2); [L]::Button(4); state 'on "gamma."'; Start-Sleep -Milliseconds 600
-    at 22 172; [L]::Button(2); [L]::Button(4); [L]::Button(2); at 80 172; at 82 172; [L]::Button(4); state 'on "alpha", held and moved onto "beta"'; Start-Sleep -Milliseconds 600; at 65 32; [L]::Button(2); [L]::Button(4); [L]::Button(2); [L]::Button(4); state 'in the textarea on "two"'; Start-Sleep -Milliseconds 600; at 65 112; [L]::Button(2); [L]::Button(4); [L]::Button(2); [L]::Button(4); state 'in the editor on "two"'; Start-Sleep -Milliseconds 600
-    '--- Insert'
-    hands key f7 key f2 key shift+end key ctrl+insert key end key shift+insert; state 'Ctrl+Insert, Shift+Insert'; hands key f7 key f2 key ctrl+shift+right key shift+delete; state 'Shift+Delete'; hands key shift+insert; state 'and back'
-    '--- the wheel pressed once'
-    hands key f7; at 700 300; [L]::Button(0x20); [L]::Button(0x40); Start-Sleep -Milliseconds 300; shot "$($b[0])-wheel"
-    foreach ($d in 10, 20, 40, 80, 160, 300) { at 700 (300 + $d); hands wait 200 key f13 wait 800; if ($d -eq 80) { shot "$($b[0])-wheel-down" }; "  ${d} below: " }
-    at 700 200; Start-Sleep -Milliseconds 700; shot "$($b[0])-wheel-up"; [L]::Button(2); [L]::Button(4); Start-Sleep -Milliseconds 200; went 'all of it'; at 700 400; Start-Sleep -Milliseconds 500; went 'after a click'; state 'heard'
-    foreach ($d in 20, 40, 80, 160, 300) { hands key f7; at 700 300; [L]::Button(0x20); [L]::Button(0x40); at 700 (300 + $d); Start-Sleep -Milliseconds 1500; [L]::Button(2); [L]::Button(4); Start-Sleep -Milliseconds 100; went "$d below for 1.5 s" }
-    '--- held and moved'
-    hands key f7; at 700 300; [L]::Button(0x20); at 700 340; at 700 400; Start-Sleep -Milliseconds 800; [L]::Button(0x40); Start-Sleep -Milliseconds 100; went 'held, 100 below'; at 700 500; Start-Sleep -Milliseconds 500; went 'after it was let go'; state 'heard'
-    '--- in a box, on a link, with a key'
-    hands key f7; at 100 280; [L]::Button(0x20); [L]::Button(0x40); at 200 380; Start-Sleep -Milliseconds 800; shot "$($b[0])-box"; hands key escape wait 100; went 'a box, 100 to the right and below'; at 300 480; Start-Sleep -Milliseconds 400; went 'after Escape'
-    hands key f7; at 60 212; [L]::Button(0x20); [L]::Button(0x40); at 60 312; Start-Sleep -Milliseconds 800; state 'a link'; went 'a link'; "  $((said) -join ' ')"
-    if ($b[0] -eq 'ours') { Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force } else { Get-Process chrome, msedge -ErrorAction SilentlyContinue | Stop-Process -Force }; Start-Sleep 1
-}
-Stop-Process $server -Force
+function said { Start-Sleep -Milliseconds 200; $script:from = if ($script:from) { $script:from } else { 0 }; $all = @(Get-Content $log -Encoding utf8 | Where-Object { $_ }); ($all | Select-Object -Skip $from) -join ' | '; $script:from = $all.Count }
+$A = [System.Windows.Automation.AutomationElement]; $S = [System.Windows.Automation.TreeScope]; $any = [System.Windows.Automation.Condition]::TrueCondition
+function windows { $o = @(); foreach ($w in $A::RootElement.FindAll($S::Children, $any)) { if ($w.Current.ClassName -match 'Hemoglobin|CabinetWClass') { $o += "$($w.Current.ClassName) '$($w.Current.Name)'" } }; $o -join ', ' }
+function ours { $A::RootElement.FindAll($S::Children, (New-Object System.Windows.Automation.PropertyCondition $A::ClassNameProperty, 'Hemoglobin')) }
+function named($name) { foreach ($w in ours) { foreach ($e in $w.FindAll($S::Descendants, $any)) { if ($e.Current.Name -match $name) { $e } } } }
+function press($e) { $e.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() }
+$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe
+# Bookmarks of others, where they keep them.
+$marks = { param($title) '{"roots":{"bookmark_bar":{"children":[{"type":"url","name":"' + $title + '","url":"https://a.example/' + $title + '"},{"type":"folder","name":"Work","children":[{"type":"url","name":"In a folder of ' + $title + '","url":"https://b.example/"}]}],"name":"Bookmarks bar","type":"folder"},"other":{"children":[],"name":"Other","type":"folder"},"synced":{"children":[],"name":"Mobile","type":"folder"}},"version":1}' }
+foreach ($x in @('Google\Chrome', 'ChromeMark'), @('Microsoft\Edge', 'EdgeMark')) { $f = "$env:LOCALAPPDATA\$($x[0])\User Data\Default"; mkdir $f -Force | Out-Null; [IO.File]::WriteAllText("$f\Bookmarks", (& $marks $x[1])) }
+Start-Process .\hemo.exe 'http://127.0.0.1:8765/daily.html'; Start-Sleep 5; hands by 1 1 click 500 500 wait 300
+'=== a path in the address bar'
+Set-Content C:\Users\Public\seite.html '<title>Seite</title><h1>Hallo</h1>'
+foreach ($x in 'C:\Users\Public\seite.html', '"C:\Users\Public\seite.html"', 'C:\Windows\win.ini', 'C:\Users\Public', 'c:/users/public/seite.html', 'C:\nowhere\x.html') { hands key ctrl+t wait 500 text $x key enter wait 1800; "  ${x}: $([Hands]::Title())"; shot "path"; hands key ctrl+w wait 400 }
+'=== started once more while it runs'; "  before: $(windows)"; Start-Process .\hemo.exe; Start-Sleep 4; "  after: $(windows)"; shot 'second-start'; "  in front: $([Hands]::Front())"
+if (@(ours).Count -gt 1) { hands key alt+f4 wait 1500 }; "  and one closed: $(windows)"
+'=== a download, and its folder'; hands click 40 226 wait 2500; said; shot download; hands key ctrl+j wait 1500; shot downloads
+$e = named 'folder|Show' | Select-Object -First 8; "  offers: $(($e | ForEach-Object { $_.Current.Name }) -join ', ')"; $x = $e | Where-Object { $_.Current.Name -match 'folder' } | Select-Object -First 1; if ($x) { try { press $x } catch { "  $_" }; Start-Sleep 4; "  windows: $(windows)"; "  in front: $([Hands]::Front())"; shot folder; (New-Object -ComObject Shell.Application).Windows() | ForEach-Object { "  marked there: $(@($_.Document.SelectedItems() | ForEach-Object { $_.Name }) -join ', ')"; $_.Quit() } }
+'=== a table for Excel'; [Hands]::Restore(); hands wait 500 key escape wait 300; $r = [Hands]::Place(); hands click 500 500 wait 300
+foreach ($k in @('f8', 'all of it'), @('f9', 'from May to 7')) { hands key $k[0] wait 200 key ctrl+c wait 600; "  $($k[1]), text: $([System.Windows.Forms.Clipboard]::GetText() -replace "`r", '\r' -replace "`n", '\n' -replace "`t", '\t')"; "  html: $([System.Windows.Forms.Clipboard]::GetText('Html') -replace "`r?`n", ' ')" }
+'=== bookmarks of others'; hands key ctrl+shift+o wait 1800; shot bookmarks; $e = named 'Import|Chrome|Edge|Firefox'; "  offers: $(($e | ForEach-Object { "$($_.Current.ControlType.ProgrammaticName -replace '.*\.') $($_.Current.Name)" }) -join ', ')"
+foreach ($who in 'Chrome', 'Edge') { $x = named "$who" | Where-Object { $_.Current.ControlType.ProgrammaticName -match 'Button|MenuItem|Hyperlink' } | Select-Object -First 1; if (-not $x) { $y = named '^Import' | Select-Object -First 1; if ($y) { try { press $y } catch { "  $_" }; Start-Sleep 1; shot "import"; $x = named "$who" | Where-Object { $_.Current.ControlType.ProgrammaticName -match 'Button|MenuItem|Hyperlink|RadioButton' } | Select-Object -First 1 } }; if ($x) { try { press $x } catch { "  $_" }; Start-Sleep 2 }; "  after ${who}: $((named 'Mark|In a folder' | ForEach-Object { $_.Current.Name } | Select-Object -Unique) -join ', ')"; shot "from-$who" }
+'=== the menu keys'; hands key escape wait 300 key ctrl+l wait 200 text 'http://127.0.0.1:8765/daily.html' key enter wait 1500 click 500 500 wait 300; $null = said
+hands key tab key tab wait 300 key shift+f10 wait 800; shot 'shift-f10'; "  Shift+F10: $(said)"; hands key escape wait 400 key '#5D' wait 800; shot 'menu-key'; "  the menu key: $(said)"; hands key escape wait 400 key alt wait 700; shot alt; "  Alt alone: $(said)"; hands key escape wait 400 key f10 wait 700; shot f10; "  F10: $(said)"; hands key escape wait 400 key f6 wait 500; shot f6; "  F6: $(said)"
+Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; Stop-Process $server -Force
 exit 0

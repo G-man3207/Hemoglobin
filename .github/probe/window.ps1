@@ -902,6 +902,7 @@ if (part Signed) {
     pick 'Restart with*'; hands wait 4000; [Hands]::Restore(); hands wait 1000; shot 'update-after'; title 'after the restart'; Get-CimInstance Win32_Process -Filter "Name='hemo.exe'" | Format-Table ProcessId, ParentProcessId, CommandLine | Out-String -Width 200
     Get-Content out\hemo-errors.txt
 }
+# again: a
 if (part End) {
     Get-CimInstance Win32_Process -Filter "Name='hemo.exe'" | Format-Table ProcessId, ParentProcessId, @{n='private MB';e={[int]($_.PrivatePageCount/1MB)}}, @{n='working MB';e={[int]($_.WorkingSetSize/1MB)}}, @{n='ms';e={($_.KernelModeTime + $_.UserModeTime)/1e4}}, CommandLine | Out-String -Width 200
     "It has $([Hands]::Things())"

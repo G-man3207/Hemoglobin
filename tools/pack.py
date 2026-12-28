@@ -95,11 +95,13 @@ exec clang "$@" -static-libgcc -Wl,-z,nopack-relative-relocs -Wl,-mllvm,-disable
 
 def clang_for_windows(folder):
     """Where all parts of the program are put together, LLVM leaves out for Windows, until version 22, what makes vectors of numbers that are handled one
-    beside the other (SLPVectorization in lld/COFF/LTO.cpp). Films took twice as long by that, and pictures longer, too. So each part is optimized as if it were
-    all there is, and then once more with the others. And only what the profile knows to run seldom is made small, not what it never saw, such as films."""
+    beside the other: SLPVectorization in lld/COFF/LTO.cpp. Films took twice as long by that, and pictures longer, too. So the parts with vectors of 16 bits
+    are optimized as if each were all there is, and then once more with the others. The profile has never seen a film: only what it knows to run seldom is
+    made small there."""
     source, clang = folder / 'clang.c', folder / 'clang.exe'
     source.write_text(r'''
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <windows.h>
 static int run(const char *more, const char *out, const char *words, const char *in) {
@@ -114,6 +116,17 @@ static int run(const char *more, const char *out, const char *words, const char 
     GetExitCodeProcess(it.hProcess, &code);
     return code;
 }
+static int has(const char *name, const char *what) {
+    FILE *file = strstr(name, ".ll") ? fopen(name, "rb") : 0;
+    if (!file) return 0;
+    fseek(file, 0, SEEK_END);
+    long size = ftell(file);
+    char *text = calloc(size + 1, 1);
+    rewind(file);
+    fread(text, 1, size, file);
+    fclose(file);
+    return strstr(text, what) != 0;
+}
 static void leave_out(char *words, const char *word) {
     char *at = strstr(words, word);
     if (at) memset(at, ' ', strcspn(at, " "));
@@ -122,8 +135,7 @@ int main(int count, char **all) {
     static char again[65536], between[4096];
     char *words = GetCommandLineA(), *in = all[count - 1], *out = "";
     words += *words == '"' ? strcspn(words + 1, "\"") + 2 : strcspn(words, " ");
-    if (!strstr(words, "-flto=thin")) return run("", "", words, "");
-    if (!strstr(in, ".ll")) return run("-Wl,-mllvm:-pgso-cold-code-only", "", words, "");
+    if (!strstr(words, "-flto=thin") || !has(in, " x i16>")) return run("", "", words, "");
     for (int i = 1; i < count; i++) if (!strcmp(all[i], "-o")) out = all[i + 1];
     snprintf(between, sizeof between, "%s.bc", out);
     strcpy(again, words);

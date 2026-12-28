@@ -1,5 +1,4 @@
 # What it costs to show a film, by process, ours (next/) and Chrome without a chip for films (the machines have none), in a window and on the whole screen of 1920x1080: mac5's filmcost.sh for Windows.
-$env:ONLY = 'ours'
 mkdir out, .github\probe\films -Force | Out-Null
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms
 Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
@@ -11,6 +10,12 @@ public static class W {
   [DllImport("kernel32")] static extern bool GetSystemTimes(out long idle, out long kernel, out long user);
   /// Milliseconds in which any of the processors had something to do, for whomever.
   public static double Busy() { long i, k, u; GetSystemTimes(out i, out k, out u); return (k + u - i) / 10000.0; }
+  [DllImport("kernel32")] static extern IntPtr OpenProcess(uint access, bool inherits, int id); [DllImport("kernel32")] static extern bool CloseHandle(IntPtr h); [DllImport("kernel32")] static extern bool QueryProcessCycleTime(IntPtr p, out ulong c); [DllImport("kernel32")] static extern bool QueryThreadCycleTime(IntPtr t, out ulong c); [DllImport("kernel32")] static extern IntPtr GetCurrentThread();
+  /// Milliseconds of the processor that a process took, by its cycles. Its times are no good: Windows looks with each tick of its clock who is at work, and never sees whoever begins right after one and is done before the next.
+  static double each; public static double Took(int id) {
+    if (each == 0) { ulong a, b; var w = System.Diagnostics.Stopwatch.StartNew(); System.Threading.Thread.CurrentThread.Priority = System.Threading.ThreadPriority.Highest; QueryThreadCycleTime(GetCurrentThread(), out a); w.Restart(); while (w.ElapsedMilliseconds < 300) { } QueryThreadCycleTime(GetCurrentThread(), out b); each = (b - a) / w.Elapsed.TotalMilliseconds; System.Threading.Thread.CurrentThread.Priority = System.Threading.ThreadPriority.Normal; }
+    var h = OpenProcess(0x1000, false, id); if (h == IntPtr.Zero) return 0; ulong c; var ok = QueryProcessCycleTime(h, out c); CloseHandle(h); return ok ? c / each : 0; }
+  public static double Each() { Took(0); return each; }
   public static IntPtr Find(string kind) { IntPtr found = IntPtr.Zero; EnumWindows((w, m) => { var t = new StringBuilder(100); GetClassNameW(w, t, 100); if (IsWindowVisible(w) && t.ToString() == kind) { var n = new StringBuilder(300); GetWindowTextW(w, n, 300); if (n.Length > 0) { found = w; return false; } } return true; }, IntPtr.Zero); return found; }
 }
 public static class Glass {
@@ -35,7 +40,7 @@ $chrome = 'C:\Program Files\Google\Chrome\Application\chrome.exe'
 function costs($program) {
   $all = @{}; foreach ($x in Get-CimInstance Win32_Process -Filter "Name='$program' OR Name='dwm.exe' OR Name='csrss.exe'") {
     $role = if ($x.Name -ne $program) { $x.Name -replace '\.exe' } elseif ($x.CommandLine -match '--type=([a-z-]+)') { $Matches[1] } elseif ($x.CommandLine -match '--(page|user32)') { $Matches[1] } else { 'browser' }
-    $all[$role] += ($x.UserModeTime + $x.KernelModeTime) / 10000 }; $all
+    $all[$role] += [W]::Took($x.ProcessId); $all["$role by its times"] += ($x.UserModeTime + $x.KernelModeTime) / 10000 }; $all
 }
 function seen($who) {
   $l = @(Get-Content $log | Where-Object { $_ -match " $who&" } | Select-Object -Last 11 | ForEach-Object { , ($_ -split '[ &]') }); if ($l.Count -lt 2) { return "no word of it: $(Get-Content $log | Select-Object -Last 2)" }
@@ -49,10 +54,10 @@ function moves {
 }
 function take($what, $who, $program) {
   $a = costs $program; $t = Get-Date; $x = [W]::Busy(); Start-Sleep 12; $all = [int](([W]::Busy() - $x) / ((Get-Date) - $t).TotalSeconds); $b = costs $program; $s = ((Get-Date) - $t).TotalSeconds
-  $each = $b.Keys | ForEach-Object { [pscustomobject]@{ role = $_; ms = [int](($b[$_] - $a[$_]) / $s) } } | Where-Object ms -ge 5 | Sort-Object ms -Descending
-  "  $what`: THE WHOLE COMPUTER $all ms a second; by process $(($each | Measure-Object ms -Sum).Sum) ms a second ($(($each | ForEach-Object { "$($_.role) $($_.ms)" }) -join ', ')); $(seen $who)"
+  $each = $b.Keys | ForEach-Object { [pscustomobject]@{ role = $_; ms = [int](($b[$_] - $a[$_]) / $s) } } | Where-Object ms -ge 5 | Sort-Object ms -Descending; $old = $each | Where-Object role -match 'by its times'; $each = $each | Where-Object role -notmatch 'by its times'
+  "  $what`: $(($each | Measure-Object ms -Sum).Sum) ms a second by cycles, $(($old | Measure-Object ms -Sum).Sum) by times, the whole computer $all ($(($each | ForEach-Object { "$($_.role) $($_.ms)" }) -join ', ')); $(seen $who)"
 }
-$x = [W]::Busy(); Start-Sleep 12; "with nothing open: $([int](([W]::Busy() - $x) / 12)) ms a second"
+"$([int][W]::Each()) cycles are a millisecond"; $x = [W]::Busy(); Start-Sleep 12; "with nothing open: $([int](([W]::Busy() - $x) / 12)) ms a second"
 # ONLY=ours: four times the one with 60 pictures a second, without Chrome.
 $all = if ($env:ONLY -eq 'ours') { @('h264.mp4') * 4 } else { 'h264.mp4', 'vp9.webm', 'av1.mp4' }
 foreach ($film in $all) { foreach ($who in $(if ($env:ONLY -eq 'ours') { @('ours') } else { 'ours', 'chrome' })) {

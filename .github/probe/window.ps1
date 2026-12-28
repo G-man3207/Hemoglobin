@@ -42,13 +42,7 @@ function shot($name) { $script:n++; [Hands]::Shot("$PWD\out\$('{0:00}' -f $scrip
 function title($what) { hands wait 400; "$what`: $([Hands]::Title() -replace ' \S+ Hemoglobin$')" }
 function place { $r = [Hands]::Place(); "$($r.X) $($r.Y) $($r.Width) $($r.Height)" }
 # Places count from the upper left of the window in front.
-Add-Type @"
-using System; using System.Runtime.InteropServices;
-public static class Terminals { [DllImport("user32", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowW(string k, string t); [DllImport("user32")] static extern bool ShowWindow(IntPtr w, int how);
-  public static void Hide() { foreach (var k in new[] { "CASCADIA_HOSTING_WINDOW_CLASS", "ConsoleWindowClass" }) { var t = FindWindowW(k, null); if (t != IntPtr.Zero) ShowWindow(t, 6); } } }
-"@
-function hands { $all = @($args | ForEach-Object { $_ }); for ($i = 1; $i -lt $all.Count; $i++) { if ("$($all[$i - 1])" -eq "wait") { $all[$i] = [int]$all[$i] * 3 } }
-  try { [Hands]::Do($all) } catch { if ("$_" -notmatch 'terminal has the keyboard') { throw }; '  (a terminal was in front)'; [Terminals]::Hide(); [Hands]::Restore(); Start-Sleep 2; [Hands]::Do($all) } }
+function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }
 function part($name) { $script:is_on = -not $Only -or $Only -match $name; if ($script:is_on) { "--- $name" }; $script:is_on }
 # The first start has to look at all fonts, once from the disk and once from memory, and the last one knows them.
 $fonts = "$env:LOCALAPPDATA\Hemoglobin\Cache\fonts"

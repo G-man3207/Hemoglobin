@@ -1,4 +1,5 @@
 # How often the picture of a song is in the display that Windows has for media: fifteen times alone, and fifteen times right after a sound without one.
+$env:ONLY = 'long'
 mkdir out -Force | Out-Null
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms, UIAutomationClient, UIAutomationTypes, System.Runtime.WindowsRuntime
 Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms

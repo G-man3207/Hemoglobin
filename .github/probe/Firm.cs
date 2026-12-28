@@ -33,7 +33,10 @@ public class Firm : IRealmService, IRealmSettings, IPrincipalService, ITrustedRe
   static bool All(Stream s, byte[] b) { for (int at = 0, k; at < b.Length; at += k) if ((k = s.Read(b, at, b.Length - at)) <= 0) return false; return true; }
   // The listener of the package never answered Windows.
   static async Task Ticket(TcpClient c, KdcServer kdc) {
-    try { using (c) { var s = c.GetStream(); while (true) { var n = new byte[4]; if (!All(s, n)) return; var m = new byte[n[0] << 24 | n[1] << 16 | n[2] << 8 | n[3]]; if (!All(s, m)) return; var r = (await kdc.ProcessMessage(m)).ToArray(); var why = ""; try { var e = KrbError.DecodeApplication(r); why = ", " + e.ErrorCode + ": " + e.EText; } catch { } Say("KDC: " + m.Length + " bytes, answers " + r.Length + (why.Length > 1200 ? why.Substring(0, 1200) : why)); if (why != "") Say("asked: " + Convert.ToBase64String(m)); var o = new byte[r.Length + 4]; o[0] = (byte)(r.Length >> 24); o[1] = (byte)(r.Length >> 16); o[2] = (byte)(r.Length >> 8); o[3] = (byte)r.Length; r.CopyTo(o, 4); s.Write(o, 0, o.Length); } } }
+    try { using (c) { var s = c.GetStream(); while (true) { var n = new byte[4]; if (!All(s, n)) return; var m = new byte[n[0] << 24 | n[1] << 16 | n[2] << 8 | n[3]]; if (!All(s, m)) return; 
+      // Windows asks without any more first, and the package trips over that.
+      if (m.Length > 0 && m[0] == 0x6A) { var q = KrbAsReq.DecodeApplication(m); if (q.PaData == null) { q.PaData = new KrbPaData[0]; m = q.EncodeApplication().ToArray(); } }
+      var r = (await kdc.ProcessMessage(m)).ToArray(); var why = ""; try { var e = KrbError.DecodeApplication(r); why = ", " + e.ErrorCode + ": " + e.EText; } catch { } Say("KDC: " + m.Length + " bytes, answers " + r.Length + (why.Length > 1200 ? why.Substring(0, 1200) : why)); if (why != "") Say("asked: " + Convert.ToBase64String(m)); var o = new byte[r.Length + 4]; o[0] = (byte)(r.Length >> 24); o[1] = (byte)(r.Length >> 16); o[2] = (byte)(r.Length >> 8); o[3] = (byte)r.Length; r.CopyTo(o, 4); s.Write(o, 0, o.Length); } } }
     catch (Exception e) { Say("KDC broken: " + e); }
   }
   static string Field(string head, string name) { foreach (var l in head.Split("\r\n")) if (l.StartsWith(name + ": ", StringComparison.OrdinalIgnoreCase)) return l.Substring(name.Length + 2); return ""; }

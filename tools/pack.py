@@ -134,7 +134,7 @@ int main(int count, char **all) {
     leave_out(words, "-flto=thin");
     leave_out(words, "-o ");
     leave_out(words, out);
-    int code = run("-emit-llvm -o ", between, words, "");
+    int code = run("-mllvm -pgso-cold-code-only -emit-llvm -o ", between, words, "");
     if (!code) code = run("", "", again, between);
     DeleteFileA(between);
     return code;

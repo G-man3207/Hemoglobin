@@ -1,4 +1,5 @@
 # Letters that cover known parts of a pixel (site/px-*.html, for pixels), in Edge, Chrome and ours on a screen of 2560x1440 at 100 %: pictures of the windows as they are on the screen.
+$env:ONLY = 'ours'
 mkdir out -Force | Out-Null
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms
 Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
@@ -62,10 +63,10 @@ $zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Selec
 $pages = @(@('ramp', 'px-ramp.html'), @('ramp-grey', 'px-ramp-grey.html'), @('rows-arial', 'px-rows.html?f=Arial&w=400'), @('rows-segoe', 'px-rows.html?f=Segoe%20UI&w=400'))
 function picture($file) { $b = New-Object System.Drawing.Bitmap 2560, 1400; $g = [System.Drawing.Graphics]::FromImage($b); $g.CopyFromScreen(1024, 0, 0, 0, $b.Size); $b.Save("$PWD\out\$file.png", [System.Drawing.Imaging.ImageFormat]::Png); $g.Dispose(); $b.Dispose() }
 Add-Type -Name F -Namespace W -MemberDefinition '[DllImport("user32", CharSet = CharSet.Unicode)] public static extern System.IntPtr FindWindowW(string k, string t); [DllImport("user32")] public static extern bool MoveWindow(System.IntPtr w, int x, int y, int a, int b, bool r); [DllImport("user32")] public static extern bool SetForegroundWindow(System.IntPtr w);'
-foreach ($b in @('edge', 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'), @('chrome', 'C:\Program Files\Google\Chrome\Application\chrome.exe'), @('ours', "$PWD\hemo.exe")) {
+foreach ($b in @(@('edge', 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'), @('chrome', 'C:\Program Files\Google\Chrome\Application\chrome.exe'), @('ours', "$PWD\hemo.exe")) | Where-Object { -not $env:ONLY -or $_[0] -eq $env:ONLY }) {
   foreach ($p in $pages) {
     $u = "http://127.0.0.1:8765/$($p[1])"; [S]::SetCursorPos(1030, 1435) | Out-Null
-    if ($b[0] -eq 'ours') { Start-Process $b[1] "`"$u`""; Start-Sleep 5; $w = [W.F]::FindWindowW('Hemoglobin', $null); $null = [W.F]::MoveWindow($w, 1034, 0, 2400, 1380, $true) }
+    if ($b[0] -eq 'ours') { Start-Process $b[1] $u; Start-Sleep 7; "  $([S]::Windows())"; $w = [W.F]::FindWindowW('Hemoglobin', [NullString]::Value); "  moved: $([W.F]::MoveWindow($w, 1034, 0, 2400, 1380, $true)), $w"; $null = [W.F]::SetForegroundWindow($w); Start-Sleep 1; "  $([S]::Windows())" }
     else { Start-Process $b[1] "--user-data-dir=$env:TEMP\px-$($b[0]) --no-first-run --no-default-browser-check --window-position=1034,0 --window-size=2400,1380 `"$u`""; Start-Sleep 6 }
     Start-Sleep 2; picture "$($b[0])-$($p[0])"; "$($b[0]) $($p[0])"
   }

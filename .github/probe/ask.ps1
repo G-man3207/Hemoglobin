@@ -51,15 +51,22 @@ public static class Pick {
 Start-Process notepad; Start-Sleep 3
 function windows { $A = [System.Windows.Automation.AutomationElement]; ($A::RootElement.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition) | ForEach-Object { "$($_.Current.ClassName) '$($_.Current.Name)' $($_.Current.ProcessId)" }) -join '; ' }
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
-foreach ($whose in 'own', 'of another process') {
-  $form = New-Object System.Windows.Forms.Form; $form.Text = 'Asks'; $form.Show(); [Pick]::Rest(500)
-  $w = if ($whose -eq 'own') { $form.Handle } else { [Pick]::FindWindowW('Notepad', $null) }
-  "  with a window ${whose}: $([Pick]::Begin($w))"; [Pick]::Rest(3500); shot "picker-$($whose.Substring(0, 3))"; "  status $([Pick]::Status()); windows: $(windows)"
-  $A = [System.Windows.Automation.AutomationElement]; $S = [System.Windows.Automation.TreeScope]
-  $p = $A::RootElement.FindAll($S::Children, [System.Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.ClassName -match 'ApplicationFrameWindow|CoreWindow|Picker' -or $_.Current.Name -match 'Choose|capture' } | Select-Object -First 1
-  if ($p) { foreach ($e in $p.FindAll($S::Descendants, [System.Windows.Automation.Condition]::TrueCondition)) { "    $($e.Current.ControlType.ProgrammaticName -replace '.*\.') '$($e.Current.Name)' $($e.Current.AutomationId) $($e.Current.BoundingRectangle)" } }
-  [System.Windows.Forms.SendKeys]::SendWait('{TAB}'); [Pick]::Rest(300); [System.Windows.Forms.SendKeys]::SendWait('{RIGHT}'); [Pick]::Rest(300); [System.Windows.Forms.SendKeys]::SendWait(' '); [Pick]::Rest(500); shot 'chosen'; [System.Windows.Forms.SendKeys]::SendWait('{ENTER}'); [Pick]::Rest(1500); shot 'after'
-  "  status $([Pick]::Status())"; if ([Pick]::Status() -ne 0) { "  $([Pick]::End())" } else { [System.Windows.Forms.SendKeys]::SendWait('{ESC}'); [Pick]::Rest(1000); "  after Escape $([Pick]::Status())" }
-  $form.Close()
+$A = [System.Windows.Automation.AutomationElement]; $S = [System.Windows.Automation.TreeScope]; $any = [System.Windows.Automation.Condition]::TrueCondition
+function picker { $A::RootElement.FindAll($S::Children, $any) | Where-Object { $_.Current.Name -match '^Capture with' } | Select-Object -First 1 }
+function part($p, $id) { $p.FindFirst($S::Descendants, (New-Object System.Windows.Automation.PropertyCondition $A::AutomationIdProperty, $id)) }
+function item($p, $name) { $p.FindAll($S::Descendants, $any) | Where-Object { $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::ListItem -and $_.Current.Name -match $name } | Select-Object -First 1 }
+foreach ($how in 'never shown', 'shown, but clear', 'shown, but clear, for a screen', 'never shown, for a screen') {
+  $form = New-Object System.Windows.Forms.Form; $form.Text = 'Hemoglobin'; $w = $form.Handle; $form.StartPosition = 'Manual'; $form.Location = '300,200'
+  if ($how -match '^shown') { $form.ShowInTaskbar = $false; $form.FormBorderStyle = 'None'; $form.Opacity = 0; $form.Show() }
+  # Somebody else has the keyboard, as the window of the browser would.
+  [Hands]::Do(@('wait', 100)); [Pick]::Rest(300)
+  "--- ${how}: $([Pick]::Begin($form.Handle))"; [Pick]::Rest(3500); shot "asks"; $p = picker; "  status $([Pick]::Status()), in front: $([Hands]::Front())"
+  if (-not $p) { '  no picker'; "  $([Pick]::End())"; $form.Close(); continue }
+  if ($how -match 'screen') { $c = part $p 'ItemFilterComboBox'; $c.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern).Expand(); [Pick]::Rest(700); "  kinds: $(($c.FindAll($S::Descendants, $any) | Where-Object { $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::ListItem } | ForEach-Object { $_.Current.Name }) -join ', ')"; $x = $c.FindAll($S::Children, $any) | Where-Object { $_.Current.Name -match 'screen|display' } | Select-Object -First 1; if ($x) { $x.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select() }; [Pick]::Rest(1500); shot 'screens' }
+  $x = if ($how -match 'screen') { item $p 'Display|Screen [0-9]|DISPLAY' } else { item $p 'Notepad' }
+  "  items: $(($p.FindAll($S::Descendants, $any) | Where-Object { $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::ListItem } | ForEach-Object { $_.Current.Name }) -join ' | ')"
+  if ($x) { $x.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select(); [Pick]::Rest(500) }; shot 'chosen'
+  try { (part $p 'AcceptButton').GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() } catch { "  $_" }; [Pick]::Rest(1500)
+  "  status $([Pick]::Status()): $(if ([Pick]::Status() -ne 0) { [Pick]::End() })"; shot 'after'; $form.Close(); [Pick]::Rest(500)
 }
 exit 0

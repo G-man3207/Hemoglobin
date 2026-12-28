@@ -1,19 +1,29 @@
-# A session of Remote Desktop that loses its connection and comes back from a screen of another size, as from the office to the sofa: do ours and Edge go on, and what do they cost while nobody is connected? run.ps1 has them there.
-mkdir out, C:\remote\out -Force | Out-Null
-Add-Type -AssemblyName System.Drawing, System.Windows.Forms; Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms; [Hands]::Sharp()
-$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C C:\remote hemo.exe; Copy-Item .github\probe\* C:\remote -Recurse -Force; icacls C:\remote /grant 'Everyone:(OI)(CI)F' /T /Q | Out-Null
-$log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding utf8; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden
-$pass = 'Rdp!' + [guid]::NewGuid().ToString().Substring(0, 8); net user rdpuser $pass /add | Out-Null; net localgroup 'Remote Desktop Users' rdpuser /add | Out-Null
-$ts = 'HKLM:\System\CurrentControlSet\Control\Terminal Server'; Set-ItemProperty $ts fDenyTSConnections 0; Set-ItemProperty "$ts\WinStations\RDP-Tcp" UserAuthentication 0; Enable-NetFirewallRule -DisplayGroup 'Remote Desktop' -ErrorAction SilentlyContinue; Start-Service TermService -ErrorAction SilentlyContinue
-New-Item HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE -Force | Out-Null; Set-ItemProperty HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE DisablePrivacyExperience 1 -Type DWord
-Set-ItemProperty HKLM:\Software\Microsoft\Windows\CurrentVersion\Run Remote 'powershell -ExecutionPolicy Bypass -WindowStyle Minimized -File C:\remote\run.ps1'
-New-Item 'HKCU:\Software\Microsoft\Terminal Server Client' -Force | Out-Null; Set-ItemProperty 'HKCU:\Software\Microsoft\Terminal Server Client' AuthenticationLevelOverride 0 -Type DWord; cmdkey /generic:TERMSRV/127.0.0.2 /user:rdpuser "/pass:$pass" | Out-Null
-try { Set-DisplayResolution -Width 1600 -Height 1200 -Force } catch { "resolution: $_" }; Start-Sleep 2
-$from = Get-Date; Start-Process mstsc '/v:127.0.0.2 /w:1280 /h:800'
-foreach ($i in 1..60) { Start-Sleep 3; if (Test-Path C:\remote\out\ready.txt) { break } }; Start-Sleep 12
-"$((Get-Date).ToUniversalTime().ToString('HH:mm:ss')) the connection goes"; [Hands]::Shot("$PWD\out\console-with.png"); Get-Process mstsc | Stop-Process -Force; Start-Sleep 32; query session 2>&1 | Select-String rdpuser
-"$((Get-Date).ToUniversalTime().ToString('HH:mm:ss')) and comes back, larger"; Start-Process mstsc '/v:127.0.0.2 /w:1500 /h:1000'
-foreach ($i in 1..50) { Start-Sleep 3; if ($i -in 4, 14) { [Hands]::Shot("$PWD\out\console-back-$i.png") }; if (Test-Path C:\remote\out\done.txt) { break } }
-"it took $([int]((Get-Date) - $from).TotalSeconds) s; $(query session 2>&1 | Out-String)"
-Copy-Item C:\remote\out\* out -Force; if (Test-Path out\run.txt) { Get-Content out\run.txt | Where-Object { $_ -notmatch '^(\*|Windows PowerShell transcript|Start time|Username|RunAs|Configuration|Machine|Host App|Process ID|PS|Edition|Build|CLR|WSMan|Serial|End time)' } }; Get-Content out\errors.txt -ErrorAction SilentlyContinue; Get-Content $log | Where-Object { $_ -match '^\d\d:' }
-logoff (((query session rdpuser 2>$null) -match 'rdpuser' -split '\s+')[3]) 2>$null; Stop-Process $server -Force; exit 0
+# How many pictures of a list that scrolls and grows are torn, how even the steps are, beat by beat, and what each picture costs, on screens with real beats that pretend (only Windows 2022 can do that): each
+$env:ONLY = 'static&still&gaps=150,180,200&large 1920x1080@60,1920x1080@144'
+# picture as the compositor made it (eye.c), the old build (old/), the new one (next/) and Edge. ONLY='QUERY SCREENS': the query is for seams.html ('x' for none, 'cost=0' without scripts that compute for 25 ms
+# with each new row, 'still' rows keep their height, 'large' the windows fill the screen: 'cost=0&large'), the screens as 1280x720@60,1920x1080@60*150 (at 150 %), or 144+60: two of them, the windows on the second.
+$s = Get-Content .github\probe\roll.ps1 -Raw; Invoke-Expression $s.Substring(0, $s.IndexOf('foreach ($size in $sizes) {'))
+$page = "http://127.0.0.1:8765/seams.html$(if ($url -ne 'x') { "?$url" })"; $is_large = $url -match 'large'
+$s = (Get-Content .github\probe\seams.ps1 -Raw) -replace 'Add-Type -Path .*'; Invoke-Expression $s.Substring(0, $s.IndexOf("foreach (`$x in 'one', 'two', 'two', 'one')"))
+$vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && cl /nologo /O2 .\.github\probe\eye.c /Feeye.exe" | Select-String 'error|warning'
+[Seams]::Eye = "$PWD\eye.exe"; $left = 0
+if ($sizes -match '\+') { $left = 1280; Invoke-Expression "function pretended { $(${function:pretended}.ToString() -replace 'Set-Content C:', '$xml = $xml -replace ''<count>1</count>'', ''<count>2</count>'' -replace ''</global>'', ''RATES</global>''; Set-Content C:' -replace 'RATES', (([regex]::Matches("$sizes", '\d+') | ForEach-Object Value | Sort-Object -Unique | ForEach-Object { "<g_refresh_rate>$_</g_refresh_rate>" }) -join '')) }"; pretended; $both = @([regex]::Matches([Roll]::Devices(), '\\\\\.\\DISPLAY\d+(?= Virtual)') | ForEach-Object Value) }
+[Seams]::Left = $left
+# The window as large as it is asked for, and on the right screen.
+function put_window($kind) { $w = [Roll]::Find($kind); if ($left) { $null = [Roll]::MoveWindow($w, $left + 20, 10, 980, 660, $true) }; if ($is_large) { $null = [Roll]::ShowWindow($w, 3) }; Start-Sleep 1 }
+foreach ($size in $sizes) {
+  $where, $percent = $size -split '\*'; [Hands]::Scale(0)
+  if ($left) { $first, $rate = $where -split '\+'; "=== $size`: $([Roll]::Put($both[0], 0, 0, 1280, 720, [int]$first, $true)), $([Roll]::Put($both[1], 1280, 0, 1280, 720, [int]$rate, $false)), now $([Roll]::Devices())" }
+  else {
+    $part, $rate = $where -split '@'; $wide, $high = $part -split 'x' | ForEach-Object { [int]$_ }; if ($rate -and -not $has_one) { $has_one = $true; pretended }
+    "=== $size`: $([Roll]::Put([Roll]::First(), 0, 0, $wide, $high, [int]$rate, $false)), now $([Roll]::Devices())"
+  }
+  [Seams]::Hz = if ($rate) { [int]$rate } else { 64 }; Start-Sleep 3; if ($percent) { [Hands]::Scale([array]::IndexOf(@('100', '125', '150', '175', '200', '225'), $percent)); Start-Sleep 3 }
+  foreach ($x in 'one', 'two', 'one', 'two') { if (-not (Test-Path ".\$x\hemo.exe")) { continue }
+    $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\glass-$(Get-Random)"; mkdir $env:LOCALAPPDATA | Out-Null; Start-Process ".\$x\hemo.exe" $page; $env:LOCALAPPDATA = $was; Start-Sleep 5; [Hands]::Restore(); put_window 'Hemoglobin'; rounds $x $false
+    Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 }
+  Start-Process 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' "--user-data-dir=$env:TEMP\glass-edge", '--no-first-run', '--no-default-browser-check', '--window-size=960,680', '--window-position=20,20', $page; Start-Sleep 9; put_window 'Chrome_WidgetWin_1'; rounds 'Edge' $false
+  Get-Process msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2
+}
+Stop-Process $server -Force; exit 0

@@ -48,16 +48,18 @@ def main():
         subprocess.run(['blood', 'build', 'hemo.main', '--lto', 'thin', '--pgo', f'generate={counts}', '-o', hemo], check=True, cwd=source)
 
         def train(url, *then, seconds):
-            """Answers whether it went through to the end"""
+            """Answers what the browser said"""
             try:
-                return subprocess.run([hemo, '--session', 'train', '--once', 'open', url, *then], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=seconds).returncode == 0
+                return subprocess.run([hemo, '--session', 'train', '--once', 'open', url, *then], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=seconds).stdout.decode(errors='replace')
             except subprocess.TimeoutExpired:
                 print(f'{url} took too long', file=sys.stderr)
-                return False
+                return ''
 
-        # Most of what is learnt comes from here. On a machine with too much to do it can take longer, and half of it makes a bad profile.
-        if not train(SPEEDOMETER, 'then', 'wait', 'script=benchmarkClient._hasResults', '1750000', seconds=1800):
-            sys.exit('Speedometer has no result: a profile without it is worse than the last one')
+        # Most of what is learnt comes from here. On a machine with too much to do it can take longer, and half of it makes a bad profile. So it has to say itself
+        # that it is through: a page that doesn't come, or that ends on the way, is no failure for the browser.
+        said = train(SPEEDOMETER, 'then', 'wait', 'script=benchmarkClient._hasResults', '1750000', 'then', 'eval', "'It went ' + benchmarkClient._measuredValuesList.length + ' rounds'", seconds=1800)
+        if 'It went 4 rounds' not in said:
+            sys.exit(f'Speedometer has no result, and a profile without it is worse than the last one: {said[-600:]}')
         for site in WEBSITES:
             train(f'https://{site}', *'then wait 4000 then scroll down then scroll down then screenshot'.split(), f'{folder}/page.png', seconds=60)
         subprocess.run([merge, 'merge', '-sparse', '-o', f'{folder}/profile', *counts.glob('*.profraw')], check=True)

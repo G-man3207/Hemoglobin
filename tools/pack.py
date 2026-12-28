@@ -53,7 +53,8 @@ def runtime():
 
 def trained(folder):
     """The options for a build with a profile. Without one the program does the same, only slower."""
-    name = f'hemo-{platform.system()}-{CPU}.profdata.xz'.lower()
+    # What runs all the time on Windows is what does so on Linux.
+    name = 'hemo-linux-x86_64.profdata.xz' if WINDOWS else f'hemo-{platform.system()}-{CPU}.profdata.xz'.lower()
     if not PROFILES.get(name):
         return []
     here = int(re.search(r'version (\d+)', subprocess.run(['clang', '--version'], check=True, capture_output=True, text=True).stdout)[1])
@@ -75,9 +76,12 @@ def built(folder):
     """A release build. That for Linux has its relocations unpacked, as only glibc 2.36 and later can read them otherwise, and has in it what
     it needs of libgcc, as that is from GCC 12. Its constants stay where they are used: the loop of the interpreter has no registers for them."""
     hemo, options = folder / ('hemo.exe' if WINDOWS else 'hemo'), {}
-    if not MAC and not WINDOWS:
-        options['BLOOD_CC'] = str(clang_for_all(folder))
+    if not MAC:
+        options['BLOOD_CC'] = str(clang_for_windows(folder) if WINDOWS else clang_for_all(folder))
     subprocess.run(['blood', 'build', 'hemo.main', '--lto', 'thin', *trained(folder), '-o', hemo], check=True, cwd=HERE, env={**os.environ, **options})
+    if WINDOWS:
+        said = open(os.path.join(tempfile.gettempdir(), 'clang-said.txt'), encoding='utf-8', errors='replace').read().split('\n')
+        print(len(said), 'calls of clang,', sum('-emit-llvm' in x for x in said), 'with a first step'); print('\n'.join(x for x in said if '-c ' not in x)[:6000]); print('\n'.join([x for x in said if '-c ' in x][:4]), flush=True)
     return hemo
 
 
@@ -89,6 +93,57 @@ case " $* " in *" -c "*) exec clang "$@";; esac
 exec clang "$@" -static-libgcc -Wl,-z,nopack-relative-relocs -Wl,-mllvm,-disable-constant-hoisting
 ''')
     clang.chmod(0o755)
+    return clang
+
+
+def clang_for_windows(folder):
+    """Where all parts of the program are put together, LLVM leaves out for Windows, until version 22, what makes vectors of numbers that are handled one
+    beside the other (SLPVectorization in lld/COFF/LTO.cpp). Films took twice as long by that, and pictures longer, too. So each part is optimized as if it were
+    all there is, and then once more with the others. And only what the profile knows to run seldom is made small, not what it never saw, such as films."""
+    source, clang = folder / 'clang.c', folder / 'clang.exe'
+    source.write_text(r'''
+#include <stdio.h>
+#include <string.h>
+#include <windows.h>
+static int run(const char *more, const char *out, const char *words, const char *in) {
+    static char line[65536];
+    STARTUPINFOA how;
+    PROCESS_INFORMATION it;
+    DWORD code = 1;
+    snprintf(line, sizeof line, "\"%s\" %s%s%s%s", CLANG, more, out, words, in);
+    GetStartupInfoA(&how);
+    if (!CreateProcessA(CLANG, line, 0, 0, 1, 0, 0, 0, &how, &it)) return 1;
+    { char name[600]; GetTempPathA(500, name); strcat(name, "clang-said.txt"); FILE *f = fopen(name, "ab"); if (f) { fprintf(f, "%.700s\\n", line); fclose(f); } }
+    WaitForSingleObject(it.hProcess, INFINITE);
+    GetExitCodeProcess(it.hProcess, &code);
+    return code;
+}
+static void leave_out(char *words, const char *word) {
+    char *at = strstr(words, word);
+    if (at) memset(at, ' ', strcspn(at, " "));
+}
+int main(int count, char **all) {
+    static char again[65536], between[4096];
+    char *words = GetCommandLineA(), *in = all[count - 1], *out = "";
+    words += *words == '"' ? strcspn(words + 1, "\"") + 2 : strcspn(words, " ");
+    if (!strstr(words, "-flto=thin")) return run("", "", words, "");
+    if (!strstr(in, ".ll")) return run("-Wl,-mllvm:-pgso-cold-code-only", "", words, "");
+    for (int i = 1; i < count; i++) if (!strcmp(all[i], "-o")) out = all[i + 1];
+    snprintf(between, sizeof between, "%s.bc", out);
+    strcpy(again, words);
+    leave_out(again, "-fprofile-use=");
+    leave_out(again, in);
+    leave_out(words, "-flto=thin");
+    leave_out(words, "-o ");
+    leave_out(words, out);
+    int code = run("-mllvm -pgso-cold-code-only -emit-llvm -o ", between, words, "");
+    if (!code) code = run("", "", again, between);
+    DeleteFileA(between);
+    return code;
+}
+''')
+    real = pathlib.Path(shutil.which('clang')).as_posix()
+    subprocess.run(['clang', '-O1', '-Wno-deprecated-declarations', f'-DCLANG="{real}"', source, '-o', clang], check=True)
     return clang
 
 

@@ -1,6 +1,10 @@
 // A company with Kerberos, by the package Kerberos.NET: the realm CORP.TEST with anna in it, whose password is the second argument, and a website that takes tickets, on port 8090. The first argument is the file for the log.
 using System; using System.Collections.Generic; using System.IO; using System.Linq; using System.Net; using System.Net.Sockets; using System.Security.Claims; using System.Security.Cryptography.X509Certificates; using System.Text; using System.Threading.Tasks;
-using Kerberos.NET; using Kerberos.NET.Configuration; using Kerberos.NET.Crypto; using Kerberos.NET.Entities; using Kerberos.NET.Entities.Pac; using Kerberos.NET.Server;
+using Microsoft.Extensions.Logging; using Kerberos.NET; using Kerberos.NET.Configuration; using Kerberos.NET.Crypto; using Kerberos.NET.Entities; using Kerberos.NET.Entities.Pac; using Kerberos.NET.Server;
+public class Notes : ILoggerFactory, ILogger {
+  public static Action<string> To; public void AddProvider(ILoggerProvider p) { } public ILogger CreateLogger(string n) => this; public void Dispose() { } public IDisposable BeginScope<T>(T s) => this; public bool IsEnabled(LogLevel l) => l >= LogLevel.Information;
+  public void Log<T>(LogLevel l, EventId i, T s, Exception e, Func<T, Exception, string> f) { if (IsEnabled(l)) { var t = l + ": " + f(s, e) + (e == null ? "" : " " + e); To(t.Length > 900 ? t.Substring(0, 900) : t); } }
+}
 public class Firm : IRealmService, IRealmSettings, IPrincipalService, ITrustedRealmService {
   const string REALM = "CORP.TEST", SITE = "HTTP/krb.corp.test"; static string log; static readonly object gate = new object();
   public static readonly Dictionary<string, string> People = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -22,7 +26,7 @@ public class Firm : IRealmService, IRealmSettings, IPrincipalService, ITrustedRe
   }
   public static async Task Main(string[] a) {
     log = a[0]; People["anna"] = a[1]; People[SITE] = "A long word for the site 1"; People["krbtgt"] = "A long word for the tickets 1";
-    var options = new KdcServerOptions { DefaultRealm = REALM, IsDebug = true }; options.RealmLocator = r => new Firm { Configuration = options.Configuration };
+    var options = new KdcServerOptions { DefaultRealm = REALM, IsDebug = true, Log = new Notes() }; Notes.To = Say; options.RealmLocator = r => new Firm { Configuration = options.Configuration };
     options.Configuration.KdcDefaults.KdcTcpListenEndpoints.Clear(); options.Configuration.KdcDefaults.KdcTcpListenEndpoints.Add("127.0.0.1:88");
     var kdc = new KdcServiceListener(options); _ = kdc.Start().ContinueWith(t => Say("KDC ends: " + t.Exception)); 
     var site = new TcpListener(IPAddress.Any, 8090); site.Start(); Say("listens"); while (true) { var c = await site.AcceptTcpClientAsync(); _ = Task.Run(() => Guest(c)); }

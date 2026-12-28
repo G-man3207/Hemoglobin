@@ -23,7 +23,7 @@ Start-Process .\firm\firm.exe "out\firm.txt $pw" -WindowStyle Hidden -RedirectSt
 foreach ($i in 1..60) { if (Test-Path out\firm.txt) { break }; Start-Sleep 1 }; "the firm: $(if (Test-Path out\firm.txt) { Get-Content out\firm.txt -Raw } else { "$(Get-Content out\firm-errors.txt -Raw)" })"
 ksetup /addkdc CORP.TEST kdc.corp.test | Out-Null; ksetup /setrealmflags CORP.TEST tcpsupported | Out-Null; ksetup | ForEach-Object { "  $_" }
 function mark { $script:a = @(Get-Content out\firm.txt).Count }
-function tell { Start-Sleep -Milliseconds 400; Get-Content out\firm.txt | Select-Object -Skip $script:a | Select-Object -First 12 | ForEach-Object { "      $_" } }
+function tell { Start-Sleep -Milliseconds 400; Get-Content out\firm.txt | Select-Object -Skip $script:a | Select-Object -First 24 | ForEach-Object { "      $_" } }
 $url = 'http://krb.corp.test:8090'
 '=== curl of Windows'
 mark; "  a typed name: $(curl.exe -s -m 30 --negotiate -u "anna@CORP.TEST:$pw" -o NUL -w '%{http_code}' $url/)"; tell

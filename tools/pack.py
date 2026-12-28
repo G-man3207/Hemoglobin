@@ -53,7 +53,8 @@ def runtime():
 
 def trained(folder):
     """The options for a build with a profile. Without one the program does the same, only slower."""
-    name = f'hemo-{platform.system()}-{CPU}.profdata.xz'.lower()
+    # What runs all the time on Windows is what does so on Linux.
+    name = 'hemo-linux-x86_64.profdata.xz' if WINDOWS else f'hemo-{platform.system()}-{CPU}.profdata.xz'.lower()
     if not PROFILES.get(name):
         return []
     here = int(re.search(r'version (\d+)', subprocess.run(['clang', '--version'], check=True, capture_output=True, text=True).stdout)[1])

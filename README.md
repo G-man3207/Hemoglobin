@@ -60,13 +60,13 @@ Say "Fill in that form behind my window, and show it to me when I have to sign."
 | | Hemoglobin | Chrome 158 |
 |---|---:|---:|
 | The program on the disk | 33 MB | 481 MB |
-| Start, read a page, end | 78 ms | 362 ms |
-| Memory with one page open | 42 MB | 334 MB |
-| Read a website of 597 pages in 4 tabs | 11.7 s | 28.6 s |
-| Most memory for that | 770 MB | 1,680 MB |
-| Speedometer 3.1, more is better | 16.8 | 24.4 |
+| Start, read a page, end | 81 ms | 347 ms |
+| Memory with one page open | 39 MB | 332 MB |
+| Read a website of 597 pages in 4 tabs | 11.8 s | 27.6 s |
+| Most memory for that | 774 MB | 1,699 MB |
+| Speedometer 3.1, more is better | 16.6 | 23.9 |
 
-Both ran without a window, driven by Puppeteer, one after the other on the same machine of GitHub: version 0.6.0, the middle of three runs for each number. `bench/browsers.mjs` does the same on yours. Chrome is ahead where scripts compute for long, since we have no JIT.
+Both ran without a window, driven by Puppeteer, one after the other on the same machine of GitHub: version 0.6.1, the middle of three runs for each number. `bench/browsers.mjs` does the same on yours. Chrome is ahead where scripts compute for long, since we have no JIT.
 
 We also visited 100 websites in turns, each with a new profile and all of its ads. The one in the middle shows its first content after 275 ms and is loaded after 1.03 seconds, and in Chrome 159 after 326 ms and 1.04 seconds.
 

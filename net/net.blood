@@ -35,6 +35,8 @@ pub struct Net {
     priv orders: std.sync.Channel<Order>
     /// With the key of the page.
     priv answers: std.sync.Channel<(u64, page.In)>
+    /// For files: `Net.file`.
+    priv filings: std.sync.Channel<Stored>
     priv waker: std.sys.Waker
     priv agent: str
     /// `en-US,en;q=0.9`
@@ -264,7 +266,7 @@ pub fn Net.new(move waker: std.sys.Waker, user_agent: str, languages: [str]) -> 
     }
     Net {
         state: std.sync.Shared.new_mutex(State { jobs: Vec.new_linear(), idle: Vec.new_linear(), trunks: Vec.new_linear(), whole: Set.new(), single: Set.new(), doubted: Map.new(), let_in: Map.new(), by_own_name: Map.new(), lent: Map.new() }),
-        orders: std.sync.Channel.new(0), answers: std.sync.Channel.new(MAX_ANSWERS), waker: move waker,
+        orders: std.sync.Channel.new(0), answers: std.sync.Channel.new(MAX_ANSWERS), filings: std.sync.Channel.new(0), waker: move waker,
         agent: user_agent.clone(), languages: move accept,
     }
 }
@@ -292,6 +294,7 @@ fn Network.note(mut last: Network, n: Net, gap: u64, all: Option<Vec<std.sys.Ipv
 pub fn Net.run(n: Net) needs { Outside, std.tasks.Tasks } {
     scope {
         let hands: Vec<Working> = Vec.new_linear()
+        let files: std.tasks.Task<(), std.tasks.NoError> = fork { while (try n.filings.recv()) is .Ok(x) { n.file(x) } }
         let due = 0u64
         let (network, checked) = (Network {}, 0u64)
         loop {
@@ -321,8 +324,12 @@ pub fn Net.run(n: Net) needs { Outside, std.tasks.Tasks } {
                 .Stop => break
             }
         }
+        // What isn't written yet only has to be fetched again.
+        while n.filings.try_recv().is_ok() {}
+        n.filings.close()
         std.tasks.scope_token().cancel()
         for w in move hands { w.join() }
+        std.tasks.Task.join_ok(move files)
     }
 }
 
@@ -340,7 +347,7 @@ priv fn Working.join(move w: Working) needs { std.tasks.Tasks } {
 pub fn Net.stop(n: Net) { let _ = n.orders.try_send(.Stop) }
 
 pub fn Net.close(move n: Net) needs { Outside } {
-    let Net { state, orders, answers, waker, .. } = move n
+    let Net { state, orders, answers, filings, waker, .. } = move n
     std.sync.Shared.release_mutex_with(move state, { move s =>
         let State { jobs, idle, trunks, roots, .. } = move s
         for j in move jobs { j.release() }
@@ -350,6 +357,7 @@ pub fn Net.close(move n: Net) needs { Outside } {
     })
     orders.release()
     answers.release()
+    filings.release()
     waker.release()
 }
 
@@ -1056,25 +1064,40 @@ fn Net.stored(n: Net, owner: str, address: str, sent: [(str, str)]) -> Option<St
     let folder = std.sync.Shared.with_mutex(n.state, { mut s => if s.cache.place(owner, address).is_some() { "" } else { s.cache.folder.clone() } })
     if folder == "" { return .None }
     // Nobody else waits for the disk.
-    let x = read_stored(folder, owner, address, wall_seconds()) ?? return .None
-    std.sync.Shared.with_mutex(n.state, { mut s =>
-        s.cache.put(x.clone())
-        s.cache.find(owner, address, sent)
-    })
+    let (x, is_old) = read_stored(folder, owner, address, wall_seconds()) ?? return .None
+    if is_old { n.store(move x) } else { std.sync.Shared.with_mutex(n.state, { mut s => s.cache.put(x.clone()) }) }
+    n.remembered(owner, address, sent)
 }
 
-fn Net.store(n: Net, move x: Stored) needs { std.sys.Fs } {
-    let is_filed = x.lasts() && x.body.len() <= MAX_STORED
-    let (folder, is_full) = std.sync.Shared.with_mutex(n.state, { mut s =>
+/// Keeps an answer, and has it written into a file if it lasts. No request waits for that: Windows Defender looks into each file that is written, which
+/// takes it 28 ms for 8 KB of a script.
+fn Net.store(n: Net, move x: Stored) {
+    let bytes = x.body.len()
+    let is_filed = x.lasts() && bytes <= MAX_STORED
+    if std.sync.Shared.with_mutex(n.state, { mut s =>
         s.cache.put(x.clone())
-        if !is_filed || s.cache.folder == "" { return ("", false) }
+        // With a slow disk they would pile up.
+        if !is_filed || s.cache.folder == "" || s.cache.to_file + bytes > MAX_CACHE { return false }
+        s.cache.to_file += bytes
+        true
+    }) { let _ = n.filings.try_send(move x) }
+}
+
+/// Writes one into its file, unless somebody wants it gone since.
+fn Net.file(n: Net, x: Stored) needs { std.sys.Fs } {
+    let (folder, is_full) = std.sync.Shared.with_mutex(n.state, { mut s =>
+        if s.cache.place(x.owner, x.url).is_none() { return ("", false) }
         s.cache.filed += x.body.len()
         let is_full = s.cache.filed >= MAX_FILED / 8
         if is_full { s.cache.filed = 0 }
         (s.cache.folder.clone(), is_full)
     })
-    if folder == "" { return }
-    write_stored(folder, x)
+    if folder != "" { write_stored(folder, x) }
+    let is_gone = std.sync.Shared.with_mutex(n.state, { mut s =>
+        s.cache.to_file = s.cache.to_file.saturating_sub(x.body.len())
+        s.cache.place(x.owner, x.url).is_none()
+    })
+    if folder != "" && is_gone { std.sys.Fs.remove("$folder/${file_of(x.owner, x.url)}") ?? () }
     if is_full { tidy_stored(folder) }
 }
 

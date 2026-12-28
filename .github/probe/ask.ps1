@@ -1,5 +1,7 @@
 # How evenly a website goes by on Windows under the wheel and under small steps as a touchpad gives them: 0.6.3 (old/), the build in next/ and Edge, on screens of several sizes. A strip of the screen is
-# photographed as fast as that goes; by its rows it says how far each new picture went, so what counts is what somebody sees. And what each process took meanwhile, by its cycles.
+# photographed as fast as that goes, of ours out of its window (some thousand times a second), of Edge off the screen, which waits for the compositor each time, so some of its pictures are missed; by its
+# rows it says how far each new picture went. For ours it is counted for each beat of the screen what the compositor finds there then. And what each process took meanwhile, by its cycles.
+# The animations of Windows are on, as at home: on a server they are off, and then nothing glides and websites hold still.
 # $env:ONLY: the address, or "ADDRESS SIZES", as "https://a.example/ 1920x1080@100,2560x1440@100".
 mkdir out, one, two -Force | Out-Null
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms
@@ -11,10 +13,19 @@ public static class Roll {
   [DllImport("gdi32")] static extern IntPtr CreateDIBSection(IntPtr d, int[] info, uint use, out IntPtr bits, IntPtr s, uint at); [DllImport("gdi32")] static extern bool BitBlt(IntPtr d, int x, int y, int w, int h, IntPtr s, int sx, int sy, uint how); [DllImport("gdi32")] static extern bool GdiFlush();
   [DllImport("user32")] static extern bool SetCursorPos(int x, int y); [DllImport("user32")] static extern void mouse_event(uint f, int x, int y, int d, IntPtr m); [DllImport("winmm")] static extern uint timeBeginPeriod(uint ms); [DllImport("dwmapi")] static extern int DwmFlush();
   const int WIDE = 64, MOST = 2400; public static int X, Y, H; static IntPtr screen, dc, bits; static int[] now = new int[WIDE * MOST];
-  static void Take() { if (dc == IntPtr.Zero) { timeBeginPeriod(1); screen = GetDC(IntPtr.Zero); dc = CreateCompatibleDC(screen); SelectObject(dc, CreateDIBSection(dc, new[] { 40, WIDE, -MOST, 1 | 32 << 16, 0, 0, 0, 0, 0, 0 }, 0, out bits, IntPtr.Zero, 0)); } BitBlt(dc, 0, 0, WIDE, H, screen, X, Y, 0xCC0020); GdiFlush(); Marshal.Copy(bits, now, 0, WIDE * H); }
-  static List<ulong[]> all; static List<double> when; static int shots; static double took;
+  [DllImport("user32")] static extern int ReleaseDC(IntPtr w, IntPtr d); [DllImport("gdi32")] static extern bool DeleteDC(IntPtr d); [DllImport("gdi32")] static extern bool DeleteObject(IntPtr o);
+  /// The window whose own picture is looked at, or none for the screen, and where the strip is in that.
+  public static IntPtr Whose; static int x0, y0;
+  static void Take() { BitBlt(dc, 0, 0, WIDE, H, screen, x0, y0, 0xCC0020); GdiFlush(); Marshal.Copy(bits, now, 0, WIDE * H); }
+  [DllImport("dwmapi")] static extern int DwmGetCompositionTimingInfo(IntPtr w, byte[] about); [DllImport("user32")] static extern bool SystemParametersInfoW(uint what, uint a, IntPtr b, uint how);
+  public static bool Animate() { return SystemParametersInfoW(0x1043, 0, (IntPtr)1, 3); }
+  /// When the screen began with a picture, and how long each of them lasts, both in ticks of the clock.
+  static long[] Row() { var b = new byte[296]; BitConverter.GetBytes(292).CopyTo(b, 0); DwmGetCompositionTimingInfo(IntPtr.Zero, b); return new[] { BitConverter.ToInt64(b, 28), BitConverter.ToInt64(b, 12) }; }
+  static List<ulong[]> all; static List<double> when; static int shots; static double took; static long began;
   static void Watch(object ms) {
-    var w = System.Diagnostics.Stopwatch.StartNew(); ulong[] was = null; shots = 0; took = 0;
+    timeBeginPeriod(1); screen = GetDC(Whose); dc = CreateCompatibleDC(screen); var map = CreateDIBSection(dc, new[] { 40, WIDE, -MOST, 1 | 32 << 16, 0, 0, 0, 0, 0, 0 }, 0, out bits, IntPtr.Zero, 0); var old = SelectObject(dc, map);
+    var p0 = new int[2]; if (Whose != IntPtr.Zero) ClientToScreen(Whose, p0); x0 = X - p0[0]; y0 = Y - p0[1];
+    began = System.Diagnostics.Stopwatch.GetTimestamp(); var w = System.Diagnostics.Stopwatch.StartNew(); ulong[] was = null; shots = 0; took = 0;
     while (w.ElapsedMilliseconds < (int)ms) {
       double a = w.Elapsed.TotalMilliseconds; Take(); shots++; var p = new ulong[H];
       for (int y = 0; y < H; y++) { ulong h = 14695981039346656037; int first = now[y * WIDE]; bool plain = true; for (int x = 0; x < WIDE; x += 2) { int c = now[y * WIDE + x]; plain &= c == first; h = (h ^ (uint)c) * 1099511628211; } p[y] = plain ? 0 : h; }
@@ -22,6 +33,7 @@ public static class Roll {
       if (!same) { all.Add(p); when.Add(a); was = p; } took += w.Elapsed.TotalMilliseconds - a;
       if (w.Elapsed.TotalMilliseconds - a < 0.7) Thread.SpinWait(4000);
     }
+    SelectObject(dc, old); DeleteObject(map); DeleteDC(dc); ReleaseDC(Whose, screen);
   }
   /// How many rows further down the second one is than the first, by the rows that are there only once in both; int.MinValue if nobody can say.
   static int Shift(ulong[] a, ulong[] b) {
@@ -46,11 +58,18 @@ public static class Roll {
       gaps.Add(when[k] - last); last = when[k]; if (s == int.MinValue) lost++; else { steps.Add(s * sign); way += s * sign; if (s * sign < 0) back++; }
     }
     System.IO.File.WriteAllText(file, said.ToString());
+    string by_beat = "";
+    if (Whose != IntPtr.Zero && steps.Count > 5) {
+      var row = Row(); double freq = System.Diagnostics.Stopwatch.Frequency / 1000.0, each_ = row[1] / freq, first_ = (row[0] - began) / freq; first_ -= Math.Floor(first_ / each_) * each_;
+      var seen = new List<int>(); int k = 1, pos = 0; double begin = first + 30, end = turned; var stand = 0; var longest = 0; var n = 0; var none = 0; var changes = new List<double>(); int before = 0;
+      for (double t0 = first_; t0 < end; t0 += each_) { int here = 0; while (k < all.Count && when[k] <= t0) { int s = Shift(all[k - 1], all[k]); if (s != int.MinValue) here += s * sign; k++; } if (t0 < begin) { before = here; continue; } n++; if (here == 0) { none++; stand++; longest = Math.Max(longest, stand); } else stand = 0; if (here > 0 && before > 0) changes.Add(200.0 * Math.Abs(here - before) / (here + before)); before = here; }
+      by_beat = string.Format(" BEATS of {0:0.00} ms: {1} of {2} show nothing new, at most {3} in a row, two neighbours differ by {4:0} % (a tenth by {5:0});", each_, none, n, longest, Of(changes, 0.5), Of(changes, 0.9));
+    }
     if (gaps.Count < 5) return "nothing moved (" + all.Count + " pictures in " + shots + " looks)";
     double time = last - first; int stands = gaps.Count(g => g > 1.6 * beat), missing = gaps.Sum(g => Math.Max(0, (int)Math.Round(g / beat) - 1));
     // How uneven the speed is from one picture to the next: the middle of how much two neighbours differ, against their mean.
     var uneven = new List<double>(); for (int k = 1; k < steps.Count; k++) if (steps[k] > 0 && steps[k - 1] > 0) uneven.Add(200.0 * Math.Abs(steps[k] - steps[k - 1]) / (steps[k] + steps[k - 1]));
-    return string.Format("{0:0.0} pictures a second (the screen {1:0.0}), {2} of {3} beats without a new one, {4} stands, the longest {5:0} ms; {6} px, a step {7:0} (from {8:0} to {9:0}), neighbours differ by {10:0} % (a tenth by {11:0}), {12} back, {13} unclear; {14} looks of {15:0.0} ms",
+    return by_beat.TrimStart() + string.Format(" {0:0.0} pictures a second (the screen {1:0.0}), {2} of {3} beats without a new one, {4} stands, the longest {5:0} ms; {6} px, a step {7:0} (from {8:0} to {9:0}), neighbours differ by {10:0} % (a tenth by {11:0}), {12} back, {13} unclear; {14} looks of {15:0.0} ms",
       gaps.Count * 1000 / time, 1000 / beat, missing, (int)Math.Round(time / beat), stands, gaps.Max(), way, Of(steps.Select(v => (double)v).ToList(), 0.5), Of(steps.Select(v => (double)v).ToList(), 0.1), Of(steps.Select(v => (double)v).ToList(), 0.9), Of(uneven, 0.5), Of(uneven, 0.9), back, lost, shots, took / Math.Max(1, shots));
   }
   [DllImport("kernel32")] static extern IntPtr OpenProcess(uint access, bool inherits, int id); [DllImport("kernel32")] static extern bool CloseHandle(IntPtr h); [DllImport("kernel32")] static extern bool QueryProcessCycleTime(IntPtr p, out ulong c); [DllImport("kernel32")] static extern bool QueryThreadCycleTime(IntPtr t, out ulong c); [DllImport("kernel32")] static extern IntPtr GetCurrentThread();
@@ -73,16 +92,16 @@ public static class Roll {
   public static string Rates(string device) { var o = new SortedSet<string>(); var m = new Mode { size = (short)Marshal.SizeOf(typeof(Mode)) }; for (int i = 0; EnumDisplaySettingsW(device, i, ref m); i++) if (m.width >= 1900) o.Add(m.width.ToString("0000") + "x" + m.height + "@" + m.rate); return string.Join(" ", o); }
 }
 '@
-[Hands]::Sharp()
+[Hands]::Sharp(); "animations on: $([Roll]::Animate())"
 $url, $sizes = "$(if ($env:ONLY) { $env:ONLY } else { 'https://www.hemoglobin.io/' })" -split ' '; if (-not $sizes) { $sizes = '1024x768', '1920x1080' } else { $sizes = $sizes -split ',' }
 foreach ($x in @('one', 'old'), @('two', 'next')) { $zip = Get-ChildItem $x[1] -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if ($zip) { & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C $x[0] hemo.exe; "$($x[0]) ($($x[1])/): $(& ".\$($x[0])\hemo.exe" --version)" } }
 "$((Get-CimInstance Win32_Processor | Select-Object -First 1).Name) x $env:NUMBER_OF_PROCESSORS, $((Get-CimInstance Win32_OperatingSystem).Caption); screens: $([Roll]::Devices())"; "sizes: $([Roll]::Rates([Roll]::First()))"
 function costs { $all = @{}; foreach ($x in Get-CimInstance Win32_Process -Filter "Name='hemo.exe' OR Name='dwm.exe' OR Name='msedge.exe'") { $role = if ($x.Name -eq 'msedge.exe') { 'edge' } elseif ($x.Name -ne 'hemo.exe') { 'dwm' } elseif ($x.CommandLine -match '--(page|user32)') { $Matches[1] } else { 'browser' }; $all[$role] += [Roll]::Took($x.ProcessId) }; $all }
 function gone { Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 }
 function round($who, $w, $wide, $high, $name) {
-  $null = [Roll]::SetForegroundWindow($w); Start-Sleep 1; $beat = [Roll]::Beat(); "$who, $name`: the page $([Roll]::At($w, 0.36))"; [Hands]::Shot("$PWD\out\$who-$name.png")
-  foreach ($way in @('the wheel, a notch each 120 ms', 30, -120, 120, $false), @('the wheel, fast', 60, -120, 40, $false), @('back up', 60, 120, 40, $false), @('two fingers, each 8 ms', 400, -24, 8, $true), @('and back', 400, 24, 8, $true)) {
-    $a = costs; $t = Get-Date; $said = [Roll]::Go($way[1], $way[2], $way[3], $way[4], $beat, "$PWD\out\$who-$name-$($way[0] -replace '\W', '').txt"); $b = costs; $s = ((Get-Date) - $t).TotalSeconds
+  [Roll]::Whose = if ($who -eq 'Edge') { [IntPtr]::Zero } else { $w }; $null = [Roll]::SetForegroundWindow($w); Start-Sleep 1; $beat = [Roll]::Beat(); "$who, $name`: the page $([Roll]::At($w, 0.36))"; [Hands]::Shot("$PWD\out\$who-$name.png")
+  foreach ($way in @('the wheel, a notch each 120 ms', 30, -120, 120, $false), @('the wheel, fast', 60, -120, 40, $false), @('two fingers, each 8 ms', 400, -24, 8, $true)) {
+    [Hands]::Do(@('key', 'ctrl+home', 'wait', '1500')); $a = costs; $t = Get-Date; $said = [Roll]::Go($way[1], $way[2], $way[3], $way[4], $beat, "$PWD\out\$who-$name-$($way[0] -replace '\W', '').txt"); $b = costs; $s = ((Get-Date) - $t).TotalSeconds
     "    $($way[0]): $said"; "        ms of the processor a second: $(($b.Keys | Sort-Object { $a[$_] - $b[$_] } | ForEach-Object { "$_ $([int](($b[$_] - $a[$_]) / $s))" }) -join ', ')"; Start-Sleep 1 }
 }
 foreach ($size in $sizes) {

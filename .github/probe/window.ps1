@@ -428,7 +428,7 @@ if (part Where) {
     put 'Allow' 'Allow' 'Deny'; hands click 160 160 wait 3000; windows_asks 'no'; title 'not for desktop programs'
     put 'Allow' 'Allow' 'Allow'; hands click 160 160 wait 4000; title 'all on'; shot 'where-there'; hands key w wait 3000; title 'watched'; hands wait 5000; title 'five seconds later'
     $noted = { "$((Get-ChildItem "HKCU:\$store\NonPackaged" -ErrorAction SilentlyContinue | ForEach-Object { $k = Get-ItemProperty $_.PSPath; "$($_.PSChildName -replace '.*#') $($k.Value) start $($k.LastUsedTimeStart) stop $($k.LastUsedTimeStop)" }) -join '; ')" }
-    "what Windows noted: $(& $noted)"; hands key ctrl+w wait 2500; "after its tab closed: $(& $noted)"
+    "what Windows noted: $(& $noted)"; hands key ctrl+w wait 2500; "after its tab closed: $(& $noted)"; shot 'where-closed'; hands wait 15000; "15 s later: $(& $noted)"; shot 'where-closed-later'; hands wait 30000; "and 30 s after that: $(& $noted)"; shot 'where-closed-last'
 }
 if (part Folder) {
     # A website that takes a folder, by the chooser of Windows.

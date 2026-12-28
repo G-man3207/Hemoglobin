@@ -158,13 +158,15 @@ if (part Others) {
     Start-Process notepad; hands wait 2000; shot notepad; Start-Process .\hemo.exe 'http://127.0.0.1:8765/second.html' -NoNewWindow; hands wait 1500; shot 'before-notepad'; Get-Process notepad | Stop-Process; hands key ctrl+w wait 500
 }
 if (part Print) {
-    # A printer that writes into a file.
+    # A printer that writes into a file, five sheets one after the other, and how long each takes until its file is there. The first page has a short title.
     $printed, $usual = 'C:\Users\Public\printed.pdf', (New-Object -ComObject WScript.Network)
     Add-PrinterPort $printed; Add-Printer 'Into a file' -DriverName 'Microsoft Print To PDF' -PortName $printed; $usual.SetDefaultPrinter('Into a file')
-    hands key ctrl+p wait 3000; shot 'before-print'; hands key enter wait 700; shot prints; hands wait 6000; shot printed; "printed: $((Get-Item $printed).Length) bytes"; Copy-Item $printed out
-    # The one that everybody has asks for the name of a file, and the first time nobody gives it one.
-    $usual.SetDefaultPrinter('Microsoft Print to PDF'); $printed = "$PWD\out\second.pdf"
-    hands key ctrl+p wait 3000 key enter wait 3000; shot 'where-to'; hands key escape wait 1500; shot 'nowhere'; hands key enter wait 3000 type $printed key enter wait 8000; shot 'there'; "and: $((Get-Item $printed).Length) bytes"
+    hands key ctrl+t wait 500 type 'http://127.0.0.1:8765/second.html' key enter wait 2000
+    foreach ($k in 1..5) {
+        Remove-Item $printed -Force -ErrorAction SilentlyContinue; hands key ctrl+p wait 3000; if ($k -eq 1) { shot 'before-print' }; $t = Get-Date; hands key enter
+        while (((Get-Date) - $t).TotalSeconds -lt 45 -and -not ((Test-Path $printed) -and (Get-Item $printed).Length -gt 0)) { Start-Sleep -Milliseconds 100 }
+        $ms = [int]((Get-Date) - $t).TotalMilliseconds; shot "printed-$k"; "print $k`: $(if (Test-Path $printed) { "$((Get-Item $printed).Length) bytes after $ms ms" } else { "NOTHING after $ms ms" }), '$([Hands]::Title())'"; hands wait 2000
+    }
 }
 if (part Window) {
     $was = place

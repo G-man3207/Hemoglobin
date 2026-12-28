@@ -1,24 +1,33 @@
-# Whether a page of 300 small files always comes: forty starts with an empty profile, each with that page, from a server with a public address. If one doesn't come in 15 s: a picture, and where each thread of ours waits.
+# Game controllers in Chrome and in ours (next/, if there): a driver that pretends one of an Xbox, ViGEmBus. What a page hears when it is plugged in, of each button and stick, and when it is gone, and what looking costs.
 mkdir out -Force | Out-Null
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms
 Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
-[Hands]::Sharp(); $log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding ascii
-netsh interface ipv4 add address 'Loopback Pseudo-Interface 1' 93.184.216.34 255.255.255.255 store=active | Out-Null
-$server = Start-Process node ".github\probe\serve300.js `"$log`"" -PassThru -WindowStyle Hidden; $url = 'http://93.184.216.34:8766/'
-$t = Get-Date; foreach ($i in 1..100) { try { $null = Invoke-WebRequest $url -UseBasicParsing -TimeoutSec 2; break } catch { Start-Sleep -Milliseconds 200 } }; "the server answers after $([int]((Get-Date) - $t).TotalMilliseconds) ms"
-$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; & .\hemo.exe --version
-function count { @(Get-Content $log | Where-Object { $_ }).Count }
-$cdb = 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe'; $times = @(); $failed = 0
-foreach ($k in 1..40) {
-  $had = count; $t = Get-Date; Start-Process .\hemo.exe "--profile starts$k $url"
-  foreach ($i in 1..300) { if ((count) -gt $had) { break }; Start-Sleep -Milliseconds 50 }
-  if ((count) -gt $had) { $times += [int]((Get-Date) - $t).TotalMilliseconds; Start-Sleep -Milliseconds $(if ($k % 2) { 100 } else { 900 }) } else {
-    $failed++; "start ${k}: NOTHING in 15 s: '$([Hands]::Title())'"; [Hands]::Shot("$PWD\out\start-$k.png")
-    foreach ($x in Get-CimInstance Win32_Process -Filter "Name='hemo.exe'") { "=== $($x.ProcessId) $([int](($x.UserModeTime + $x.KernelModeTime) / 10000)) ms, $($x.ThreadCount) threads: $($x.CommandLine -replace '.*hemo.exe"? ?', '')"; if ($failed -le 2) { & $cdb -p $x.ProcessId -pv -c '~*kc 14; qd' 2>&1 | Where-Object { $_ -match '^\s*[.0-9# ]+\s+(Id:|\S+!|hemo)|^[0-9a-f]{2} ' } | ForEach-Object { "   $_" } } }
-    if ($failed -ge 4) { break }
-  }
-  Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; foreach ($i in 1..40) { if (-not (Get-Process hemo -ErrorAction SilentlyContinue)) { break }; Start-Sleep -Milliseconds 50 }
+[Hands]::Sharp(); function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }
+$log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding utf8
+$server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2
+function said { Start-Sleep -Milliseconds 350; $script:from = if ($script:from) { $script:from } else { 0 }; $all = @(Get-Content $log -Encoding utf8 | Where-Object { $_ -and $_ -notmatch '^### ' }); ($all | Select-Object -Skip $from | ForEach-Object { $_ -replace '^\w+: ' }) -join ' | '; $script:from = $all.Count }
+Invoke-WebRequest https://github.com/nefarius/ViGEmBus/releases/download/v1.22.0/ViGEmBus_1.22.0_x64_x86_arm64.exe -OutFile vigem.exe -UseBasicParsing
+$p = Start-Process .\vigem.exe '/exenoui', '/qn', '/norestart' -PassThru -Wait; "the driver: status $($p.ExitCode); $((Get-Service ViGEmBus -ErrorAction SilentlyContinue).Status); $(Get-PnpDevice -FriendlyName '*ViGEm*' -ErrorAction SilentlyContinue | ForEach-Object { "$($_.FriendlyName) $($_.Status)" })"
+Invoke-WebRequest https://www.nuget.org/api/v2/package/Nefarius.ViGEm.Client/1.21.256 -OutFile client.zip -UseBasicParsing; Expand-Archive client.zip client; Get-ChildItem client -Recurse -Filter *.dll | ForEach-Object { $_.FullName -replace '.*client\\' }
+Add-Type -Path (Get-ChildItem client -Recurse -Filter Nefarius.ViGEm.Client.dll | Select-Object -First 1).FullName
+$client = New-Object Nefarius.ViGEm.Client.ViGEmClient
+$B = [Nefarius.ViGEm.Client.Targets.Xbox360.Xbox360Button]; $S = [Nefarius.ViGEm.Client.Targets.Xbox360.Xbox360Slider]; $X = [Nefarius.ViGEm.Client.Targets.Xbox360.Xbox360Axis]
+function through($who, $open) {
+  "=== $who"; & $open "http://127.0.0.1:8765/pads.html?$who"; Start-Sleep 7; "  $(said)"
+  $pad = $client.CreateXbox360Controller(); $pad.Connect(); Start-Sleep 4; "  plugged in: $(said)"
+  $pad.SetButtonState($B::A, $true); Start-Sleep -Milliseconds 300; "  A down: $(said)"; $pad.SetButtonState($B::A, $false); "  A up: $(said)"
+  foreach ($n in 'B', 'X', 'Y', 'LeftShoulder', 'RightShoulder', 'Back', 'Start', 'LeftThumb', 'RightThumb', 'Up', 'Down', 'Left', 'Right', 'Guide') { $pad.SetButtonState($B::$n, $true); Start-Sleep -Milliseconds 120; $x1 = said; $pad.SetButtonState($B::$n, $false); Start-Sleep -Milliseconds 60; $null = said; "  ${n}: $x1" }
+  foreach ($n in 'LeftTrigger', 'RightTrigger') { foreach ($v in 20, 128, 255) { $pad.SetSliderValue($S::$n, [byte]$v); Start-Sleep -Milliseconds 120; "  $n $v`: $(said)" }; $pad.SetSliderValue($S::$n, [byte]0); $null = said }
+  foreach ($n in 'LeftThumbX', 'LeftThumbY', 'RightThumbX', 'RightThumbY') { foreach ($v in 32767, -32768, 8000) { $pad.SetAxisValue($X::$n, [int16]$v); Start-Sleep -Milliseconds 120; "  $n $v`: $(said)" }; $pad.SetAxisValue($X::$n, [int16]0); $null = said }
+  $all = @(); foreach ($k in 1..20) { $t = [Diagnostics.Stopwatch]::StartNew(); $had = @(Get-Content $log).Count; $pad.SetButtonState($B::A, ($k % 2 -eq 1)); while (@(Get-Content $log).Count -le $had -and $t.ElapsedMilliseconds -lt 1000) { }; $all += $t.ElapsedMilliseconds; Start-Sleep -Milliseconds 37 }; $null = said; "  from the button to the server: median $(($all | Sort-Object)[10]) ms, at most $(($all | Measure-Object -Maximum).Maximum)"
+  $names = if ($who -eq 'ours') { 'hemo' } else { 'chrome' }; $t0 = (Get-Process $names | Measure-Object TotalProcessorTime.TotalMilliseconds -ErrorAction SilentlyContinue); $cost = { (Get-Process $names -ErrorAction SilentlyContinue | ForEach-Object { $_.TotalProcessorTime.TotalMilliseconds } | Measure-Object -Sum).Sum }
+  $a = & $cost; Start-Sleep 5; "  looking costs $([int]((& $cost) - $a)) ms of the processor in 5 s"
+  $second = $client.CreateXbox360Controller(); $second.Connect(); Start-Sleep 4; $second.SetButtonState($B::Y, $true); Start-Sleep -Milliseconds 200; "  a second one: $(said)"; $pad.Disconnect(); Start-Sleep 4; "  the first unplugged: $(said)"
+  hands key ctrl+t wait 1500; $second.SetButtonState($B::Y, $false); $second.SetButtonState($B::X, $true); "  with another tab in front: $(said)"; $a = & $cost; Start-Sleep 5; "  and costs $([int]((& $cost) - $a)) ms in 5 s"; hands key ctrl+w wait 1200; "  back: $(said)"
+  $second.Disconnect(); Start-Sleep 4; "  the second unplugged: $(said)"
 }
-$s = @($times | Sort-Object); "came: $($s.Count), not: $failed; ms from the start: least $($s[0]), median $($s[[int]($s.Count / 2)]), most $($s[-1])"
-Stop-Process $server -Force -ErrorAction SilentlyContinue
+$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($zip) { & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; through 'ours' { param($url) Start-Process .\hemo.exe $url; Start-Sleep 4; [Hands]::Restore() }; Get-Process hemo | Stop-Process -Force }
+if ($env:ONLY -ne 'ours') { through 'chrome' { param($url) Start-Process "$env:ProgramFiles\Google\Chrome\Application\chrome.exe" "--no-first-run --no-default-browser-check --user-data-dir=$PWD\p $url" }; Get-Process chrome | Stop-Process -Force }
+Stop-Process $server -Force
 exit 0

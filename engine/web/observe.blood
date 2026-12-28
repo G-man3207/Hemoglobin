@@ -15,8 +15,10 @@ priv struct Watched {
     wants: u8
     /// The attributes it is about, if not all.
     only: Option<Vec<str>>
-    /// What it was in when it left the tree, which is watched. So long it is, too, until the observer is told.
-    source: dom.NodeId = dom.NONE
+    /// `Web.watches` when that began: what had left by then doesn't count.
+    since: u64 = 0
+    /// It left a tree that is watched, for this page, and is watched until the observer is told.
+    fleeting: bool = false
 }
 
 priv const CHILD_LIST: u8 = 1
@@ -59,7 +61,7 @@ priv fn place_of_watcher(all: Vec<Watcher>, o: js.Object) -> Option<u64> { all.f
 /// What is watched already is watched in the new way.
 priv fn Watcher.watch(mut w: Watcher, move new: Watched) {
     let n = new.node
-    w.targets.retain { t => (if t.source.is_some() { t.source } else { t.node }) != n }
+    w.targets.retain { t => t.node != n }
     w.targets.push(move new)
 }
 
@@ -99,7 +101,9 @@ priv fn observer_do(mut p: page.Page, x: ObserverDo, this: js.Value, a: js.Args)
             }
             let i = known ?? p.web.watchers.len()
             if i == p.web.watchers.len() { p.web.watchers.push(Watcher { object: o, targets: [], records: [] }) }
-            p.web.watchers[i].watch(Watched { node, wants, only: move only })
+            p.web.watches += 1
+            p.web.watchers[i].watch(Watched { node, wants, only: move only, since: p.web.watches })
+            let _ = p.web.watched.insert(node.i)
             p.dom.watching = true
             js.UNDEFINED
         }
@@ -134,21 +138,27 @@ priv fn watch_on(mut p: page.Page, move all: Vec<(js.Object, Watched)>) {
     for (object, target) in move all {
         let i = place_of_watcher(p.web.watchers, object) ?? p.web.watchers.len()
         if i == p.web.watchers.len() { p.web.watchers.push(Watcher { object, targets: [], records: [] }) }
-        p.web.watchers[i].targets.push(move target)
+        let _ = p.web.watched.insert(target.node.i)
+        p.web.watches += 1
+        p.web.watchers[i].targets.push(Watched { since: p.web.watches, ..target })
         p.dom.watching = true
     }
 }
 
 /// Takes out what is watched of the nodes that go, by observer, with their new places.
-priv fn leave_watched(mut all: Vec<Watcher>, gone: Vec<(dom.NodeId, dom.NodeId)>) -> Vec<(js.Object, Watched)> {
+priv fn leave_watched(mut p: page.Page, gone: Vec<(dom.NodeId, dom.NodeId)>) -> Vec<(js.Object, Watched)> {
     let into: Vec<(js.Object, Watched)> = []
-    for w in mut all {
+    for w in mut p.web.watchers {
         for t in std.mem.take(mut w.targets) {
             match gone.find({ x => x.0 == t.node }) {
-                .Some(x) => into.push((w.object, Watched { node: x.1, wants: t.wants, only: t.only.clone(), source: if t.source.is_some() { x.1 } else { dom.NONE } }))
+                .Some(x) => into.push((w.object, Watched { node: x.1, ..t.clone() }))
                 .None => w.targets.push(t.clone())
             }
         }
+    }
+    for (old, new) in gone {
+        let was_in = p.web.left.remove(old.i) ?? continue
+        for w in p.web.watchers { for t in w.targets { if t.wants & SUBTREE != 0 && t.is_in(was_in) { into.push((w.object, Watched { node: new, fleeting: true, ..t.clone() })) } } }
     }
     into
 }
@@ -158,9 +168,27 @@ priv fn forget_watched(mut p: page.Page) {
     let all = std.mem.take(mut p.web.watchers)
     for w in mut all { w.targets.retain { t => p.dom.kind(t.node) != .Free } }
     all.retain { w => !p.vm.is_gone(w.object) && (!w.targets.is_empty() || !w.records.is_empty()) }
+    p.web.left.retain { n, _ => p.dom.kind(dom.NodeId { i: n }) != .Free }
+    p.web.watched.clear()
+    for w in all { for t in w.targets { let _ = p.web.watched.insert(t.node.i) } }
     p.dom.watching = !all.is_empty()
     p.web.watchers = move all
 }
+
+/// `n` and those around it that somebody may watch: hardly ever more than a few, however many there are elsewhere. Also those that were around it
+/// until a moment ago, with what `Web.watches` was then.
+priv fn watched_around(p: page.Page, n: dom.NodeId) -> Vec<(dom.NodeId, u64)> {
+    let (out, at): (Vec<(dom.NodeId, u64)>, dom.NodeId) = ([], n)
+    while at.is_some() {
+        if p.web.watched.contains(at.i) { out.push((at, p.web.watches)) }
+        if !p.web.left.is_empty() && p.web.left.get_view(at.i) is .Some(all) { out.append_copy(all) }
+        at = p.dom.nodes[at.i].parent
+    }
+    out
+}
+
+/// Whether it watches one of these, and did so then.
+priv fn Watched.is_in(t: Watched, all: Vec<(dom.NodeId, u64)>) -> bool { all.any({ x => x.0 == t.node && t.since <= x.1 }) }
 
 /// Turns the changes since the last time into records for those who watch.
 priv fn note_changes(mut p: page.Page) {
@@ -175,14 +203,16 @@ priv fn note_changes(mut p: page.Page) {
             .Text { node, .. } => (node, CHARACTERS, OLD_CHARACTERS)
             .Children { parent, .. } => (parent, CHILD_LIST, 0u8)
         }
+        let around = watched_around(p, node)
+        if around.is_empty() { continue }
         // With and without the old value: observers of one kind share a record.
         let made = [js.UNDEFINED, js.UNDEFINED]
         for i in 0..p.web.watchers.len() {
             let bits: u8 = 0
             for t in p.web.watchers[i].targets {
-                let fits = t.wants & kind != 0 && (t.node == node || t.wants & SUBTREE != 0 && p.dom.is_inside(node, t.node))
-                let left_out = c is .Attribute { name, space, .. } && t.only is .Some(only) && !(space == dom.NO_WORD && only.contains(name))
-                if fits && !left_out { bits |= t.wants }
+                if t.wants & kind == 0 || t.node != node && (t.wants & SUBTREE == 0 || !t.is_in(around)) { continue }
+                if c is .Attribute { name, space, .. } && t.only is .Some(only) && !(space == dom.NO_WORD && only.contains(name)) { continue }
+                bits |= t.wants
             }
             if bits == 0 { continue }
             let which: u64 = if bits & old_kind != 0 { 1 } else { 0 }
@@ -190,22 +220,19 @@ priv fn note_changes(mut p: page.Page) {
             p.web.watchers[i].records.push(made[which])
             notify_soon(mut p)
         }
-        if c is .Children { parent, removed, .. } { follow_removed(mut p, parent, removed) }
+        if c is .Children { removed, .. } { follow_removed(mut p, around, removed) }
     }
 }
 
-/// Goes on watching what left a tree that is watched, until the observers are told.
-priv fn follow_removed(mut p: page.Page, parent: dom.NodeId, removed: Vec<dom.NodeId>) {
-    for i in 0..p.web.watchers.len() {
-        let more: Vec<Watched> = []
-        for t in p.web.watchers[i].targets {
-            if t.wants & SUBTREE == 0 || !p.dom.is_inside(parent, t.node) { continue }
-            for n in removed { more.push(Watched { node: n, wants: t.wants, only: t.only.clone(), source: if t.source.is_some() { t.source } else { t.node } }) }
-        }
-        if more.is_empty() { continue }
-        p.web.watchers[i].targets.append_move(move more)
-        notify_soon(mut p)
+/// Goes on watching what left a tree that is watched, until the observers are told. `around`: `watched_around` of what it was in.
+priv fn follow_removed(mut p: page.Page, around: Vec<(dom.NodeId, u64)>, removed: Vec<dom.NodeId>) {
+    if removed.is_empty() || !p.web.watchers.any({ w => w.targets.any({ t => t.wants & SUBTREE != 0 && t.is_in(around) }) }) { return }
+    for n in removed {
+        let was_in = p.web.left.remove(n.i) ?? []
+        for x in around { if !was_in.contains(x) { was_in.push(x) } }
+        p.web.left.insert(n.i, move was_in)
     }
+    notify_soon(mut p)
 }
 
 /// A MutationRecord.
@@ -243,9 +270,10 @@ priv fn notify_soon(mut p: page.Page) {
 /// any other script.
 priv fn notify(mut p: page.Page) {
     p.web.notifying = false
+    p.web.left.clear()
     let jobs: Vec<(js.Value, Vec<js.Value>)> = []
     for i in 0..p.web.watchers.len() {
-        p.web.watchers[i].targets.retain { t => t.source.is_none() }
+        p.web.watchers[i].targets.retain { t => !t.fleeting }
         let records = std.mem.take(mut p.web.watchers[i].records)
         if records.is_empty() { continue }
         let o = p.web.watchers[i].object

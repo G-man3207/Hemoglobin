@@ -1,0 +1,147 @@
+namespace hemo.net
+
+/// What a server said in the headers of a connection, and refers to later on (RFC 7541). The decoder of the package keeps 4,096 bytes of it. Some servers
+/// (F5 BIG-IP) refer to more than they were allowed, which nobody notices who allows as much as browsers do.
+struct Recall {
+    /// The latest is the last.
+    fields: std.VecDeque<http.H2Field> = std.VecDeque.new()
+    size: u64 = 0
+    room: u64 = RECALL
+}
+
+const RECALL: u64 = 65_536
+
+/// As many headers as anybody needs.
+priv const MOST_FIELDS: u64 = 1000
+
+/// The headers in a block. `None` when they are too many, while later blocks can refer to them all the same.
+fn Recall.read(mut r: Recall, block: [u8]) -> Option<Vec<http.H2Field>> fails { http.HpackError } {
+    let out: Vec<http.H2Field> = []
+    let (at, size) = (0u64, 0u64)
+    while at < block.len() {
+        let tag = block[at]
+        if tag & 0xE0 == 0x20 {
+            r.room = packed_number(block, mut at, 31)?
+            if r.room > RECALL { fail .Compression }
+            r.forget(0)
+            continue
+        }
+        let n = packed_number(block, mut at, if tag >= 128 { 127 } else if tag >= 64 { 63 } else { 15 })?
+        let f = if n != 0 { r.field(n)? } else if tag >= 128 { fail .Compression } else { http.H2Field.new(packed_text(block, mut at)?, []) }
+        if tag < 128 { f.value = packed_text(block, mut at)? }
+        let cost = 32 + f.name.len() + f.value.len()
+        // A few bytes can stand for many.
+        size += cost
+        if size > 16 * MAX_HEAD { fail .Compression }
+        if tag >= 64 && tag < 128 {
+            r.forget(cost)
+            if cost <= r.room {
+                r.size += cost
+                r.fields.push_back(f.clone())
+            }
+        }
+        if size <= MAX_HEAD && out.len() <= MOST_FIELDS { out.push(f) }
+    }
+    if size <= MAX_HEAD && out.len() <= MOST_FIELDS { .Some(out) } else { .None }
+}
+
+/// Makes room for something, the oldest first.
+priv fn Recall.forget(mut r: Recall, more: u64) {
+    while r.size + more > r.room {
+        let old = r.fields.pop_front() ?? return
+        r.size -= 32 + old.name.len() + old.value.len()
+    }
+}
+
+priv fn Recall.field(r: Recall, n: u64) -> http.H2Field fails { http.HpackError } {
+    // These are in the standard.
+    if n < 62 {
+        let standard = http.Hpack.new()
+        return standard.decode([128 | n.to_u8()])?[0].clone()
+    }
+    if n - 61 > r.fields.len() { fail .Compression }
+    if r.fields.get(r.fields.len() - (n - 61)) is .Some(f) { f.to_owned() } else { fail .Compression }
+}
+
+/// A number that begins in the last bits of a byte, which `mask` tells.
+priv fn packed_number(block: [u8], mut at: u64, mask: u8) -> u64 fails { http.HpackError } {
+    let n = (block[at] & mask).to_u64()
+    at += 1
+    if n < mask.to_u64() { return n }
+    for k in 0u64..4 {
+        if at >= block.len() { fail .Compression }
+        let b = block[at].to_u64()
+        at += 1
+        n += (b & 127) << (7 * k)
+        if b < 128 { return n }
+    }
+    fail .Compression
+}
+
+priv fn packed_text(block: [u8], mut at: u64) -> Vec<u8> fails { http.HpackError } {
+    if at >= block.len() { fail .Compression }
+    let is_packed = block[at] >= 128
+    let size = packed_number(block, mut at, 127)?
+    if size > block.len() - at { fail .Compression }
+    let said = block[at..at + size]
+    at += size
+    if !is_packed { return said.to_vec() }
+    let out = std.bytes.Bytes.new()
+    let _ = http.hpack_huffman_decode(said, mut out)?
+    out.view_of().to_vec()
+}
+
+/// A header to remember, as a server writes it that packs nothing.
+priv fn taught(name: str, value: str) -> Vec<u8> {
+    let out: Vec<u8> = [0x40]
+    for s in [name.clone(), value.clone()] {
+        assert s.len() < 127 + 128 * 128
+        if s.len() < 127 { out.push(s.len().to_u8()) } else { out.push_bytes([127, 128 | ((s.len() - 127) % 128).to_u8(), ((s.len() - 127) / 128).to_u8()]) }
+        out.push_bytes(s)
+    }
+    out
+}
+
+/// What `r` makes of a block.
+priv fn recalled(mut r: Recall, block: [u8]) -> str {
+    match try r.read(block) {
+        .Ok(.Some(all)) => std.text.join(["${latin(f.name)}=${f.value.len()}${latin(f.value[0..std.num.min(f.value.len(), 5)])}" for f in all], " ")
+        .Ok(.None) => "too much"
+        .Err(why) => "$why".replace("HpackError.", "")
+    }
+}
+
+test "a server may refer to 65,536 bytes of earlier headers, and to nothing older" {
+    let r = Recall {}
+    // The example of the standard, C.4: packed, from its table, and then from what came before.
+    assert recalled(mut r, [0x82, 0x86, 0x84, 0x41, 0x8C, 0xF1, 0xE3, 0xC2, 0xE5, 0xF2, 0x3A, 0x6B, 0xA0, 0xAB, 0x90, 0xF4, 0xFF]) == ":method=3GET :scheme=4http :path=1/ :authority=15www.e"
+    assert recalled(mut r, [0x82, 0x86, 0x84, 0xBE, 0x58, 0x86, 0xA8, 0xEB, 0x10, 0x64, 0x9C, 0xBF]) == ":method=3GET :scheme=4http :path=1/ :authority=15www.e cache-control=8no-ca"
+    assert r.size == 57 + 53
+    // Sixty of 1,000 bytes: the first of them is number 121 then, and what the standard allows by itself would only reach number 65.
+    for i in 0..60 { assert recalled(mut r, taught("n$i", "x".repeat(968 - "n$i".len()))).starts_with("n$i=") }
+    assert r.size == 60_110 && recalled(mut r, [0x80 | 121]).starts_with("n0=966") && recalled(mut r, [0x80 | 123]) == ":authority=15www.e"
+    // Six more push out what was there before them, and the first.
+    for i in 60..66 { let _ = recalled(mut r, taught("n$i", "x".repeat(968 - "n$i".len()))) }
+    assert r.size == 65_000 && recalled(mut r, [0x80 | 126]).starts_with("n1=966") && recalled(mut r, [0xFF, 0]) == "Compression"
+    // A name from before with another value, only this once. Then the server wants less room, none, and more than it may have.
+    assert recalled(mut r, [0x0F, 47, 1, 'v']) == "n65=1v" && recalled(mut r, [0x80 | 62]).starts_with("n65=")
+    assert recalled(mut r, [0x3F, 0xE1, 0x0F]) == "" && r.size == 2000 && recalled(mut r, [0x20, 0x82]) == ":method=3GET" && r.size == 0
+    assert recalled(mut r, [0x3F, 0xE1, 0xFF, 3]) == "" && r.room == 65_536 && recalled(mut r, [0x3F, 0xE2, 0xFF, 3]) == "Compression"
+}
+
+test "blocks of headers that make no sense, or stand for too much, end well" {
+    let bad: Vec<Vec<u8>> = [[0x80], [0xBE], [0x40], [0x40, 5, 'a'], [0x40, 1, 'a'], [0xFF], [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 1], [0x3F], [0x7F, 0x80], [0x40, 0x81, 0xFF, 0]]
+    for b in bad {
+        let r = Recall {}
+        assert recalled(mut r, b) == "Compression"
+    }
+    let r = Recall {}
+    assert recalled(mut r, taught("big", "x".repeat(16_000))) != ""
+    // One byte for 16,000: too many for a page, then too many for us.
+    assert recalled(mut r, Vec.filled(20, 0xBEu8)) == "too much" && recalled(mut r, Vec.filled(400, 0xBEu8)) == "Compression" && recalled(mut r, Vec.filled(1001, 0x82u8)) == "too much"
+    let dice = std.rand.seeded(7)
+    for _ in 0..20_000 {
+        let _ = recalled(mut r, [dice.below(256).to_u8() for _ in 0..dice.below(30)])
+        assert r.size <= RECALL && r.size >= 32 * r.fields.len()
+    }
+}

@@ -34,10 +34,10 @@ SHA256 = {'x86_64': '2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47e
 OLDEST = {'x86_64': (b'GLIBC_2.2.5\0', 0x09691A75), 'aarch64': (b'GLIBC_2.17\0', 0x06969197)}.get(CPU)
 # What tools/train.py found out about the program, so that clang can put what runs all the time together. An older clang than this can't read it.
 CLANG = 20
-PROFILE = 'https://github.com/G-man3207/Hemoglobin/releases/download/profile-6/'
+PROFILE = 'https://github.com/G-man3207/Hemoglobin/releases/download/profile-7/'
 PROFILES = {
-    'hemo-linux-x86_64.profdata.xz': 'e8f5356513984bcc2f4db1cbb9f83fbacb631ffe01a7741afd21c9475f8dd526',
-    'hemo-linux-aarch64.profdata.xz': '54685af349357e7b26cc4575686699e7deb9379e5ae1922af05a52fee3b0de09',
+    'hemo-linux-x86_64.profdata.xz': '108d37149a4993e3d3515049a70c52a765272492fe97f768df38f6ad6c8c2fb5',
+    'hemo-linux-aarch64.profdata.xz': '73104b291b513a08fe4deaa33b7fb6d5e357f6c937b08c2bb9baebd48a7e3cc3',
 }
 HERE = pathlib.Path(__file__).resolve().parent.parent
 SHARE = pathlib.Path('usr/share')
@@ -53,7 +53,8 @@ def runtime():
 
 def trained(folder):
     """The options for a build with a profile. Without one the program does the same, only slower."""
-    name = f'hemo-{platform.system()}-{CPU}.profdata.xz'.lower()
+    # What runs all the time on Windows is what does so on Linux.
+    name = 'hemo-linux-x86_64.profdata.xz' if WINDOWS else f'hemo-{platform.system()}-{CPU}.profdata.xz'.lower()
     if not PROFILES.get(name):
         return []
     here = int(re.search(r'version (\d+)', subprocess.run(['clang', '--version'], check=True, capture_output=True, text=True).stdout)[1])
@@ -73,8 +74,7 @@ def trained(folder):
 
 def built(folder):
     """A release build. That for Linux has its relocations unpacked, as only glibc 2.36 and later can read them otherwise, and has in it what
-    it needs of libgcc, as that is from GCC 12. Its constants stay where they are used: the loop of the interpreter has no registers for them. And
-    what runs one after the other stands closer together than clang places it by itself, which takes a tenth of all jumps away."""
+    it needs of libgcc, as that is from GCC 12. Its constants stay where they are used: the loop of the interpreter has no registers for them."""
     hemo, options = folder / ('hemo.exe' if WINDOWS else 'hemo'), {}
     if not MAC and not WINDOWS:
         options['BLOOD_CC'] = str(clang_for_all(folder))
@@ -87,7 +87,7 @@ def clang_for_all(folder):
     # Of two such options the linker follows the last.
     clang.write_text('''#!/bin/sh
 case " $* " in *" -c "*) exec clang "$@";; esac
-exec clang "$@" -static-libgcc -Wl,-z,nopack-relative-relocs -Wl,-mllvm,-disable-constant-hoisting -Wl,-mllvm,-enable-ext-tsp-block-placement
+exec clang "$@" -static-libgcc -Wl,-z,nopack-relative-relocs -Wl,-mllvm,-disable-constant-hoisting
 ''')
     clang.chmod(0o755)
     return clang

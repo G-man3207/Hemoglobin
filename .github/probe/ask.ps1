@@ -1,45 +1,42 @@
-# Showing others a window or the screen in a call: getDisplayMedia in ours (next/), with the picker of Windows. What the page sees, how it follows the window, and how it ends.
+# Copies and both sides of the paper: what comes out at printers that write into files, PDF, PostScript and PCL 6, all of Windows itself.
 mkdir out -Force | Out-Null
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms, UIAutomationClient, UIAutomationTypes
 Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
 [Hands]::Sharp(); $n = 0
 function shot($name) { $script:n++; [Hands]::Shot("$PWD\out\$('{0:00}' -f $script:n)-$name.png") }
 function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }
-$log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding utf8
-$server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2
-function said { Start-Sleep -Milliseconds 300; $script:from = if ($script:from) { $script:from } else { 0 }; $all = @(Get-Content $log -Encoding utf8 | Where-Object { $_ }); (($all | Select-Object -Skip $from) -join ' | ') -replace '### /', ''; $script:from = $all.Count }
-$A = [System.Windows.Automation.AutomationElement]; $S = [System.Windows.Automation.TreeScope]; $any = [System.Windows.Automation.Condition]::TrueCondition; $item = [System.Windows.Automation.ControlType]::ListItem
-function picker { $A::RootElement.FindAll($S::Children, $any) | Where-Object { $_.Current.Name -match '^Capture with' } | Select-Object -First 1 }
-function part($p, $id) { $p.FindFirst($S::Descendants, (New-Object System.Windows.Automation.PropertyCondition $A::AutomationIdProperty, $id)) }
-function items($p) { $p.FindAll($S::Descendants, $any) | Where-Object { $_.Current.ControlType -eq $item } }
+$server = Start-Process python ".github\probe\serve.py `"$PWD\out\said.txt`"" -PassThru -WindowStyle Hidden; Start-Sleep 2
+$A = [System.Windows.Automation.AutomationElement]; $S = [System.Windows.Automation.TreeScope]; $any = [System.Windows.Automation.Condition]::TrueCondition
 function ours { $A::RootElement.FindAll($S::Children, (New-Object System.Windows.Automation.PropertyCondition $A::ClassNameProperty, 'Hemoglobin')) }
 function named($name) { foreach ($w in ours) { foreach ($e in $w.FindAll($S::Descendants, $any)) { if ($e.Current.Name -match $name) { $e } } } }
-function press($e) { $e.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() }
-function shares { @(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match '--share' }) }
-function choose($what, $screen) {
-  $p = $null; foreach ($k in 1..30) { $p = picker; if ($p) { break }; Start-Sleep -Milliseconds 200 }; if (-not $p) { '  NO PICKER'; shot 'no-picker'; return }
-  Start-Sleep -Milliseconds 800
-  if ($screen) { $c = part $p 'ItemFilterComboBox'; $c.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern).Expand(); Start-Sleep -Milliseconds 700; $x = $c.FindAll($S::Children, $any) | Where-Object { $_.Current.Name -match 'screen|display' } | Select-Object -First 1; $x.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select(); Start-Sleep -Milliseconds 500; [System.Windows.Forms.SendKeys]::SendWait('{ENTER}'); Start-Sleep 1; $p = picker }
-  "  the picker '$($p.Current.Name)': $((items $p | ForEach-Object { $_.Current.Name }) -join ' | ')"
-  if ($what -eq '') { shot 'picker'; press (part $p 'CancelButton'); return }
-  $x = items $p | Where-Object { $_.Current.Name -match $what } | Select-Object -First 1; if (-not $x) { "  not there: $what"; return }; $x.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select(); Start-Sleep -Milliseconds 500; shot 'picked'
-  foreach ($k in 1..3) { try { press (part (picker) 'AcceptButton'); break } catch { Start-Sleep -Milliseconds 400 } }
-}
+function point($name) { $e = named $name | Where-Object { -not $_.Current.IsOffscreen -and $_.Current.BoundingRectangle.Width -gt 0 } | Select-Object -First 1; if (-not $e) { "  not there: $name"; return }; $b = $e.Current.BoundingRectangle; $r = [Hands]::Place(); hands click ([int]($b.X + $b.Width / 2 - $r.X)) ([int]($b.Y + $b.Height / 2 - $r.Y)) wait 300 }
 $zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe
-Start-Process powershell '-ExecutionPolicy Bypass -File .github\probe\other.ps1' -WindowStyle Hidden; Start-Sleep 3
-Start-Process .\hemo.exe 'http://127.0.0.1:8765/show.html'; Start-Sleep 5; [Hands]::Restore(); hands wait 500
-function click_show { hands click 120 115 wait 300 }
-function look($what) { $null = [Hands]::Restore(); hands key f8 wait 500; "  ${what}: $(said)" }
-function cost($name, $s) { $a = Get-Process -Name hemo, Hemoglobin -ErrorAction SilentlyContinue; $t0 = @{}; $a | ForEach-Object { $t0[$_.Id] = $_.TotalProcessorTime.TotalMilliseconds }; Start-Sleep $s; $x = Get-CimInstance Win32_Process -Filter "Name='hemo.exe' or Name='Hemoglobin.exe'"; "  ${name}, ms of processor in a second: $((Get-Process -Name hemo, Hemoglobin -ErrorAction SilentlyContinue | ForEach-Object { $i = $_.Id; $line = ($x | Where-Object { $_.ProcessId -eq $i }).CommandLine; "$(if ($line -match '--(\w+)') { $matches[1] } else { 'browser' }) $([int](($_.TotalProcessorTime.TotalMilliseconds - $t0[$i]) / $s))" }) -join ', ')" }
-'=== nothing'; click_show; choose ''; Start-Sleep 1; "  $(said)"; "  in front: $([Hands]::Front()), processes that show something: $(@(shares).Count)"
-'=== a window'; click_show; choose '^Other program'; Start-Sleep 2; "  $(said)"; "  in front: $([Hands]::Front())"; shot 'a-window'; look 'at rest'
-cost 'at rest' 4; '' | Set-Content C:\other-moves; Start-Sleep 3; look 'changes ten times a second'; cost 'with that' 4; Remove-Item C:\other-moves; Start-Sleep 1; look 'and at rest again'
-'' | Set-Content C:\other-large; Start-Sleep 3; look 'made 300x500'; shot 'made-another-size'
-'=== it closes'; '' | Set-Content C:\other-ends; Start-Sleep 2; "  $(said)"; "  processes that show something: $(@(shares).Count)"; Remove-Item C:\other-ends
-'=== the screen'; click_show; choose '.*[0-9]$' $true; Start-Sleep 2; "  $(said)"; shot 'the-screen'; look 'the screen'; "  the sign: $((named 'shar|Stop|show' | ForEach-Object { "$($_.Current.ControlType.ProgrammaticName -replace '.*\.') $($_.Current.Name)" } | Select-Object -Unique) -join ', ')"
-cost 'a page that shows itself' 4
-$e = named 'camera|screen|sharing|Stop' | Where-Object { $_.Current.ControlType.ProgrammaticName -match 'Button' } | Select-Object -First 1; if ($e) { "  pressing '$($e.Current.Name)'"; try { press $e } catch { "  $_" }; Start-Sleep 1; shot 'the-sign'; $e = named 'Stop sharing' | Select-Object -First 1; if ($e) { try { press $e } catch { "  $_" }; Start-Sleep 1 } }; "  $(said)"; "  processes that show something: $(@(shares).Count)"
-'=== the browser itself, and the page ends it'; click_show; choose 'Hemoglobin'; Start-Sleep 2; "  $(said)"; look 'our own window'; hands click 300 115 wait 800; "  $(said)"; "  processes that show something: $(@(shares).Count)"
-'=== once more, and the tab goes'; click_show; choose '^(?!Hemo)'; Start-Sleep 2; "  $(said)"; hands key ctrl+w wait 1500; "  processes that show something: $(@(shares).Count)"
+$usual = New-Object -ComObject WScript.Network; $all = @()
+foreach ($p in @('To PDF', 'Microsoft Print To PDF', 'pdf'), @('To PostScript', 'Microsoft PS Class Driver', 'ps'), @('To PCL', 'Microsoft PCL6 Class Driver', 'pcl')) {
+  $f = "C:\Users\Public\paper.$($p[2])"
+  try { if (-not (Get-PrinterDriver $p[1] -ErrorAction SilentlyContinue)) { Add-PrinterDriver $p[1] -ErrorAction Stop }; Add-PrinterPort $f -ErrorAction Stop; Add-Printer $p[0] -DriverName $p[1] -PortName $f -ErrorAction Stop; $all += , @($p[0], $f); "$($p[0]): $((Get-PrintConfiguration $p[0] | Select-Object DuplexingMode, Collate, PaperSize | ConvertTo-Json -Compress))" } catch { "$($p[0]): $_" }
+}
+Start-Process .\hemo.exe 'http://127.0.0.1:8765/paper.html'; Start-Sleep 5; hands by 1 1 click 500 500 wait 500
+foreach ($p in $all) {
+  "=== $($p[0])"; $usual.SetDefaultPrinter($p[0])
+  foreach ($how in 'as it is', '3 copies', 'both sides', '3 copies, both sides, landscape') {
+    Remove-Item $p[1] -ErrorAction SilentlyContinue
+    hands key ctrl+p wait 2500
+    if ($how -match '3 copies') { point '^Copies'; hands key ctrl+a wait 100 text '3' wait 200 }
+    if ($how -match 'both sides') { point '^Both sides' }; if ($how -match 'landscape') { point '^Landscape'; hands wait 800 }
+    if ($how -ne 'as it is') { shot "$($p[0])-$how" }
+    point '^Print$'; hands wait 1500
+    foreach ($k in 1..40) { $l = (Get-Item $p[1] -ErrorAction SilentlyContinue).Length; Start-Sleep -Milliseconds 500; if ($l -and $l -eq (Get-Item $p[1]).Length -and -not (Get-PrintJob $p[0] -ErrorAction SilentlyContinue)) { break } }
+    if (-not (Test-Path $p[1])) { "  ${how}: nothing came"; shot "nothing-$how"; hands key escape wait 500; continue }
+    $b = [IO.File]::ReadAllBytes($p[1]); $t = [Text.Encoding]::GetEncoding(28591).GetString($b)
+    $said = switch -regex ($p[0]) {
+      'PDF' { "$([regex]::Matches($t, '/Type\s*/Page[^s]').Count) pages" }
+      'PostScript' { "pages $(([regex]::Matches($t, '%%Pages:[^\r\n]*') | ForEach-Object { $_.Value }) -join ' '), page marks $([regex]::Matches($t, '(?m)^%%Page:').Count), $((([regex]::Matches($t, '(?i)[^\r\n]*(Duplex|Tumble|NumCopies|Collate|#copies)[^\r\n]*') | ForEach-Object { $_.Value.Trim() }) | Select-Object -Unique -First 12) -join ' | ')" }
+      'PCL' { (([regex]::Matches($t, '@PJL[^\r\n]*') | ForEach-Object { $_.Value }) | Where-Object { $_ -match 'DUPLEX|BINDING|COPIES|QTY|COLLATE' } | Select-Object -Unique) -join ' | ' }
+    }
+    "  ${how}: $($b.Length) bytes, $said"; Copy-Item $p[1] "out\$($p[0] -replace ' ', '-')-$($how -replace '\W+', '-')$([IO.Path]::GetExtension($p[1]))"
+    hands wait 500
+  }
+}
 Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; Stop-Process $server -Force
 exit 0

@@ -78,7 +78,10 @@ def built(folder):
     hemo, options = folder / ('hemo.exe' if WINDOWS else 'hemo'), {}
     if not MAC and not WINDOWS:
         options['BLOOD_CC'] = str(clang_for_all(folder))
-    subprocess.run(['blood', 'build', 'hemo.main', '--lto', 'thin', *trained(folder), '-o', hemo], check=True, cwd=HERE, env={**os.environ, **options})
+    subprocess.run(['blood', 'build', 'hemo.main', '--symbols', '--lto', 'thin', *trained(folder), '-o', hemo], check=True, cwd=HERE, env={**os.environ, **options})
+    print([(x.name, x.stat().st_size) for x in folder.iterdir()], flush=True)
+    for x in folder.glob('*.pdb'): shutil.copy(x, HERE / 'out')
+    print(subprocess.run(f'llvm-readobj --sections {hemo} | grep Name:; llvm-nm {hemo} | head -5; llvm-nm {hemo} | wc -l'.replace(chr(92), '/'), shell=True, executable='bash' if not WINDOWS else None, capture_output=True, text=True), flush=True)
     return hemo
 
 

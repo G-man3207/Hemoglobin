@@ -20,22 +20,22 @@ public static class D {
 [Hands]::Sharp(); function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }
 $log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding utf8; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2; [D]::Hide()
 $zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if ($zip) { & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; "ours: $(.\hemo.exe --version)" }
-$edge = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"; $here = "$PWD"
-function start-one($who, $n, $more) { $url = "http://127.0.0.1:8765/desks.html?who=$who&n=$n"; if ($who -eq 'edge') { Start-Process $edge "--user-data-dir=$env:TEMP\desks --no-first-run --no-default-browser-check --hide-crash-restore-bubble $more $(if ($n) { $url })" } else { Start-Process .\hemo.exe $(if ($n) { $url } else { '--window' }) -WindowStyle Normal } }
+$others = @{ edge = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"; chrome = "$env:ProgramFiles\Google\Chrome\Application\chrome.exe" }; $here = "$PWD"
+function start-one($who, $n, $more) { $url = "http://127.0.0.1:8765/desks.html?who=$who&n=$n"; if ($others[$who]) { Start-Process $others[$who] "--user-data-dir=$env:TEMP\desks-$who --no-first-run --no-default-browser-check --hide-crash-restore-bubble $more $(if ($n) { $url })" } else { Start-Process .\hemo.exe $(if ($n) { $url } else { '--window' }) -WindowStyle Normal } }
 # As the shell opens a link for a program that the user is in: by the box of Win+R, which has the keyboard then.
-function link($who, $n) { $url = "http://127.0.0.1:8765/desks.html?who=$who&n=$n"; $line = if ($who -eq 'edge') { "`"$edge`" --user-data-dir=$env:TEMP\desks `"$url`"" } else { "`"$here\hemo.exe`" `"$url`"" }
+function link($who, $n) { $url = "http://127.0.0.1:8765/desks.html?who=$who&n=$n"; $line = if ($others[$who]) { "`"$($others[$who])`" --user-data-dir=$env:TEMP\desks-$who `"$url`"" } else { "`"$here\hemo.exe`" `"$url`"" }
     [System.Windows.Forms.Clipboard]::SetText($line); hands key win+r wait 1500 key ctrl+a key ctrl+v wait 500 key enter wait 6000 }
-function say($what) { "   $what$([D]::All('hemo msedge notepad'))" }
-foreach ($who in $(if ($env:ONLY) { -split $env:ONLY } else { 'edge', 'ours' })) {
+function say($what) { "   $what$([D]::All('hemo msedge chrome notepad'))" }
+foreach ($who in $(if ($env:ONLY) { -split $env:ONLY } else { 'chrome', 'ours', 'edge' })) {
     if ($who -eq 'ours' -and !$zip) { continue }
-    "=== $who"; start-one $who 1; Start-Sleep 8; say 'one window, one desktop'
+    "=== $who"; [D]::Hide(); start-one $who 1; Start-Sleep 8; say 'one window, one desktop'
     hands key win+ctrl+d wait 2500; Start-Process notepad; Start-Sleep 4; say 'a second desktop with a notepad'
     link $who 2; say 'a link of another program there'; [Hands]::Shot("$PWD\out\$who-2.png")
     hands key win+ctrl+left wait 2500; say 'back on the first desktop'
     link $who 3; say 'a link of another program there'; [Hands]::Shot("$PWD\out\$who-3.png")
     hands key win+ctrl+right wait 2500; say 'on the second desktop'
     link $who 4; say 'a link of another program there'
-    "   the browser ends and starts again on the second desktop"; Get-Process $(if ($who -eq 'edge') { 'msedge' } else { 'hemo' }) -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2; start-one $who $null '--restore-last-session'; Start-Sleep 9; say 'after that'; [Hands]::Shot("$PWD\out\$who-4.png")
-    Get-Process hemo, msedge, notepad -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1; hands key win+ctrl+f4 wait 2500
+    "   the browser ends and starts again on the second desktop"; Get-Process $(@{ edge = 'msedge'; chrome = 'chrome'; ours = 'hemo' }[$who]) -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2; [D]::Hide(); hands click 5 5 key win+ctrl+right wait 2500; say 'without it'; start-one $who $null '--restore-last-session'; Start-Sleep 9; say 'after that'; [Hands]::Shot("$PWD\out\$who-4.png")
+    Get-Process hemo, msedge, chrome, notepad -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1; [D]::Hide(); hands click 5 5 key win+ctrl+f4 wait 2500
 }
 Get-Content $log | Where-Object { $_ -match '^### \d' }; Stop-Process $server -Force; exit 0

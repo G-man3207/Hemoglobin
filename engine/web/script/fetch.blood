@@ -2,7 +2,7 @@ namespace web
 
 /// What `fetch` and `XMLHttpRequest` share: header lists, methods, and what a body can be made of.
 pub const SOURCE_HTTP: str = r##"
-const { List, Set, TypeError, isObject, resolved } = $.use('base')
+const { List, Set, TypeError, isObject, resolved, bytesIn } = $.use('base')
 
 const words = text => new Set(text.split(' '))
 const FORBIDDEN = words('accept-charset accept-encoding access-control-request-headers access-control-request-method connection content-length cookie cookie2 date dnt expect host keep-alive origin referer set-cookie te trailer transfer-encoding upgrade via')
@@ -47,6 +47,8 @@ const cleanMethod = method => {
 // Bytes that come in over time. Whoever reads them sets `tell`, which runs when there is news.
 class Flow {
   chunks = new List
+  unread = 0
+  resume = null
   done = false
   failed = false
   error = undefined
@@ -55,12 +57,20 @@ class Flow {
   drop = null
   constructor(bytes) {
     if (!bytes) return
-    if (bytes.length) this.chunks.push(bytes)
+    this.unread = bytesIn(bytes)
+    if (this.unread) this.chunks.push(bytes)
     this.done = true
   }
   push(bytes) {
+    this.unread += bytesIn(bytes)
     this.chunks.push(bytes)
     this.tell?.()
+  }
+  shift() {
+    const bytes = this.chunks.shift()
+    this.unread -= bytesIn(bytes)
+    if (this.resume && this.unread <= 1024 * 1024) this.resume()
+    return bytes
   }
   end() {
     this.done = true
@@ -109,7 +119,7 @@ class Body {
     let s
     const feed = () => {
       if (flow.failed) return s.fail(flow.error)
-      while (flow.chunks.length && s.waiting) s.enqueue(flow.chunks.shift())
+      while (flow.chunks.length && s.waiting) s.enqueue(flow.shift())
       if (!flow.done || flow.chunks.length || !s.open) return
       s.close()
       if (s.places.length) s.respond(0)
@@ -147,7 +157,7 @@ class Body {
     if (!this.#stream) {
       const flow = this.#flow
       flow.tell = () => {
-        while (flow.chunks.length) next(flow.chunks.shift())
+        while (flow.chunks.length) next(flow.shift())
         if (flow.failed) no(flow.error)
         else if (flow.done) end()
       }
@@ -247,7 +257,7 @@ $.part({ isToken, byteText, cleanValue, isValue, isForbidden, findHeader, cleanM
 pub const SOURCE_FETCH: str = r##"
 const {
   List, Map, Set, TypeError, RangeError, Symbol, Uint8Array, define, described, ownKeys, iterable, isObject, need, options,
-  word, KEY, rejected, Number, Math,
+  word, KEY, rejected, Number, Math, FinalizationRegistry, WeakRef,
 } = $.use('base')
 const { isToken, byteText, cleanValue, isValue, isForbidden, findHeader, cleanMethod, Flow, Body, extract } = $.use('http')
 const parseJson = JSON.parse, printJson = JSON.stringify
@@ -737,12 +747,36 @@ const joined = list => {
   return out
 }
 
+// A response that nobody kept mustn't hold a connection forever.
+const forgotten = new FinalizationRegistry(drop => drop())
+// Several such answers can take every connection to a host. Check once they stand still, not each time a slow reader falls behind.
+let waiting = 0, checking = 0, again = 0
+const checkLater = () => {
+  if (waiting < 2 || checking) return
+  checking = $.timer(() => {
+    checking = 0
+    if (waiting > 1 && $.collectBodies(waiting)) again = $.now() + 10000
+  }, Math.max(1000, again - $.now()))
+}
+
 // Sends what `requestOf` gives, and answers with a promise for the response. `by`: who asks, if that isn't `fetch`.
 const send = ({ r, headers, signal, by }) => {
-  const out = $.promise()
-  const flow = new Flow
+  let out = $.promise(), flow = new Flow, idle = null, first = true
   let id = 0, forget = () => {}, settled = false, size = 0
+  const wake = () => {
+    if (!idle) return
+    waiting--
+    forgotten.unregister(idle)
+    flow = idle.deref()
+    idle = null
+    if (flow) flow.resume = null
+  }
+  const more = () => {
+    wake()
+    $.holdBody(id, false)
+  }
   const over = () => {
+    wake()
     kept -= size
     size = 0
   }
@@ -750,8 +784,8 @@ const send = ({ r, headers, signal, by }) => {
     over()
     if (id) $.abortRequest(id)
     r.body?.cancel(reason)
-    $.reject(out, reason)
-    flow.fail(reason)
+    if (out) $.reject(out, reason)
+    flow?.fail(reason)
   }
   if (signal) {
     const { whenAborted } = $.use('abort')
@@ -762,11 +796,13 @@ const send = ({ r, headers, signal, by }) => {
     if (settled) return out
   }
   flow.drop = () => {
+    settled = true
     forget()
     over()
-    if (id && !flow.done) $.abortRequest(id)
+    if (id && !flow?.done) $.abortRequest(id)
   }
   const got = (what, ...rest) => {
+    if (settled) return
     if (what !== 'head' && what !== 'body') over()
     if (what === 'head') {
       const [status, statusText, url, redirected, headers, visibility] = rest
@@ -775,14 +811,30 @@ const send = ({ r, headers, signal, by }) => {
       $.resolve(out, makeResponse(isHidden
         ? { type: TYPES[visibility], url: visibility === 'opaque' ? '' : url, status: 0, asked: r.url, id }
         : { type: TYPES[visibility], url, redirected, status, statusText, body }, isHidden ? [] : headers))
-    } else if (what === 'body') flow.push(rest[0])
-    else if (what === 'done') {
+      out = null
+      if (!body) flow = null
+    } else if (what === 'body') {
+      const current = flow ?? idle?.deref()
+      if (!current) return
+      current.push(rest[0])
+      if (flow && current.unread >= 2 * 1024 * 1024) {
+        $.holdBody(id, true)
+        waiting++
+        if (first) checkLater()
+        first = false
+        // A pending read needs the flow kept alive. Only the script need keep one that isn't being read.
+        current.resume = more
+        idle = new WeakRef(current)
+        forgotten.register(current, current.drop, idle)
+        flow = null
+      }
+    } else if (what === 'done') {
       forget()
-      flow.end()
+      flow?.end()
     } else {
       forget()
-      $.reject(out, new TypeError('Failed to fetch'))
-      flow.fail(new TypeError('network error'))
+      if (out) $.reject(out, new TypeError('Failed to fetch'))
+      flow?.fail(new TypeError('network error'))
     }
   }
   const go = data => {
@@ -792,6 +844,7 @@ const send = ({ r, headers, signal, by }) => {
       kept += size = sizeOf(r.body)
     }
     id = $.send(got, r.method, r.url, joined(headers), data, r.mode === 'navigate' ? 'same-origin' : r.mode, r.credentials, r.cache, r.redirect, r.referrer, r.policy, r.integrity, r.blob, r.keepalive, by, !!r.body && !r.body.data)
+    checkLater()
   }
   if (!r.body) go()
   else if (r.body.data && !r.body.unusable) {

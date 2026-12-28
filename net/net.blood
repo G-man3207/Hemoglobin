@@ -99,6 +99,10 @@ struct State {
     /// Origins that turned us away once, and whether they serve us by our own name: `Net.agent_at`.
     by_own_name: Map<str, bool>
     proxies: Proxies = Proxies {}
+    /// How Windows says who we are to a proxy, by host and port, or nothing if that was in vain there, and whether it takes a typed name as it is, too. And whether Windows may say it
+    /// by itself to servers: `signing.blood`.
+    ways_in: Map<str, (str, bool)>
+    windows_says: bool = false
     /// Another one that nobody asked yet, or -1. And whether somebody waits for one.
     guide: i32 = -1
     wants_guide: bool = false
@@ -162,6 +166,8 @@ struct Job {
     warming: bool = false
     started: bool = false
     stopped: bool = false
+    /// Only a fetch response can wait for a reader of its own.
+    unread: Option<bool> = .None
     /// Another script element of this page may want what this request puts in the cache.
     script: Option<(str, page.RequestMode, page.Credentials, str)> = .None
     /// Until a request has a connection. A new trunk to that place can take it instead.
@@ -290,7 +296,7 @@ pub fn Net.new(move waker: std.sys.Waker, user_agent: str, languages: [str]) -> 
         if i > 0 { accept.push(";q=0.${std.num.max(10 - i.to_i64(), 1)}") }
     }
     Net {
-        state: std.sync.Shared.new_mutex(State { jobs: Vec.new_linear(), idle: Vec.new_linear(), trunks: Vec.new_linear(), whole: Map.new(), rusty: Set.new(), single: Set.new(), doubted: Map.new(), let_in: Map.new(), by_own_name: Map.new(), lent: Map.new() }),
+        state: std.sync.Shared.new_mutex(State { jobs: Vec.new_linear(), idle: Vec.new_linear(), trunks: Vec.new_linear(), whole: Map.new(), rusty: Set.new(), single: Set.new(), doubted: Map.new(), let_in: Map.new(), by_own_name: Map.new(), ways_in: Map.new(), lent: Map.new() }),
         orders: std.sync.Channel.new(0), answers: std.sync.Channel.new(MAX_ANSWERS), filings: std.sync.Channel.new(0), boxes: std.sync.Shared.new_mutex(Boxes {}), guide: std.sync.Shared.new_mutex(-1), waker: move waker,
         agent: user_agent.clone(), languages: move accept,
     }
@@ -609,6 +615,17 @@ pub fn Net.hold(n: Net, tab: u32, on: bool) {
     call(std.sync.Shared.with_mutex(n.state, { mut s => s.hold(key, on) }))
 }
 
+/// Stops only this request's thread from taking more of its stream, not the page or the HTTP/2 connection.
+pub fn Net.hold_body(n: Net, tab: u32, id: u32, on: bool) {
+    let key = n.key(tab) ?? return
+    call(std.sync.Shared.with_mutex(n.state, { mut s =>
+        let wakers: Vec<std.sys.Waker> = Vec.new_linear()
+        let i = s.jobs.view_linear().find_index({ j => j.tab == key && j.id == id && j.started && !j.stopped && j.unread.is_some() }) ?? return wakers
+        if std.mem.replace(mut s.jobs[i].unread, .Some(on)) is .Some(true) && !on && s.jobs[i].waker is .Some(w) { wakers.push_linear(w.share()) }
+        wakers
+    }))
+}
+
 /// All messages for pages that are there now, with the number of the page.
 pub fn Net.take(n: Net) -> Vec<(u32, page.In)> {
     let got: Vec<(u64, page.In)> = []
@@ -838,6 +855,7 @@ priv fn Net.serve(n: Net, key: u64, tab: u64, id: u32, move work: Work) needs { 
 /// Queues a job, or refuses it when the page has too many.
 fn Net.add(n: Net, tab: u64, id: u32, host: str, lasting: bool, size: u64, move work: Work) {
     let job = Job { key: std.sync.next_unique_id(), tab, id, outlives: work is .Load(q) && q.keepalive, is_socket: work is .Talk(_), work: .Some(work), host: host.clone(), lasting, size }
+    if job.work is .Some(.Load(q)) && q.purpose is .Fetch { job.unread = .Some(false) }
     if job.work is .Some(.Load(q)) && q.purpose is .Script && q.method == "GET" && is_network(q.to) && q.cache is .Default && q.headers.is_empty() && !q.is_worker && !q.passes_on {
         job.script = .Some((q.first.clone(), q.mode, q.credentials, q.integrity.clone()))
     }
@@ -871,14 +889,14 @@ fn Net.refuse(n: Net, tab: u64, id: u32, why: str) {
 /// Gives the loop a message for the page, once the page takes more.
 fn Net.tell(n: Net, mut h: Hand, move m: page.In) needs { Outside } fails { Error } {
     if n.is_stopped(h.key) { fail .Aborted }
-    n.wait_for_page(mut h, message_bytes(m))?
+    n.wait_for_page(mut h, message_bytes(m), m is .Body { done: false, .. })?
     if !(n.answers.send((h.tab, move m)) is .Ok(_)) { fail .Aborted }
     n.waker.wake()
 }
 
 /// Waits until the page takes more, and counts the bytes that it gets now.
-fn Net.wait_for_page(n: Net, mut h: Hand, bytes: u64) needs { Outside } fails { Error } {
-    while !std.sync.Shared.with_mutex(n.state, { mut s => s.takes(h.tab, bytes) }) { let _ = h.pause(n, FOREVER)? }
+fn Net.wait_for_page(n: Net, mut h: Hand, bytes: u64, body: bool = false) needs { Outside } fails { Error } {
+    while !std.sync.Shared.with_mutex(n.state, { mut s => s.takes(h.tab, bytes, if body { h.key } else { 0 }) }) { let _ = h.pause(n, FOREVER)? }
 }
 
 /// A dial can stop, too, when the request can go on a trunk instead.
@@ -1231,8 +1249,8 @@ priv fn Net.warm(n: Net, mut h: Hand, to: url.Url, from: Space) needs { Outside 
 }
 
 /// A connection that is open already, at most `age` old in its idleness.
-fn Net.idle_conn(n: Net, u: url.Url, from: Space, age: u64) -> Option<Conn> from {} needs { Outside } {
-    let to = n.destination(u)
+fn Net.idle_conn(n: Net, u: url.Url, from: Space, age: u64, signed: str = "") -> Option<Conn> from {} needs { Outside } {
+    let to = "${n.destination(u)}$signed"
     let now = wall_now()
     loop {
         let found = std.sync.Shared.with_mutex(n.state, { mut s => s.take_idle(to, from, now - std.num.min(now, age)) })
@@ -1420,9 +1438,12 @@ priv fn State.stop(mut s: State, tab: u64, id: Option<u32>) -> Vec<std.sys.Waker
     let wakers: Vec<std.sys.Waker> = Vec.new_linear()
     let idle: Vec<u64> = []
     for i in 0..s.jobs.len_linear() {
-        if s.jobs[i].tab != tab || (if id is .Some(x) { s.jobs[i].id != x } else { s.jobs[i].outlives }) { continue }
-        s.jobs[i].stopped = true
-        if !s.jobs[i].started { idle.push(s.jobs[i].key) }
+        if s.jobs[i].tab != tab || id is .Some(x) && s.jobs[i].id != x { continue }
+        // Even a request that outlives the page must wake if it waited for the page to read.
+        if id.is_some() || !s.jobs[i].outlives {
+            s.jobs[i].stopped = true
+            if !s.jobs[i].started { idle.push(s.jobs[i].key) }
+        }
         if s.jobs[i].waker is .Some(w) { wakers.push_linear(w.share()) }
     }
     for key in idle { s.end(key) }
@@ -1441,9 +1462,11 @@ priv fn State.wakers(s: State, tab: u64) -> Vec<std.sys.Waker> {
     all
 }
 
-priv fn State.takes(mut s: State, tab: u64, bytes: u64) -> bool {
+priv fn State.takes(mut s: State, tab: u64, bytes: u64, body: u64) -> bool {
     let i = s.tab(tab) ?? return true
     if s.pages[i].held || s.pages[i].coming > MAX_COMING { return false }
+    // A one-shot decoder has already taken the whole body. Don't hold up the next decoder.
+    if body != 0 && body != s.pages[i].turn && s.job(body) is .Some(k) && s.jobs[k].unread is .Some(true) { return false }
     s.pages[i].coming += bytes
     true
 }

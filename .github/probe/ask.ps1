@@ -1,51 +1,73 @@
-# A pen that pretends, in the build in next/ and in Edge: what a page hears of it, how soon, a line with pressure, its side button, its rubber, text, dragging, our tabs and the frame.
+# What Windows counts as the local intranet, in which a browser signs in by itself: the zone of some addresses, and what the user lets a program do there, under several settings.
 mkdir out -Force | Out-Null
-Add-Type -AssemblyName System.Drawing, System.Windows.Forms
-Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
-Add-Type -Path .github\probe\pen.cs -ReferencedAssemblies System.Drawing
-Add-Type @"
+$src = @'
 using System; using System.Runtime.InteropServices;
-public static class L {
-  [DllImport("user32", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(string k, string t); [DllImport("user32")] static extern bool SetForegroundWindow(IntPtr w); [DllImport("user32")] static extern bool ShowWindow(IntPtr w, int how); [DllImport("user32")] static extern void keybd_event(byte k, byte s, uint f, IntPtr m);
-  [DllImport("user32")] public static extern bool MoveWindow(IntPtr w, int x, int y, int a, int b, bool r);
-  public static void Front(IntPtr w) { foreach (var k in new[] { "CASCADIA_HOSTING_WINDOW_CLASS", "ConsoleWindowClass" }) { var t = FindWindowW(k, null); if (t != IntPtr.Zero) ShowWindow(t, 6); } keybd_event(0x12, 0, 0, IntPtr.Zero); ShowWindow(w, 9); SetForegroundWindow(w); keybd_event(0x12, 0, 2, IntPtr.Zero); System.Threading.Thread.Sleep(600); }
+[ComImport, Guid("79eac9ee-baf9-11ce-8c82-00aa004ba90b"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IManager {
+  [PreserveSig] int SetSecuritySite(IntPtr site);
+  [PreserveSig] int GetSecuritySite(out IntPtr site);
+  [PreserveSig] int MapUrlToZone([MarshalAs(UnmanagedType.LPWStr)] string url, out uint zone, uint flags);
+  [PreserveSig] int GetSecurityId([MarshalAs(UnmanagedType.LPWStr)] string url, IntPtr id, IntPtr size, IntPtr zero);
+  [PreserveSig] int ProcessUrlAction([MarshalAs(UnmanagedType.LPWStr)] string url, uint action, out uint policy, uint bytes, IntPtr about, uint size, uint flags, uint zero);
 }
-"@
-[Hands]::Sharp(); $n = 0
-function shot($name) { $script:n++; [Hands]::Shot("$PWD\out\$('{0:00}' -f $script:n)-$name.png") }
-function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }
-$log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding utf8
-$server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2
-$script:from = 0
-function said($what) { Start-Sleep -Milliseconds 500; $all = @(Get-Content $log -Encoding utf8 | Where-Object { $_ -and $_ -notmatch '^###' }); $o = @($all | Select-Object -Skip $script:from); $script:from = $all.Count; "--- $what"; $o | ForEach-Object { "    $_" } }
-function pen { [Pen]::Do($script:o[0], $script:o[1], @($args | ForEach-Object { $_ })) }
-$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe
-foreach ($b in @(@('ours', "$PWD\hemo.exe", 'Hemoglobin'), @('Edge', 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe', 'Chrome_WidgetWin_1'))) {
-    "=== $($b[0]) $(if ($b[0] -eq 'ours') { & $b[1] --version } else { (Get-Item $b[1]).VersionInfo.ProductVersion })"
-    $page = "http://127.0.0.1:8765/pens.html?$($b[0])"
-    Start-Process $b[1] $(if ($b[0] -eq 'ours') { $page } else { "--user-data-dir=$env:TEMP\pens --no-first-run --no-default-browser-check --window-position=0,0 --window-size=960,740 $page" }); Start-Sleep 7
-    $w = [L]::FindWindowW($b[2], [NullString]::Value); [L]::MoveWindow($w, 0, 0, 960, 740, $true) | Out-Null; [L]::Front($w); hands wait 500
-    $r = [Hands]::Place(); $script:o = @(($r.X + 1), ($r.Y + $(if ($b[0] -eq 'ours') { 81 } else { 86 })))
-    said 'it is there' | Out-Null
-    hands move 300 250 wait 200 click 300 250; said 'a mouse'
-    pen near 100 120 tilt 30 -20 go 200 160 0; said 'near'
-    pen down 60 120 200 wait 1500 up wait 300; said 'pressed and held for 1.5 s'
-    pen down 60 160 100 go 300 160 900 go 460 260 300 up wait 200; said 'a line'; shot "$($b[0])-line"
-    pen near 100 200 down 100 200 300 up wait 60 down 101 201 300 up wait 300; said 'twice'
-    pen barrel 1 near 200 220 down 200 220 300 up barrel 0 wait 300; said 'with the button at its side'
-    # Nobody can turn a pen around while it is near.
-    pen away rest 500 rubber 1 near 60 160 wait 60 down 60 160 500 go 300 160 500 up wait 100 away rest 500 rubber 0; said 'its rubber'; shot "$($b[0])-rubber"
-    pen near 30 424 down 30 424 300 go 200 424 300 up wait 300; hands key f8 wait 200; said 'over text'
-    pen near 600 90 down 600 90 300 go 640 200 300 go 650 300 300 wait 300 up wait 500; said 'drags something in the page'; shot "$($b[0])-dragged"
-    pen near 575 424 down 575 424 300 up wait 500 away; said 'a link'
-    if ($b[0] -eq 'ours') {
-        [L]::MoveWindow($w, 40, 60, 900, 600, $true) | Out-Null; hands wait 600; $r = [Hands]::Place(); $script:o = @(($r.X + 1), ($r.Y + 81))
-        pen near 400 -65 down 400 -65 300 go 430 -45 300 go 460 -25 300 up wait 500 away; $after = [Hands]::Place(); "--- the window by its title: from $($r.X) $($r.Y) to $($after.X) $($after.Y), 60 40 is right"
-        $script:o = @(($after.X + 1), ($after.Y + 81)); pen near 827 -23 down 827 -23 300 up wait 900 away; hands wait 300; "--- a new tab by its button: $([Hands]::Title())"; shot 'tab'
-        pen near 60 -65 down 60 -65 300 up wait 600 away; "--- the first tab again: $([Hands]::Title())"
-        pen near 60 -65 down 60 -65 300 go 200 20 300 go 260 200 300 wait 500 up wait 1500 away; "--- a tab dragged out: $(@(Get-Process hemo -ErrorAction SilentlyContinue | Where-Object MainWindowTitle).Count) processes with windows, in front $([Hands]::Title()) at $([Hands]::Place())"; shot 'torn'; hands key alt+f4 wait 900
-        $r = [Hands]::Place(); "--- the window that stays: $([Hands]::Title())"; $script:o = @(($r.X + 1), ($r.Y + 81)); pen near 769 -63 down 769 -63 300 up wait 900 away; shot 'after-button'; "--- put away by its button: $([Hands]::Title())"
-    }
-    Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1
+public static class Zone {
+  [DllImport("urlmon.dll")] static extern int CoInternetCreateSecurityManager(IntPtr from, out IManager manager, uint zero);
+  [DllImport("wininet.dll")] public static extern bool InternetSetOptionW(IntPtr h, int what, IntPtr with, int bytes);
+  static IManager one;
+  public static string Of(string url) {
+    if (one == null) CoInternetCreateSecurityManager(IntPtr.Zero, out one, 0);
+    string s = "";
+    foreach (uint flags in new uint[] { 0, 0x4000, 0x1000 }) { uint zone; int r = one.MapUrlToZone(url, out zone, flags); s += (r == 0 ? zone.ToString() : r.ToString("X")) + " "; }
+    uint policy; int p = one.ProcessUrlAction(url, 0x1A00, out policy, 4, IntPtr.Zero, 0, 1, 0);
+    return s + "logon " + policy.ToString("X") + (p == 0 ? "" : " (" + p.ToString("X") + ")");
+  }
+  public static void Changed() { InternetSetOptionW(IntPtr.Zero, 39, IntPtr.Zero, 0); InternetSetOptionW(IntPtr.Zero, 37, IntPtr.Zero, 0); }
 }
-Stop-Process $server -Force; exit 0
+'@
+Add-Type -TypeDefinition $src -OutputAssembly "$PWD\out\zone.dll"
+$all = 'http://localhost/', 'http://localhost:8765/', 'http://127.0.0.1/', 'http://wiki/', 'https://wiki:8443/', 'http://wiki.corp.example/', 'https://wiki.corp.example/', 'http://login.corp.example/', 'https://login.corp.example/', 'http://example.com/', 'http://10.1.2.3/', 'http://evil.example@wiki/', 'http://wiki.corp.example./', 'http://xn--bcher-kva.corp.example/'
+@"
+Add-Type -Path '$PWD\out\zone.dll'
+foreach (`$u in $(($all | ForEach-Object { "'$_'" }) -join ',')) { '  {0,-38} {1}' -f `$u, [Zone]::Of(`$u) }
+"@ | Set-Content out\say.ps1
+function say($what) { "--- $what (zone; without the lists by hand; without what it remembers)"; $t = Get-Date; pwsh -NoProfile -File out\say.ps1; "  $([int]((Get-Date) - $t).TotalMilliseconds) ms with the start" }
+$I = 'Software\Microsoft\Windows\CurrentVersion\Internet Settings'; $M = "HKCU:\$I\ZoneMap"
+"=== $((Get-CimInstance Win32_OperatingSystem).Caption), domain: $((Get-CimInstance Win32_ComputerSystem).PartOfDomain)"
+foreach ($k in "HKCU:\$I\ZoneMap", "HKLM:\$I\ZoneMap", "HKCU:\$I\Zones\1", "HKLM:\$I\Zones\1", "HKCU:\$I") { "$k`: $((Get-ItemProperty $k -ErrorAction SilentlyContinue | Select-Object AutoDetect, IntranetName, ProxyByPass, UNCAsIntranet, IEHarden, 1A00, Flags, DisplayName, ProxyEnable, AutoConfigURL | Out-String).Trim() -replace '\s*\r?\n\s*', '; ')" }
+say 'as it is'
+function rules($auto, $name, $by, $unc) { New-Item $M -Force -ErrorAction SilentlyContinue | Out-Null; foreach ($x in @('AutoDetect', $auto), @('IntranetName', $name), @('ProxyByPass', $by), @('UNCAsIntranet', $unc)) { if ($null -eq $x[1]) { Remove-ItemProperty $M $x[0] -ErrorAction SilentlyContinue } else { Set-ItemProperty $M $x[0] $x[1] -Type DWord } } }
+function harden($on) { foreach ($k in "HKCU:\$I\ZoneMap", "HKLM:\$I\ZoneMap") { if (Test-Path $k) { Set-ItemProperty $k IEHarden $on -Type DWord -ErrorAction SilentlyContinue } } }
+harden 0
+rules 1 $null $null $null; say 'AutoDetect, as on a Windows for people'
+rules 0 1 1 1; say 'no AutoDetect, names without a dot, what bypasses the proxy, UNC'
+Set-ItemProperty "HKCU:\$I" ProxyEnable 1; Set-ItemProperty "HKCU:\$I" ProxyServer '127.0.0.1:3128'; Set-ItemProperty "HKCU:\$I" ProxyOverride '*.corp.example;<local>'; [void][Reflection.Assembly]::LoadFrom("$PWD\out\zone.dll"); [Zone]::Changed()
+say 'the same with a proxy, not for *.corp.example'
+rules 1 $null $null $null; say 'the same proxy, with AutoDetect'
+Set-ItemProperty "HKCU:\$I" ProxyEnable 0; Remove-ItemProperty "HKCU:\$I" ProxyOverride
+@'
+import http.server
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(s):
+        open(r'out\asked.txt', 'a').write(s.path + ' ' + (s.headers.get('User-Agent') or '') + '\n'); s.send_response(200); s.send_header('Content-Type', 'application/x-ns-proxy-autoconfig'); s.end_headers()
+        s.wfile.write(b'function FindProxyForURL(url, host) { return host == "login.corp.example" ? "PROXY 127.0.0.1:3128" : "DIRECT" }')
+    def log_message(s, *a): pass
+http.server.ThreadingHTTPServer(('127.0.0.1', 8770), H).serve_forever()
+'@ | Set-Content out\pacs.py -Encoding ascii
+$pac = Start-Process python "`"$PWD\out\pacs.py`"" -PassThru -WindowStyle Hidden; Start-Sleep 2
+Set-ItemProperty "HKCU:\$I" AutoConfigURL 'http://127.0.0.1:8770/a.pac'; [Zone]::Changed()
+say 'a script that sends all directly but for login.corp.example, with AutoDetect'
+rules 0 1 1 1; say 'the same script, no AutoDetect'
+"asked for the script: $(if (Test-Path out\asked.txt) { (Get-Content out\asked.txt | Group-Object | ForEach-Object { "$($_.Count) x $($_.Name)" }) -join '; ' })"
+Remove-ItemProperty "HKCU:\$I" AutoConfigURL; [Zone]::Changed()
+rules 1 $null $null $null
+New-Item "$M\Domains\corp.example\wiki" -Force | Out-Null; Set-ItemProperty "$M\Domains\corp.example\wiki" https 1 -Type DWord
+say 'https://wiki.corp.example by hand'
+$P = "HKLM:\Software\Policies\Microsoft\Windows\CurrentVersion\Internet Settings"; New-Item "$P\ZoneMapKey" -Force | Out-Null; Set-ItemProperty $P ListBox_Support_ZoneMapKey 1 -Type DWord; Set-ItemProperty "$P\ZoneMapKey" 'https://login.corp.example' '1'; Set-ItemProperty "$P\ZoneMapKey" '*.corp.example' '1'
+say 'https://login.corp.example and *.corp.example by the company'
+Set-ItemProperty "HKCU:\$I\Zones\1" 1A00 0x10000 -Type DWord; say 'and the user wants to be asked in the intranet'
+Set-ItemProperty "HKCU:\$I\Zones\1" 1A00 0x30000 -Type DWord; say 'and nobody signs in there'
+"--- one process that goes on running"
+$null = [Zone]::Of('https://login.corp.example/'); "  before: $([Zone]::Of('https://login.corp.example/'))"; Remove-ItemProperty "$P\ZoneMapKey" 'https://login.corp.example'; Remove-ItemProperty "$P\ZoneMapKey" '*.corp.example'; Set-ItemProperty "HKCU:\$I\Zones\1" 1A00 0 -Type DWord; Start-Sleep 1; "  one second after it was taken back: $([Zone]::Of('https://login.corp.example/')) | $([Zone]::Of('http://login.corp.example/'))"
+Set-ItemProperty "$P\ZoneMapKey" 'https://login.corp.example' '1'; Start-Sleep 1; "  and given again: $([Zone]::Of('https://login.corp.example/'))"
+Stop-Process $pac
+exit 0

@@ -15,8 +15,8 @@ public static class Glass {
   public static int Set(int w, int h) { var m = new Mode { size = (short)Marshal.SizeOf(typeof(Mode)) }; for (int i = 0; EnumDisplaySettingsW(null, i, ref m); i++) if (m.width == w && m.height == h) return ChangeDisplaySettingsW(ref m, 0); return -9; }
 }
 "@
-$K = 1.75; "the screen: $([Glass]::Set(1920, 1080)), at $($K * 100) %"; Start-Sleep 2; [Hands]::Scale(3); Start-Sleep 3
-function in_points { $r = [Hands]::Place(); [pscustomobject]@{ X = [int]($r.X / $K); Y = [int]($r.Y / $K); Width = [int]($r.Width / $K); Height = [int]($r.Height / $K); Right = [int]($r.Right / $K); Bottom = [int]($r.Bottom / $K) } }
+$magnified = 1.5; "the screen: $([Glass]::Set(1920, 1080)), at $($magnified * 100) %"; Start-Sleep 2; [Hands]::Scale(2); Start-Sleep 3
+function in_points { $r = [Hands]::Place(); [pscustomobject]@{ X = [int]($r.X / $magnified); Y = [int]($r.Y / $magnified); Width = [int]($r.Width / $magnified); Height = [int]($r.Height / $magnified); Right = [int]($r.Right / $magnified); Bottom = [int]($r.Bottom / $magnified) } }
 @'
 <!doctype html><html lang=en><title>Tasks</title><style>body { font: 16px system-ui; margin: 24px } p { margin: 6px 0 } .long { height: 3000px; background: linear-gradient(#fff, #9cf) }</style>
 <h1 id=lock onclick="this.requestPointerLock()">Tasks</h1><form onsubmit="event.preventDefault(); done.textContent = n.value; n.value = ''"><input id=n aria-label=New> <button>Add</button> <b id=done></b></form>
@@ -56,7 +56,7 @@ function place { $r = (in_points); "$($r.X) $($r.Y) $($r.Width) $($r.Height)" }
 # Places count from the upper left of the window in front.
 function hands {
   $all = @($args | ForEach-Object { $_ }); $left = 0; $skip = 0
-  $out = foreach ($x in $all) { if ($skip) { $skip--; $x } elseif ($left -and "$x" -match '^-?[0-9.]+$') { $left--; [int]([double]$x * $K) } else { $left = switch -Exact ("$x") { 'click' { 2 } 'move' { 2 } 'down' { 2 } 'drag' { 2 } 'up' { 2 } 'right' { 2 } 'middle' { 2 } 'touch' { 2 } 'fingers' { $skip = 1; 8 } default { 0 } }; $x } }
+  $out = foreach ($x in $all) { if ($skip) { $skip--; $x } elseif ($left -and "$x" -match '^-?[0-9.]+$') { $left--; [int]([double]$x * $magnified) } else { $left = switch -Exact ("$x") { 'click' { 2 } 'move' { 2 } 'down' { 2 } 'drag' { 2 } 'up' { 2 } 'right' { 2 } 'middle' { 2 } 'touch' { 2 } 'fingers' { $skip = 1; 8 } default { 0 } }; $x } }
   [Hands]::Do(@($out))
 }
 function part($name) { $script:is_on = -not $Only -or $Only -match $name; if ($script:is_on) { "--- $name" }; $script:is_on }
@@ -103,8 +103,8 @@ if (part Files) {
     'one' | Set-Content out\one.txt -Encoding ascii; 'two' | Set-Content 'out\two words.txt' -Encoding ascii
     hands click $at.pick wait 2000; shot 'file-dialog'; hands type "$PWD\out\one.txt" key enter wait 1000; title 'a file'
     hands click $at.pick wait 2000 type "`"$PWD\out\one.txt`" `"$PWD\out\two words.txt`"" key enter wait 1000; title 'two files'
-    [Hands]::Drop(@("$PWD\out\one.txt", "$PWD\out\two words.txt"), $null, 700, 875); Start-Sleep 1; title 'dropped files'; shot 'after-drop'
-    [Hands]::Drop($null, 'some text', 700, 875); Start-Sleep 1; title 'a dropped text'
+    [Hands]::Drop(@("$PWD\out\one.txt", "$PWD\out\two words.txt"), $null, 600, 750); Start-Sleep 1; title 'dropped files'; shot 'after-drop'
+    [Hands]::Drop($null, 'some text', 600, 750); Start-Sleep 1; title 'a dropped text'
 }
 if (part Mouse) {
     hands move 500 500 wheel 0 -120 wait 600; title 'a notch'; hands wheel 0 360 wait 600; title 'and back'

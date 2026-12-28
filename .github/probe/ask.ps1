@@ -1,42 +1,45 @@
-# The very first start of a program that Windows has never seen, step by step: when each process begins, when the window comes, and when the page is there. Then again, as another copy, with another profile, and without the watching of Defender.
+# Showing others a window or the screen in a call: getDisplayMedia in ours (next/), with the picker of Windows. What the page sees, how it follows the window, and how it ends.
 mkdir out -Force | Out-Null
-Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+Add-Type -AssemblyName System.Drawing, System.Windows.Forms, UIAutomationClient, UIAutomationTypes
 Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
-Add-Type @"
-using System; using System.Runtime.InteropServices; using System.Text;
-public static class C { [DllImport("user32", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowW(string k, string t); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr w, StringBuilder t, int n); [DllImport("user32")] static extern bool IsWindowVisible(IntPtr w);
-  public static string Title() { var w = FindWindowW("Hemoglobin", null); if (w == IntPtr.Zero || !IsWindowVisible(w)) return null; var t = new StringBuilder(300); GetWindowTextW(w, t, 300); return t.ToString(); } }
-"@
-$n = 0; function shot($name) { $script:n++; [Hands]::Shot("$PWD\out\$('{0:00}' -f $script:n)-$name.png") }
-$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1
-"Defender: $((Get-MpComputerStatus -ErrorAction SilentlyContinue | Select-Object RealTimeProtectionEnabled, AntivirusEnabled, IoavProtectionEnabled, BehaviorMonitorEnabled | ConvertTo-Json -Compress)), exclusions: $((Get-MpPreference -ErrorAction SilentlyContinue).ExclusionPath -join ', ')"
-$page = 'file:///' + ("$PWD\.github\probe\cold.html" -replace '\\', '/')
-function begin_it($name, $exe, $profile) {
-  $a = @(); if ($profile) { $a += '--profile', $profile }; $a += $page
-  $t0 = Get-Date; Start-Process $exe $a; $w = $null; $l = $null; $seen = @{}
-  foreach ($k in 1..1200) {
-    $ms = [int]((Get-Date) - $t0).TotalMilliseconds; $t = [C]::Title(); if ($t -and -not $w) { $w = $ms }
-    if ($t -match 'Loaded') { $l = $ms; break }; if ($ms -gt 40000) { break }; Start-Sleep -Milliseconds 20
-  }
-  $all = Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^hemo|^Hemoglobin' } | Sort-Object CreationDate | ForEach-Object { $p = Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue; "$(if ($_.CommandLine -match '--(page|user32|serve|share)') { $matches[1] } else { 'browser' }) at $([int]($_.CreationDate - $t0).TotalMilliseconds) ($([int]$p.TotalProcessorTime.TotalMilliseconds) ms of processor)" }
-  "${name}: window after $w ms, page after $l ms; $($all -join ', ')"
-  $d = Get-Process MsMpEng -ErrorAction SilentlyContinue; if ($d) { "    Defender has used $([int]$d.TotalProcessorTime.TotalSeconds) s so far" }
-  Get-Process hemo*, Hemoglobin* -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 3
+[Hands]::Sharp(); $n = 0
+function shot($name) { $script:n++; [Hands]::Shot("$PWD\out\$('{0:00}' -f $script:n)-$name.png") }
+function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }
+$log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding utf8
+$server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2
+function said { Start-Sleep -Milliseconds 300; $script:from = if ($script:from) { $script:from } else { 0 }; $all = @(Get-Content $log -Encoding utf8 | Where-Object { $_ }); (($all | Select-Object -Skip $from) -join ' | ') -replace '### /', ''; $script:from = $all.Count }
+$A = [System.Windows.Automation.AutomationElement]; $S = [System.Windows.Automation.TreeScope]; $any = [System.Windows.Automation.Condition]::TrueCondition; $item = [System.Windows.Automation.ControlType]::ListItem
+function picker { $A::RootElement.FindAll($S::Children, $any) | Where-Object { $_.Current.Name -match '^Capture with' } | Select-Object -First 1 }
+function part($p, $id) { $p.FindFirst($S::Descendants, (New-Object System.Windows.Automation.PropertyCondition $A::AutomationIdProperty, $id)) }
+function items($p) { $p.FindAll($S::Descendants, $any) | Where-Object { $_.Current.ControlType -eq $item } }
+function ours { $A::RootElement.FindAll($S::Children, (New-Object System.Windows.Automation.PropertyCondition $A::ClassNameProperty, 'Hemoglobin')) }
+function named($name) { foreach ($w in ours) { foreach ($e in $w.FindAll($S::Descendants, $any)) { if ($e.Current.Name -match $name) { $e } } } }
+function press($e) { $e.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() }
+function shares { @(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match '--share' }) }
+function choose($what, $screen) {
+  $p = $null; foreach ($k in 1..30) { $p = picker; if ($p) { break }; Start-Sleep -Milliseconds 200 }; if (-not $p) { '  NO PICKER'; shot 'no-picker'; return }
+  Start-Sleep -Milliseconds 800
+  if ($screen) { $c = part $p 'ItemFilterComboBox'; $c.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern).Expand(); Start-Sleep -Milliseconds 700; $x = $c.FindAll($S::Children, $any) | Where-Object { $_.Current.Name -match 'screen|display' } | Select-Object -First 1; $x.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select(); Start-Sleep -Milliseconds 500; [System.Windows.Forms.SendKeys]::SendWait('{ENTER}'); Start-Sleep 1; $p = picker }
+  "  the picker '$($p.Current.Name)': $((items $p | ForEach-Object { $_.Current.Name }) -join ' | ')"
+  if ($what -eq '') { shot 'picker'; press (part $p 'CancelButton'); return }
+  $x = items $p | Where-Object { $_.Current.Name -match $what } | Select-Object -First 1; if (-not $x) { "  not there: $what"; return }; $x.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select(); Start-Sleep -Milliseconds 500; shot 'picked'
+  foreach ($k in 1..3) { try { press (part (picker) 'AcceptButton'); break } catch { Start-Sleep -Milliseconds 400 } }
 }
-mkdir C:\one, C:\two, C:\three -Force | Out-Null
-& "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C C:\one hemo.exe
-$f = Get-ChildItem "$env:SystemRoot\Fonts" -Include *.ttf, *.ttc, *.otf -Recurse; "fonts: $($f.Count) files, $([int](($f | Measure-Object Length -Sum).Sum / 1MB)) MB"
-# ONLY=fonts: whoever starts after somebody has read all fonts.
-if ($env:ONLY -eq 'fonts') { $t = Get-Date; foreach ($x in $f) { $null = [IO.File]::ReadAllBytes($x.FullName) }; "read in $([int]((Get-Date) - $t).TotalMilliseconds) ms" }
-begin_it 'the first time' C:\one\hemo.exe
-begin_it 'the second time' C:\one\hemo.exe
-begin_it 'with a new profile' C:\one\hemo.exe 'fresh'
-& "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C C:\two hemo.exe
-begin_it 'another copy of the same' C:\two\hemo.exe 'fresh2'
-$b = [IO.File]::ReadAllBytes('C:\two\hemo.exe'); $b = $b + [byte[]](1, 2, 3, 4); [IO.File]::WriteAllBytes('C:\three\hemo.exe', $b)
-begin_it 'a copy that is another program for whoever looks at its bytes' C:\three\hemo.exe 'fresh3'
-begin_it 'that again' C:\three\hemo.exe 'fresh3'
-try { Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop; Start-Sleep 3; "Defender off: $((Get-MpComputerStatus).RealTimeProtectionEnabled)" } catch { "Defender stays: $_" }
-$b = $b + [byte[]](9, 8, 7); mkdir C:\four -Force | Out-Null; [IO.File]::WriteAllBytes('C:\four\hemo.exe', $b)
-begin_it 'and one more of these without Defender' C:\four\hemo.exe 'fresh4'
+$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe
+& .github\probe\other.ps1; Start-Process .\other.exe; Start-Sleep 3
+Start-Process .\hemo.exe 'http://127.0.0.1:8765/show.html'; Start-Sleep 5; [Hands]::Restore(); hands wait 500
+function click_show { hands click 120 115 wait 300 }
+function look($what) { $null = [Hands]::Restore(); hands key f8 wait 500; "  ${what}: $(said)" }
+function cost($name, $s) { $a = Get-Process -Name hemo, Hemoglobin -ErrorAction SilentlyContinue; $t0 = @{}; $a | ForEach-Object { $t0[$_.Id] = $_.TotalProcessorTime.TotalMilliseconds }; Start-Sleep $s; $x = Get-CimInstance Win32_Process -Filter "Name='hemo.exe' or Name='Hemoglobin.exe'"; "  ${name}, ms of processor in a second: $((Get-Process -Name hemo, Hemoglobin -ErrorAction SilentlyContinue | ForEach-Object { $i = $_.Id; $line = ($x | Where-Object { $_.ProcessId -eq $i }).CommandLine; "$(if ($line -match '--(\w+)') { $matches[1] } else { 'browser' }) $([int](($_.TotalProcessorTime.TotalMilliseconds - $t0[$i]) / $s))" }) -join ', ')" }
+'=== nothing'; click_show; choose ''; Start-Sleep 1; "  $(said)"; "  in front: $([Hands]::Front()), processes that show something: $(@(shares).Count)"
+'=== a window'; click_show; choose '^Other program'; Start-Sleep 2; "  $(said)"; "  in front: $([Hands]::Front())"; shot 'a-window'; look 'at rest'
+cost 'at rest' 4; '' | Set-Content C:\other-moves; Start-Sleep 3; look 'changes ten times a second'; cost 'with that' 4; Remove-Item C:\other-moves; Start-Sleep 1; look 'and at rest again'
+'' | Set-Content C:\other-large; Start-Sleep 3; look 'made 300x500'; shot 'made-another-size'
+'=== it closes'; '' | Set-Content C:\other-ends; Start-Sleep 2; "  $(said)"; "  processes that show something: $(@(shares).Count)"; Remove-Item C:\other-ends
+'=== the screen'; click_show; choose '.*[0-9]$' $true; Start-Sleep 2; "  $(said)"; shot 'the-screen'; look 'the screen'; "  the sign: $((named 'shar|Stop|show' | ForEach-Object { "$($_.Current.ControlType.ProgrammaticName -replace '.*\.') $($_.Current.Name)" } | Select-Object -Unique) -join ', ')"
+cost 'a page that shows itself' 4
+$e = named 'camera|screen|sharing|Stop' | Where-Object { $_.Current.ControlType.ProgrammaticName -match 'Button' } | Select-Object -First 1; if ($e) { "  pressing '$($e.Current.Name)'"; try { press $e } catch { "  $_" }; Start-Sleep 1; shot 'the-sign'; $e = named 'Stop sharing' | Select-Object -First 1; if ($e) { try { press $e } catch { "  $_" }; Start-Sleep 1 } }; "  $(said)"; "  processes that show something: $(@(shares).Count)"
+'=== the browser itself, and the page ends it'; click_show; choose 'Hemoglobin'; Start-Sleep 2; "  $(said)"; look 'our own window'; press (named '^End it$' | Select-Object -First 1); Start-Sleep 1; "  $(said)"; "  processes that show something: $(@(shares).Count)"
+'=== once more, and the tab goes'; click_show; choose 'hosted-compute'; Start-Sleep 2; "  $(said)"; hands key ctrl+w wait 1500; "  processes that show something: $(@(shares).Count)"
+Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; Stop-Process $server -Force
 exit 0

@@ -1,5 +1,5 @@
 # Two builds of ours in turns on the same computer, the one in old/ and that in next/: starts, Speedometer without a window, and what films cost on the whole screen of 1920x1080, in milliseconds of the processor by cycles. ONLY=films, starts, pictures or speed: that alone.
-$env:ONLY = 'speed'
+$env:ONLY = 'films'
 mkdir out, .github\probe\films, one, two -Force | Out-Null
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms
 Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms

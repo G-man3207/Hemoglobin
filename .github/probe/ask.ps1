@@ -1,40 +1,66 @@
-# Game controllers in Firefox and in ours (next/, if there). The machines have none, and no driver that pretends some runs there, so pads.c takes the place of the system's XInput1_4.dll: what a page hears when one is plugged in, of each button and stick, and when it is gone, and what looking costs.
-$env:ONLY = 'ours'
+# A script that chooses the proxy (PAC), run by Windows for a program that isn't a browser: how long that takes, and what comes when the script or its server is broken.
 mkdir out -Force | Out-Null
-Add-Type -AssemblyName System.Drawing, System.Windows.Forms
-Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
-[Hands]::Sharp(); function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }
-$log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding utf8
-$server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2
-function said { Start-Sleep -Milliseconds 350; $script:from = if ($script:from) { $script:from } else { 0 }; $all = @(Get-Content $log -Encoding utf8 | Where-Object { $_ -and $_ -notmatch '^### ' }); ($all | Select-Object -Skip $from | ForEach-Object { $_ -replace '^\w+: ' }) -join ' | '; $script:from = $all.Count }
-$vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
-cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && cl /nologo /O2 /LD .github\probe\pads.c /link /DEF:.github\probe\pads.def /OUT:XInput1_4.dll" | Out-Null
-$there = "$env:SystemRoot\System32\XInput1_4.dll"; "the system's own: $(if (Test-Path $there) { (Get-Item $there).VersionInfo.FileVersion } else { 'none' }); ours: $((Get-Item XInput1_4.dll).Length) bytes"
-if (Test-Path $there) { takeown /f $there | Out-Null; icacls $there /grant 'Administrators:F' | Out-Null; Move-Item $there "$there.was" -Force }; Copy-Item XInput1_4.dll $there
-$map = [IO.MemoryMappedFiles.MemoryMappedFile]::CreateOrOpen('hemo_pads', 80); $at = $map.CreateViewAccessor()
-$pads = 0..3 | ForEach-Object { @{ there = 0; n = 0; b = 0; lt = 0; rt = 0; lx = 0; ly = 0; rx = 0; ry = 0 } }
-function set_pad($i, $what) { $p = $pads[$i]; foreach ($k in $what.Keys) { $p[$k] = $what[$k] }; $p.n++; $o = $i * 20; $at.Write($o + 4, [uint32]$p.n); $at.Write($o + 8, [uint16]$p.b); $at.Write($o + 10, [byte]$p.lt); $at.Write($o + 11, [byte]$p.rt); $j = 12; foreach ($k in 'lx', 'ly', 'rx', 'ry') { $at.Write($o + $j, [int16]$p[$k]); $j += 2 }; $at.Write($o, [byte]$p.there) }
-$bits = [ordered]@{ B = 0x2000; X = 0x4000; Y = 0x8000; LB = 0x100; RB = 0x200; Back = 0x20; Start = 0x10; LeftStick = 0x40; RightStick = 0x80; Up = 1; Down = 2; Left = 4; Right = 8; Guide = 0x400 }
-Add-Type 'using System.Runtime.InteropServices; public static class XI { [DllImport("XInput1_4.dll")] static extern uint XInputGetState(uint i, byte[] s); public static string Say(uint i) { var s = new byte[16]; uint a = XInputGetState(i, s); return a + ": " + System.BitConverter.ToString(s); } }'
-"nothing there says $([XI]::Say(0))"; set_pad 0 @{ there = 1; b = 0x1000; lt = 7; lx = -2 }; "and one says $([XI]::Say(0))"; set_pad 0 @{ there = 0; b = 0; lt = 0; lx = 0 }
-function through($who, $open, $before = $false) {
-  "=== $who$(if ($before) { ', plugged in before' })"; if ($before) { set_pad 0 @{ there = 1 } }; & $open "http://127.0.0.1:8765/pads.html?$who"; Start-Sleep 7; "  $(said)"
-  set_pad 0 @{ there = 1 }; Start-Sleep 4; "  plugged in: $(said)"
-  set_pad 0 @{ b = 0x1000 }; Start-Sleep -Milliseconds 300; "  A down: $(said)"; set_pad 0 @{ b = 0 }; "  A up: $(said)"
-  foreach ($n in $bits.Keys) { set_pad 0 @{ b = $bits[$n] }; Start-Sleep -Milliseconds 120; $x1 = said; set_pad 0 @{ b = 0 }; Start-Sleep -Milliseconds 60; $null = said; "  ${n}: $x1" }
-  foreach ($n in 'lt', 'rt') { foreach ($v in 20, 128, 255) { set_pad 0 @{ $n = $v }; Start-Sleep -Milliseconds 120; "  $n $v`: $(said)" }; set_pad 0 @{ $n = 0 }; $null = said }
-  foreach ($n in 'lx', 'ly', 'rx', 'ry') { foreach ($v in 32767, -32768, 8000) { set_pad 0 @{ $n = $v }; Start-Sleep -Milliseconds 120; "  $n $v`: $(said)" }; set_pad 0 @{ $n = 0 }; $null = said }
-  $all = @(); foreach ($k in 1..20) { $t = [Diagnostics.Stopwatch]::StartNew(); $had = @(Get-Content $log).Count; set_pad 0 @{ b = $(if ($k % 2) { 0x1000 } else { 0 }) }; while (@(Get-Content $log).Count -le $had -and $t.ElapsedMilliseconds -lt 1000) { }; $all += $t.ElapsedMilliseconds; Start-Sleep -Milliseconds 37 }; $null = said; "  from the button to the server: median $(($all | Sort-Object)[10]) ms, at most $(($all | Measure-Object -Maximum).Maximum)"
-  $names = if ($who -eq 'ours') { 'hemo' } else { 'firefox' }; $cost = { (Get-Process $names -ErrorAction SilentlyContinue | ForEach-Object { $_.TotalProcessorTime.TotalMilliseconds } | Measure-Object -Sum).Sum }
-  $a = & $cost; Start-Sleep 5; "  looking costs $([int]((& $cost) - $a)) ms of the processor in 5 s"
-  set_pad 1 @{ there = 1 }; Start-Sleep 4; set_pad 1 @{ b = 0x8000 }; Start-Sleep -Milliseconds 200; "  a second one: $(said)"; set_pad 0 @{ there = 0 }; Start-Sleep 4; "  the first unplugged: $(said)"
-  hands key ctrl+t wait 1500; set_pad 1 @{ b = 0x4000 }; "  with another tab in front: $(said)"; $a = & $cost; Start-Sleep 5; "  and costs $([int]((& $cost) - $a)) ms in 5 s"; hands key ctrl+w wait 1200; "  back: $(said)"
-  set_pad 1 @{ there = 0; b = 0 }; Start-Sleep 4; "  the second unplugged: $(said)"
+$src = (Get-Content .github\probe\way.cs -Raw).Replace('if (session == IntPtr.Zero) session =', 'if (session == IntPtr.Zero || Fresh) { if (session != IntPtr.Zero) WinHttpCloseHandle(session); session =').Replace('null, null, 0);', 'null, null, 0); if (Wait > 0) { bool set = WinHttpSetTimeouts(session, Wait, Wait, Wait, Wait); } }').Replace('static IntPtr session;', 'static IntPtr session; public static bool Fresh; public static int Wait; [DllImport("winhttp")] static extern bool WinHttpCloseHandle(IntPtr h); [DllImport("winhttp")] static extern bool WinHttpSetTimeouts(IntPtr h, int a, int b, int c, int d);')
+Add-Type -TypeDefinition $src
+$log = "$PWD\out\proxy.txt"; '' | Set-Content $log -Encoding ascii
+$proxy = Start-Process python "`"$PWD\.github\probe\proxy.py`" `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2
+@'
+import http.server
+bad = 'function FindProxyForURL(url, host) { return host.startsWithX("a") }'
+old = 'function FindProxyForURL(url, host) { if (isPlainHostName(host) || dnsDomainIs(host, ".corp.test")) return "DIRECT"; if (shExpMatch(host, "*.socks.test")) return "SOCKS 127.0.0.1:1080"; if (shExpMatch(host, "*.tls.test")) return "HTTPS 127.0.0.1:3130; PROXY 127.0.0.1:3128"; if (host == "none.test") return ""; if (host == "all.test") return "DIRECT; PROXY 127.0.0.1:3128"; return url.substring(0, 6) == "https:" ? "PROXY 127.0.0.1:3129; PROXY 127.0.0.1:3128; DIRECT" : "PROXY 127.0.0.1:3128" }'
+dns = 'function FindProxyForURL(url, host) { return isInNet(dnsResolve(host), "10.0.0.0", "255.0.0.0") ? "DIRECT" : "PROXY 127.0.0.1:3128" }'
+two = 'function FindProxyForURL(url, host) { return "PROXY 127.0.0.1:3128" }'
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(s):
+        t = {'/bad.pac': bad, '/old.pac': old, '/dns.pac': dns, '/two.pac': two, '/wpad.dat': two}.get(s.path); open(r'out\asked.txt', 'a').write('%s %s from %s\n' % (s.server.server_port, s.path, s.headers.get('User-Agent')))
+        s.send_response(200 if t else 404); s.send_header('Content-Type', 'application/x-ns-proxy-autoconfig'); s.end_headers(); s.wfile.write((t or '').encode())
+    def log_message(s, *a): pass
+import threading
+threading.Thread(target=lambda: http.server.ThreadingHTTPServer(('127.0.0.1', 80), H).serve_forever(), daemon=True).start()
+http.server.ThreadingHTTPServer(('127.0.0.1', 8770), H).serve_forever()
+'@ | Set-Content out\pacs.py -Encoding ascii
+$more = Start-Process python "`"$PWD\out\pacs.py`"" -PassThru -WindowStyle Hidden; Start-Sleep 2
+$old = 'http://127.0.0.1:8770/old.pac'
+"--- one session for all"; foreach ($u in 'http://a.test/', 'https://a.test/', 'http://b.test/', 'http://x.corp.test/', 'http://intranet/', 'http://x.socks.test/', 'https://x.tls.test/', 'http://none.test/', 'http://all.test/', 'http://a.test/') { [Way]::For($u, $old) }
+[Way]::Fresh = $true
+"--- a new session each time"; foreach ($u in 'http://c.test/', 'https://c.test/', 'http://d.test/', 'http://e.test/', 'http://f.test/') { [Way]::For($u, $old) }
+"--- a script with a mistake: $([Way]::For('http://a.test/', 'http://127.0.0.1:8770/bad.pac')); again $([Way]::For('http://b.test/', 'http://127.0.0.1:8770/bad.pac'))"
+"--- none there: $([Way]::For('http://a.test/', 'http://127.0.0.1:8770/nothing.pac')); again $([Way]::For('http://b.test/', 'http://127.0.0.1:8770/nothing.pac'))"
+"--- nobody listens: $([Way]::For('http://a.test/', 'http://127.0.0.1:9/a.pac')); again $([Way]::For('http://b.test/', 'http://127.0.0.1:9/a.pac'))"
+"--- nobody answers: $([Way]::For('http://a.test/', 'http://203.0.113.7/a.pac')); again $([Way]::For('http://b.test/', 'http://203.0.113.7/a.pac'))"
+[Way]::Wait = 3000
+"--- the same with 3 s to wait at the most: $([Way]::For('http://a.test/', 'http://203.0.113.8/a.pac')); again $([Way]::For('http://b.test/', 'http://203.0.113.8/a.pac'))"
+"--- a script that looks up names: $([Way]::For('http://nobody.test/', 'http://127.0.0.1:8770/dns.pac')); $([Way]::For('http://example.com/', 'http://127.0.0.1:8770/dns.pac'))"
+[Way]::Wait = 0
+"--- a file: $(Set-Content C:\Users\Public\a.pac 'function FindProxyForURL(url, host) { return "PROXY file.test:1" }' -Encoding ascii; [Way]::For('http://a.test/', 'file:///C:/Users/Public/a.pac'))"
+"--- looked for in the network: $([Way]::For('http://a.test/', $null)); again $([Way]::For('http://b.test/', $null))"
+$ours = "$PWD\hemo.exe"; $zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($zip) {
+  & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; "ours: $(& $ours --version)"
+  $K = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
+  function none { foreach ($n in 'ProxyServer', 'ProxyOverride', 'AutoConfigURL') { Remove-ItemProperty $K $n -ErrorAction SilentlyContinue }; Set-ItemProperty $K ProxyEnable 0; $null = [Way]::Set(1, '', '', '') }
+  function log_from { $script:from = @(Get-Content $log).Count }
+  function log_since { (@(Get-Content $log) | Select-Object -Skip $from | Where-Object { $_ -notmatch 'gvt1|google|microsoft|windowsupdate' } | Sort-Object -Unique) -join '; ' }
+  function ask($what, $url) { log_from; $t = Get-Date; $said = (& $ours --session firm open $url 2>&1 | Out-String).Trim() -replace '\s+', ' '; "  $what`: $($said.Substring(0, [Math]::Min(330, $said.Length))) [$([int]((Get-Date) - $t).TotalMilliseconds) ms; by way of: $(log_since)]" }
+  "--- a company whose script chooses the proxy: nobody gets out but by that"
+  none; ask 'before the firewall' 'https://example.com/'; & $ours --session firm quit | Out-Null
+  $null = New-NetFirewallRule -DisplayName 'Nobody gets out' -Direction Outbound -Program $ours -Action Block -Profile Any; Start-Sleep 2
+  ask 'nothing is set' 'https://example.com/'; & $ours --session firm quit | Out-Null
+  $null = [Way]::Set(5, '', '', $old); "set: $([Way]::Says())"
+  ask 'the first page' 'https://example.com/'; ask 'http has another one' 'http://neverssl.com/'; ask 'https again' 'https://www.iana.org/'; ask 'not for the script to say' 'http://127.0.0.1:8770/old.pac'
+  ask 'the script says directly' 'http://x.corp.test/'; ask 'first one over TLS, then one we can speak to' 'http://x.tls.test/'
+  $null = [Way]::Set(5, '', '', 'http://127.0.0.1:8770/two.pac'); Start-Sleep 4; ask 'another script, and the browser goes on running' 'https://www.gnu.org/'
+  $null = [Way]::Set(5, '', '', 'http://127.0.0.1:8770/bad.pac'); Start-Sleep 4; ask 'a script with a mistake' 'https://www.debian.org/'
+  $null = [Way]::Set(5, '', '', 'http://127.0.0.1:9/a.pac'); Start-Sleep 4; ask 'nobody listens where it should be' 'https://www.kernel.org/'
+  $null = [Way]::Set(7, '127.0.0.1:3129', '', $old); Start-Sleep 4; ask 'a script and a proxy by name' 'http://neverssl.com/'
+  & $ours --session firm quit | Out-Null
+  "--- a window with four tabs that begin at once"
+  Add-Type -AssemblyName System.Drawing, System.Windows.Forms; Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms; [Hands]::Sharp()
+  $null = [Way]::Set(5, '', '', $old); log_from; $w = Start-Process $ours 'https://example.com/ https://example.org/ https://example.net/ https://www.iana.org/' -PassThru -NoNewWindow; Start-Sleep 9; "  title: $([Hands]::Title()), by way of: $(log_since)"; [Hands]::Shot("$PWD\out\by-script.png"); Get-Process hemo | Stop-Process -Force; Start-Sleep 1
+  "--- the network names the script"
+  Add-Content "$env:SystemRoot\System32\drivers\etc\hosts" "`r`n127.0.0.1 wpad"; ipconfig /flushdns | Out-Null; $null = [Way]::Set(9, '', '', ''); "set: $([Way]::Says())"
+  Restart-Service WinHttpAutoProxySvc -Force -ErrorAction SilentlyContinue; "by a.example: $([Way]::For('http://a.example/', $null))"; "asked: $((Get-Content out\asked.txt | Select-Object -Last 3) -join '; ')"
+  ask 'the first page' 'https://example.com/'; ask 'another one' 'https://www.iana.org/'; & $ours --session firm quit | Out-Null
+  Remove-NetFirewallRule -DisplayName 'Nobody gets out'; none
 }
-$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1
-if ($zip) { & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; through 'ours' { param($url) Start-Process .\hemo.exe $url; Start-Sleep 4; [Hands]::Restore() }; Get-Process hemo | Stop-Process -Force }
-# Chrome asks Windows.Gaming.Input today, which knows nothing of ours. Firefox asks XInput.
-if ($env:ONLY -ne 'ours') { mkdir ff -Force | Out-Null; 'user_pref("browser.aboutwelcome.enabled", false); user_pref("datareporting.policy.dataSubmissionEnabled", false); user_pref("browser.shell.checkDefaultBrowser", false);' | Set-Content ff\user.js -Encoding ascii
-  through 'firefox' { param($url) Start-Process "$env:ProgramFiles\Mozilla Firefox\firefox.exe" "-no-remote -profile $PWD\ff $url"; Start-Sleep 6 } $true; Get-Process firefox | Stop-Process -Force }
-Stop-Process $server -Force
-exit 0
+Stop-Process $proxy, $more -Force; exit 0

@@ -1,5 +1,5 @@
 # The window of the browser is in some state (put away, covered, on the whole screen, with a sheet or a question open, only a private one is there), and somebody clicks a link in another program: is its page there, in front, and does it move?
-$env:ONLY = 'ours'
+$env:ONLY = 'edge'
 mkdir out -Force | Out-Null
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms
 Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Builds the browser and packs it for others: as an archive for ~/.local or /usr/local, and as an AppImage, one file that runs as it is.
 Both run on any Linux with glibc 2.34, from 2021, or later, and are for the processor that this runs on: x86-64 or arm64. On a Mac it makes
-Hemoglobin.app in a zip, for that version of macOS and later, and on Windows two zips with hemo.exe, for processors of Intel and AMD and for arm64.
+Hemoglobin.app in a zip, for that version of macOS and later, and on Windows a zip with hemo.exe.
 
     tools/pack.py [FOLDER]
 
@@ -52,10 +52,10 @@ def runtime():
     return data
 
 
-def trained(folder, cpu):
+def trained(folder):
     """The options for a build with a profile. Without one the program does the same, only slower."""
     # What runs all the time on Windows is what does so on Linux.
-    name = f'hemo-{"linux" if WINDOWS else platform.system()}-{cpu}.profdata.xz'.lower()
+    name = 'hemo-linux-x86_64.profdata.xz' if WINDOWS else f'hemo-{platform.system()}-{CPU}.profdata.xz'.lower()
     if not PROFILES.get(name):
         return []
     here = int(re.search(r'version (\d+)', subprocess.run(['clang', '--version'], check=True, capture_output=True, text=True).stdout)[1])
@@ -73,13 +73,12 @@ def trained(folder, cpu):
     return ['--pgo', f'use={folder / "profile"}']
 
 
-def built(folder, cpu=CPU):
+def built(folder):
     """A release build. That for Linux has its relocations unpacked, as only glibc 2.36 and later can read them otherwise, and has in it what
     it needs of libgcc, as that is from GCC 12. Its constants stay where they are used: the loop of the interpreter has no registers for them."""
     hemo = folder / ('hemo.exe' if WINDOWS else 'hemo')
     clang = clang_for_windows(folder) if WINDOWS else clang_for_all(folder)
-    for_arm = ['--target', 'aarch64-pc-windows-msvc'] if WINDOWS and cpu == 'aarch64' else []
-    build = subprocess.Popen(['blood', 'build', 'hemo.main', *for_arm, '--lto', 'thin', *trained(folder, cpu), '-o', hemo], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=HERE, env={**os.environ, 'BLOOD_CC': str(clang)})
+    build = subprocess.Popen(['blood', 'build', 'hemo.main', '--lto', 'thin', *trained(folder), '-o', hemo], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=HERE, env={**os.environ, 'BLOOD_CC': str(clang)})
     said = b''
     for line in build.stdout:
         sys.stdout.buffer.write(line)
@@ -263,8 +262,8 @@ def box(name, value=b'', inner=(), is_text=False):
     return struct.pack('<HHH', 6 + len(out), len(value) // 2 if is_text else len(value), is_text) + out
 
 
-def dress(hemo, draws):
-    """Gives the program for Windows its icon, which `draws` can draw here, and a name for lists of programs."""
+def dress(hemo):
+    """Gives the program for Windows its icon, and a name for lists of programs."""
     import ctypes
     from ctypes import c_void_p, c_uint16, c_uint32
     kernel = ctypes.WinDLL('kernel32')
@@ -274,7 +273,7 @@ def dress(hemo, draws):
     kernel.EndUpdateResourceW.argtypes = [c_void_p, c_uint32]
     version = re.search(r'VERSION: str = "(.+)"', (HERE / 'browser.blood').read_text(encoding='utf-8'))[1]
     sizes = [16, 20, 24, 32, 40, 48, 64, 256]
-    pictures = [drawn(draws, size) for size in sizes]
+    pictures = [drawn(hemo, size) for size in sizes]
     icons, group, about, any_language, english = 3, 14, 16, 0, 0x409
     entries = b''.join(struct.pack('<BBBBHHIH', size % 256, size % 256, 0, 0, 1, 32, len(png), i + 1) for i, (size, png) in enumerate(zip(sizes, pictures)))
     a, b, c = map(int, version.split('.'))
@@ -328,16 +327,13 @@ def main():
         print(f'{archive}: {archive.stat().st_size / 1e6:.1f} MB')
         return
     if WINDOWS:
-        with tempfile.TemporaryDirectory() as folder:
-            for cpu in 'x86_64', 'aarch64':
-                place, archive = pathlib.Path(folder, cpu), out / f'hemoglobin-windows-{cpu}.zip'
-                place.mkdir()
-                hemo = built(place, cpu)
-                dress(hemo, pathlib.Path(folder, 'x86_64', 'hemo.exe'))
-                with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as packed:
-                    for file in hemo, HERE / 'packaging/remove.ps1', *(HERE / name for _, name in LICENCES):
-                        packed.writestr(zipfile.ZipInfo(file.name), file.read_bytes(), zipfile.ZIP_DEFLATED, 9)
-                print(f'{archive}: {archive.stat().st_size / 1e6:.1f} MB')
+        archive = out / 'hemoglobin-windows-x86_64.zip'
+        with tempfile.TemporaryDirectory() as folder, zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as packed:
+            hemo = built(pathlib.Path(folder))
+            dress(hemo)
+            for file in hemo, HERE / 'packaging/remove.ps1', *(HERE / name for _, name in LICENCES):
+                packed.writestr(zipfile.ZipInfo(file.name), file.read_bytes(), zipfile.ZIP_DEFLATED, 9)
+        print(f'{archive}: {archive.stat().st_size / 1e6:.1f} MB')
         return
     archive, image = out / f'hemoglobin-linux-{CPU}.tar.gz', out / f'Hemoglobin-{CPU}.AppImage'
     head = runtime()

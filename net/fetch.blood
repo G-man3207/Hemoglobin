@@ -271,7 +271,7 @@ priv fn Net.ask(n: Net, mut h: Hand, mut q: Quest, plain: Option<Relation> = .No
     if !said.is_empty() { sent.push(("Authorization", said.clone())) }
     let plain = if word is .Change { .. } { Option<Relation>.None } else { plain }
     if plain.is_some() { h.trying_until = std.sys.Clock.now() + 3 * SECOND }
-    let (conn, a) = n.exchange(mut h, q, from.space, sent, knows && !is_named) catch {
+    let (conn, a) = n.exchange(mut h, q, from.space, sent) catch {
         Error.Aborted => fail .Aborted
         Error.Failed(why) => {
             h.trying_until = FOREVER
@@ -288,20 +288,6 @@ priv fn Net.ask(n: Net, mut h: Hand, mut q: Quest, plain: Option<Relation> = .No
         }
     }
     h.trying_until = FOREVER
-    if knows && !is_named && a.status == 401 {
-        match move try n.sign_in(mut h, q, from.space, sent, header(a.headers, "www-authenticate") ?? "", conn.space) {
-            .Ok(.Some((c, b))) => {
-                n.hang_up(move conn)
-                conn = move c
-                a = b
-            }
-            .Ok(.None) => {}
-            .Err(why) => {
-                n.hang_up(move conn)
-                fail why
-            }
-        }
-    }
     while knows && a.status == 401 && header(a.headers, "www-authenticate") is .Some(asked) {
         if move std.mem.replace(mut named, .None) is .Some((name, password)) { n.set_login(q.to.origin(), name, password) } else if is_named { break }
         let given = if is_named { Result<Word, Error>.Ok(.Go) } else { try n.show(mut h, q, HOLD_LOGIN, .Login(Told.of(q, a, protocol_of(conn)))) }
@@ -427,8 +413,8 @@ priv fn Net.get_consent(n: Net, mut h: Hand, q: Quest) needs { Outside } fails {
     result?
 }
 
-/// Sends a request and reads the start of the answer. `knows`: whether the server may know who this is, also by the connection.
-priv fn Net.exchange(n: Net, mut h: Hand, q: Quest, from: Space, sent: [(str, str)], knows: bool = false) -> (Conn, Answer) from {}
+/// Sends a request and reads the start of the answer.
+priv fn Net.exchange(n: Net, mut h: Hand, q: Quest, from: Space, sent: [(str, str)]) -> (Conn, Answer) from {}
     needs { Outside } fails { Error } {
     n.ask_script(q.to)
     let repeatable = q.may_repeat()
@@ -439,7 +425,7 @@ priv fn Net.exchange(n: Net, mut h: Hand, q: Quest, from: Space, sent: [(str, st
         // Servers close idle connections after a few seconds. What must not arrive twice only goes
         // over one that was in use just now.
         let age: u64 = if fresh { 0 } else if repeatable { 60 * SECOND } else { 2 * SECOND }
-        let c = match move n.best_conn(q, from, age, knows) {
+        let c = match move n.join_trunk(n.destination(q.to), from, false) {
             .Some(c) => c
             .None => match move n.idle_conn(q.to, from, age) {
                 .Some(c) => {
@@ -461,7 +447,7 @@ priv fn Net.exchange(n: Net, mut h: Hand, q: Quest, from: Space, sent: [(str, st
             } else {
                 let head = n.head_of(h.tab, c.forward, q.method, q.to, sent)
                 c.send(n, mut h, head.view_of())?
-                lost = c.send_load(n, mut h, q.body, q.asks)?
+                lost = c.send_load(n, mut h, q)?
             }
         }
         // That server waits for the rest.
@@ -473,15 +459,10 @@ priv fn Net.exchange(n: Net, mut h: Hand, q: Quest, from: Space, sent: [(str, st
         let answer = if sending is .Err(.Aborted) { Result<Answer, Error>.Err(.Aborted) } else { try c.answer(n, mut h, if q.asks { q.body.len() } else { 0 }) }
         match answer {
             .Ok(a) => {
-                if a.status == 407 && c.forward is .Some(p) {
-                    let (p, asked) = (p.clone(), header(a.headers, "proxy-authenticate") ?? "")
-                    let by_windows = n.hears_windows(p, asked) || n.way_at(p.gate()) != ""
-                    if by_windows || takes_names(asked) {
-                        n.hang_up(move c)
-                        if by_windows && move n.sign_in_there(mut h, p, q, from, sent)? is .Some(x) { return x }
-                        h.proxy_asking = p.gate()
-                        fail .Failed("The proxy ${h.proxy_asking} $WANTS_LOGIN")
-                    }
+                if c.forward is .Some(p) && asks_for_basic(a) {
+                    h.proxy_asking = p.gate()
+                    n.hang_up(move c)
+                    fail .Failed("The proxy ${h.proxy_asking} $WANTS_LOGIN")
                 }
                 h.steps.came = wall_ms()
                 return (c, a)
@@ -506,23 +487,17 @@ priv fn Net.exchange(n: Net, mut h: Hand, q: Quest, from: Space, sent: [(str, st
     }
 }
 
-/// The connection on which this user is signed in already, if the server may know them, or else one for many requests.
-priv fn Net.best_conn(n: Net, q: Quest, from: Space, age: u64, knows: bool) -> Option<Conn> from {} needs { Outside } {
-    if knows && move n.idle_conn(q.to, from, age, signed_by(q.who.user)) is .Some(c) { return .Some(c) }
-    n.join_trunk(n.destination(q.to), from, false)
-}
-
-/// Sends the body. Answers why a file in it can't be read, if that is so. `asks`: the page wants to know how that gets on.
-fn Conn.send_load(mut c: Conn, n: Net, mut h: Hand, load: Load, asks: bool) -> Option<Error> needs { Outside } fails { Error } {
-    let (at, size) = (0u64, load.len())
+/// Sends the body. Answers why a file in it can't be read, if that is so.
+priv fn Conn.send_load(mut c: Conn, n: Net, mut h: Hand, q: Quest) -> Option<Error> needs { Outside } fails { Error } {
+    let (at, size) = (0u64, q.body.len())
     while at < size {
-        let (piece, done) = (load.piece(at, 1024 * 1024) catch { why => return .Some(why) }, 0u64)
+        let (piece, done) = (q.body.piece(at, 1024 * 1024) catch { why => return .Some(why) }, 0u64)
         while done < piece.len() {
             // Whoever shows on a slow line how much has left wants small steps.
             let end = std.num.min(done + 64 * 1024, piece.len())
             c.send(n, mut h, piece[done..end])?
             done = end
-            if asks { n.say_sent(mut h, at + done, size)? }
+            if q.asks { n.say_sent(mut h, at + done, size)? }
         }
         at += piece.len()
     }
@@ -732,6 +707,7 @@ priv fn Net.deliver(n: Net, mut h: Hand, q: Quest, mut r: Reply, mut e: Entry) n
         if r.keep.is_some() {
             if kept.len() + piece.len() <= MAX_STORED { kept.push_bytes(piece) } else {
                 r.keep = .None
+                kept = []
                 if q.purpose is .Script { n.not_kept(h.key) }
             }
         }

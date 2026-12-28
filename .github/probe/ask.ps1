@@ -1,41 +1,50 @@
-# How often the picture of a song is in the display that Windows has for media: fifteen times alone, and fifteen times right after a sound without one.
-$env:ONLY = 'long'
+# What the live scanning of Windows Defender costs, which every user has and GitHub's machines have not: a page of 300 small files, fetched, and from the disk after a new start, and the first start of a program that is new here. Ours beside Chrome.
+$env:ONLY = 'on'
 mkdir out -Force | Out-Null
-Add-Type -AssemblyName System.Drawing, System.Windows.Forms, UIAutomationClient, UIAutomationTypes, System.Runtime.WindowsRuntime
+Add-Type -AssemblyName System.Drawing, System.Windows.Forms
 Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
-[Hands]::Sharp(); function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }; function title($what) { "$what`: $([Hands]::Title())" }
-. .github\probe\more.ps1
-$server = Start-Process python ".github\probe\serve.py `"$PWD\out\said.txt`"" -PassThru -WindowStyle Hidden; Start-Sleep 2
-$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; & .\hemo.exe --version
-Start-Process .\hemo.exe 'about:blank'; Start-Sleep 6; [Hands]::Restore(); hands wait 500
-function look($ms) { $s = session; if (-not $s) { return "nothing after $ms" }; $p = await ($s.TryGetMediaPropertiesAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties, Windows.Media.Control, ContentType = WindowsRuntime]); "'$($p.Title)' $(if ($p.Thumbnail) { 'there' } else { 'none' })" }
-# ONLY=long: twelve times what the trial of the whole window does before its song: the buttons of the display, the keys for media, and the computer going to sleep. Where the picture
-# is missing: does it come with a pause, with other words, with another picture?
-if ($env:ONLY -eq 'long') {
-  Add-Type 'using System; using System.Runtime.InteropServices; public static class Spot { [DllImport("user32", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(string kind, string title); [DllImport("user32")] public static extern bool PostMessageW(IntPtr w, uint what, IntPtr a, IntPtr b); }'
-  function power($what) { $null = [Spot]::PostMessageW([Spot]::FindWindowW('Hemoglobin', $null), 0x218, [IntPtr]$what, [IntPtr]::Zero); hands wait 900 }
-  $link = (New-Object -ComObject WScript.Shell).CreateShortcut("$([Environment]::GetFolderPath('Programs'))\Hemoglobin.lnk"); $link.TargetPath = "$PWD\hemo.exe"; $link.Save(); hands wait 3000
-  foreach ($i in 1..12) {
-    hands key ctrl+l wait 300 type 'http://127.0.0.1:8765/song.html?plain' key enter wait 1500 click 300 400 wait 1300
-    $t = [Hands]::Title(); if ($i -le 2) { [Hands]::Shot("$PWD\out\plain-$i.png") }; $s = session; $first = [bool]$s; if ($s) { $null = await ($s.TryPauseAsync()) ([bool]); hands wait 800; $null = await ($s.TrySkipNextAsync()) ([bool]) }
-    hands wait 500 key '#B3' wait 800 key '#B0' wait 500 key '#B3' wait 800 key '#B3' wait 800; power 4; power 0x12; hands key '#B3' wait 800; power 4; power 0x12
-    hands key ctrl+t wait 500; hands key ctrl+shift+tab wait 500; hands key ctrl+w wait 1200
-    hands key ctrl+l wait 300 type 'http://127.0.0.1:8765/song.html' key enter wait 2500 click 160 440 wait 2500; $a = look; if ($i -le 2) { [Hands]::Shot("$PWD\out\song-$i.png") }; hands wait 3000; $b = look; $say = "$i`: $a, 3 s later $b; before it '$t', in the display $first; now '$([Hands]::Title())' in front of '$([Hands]::Front())'"
-    if ($b -match 'none') {
-      hands key '#B3' wait 1000; $say += "; paused $(look)"; hands key '#B3' wait 1000; $say += "; goes on $(look)"
-      hands key w wait 1500; $say += "; other words $(look)"; hands key p wait 1500; $say += "; another picture $(look)"
-    }
-    $say; hands key ctrl+t wait 500; hands key ctrl+shift+tab wait 500; hands key ctrl+w wait 700
+[Hands]::Sharp()
+$log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding ascii
+# Ours keeps only what came from the Internet, so the server has an address that looks like that.
+netsh interface ipv4 add address 'Loopback Pseudo-Interface 1' 93.184.216.34 255.255.255.255 store=active | Out-Null; Start-Sleep 3; "the server has 93.184.216.34: $([bool](Get-NetIPAddress -IPAddress 93.184.216.34 -ErrorAction SilentlyContinue))"
+$server = Start-Process node ".github\probe\serve300.js `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2
+$t = Get-Date; foreach ($i in 1..100) { try { $null = Invoke-WebRequest 'http://93.184.216.34:8766/' -UseBasicParsing -TimeoutSec 2; break } catch { Start-Sleep -Milliseconds 200 } }; "the server answers after $([int]((Get-Date) - $t).TotalMilliseconds) ms"
+$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe
+$chrome = "$env:ProgramFiles\Google\Chrome\Application\chrome.exe"; $url = 'http://93.184.216.34:8766/'
+function now { [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
+function count { @(Get-Content $log | Where-Object { $_ }).Count }
+function scanned { $d = Get-Process MsMpEng -ErrorAction SilentlyContinue; if ($d) { [int]$d.TotalProcessorTime.TotalMilliseconds } else { 0 } }
+# Starts it with this profile, waits until the page is there, and closes it as people do. Answers: ms from the start to there, ms of the page by itself, how many files were kept, ms of processor that Defender took.
+function load($who, $folder, $program = '.\hemo.exe') {
+  $had = count; $d = scanned; $t = now
+  if ($who -eq 'chrome') { $null = Start-Process $chrome "--no-first-run --no-default-browser-check --user-data-dir=$PWD\p\$folder $url" -PassThru } else { $null = Start-Process $program "--profile $folder $url" -PassThru }
+  foreach ($i in 1..1200) { if ((count) -gt $had) { break }; Start-Sleep -Milliseconds 50 }
+  if ((count) -le $had) {
+    "  NOTHING CAME of $who $folder in 60 s: '$([Hands]::Title())'" | Out-Host; [Hands]::Shot("$PWD\out\nothing-$who-$folder-$had.png")
+    Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^(hemo|chrome|node)' } | ForEach-Object { "    $($_.ProcessId) $($_.Name) $([int]($_.UserModeTime / 10000)) ms $($_.CommandLine)" } | Select-Object -First 12 | Out-Host
+    Get-Process chrome, hemo -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1; return [pscustomobject]@{ all = 60000; page = 60000; kept = 0; scan = 0 }
   }
-} else {
-foreach ($before in $false, $true) {
-  $all = @()
-  foreach ($i in 1..15) {
-    if ($before) { hands key ctrl+t wait 500 type 'http://127.0.0.1:8765/song.html?plain' key enter wait 1200 click 300 400 wait 1300 key ctrl+w wait 700 }
-    hands key ctrl+t wait 500 type 'http://127.0.0.1:8765/song.html' key enter wait 1200 click 300 400 wait 1500; $a = look 1500; hands wait 1500; $b = look 3000; $all += "$a | $b"; hands key ctrl+w wait 700
+  $said = @(Get-Content $log | Where-Object { $_ })[-1]; $at = [long]($said -split ' ')[0]; $x = ($said -split ' ', 2)[1] | ConvertFrom-Json; Start-Sleep 3
+  Get-Process chrome, hemo -ErrorAction SilentlyContinue | Where-Object MainWindowHandle -ne 0 | ForEach-Object { $null = $_.CloseMainWindow() }; Start-Sleep 3; Get-Process chrome, hemo -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep 1
+  [pscustomobject]@{ all = $at - $t; page = $x.page; kept = $x.kept; scan = (scanned) - $d }
+}
+function median($all) { $s = @($all | Sort-Object); $s[[int][math]::Floor($s.Count / 2)] }
+function rounds($name) {
+  "=== $name"
+  foreach ($who in 'ours', 'chrome') {
+    $first = @(); $second = @(); $third = @()
+    foreach ($k in 1..3) { $f = "$name$who$k"; $first += load $who $f; $second += load $who $f; $third += load $who $f }
+    foreach ($x in @('fetched, with an empty profile', $first), @('from the disk after a new start', $second), @('and once more', $third)) { "  {0,-7} {1,-32} page {2,5} ms, from the start {3,5} ms, Defender {4,5} ms, kept {5}   ({6})" -f $who, $x[0], (median $x[1].page), (median $x[1].all), (median $x[1].scan), (median $x[1].kept), (($x[1] | ForEach-Object { $_.page }) -join ' ') }
   }
-  "$(if ($before) { 'after a sound without one' } else { 'alone' }): $(($all | Group-Object | Sort-Object Count -Descending | ForEach-Object { "$($_.Count) times $($_.Name)" }) -join '; ')"
 }
-}
-Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; Stop-Process $server -Force
+function fresh($name) { foreach ($k in 1..2) { mkdir "C:\$name$k" -Force | Out-Null; $bytes = [IO.File]::ReadAllBytes("$PWD\hemo.exe"); $more = New-Object byte[] 16; (New-Object Random).NextBytes($more); [IO.File]::WriteAllBytes("C:\$name$k\hemo.exe", $bytes + $more); $x = load 'ours' "fresh$name$k" "C:\$name$k\hemo.exe"; $y = load 'ours' "fresh$name$k" "C:\$name$k\hemo.exe"; "  a program that is new here, $name $k`: page after $($x.all) ms, Defender $($x.scan) ms; the second time $($y.all) ms" } }
+function state { $s = Get-MpComputerStatus; "Defender: live $($s.RealTimeProtectionEnabled), on access $($s.OnAccessProtectionEnabled), downloads $($s.IoavProtectionEnabled), behaviour $($s.BehaviorMonitorEnabled); exclusions: $((Get-MpPreference).ExclusionPath -join ', ')" }
+state; $null = load 'ours' 'warm'; $null = load 'chrome' 'warmc'
+if ($env:ONLY -ne 'on') { rounds 'off'; fresh 'off' }
+Remove-MpPreference -ExclusionPath (Get-MpPreference).ExclusionPath -ErrorAction SilentlyContinue
+try { Set-MpPreference -DisableRealtimeMonitoring $false -DisableIOAVProtection $false -DisableBehaviorMonitoring $false -DisableScriptScanning $false -ErrorAction Stop } catch { "it says: $_" }
+foreach ($i in 1..30) { if ((Get-MpComputerStatus).RealTimeProtectionEnabled) { break }; Start-Sleep 2 }; Start-Sleep 5; state
+$null = load 'ours' 'warm2'; $null = load 'chrome' 'warmc2'
+rounds 'on'; fresh 'on'
+Stop-Process $server -Force -ErrorAction SilentlyContinue
 exit 0

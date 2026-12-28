@@ -35,8 +35,9 @@ pub struct Net {
     priv orders: std.sync.Channel<Order>
     /// With the key of the page.
     priv answers: std.sync.Channel<(u64, page.In)>
-    /// For files: `Net.file`.
+    /// For the disk: `Net.file`. It has a lock of its own, so nobody waits for it who needs nothing from there.
     priv filings: std.sync.Channel<Stored>
+    priv boxes: std.sync.Shared<std.sync.Mutex<Boxes>>
     priv waker: std.sys.Waker
     priv agent: str
     /// `en-US,en;q=0.9`
@@ -266,7 +267,7 @@ pub fn Net.new(move waker: std.sys.Waker, user_agent: str, languages: [str]) -> 
     }
     Net {
         state: std.sync.Shared.new_mutex(State { jobs: Vec.new_linear(), idle: Vec.new_linear(), trunks: Vec.new_linear(), whole: Set.new(), single: Set.new(), doubted: Map.new(), let_in: Map.new(), by_own_name: Map.new(), lent: Map.new() }),
-        orders: std.sync.Channel.new(0), answers: std.sync.Channel.new(MAX_ANSWERS), filings: std.sync.Channel.new(0), waker: move waker,
+        orders: std.sync.Channel.new(0), answers: std.sync.Channel.new(MAX_ANSWERS), filings: std.sync.Channel.new(0), boxes: std.sync.Shared.new_mutex(Boxes {}), waker: move waker,
         agent: user_agent.clone(), languages: move accept,
     }
 }
@@ -347,7 +348,9 @@ priv fn Working.join(move w: Working) needs { std.tasks.Tasks } {
 pub fn Net.stop(n: Net) { let _ = n.orders.try_send(.Stop) }
 
 pub fn Net.close(move n: Net) needs { Outside } {
-    let Net { state, orders, answers, filings, waker, .. } = move n
+    let Net { state, orders, answers, filings, boxes, waker, .. } = move n
+    std.sync.Shared.with_mutex(boxes, { mut b => b.close() })
+    std.sync.Shared.release_mutex(move boxes)
     std.sync.Shared.release_mutex_with(move state, { move s =>
         let State { jobs, idle, trunks, roots, .. } = move s
         for j in move jobs { j.release() }
@@ -694,7 +697,12 @@ pub fn Net.forget_answers(n: Net) needs { std.sys.Fs } {
         s.cache = Cache { folder: s.cache.folder.clone() }
         s.cache.folder.clone()
     })
-    for e in if folder == "" { [] } else { std.sys.Fs.list(folder) ?? [] } { std.sys.Fs.remove("$folder/${e.name}") ?? () }
+    let others = std.sync.Shared.with_mutex(n.boxes, { mut b =>
+        b.be_in(folder)
+        b.clear()
+        std.mem.take(mut b.others)
+    })
+    for name in others { std.sys.Fs.remove("$folder/$name") ?? () }
 }
 
 /// Keeps answers in this folder, too, and has those that are there. Nobody else may look into it.
@@ -721,8 +729,10 @@ fn Net.clear_site(n: Net, q: Quest, a: Answer, owner: str, top: str) -> bool nee
         s.cache.drop_origin(owner, origin)
         s.cache.folder.clone()
     })
-    let start = files_of(owner, origin)
-    for e in if folder == "" { [] } else { std.sys.Fs.list(folder) ?? [] } { if e.name.starts_with(start) { std.sys.Fs.remove("$folder/${e.name}") ?? () } }
+    std.sync.Shared.with_mutex(n.boxes, { mut b =>
+        b.be_in(folder)
+        b.drop_origin(key_of(owner, origin))
+    })
     true
 }
 
@@ -1058,19 +1068,21 @@ fn Net.allow_http(n: Net, host: str) needs { std.sys.Clock } {
 
 fn Net.remembered(n: Net, owner: str, address: str, sent: [(str, str)]) -> Option<Stored> { std.sync.Shared.with_mutex(n.state, { mut s => s.cache.find(owner, address, sent) }) }
 
-/// The same from a file if it must be.
+/// The same from the disk if it must be.
 fn Net.stored(n: Net, owner: str, address: str, sent: [(str, str)]) -> Option<Stored> needs { std.sys.Fs, std.sys.Clock } {
     if n.remembered(owner, address, sent) is .Some(s) { return .Some(s) }
     let folder = std.sync.Shared.with_mutex(n.state, { mut s => if s.cache.place(owner, address).is_some() { "" } else { s.cache.folder.clone() } })
     if folder == "" { return .None }
-    // Nobody else waits for the disk.
-    let (x, is_old) = read_stored(folder, owner, address, wall_seconds()) ?? return .None
+    let (bytes, is_old) = std.sync.Shared.with_mutex(n.boxes, { mut b =>
+        b.be_in(folder)
+        b.find(key_of(owner, address))
+    }) ?? return .None
+    let x = read_stored(bytes.view_of(), owner, address) ?? return .None
     if is_old { n.store(move x) } else { std.sync.Shared.with_mutex(n.state, { mut s => s.cache.put(x.clone()) }) }
     n.remembered(owner, address, sent)
 }
 
-/// Keeps an answer, and has it written into a file if it lasts. No request waits for that: Windows Defender looks into each file that is written, which
-/// takes it 28 ms for 8 KB of a script.
+/// Keeps an answer, and has it written to the disk if it lasts. No request waits for that.
 fn Net.store(n: Net, move x: Stored) {
     let bytes = x.body.len()
     let is_filed = x.lasts() && bytes <= MAX_STORED
@@ -1083,22 +1095,24 @@ fn Net.store(n: Net, move x: Stored) {
     }) { let _ = n.filings.try_send(move x) }
 }
 
-/// Writes one into its file, unless somebody wants it gone since.
+/// Writes one, unless somebody wants it gone since.
 fn Net.file(n: Net, x: Stored) needs { std.sys.Fs } {
-    let (folder, is_full) = std.sync.Shared.with_mutex(n.state, { mut s =>
-        if s.cache.place(x.owner, x.url).is_none() { return ("", false) }
-        s.cache.filed += x.body.len()
-        let is_full = s.cache.filed >= MAX_FILED / 8
-        if is_full { s.cache.filed = 0 }
-        (s.cache.folder.clone(), is_full)
-    })
-    if folder != "" { write_stored(folder, x) }
+    let (folder, key) = (std.sync.Shared.with_mutex(n.state, { mut s => if s.cache.place(x.owner, x.url).is_none() { "" } else { s.cache.folder.clone() } }), key_of(x.owner, x.url))
+    if folder != "" {
+        let out: buf<u8> = std.buf.new<u8>()
+        x.pack(mut out)
+        let others = std.sync.Shared.with_mutex(n.boxes, { mut b =>
+            b.be_in(folder)
+            b.put(key, key_of(x.owner, origin_in(x.url)), out.view_of())
+            std.mem.take(mut b.others)
+        })
+        for name in others { std.sys.Fs.remove("$folder/$name") ?? () }
+    }
     let is_gone = std.sync.Shared.with_mutex(n.state, { mut s =>
         s.cache.to_file = s.cache.to_file.saturating_sub(x.body.len())
         s.cache.place(x.owner, x.url).is_none()
     })
-    if folder != "" && is_gone { std.sys.Fs.remove("$folder/${file_of(x.owner, x.url)}") ?? () }
-    if is_full { tidy_stored(folder) }
+    if folder != "" && is_gone { std.sync.Shared.with_mutex(n.boxes, { mut b => b.drop(key) }) }
 }
 
 fn Net.forget_stored(n: Net, owner: str, address: str) needs { std.sys.Fs } {
@@ -1106,7 +1120,12 @@ fn Net.forget_stored(n: Net, owner: str, address: str) needs { std.sys.Fs } {
         s.cache.drop(owner, address)
         s.cache.folder.clone()
     })
-    if folder != "" { std.sys.Fs.remove("$folder/${file_of(owner, address)}") ?? () }
+    if folder != "" {
+        std.sync.Shared.with_mutex(n.boxes, { mut b =>
+            b.be_in(folder)
+            b.drop(key_of(owner, address))
+        })
+    }
 }
 
 fn Net.known_consent(n: Net, q: Quest, now: i64) -> Option<Consent> {

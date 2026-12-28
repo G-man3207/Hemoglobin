@@ -8,7 +8,7 @@ You are on a page, and something about it is wrong. Tell Claude Code or Codex to
 
 Without a window the same program works for agents and scripts alone. It tests web apps, runs Playwright and Puppeteer suites, and reads websites. Pages come as short text, and every command says what it changed.
 
-Nothing in it comes from another browser. The HTML and CSS engines, layout, fonts, painting, JavaScript, WebAssembly, the video decoders, the network code and the window are our own, in one program of 31 MB that needs nothing but the C library.
+Nothing in it comes from another browser. The HTML and CSS engines, layout, fonts, painting, JavaScript, WebAssembly, the video decoders, the network code and the window are our own, in one program of 33 MB that needs nothing but the C library.
 
 **It is young.** Many sites work, some don't, and nobody has audited its security. Don't do your banking in it yet.
 
@@ -59,14 +59,16 @@ Say "Fill in that form behind my window, and show it to me when I have to sign."
 
 | | Hemoglobin | Chrome 158 |
 |---|---:|---:|
-| The program on the disk | 31 MB | 481 MB |
-| Start, read a page, end | 90 ms | 403 ms |
-| Memory with one page open | 49 MB | 333 MB |
-| Read a website of 597 pages in 4 tabs | 13.7 s | 31.6 s |
-| Most memory for that | 822 MB | 1,672 MB |
-| Speedometer 3.1, more is better | 13.8 | 19.7 |
+| The program on the disk | 33 MB | 481 MB |
+| Start, read a page, end | 78 ms | 362 ms |
+| Memory with one page open | 42 MB | 334 MB |
+| Read a website of 597 pages in 4 tabs | 11.7 s | 28.6 s |
+| Most memory for that | 770 MB | 1,680 MB |
+| Speedometer 3.1, more is better | 16.8 | 24.4 |
 
-Both ran without a window, driven by Puppeteer, one after the other on the same machine of GitHub: version 0.5.0, the middle one of three runs. `bench/browsers.mjs` does the same on yours. Chrome is ahead where scripts compute for long, since we have no JIT.
+Both ran without a window, driven by Puppeteer, one after the other on the same machine of GitHub: version 0.6.0, the middle of three runs for each number. `bench/browsers.mjs` does the same on yours. Chrome is ahead where scripts compute for long, since we have no JIT.
+
+We also visited 100 websites in turns, each with a new profile and all of its ads. The one in the middle shows its first content after 275 ms and is loaded after 1.03 seconds, and in Chrome 159 after 326 ms and 1.04 seconds.
 
 Twelve news sites in tabs of a window, each with a yes to its question about cookies, take 2.6 GB of memory and 55 seconds of processor time here, where ads are left out from the start, and 4.6 GB and 251 seconds in Chrome 159. With all their ads they take 7.5 GB and 190 seconds here, so then Chrome needs less memory.
 

@@ -13,6 +13,8 @@ struct Trunk {
     host: str
     space: Space
     unused: bool = true
+    /// Zero while a request is on its way or waiting to go out.
+    idle_since: u64 = 0
     /// Until its thread takes it. Nobody waits for an answer on it before that: those who wait hold threads, and there may be none left for it.
     conn: Option<Conn>
     /// Requests that its thread doesn't know yet.
@@ -72,9 +74,8 @@ const WINDOW: i64 = 1024 * 1024
 const WHOLE_WINDOW: i64 = 16 * WINDOW
 /// The server hears after so much that there is room again. No more than this waits here to go out.
 const ROOM: u64 = 256 * 1024
-/// How long a trunk stays without requests, and how many there may be: each is a thread.
+/// How long a trunk stays without requests if nobody needs its place.
 const TRUNK_TIME: u64 = 60 * SECOND
-const MAX_TRUNKS: u64 = 24
 /// A trunk on which nothing came for so long may be lost: routers forget connections, and nobody says so. Before a new request it is asked, and
 /// also now and then while someone waits for something. Who doesn't answer in time is gone.
 const DOUBT: u64 = 10 * SECOND
@@ -83,9 +84,26 @@ const ECHO_TIME: u64 = 8 * SECOND
 /// Behind a long body the question itself takes as long as a slow line needs for all that our system has taken already.
 const SLOW_ECHO_TIME: u64 = 90 * SECOND
 
-/// Whether a new connection to `to` may become a trunk.
-fn Net.has_trunk_room(n: Net, to: str) -> bool {
-    std.sync.Shared.with_mutex(n.state, { mut s => s.trunks.len_linear() < MAX_TRUNKS && !s.single.contains(to) })
+/// The place to add a trunk, or that of the one idle longest. Leave a second for requests that come together.
+priv fn State.trunk_place(s: State, to: str, now: u64) -> Option<u64> {
+    if s.single.contains(to) { return .None }
+    let trunks = s.trunks.view_linear()
+    if trunks.len() < s.max_trunks { return .Some(trunks.len()) }
+    let oldest = now
+    let place: Option<u64> = .None
+    for i in 0..trunks.len() {
+        let since = trunks[i].idle_since
+        if since != 0 && since < oldest && now - since >= SECOND && trunks[i].to != to {
+            oldest = since
+            place = .Some(i)
+        }
+    }
+    place
+}
+
+fn Net.has_trunk_room(n: Net, to: str) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    std.sync.Shared.with_mutex(n.state, { mut s => s.trunk_place(to, now).is_some() })
 }
 
 fn State.trunk(s: State, key: u64) -> Option<u64> {
@@ -136,18 +154,27 @@ fn Net.join_trunk(n: Net, to: str, from: Space, fresh: bool) -> Option<Conn> {
 /// Makes a trunk of a connection that speaks HTTP/2, unless somebody was quicker.
 fn Net.lay_trunk(n: Net, move c: Conn, host: str, caller: u64) needs { Outside } {
     let job = Job { key: std.sync.next_unique_id(), tab: 0, id: 0, work: .Some(.Carry), host: "", lasting: true, size: 0 }
-    let left: Option<Conn> = std.sync.Shared.with_mutex(n.state, { mut s =>
+    let now = std.sys.Clock.now()
+    let left: Option<Trunk> = std.sync.Shared.with_mutex(n.state, { mut s =>
         // Whoever laid it must not be called off by the arrival of its own connection.
         if s.job(caller) is .Some(i) { s.jobs[i].dialing = .None }
-        if s.trunk_to(c.to, c.space).is_some() {
-            job.release()
-            return .Some(c)
+        // Check again after TLS: someone else may have taken the last place or put a request on it.
+        let place = s.trunk_place(c.to, now)
+        let duplicate = s.trunk_to(c.to, c.space).is_some()
+        let t = Trunk { key: job.key, to: c.to.clone(), host: host.clone(), space: c.space, conn: .Some(c), fresh: Vec.new_linear() }
+        if duplicate || place.is_none() { job.release(); return .Some(t) }
+        if !s.add(move job) { return .Some(t) }
+        if place is .Some(i) && i < s.trunks.len_linear() {
+            if s.job(s.trunks[i].key) is .Some(j) { s.jobs[j].stopped = true }
+            return .Some(std.mem.replace(mut s.trunks[i], move t))
         }
-        s.trunks.push_linear(Trunk { key: job.key, to: c.to.clone(), host: host.clone(), space: c.space, conn: .Some(c), fresh: Vec.new_linear() })
-        let _ = s.add(move job)
+        s.trunks.push_linear(move t)
         .None
     })
-    if move left is .Some(old) { old.close() }
+    if move left is .Some(old) {
+        if old.is_carried() { n.wake(old.key) }
+        old.close()
+    }
     n.schedule()
 }
 
@@ -165,6 +192,7 @@ fn Net.send_on(n: Net, job: u64, stream: std.sync.Shared<std.sync.Mutex<Stream>>
     let left: Option<Lane> = std.sync.Shared.with_mutex(n.state, { mut s =>
         let i = s.trunk(trunk) ?? return .Some(lane)
         s.trunks[i].unused = false
+        s.trunks[i].idle_since = 0
         s.trunks[i].fresh.push_linear(move lane)
         .None
     })
@@ -346,7 +374,11 @@ priv fn Traffic.run(mut t: Traffic, n: Net, mut h: Hand) needs { Outside } fails
         if got is .Bytes || clear && t.can_send() { continue }
         let idle = t.lanes.len_linear() == 0
         let now = std.sys.Clock.now()
-        if !idle { until = now + TRUNK_TIME } else if t.leaves { return }
+        if !idle { until = now + TRUNK_TIME } else if t.leaves { return } else {
+            std.sync.Shared.with_mutex(n.state, { mut s =>
+                if s.trunk(h.key) is .Some(i) && s.trunks[i].fresh.len_linear() == 0 && s.trunks[i].idle_since == 0 { s.trunks[i].idle_since = now }
+            })
+        }
         let due = if t.asked != 0 { t.asked + t.echo_time() } else if idle { until } else { now + LONG_DOUBT }
         let want = std.sys.Interest.of(.Readable)
         let late = t.conn.wait(n, mut h, if clear { want } else { want.with(.Writable) }, due)? is .Late

@@ -11,7 +11,7 @@
 - Actions go the way of a real mouse and keyboard. What a person couldn't click, because it is hidden, disabled or covered, is refused with the reason.
 - `--size 390x844@3 --touch` makes it a phone: pages are as wide as their `<meta name=viewport>` asks for, clicks are taps, and `drag` swipes. `resize` changes that later.
 - Lines with `!` say what went wrong meanwhile: errors in the console, failed requests with what the server said, those that got no answer yet, a lost focus, a page that scrolls sideways, dialogs, crashes. The exit status is 1 when a step failed.
-- `hemo audit` finds what the text can't show: things that are covered, out of reach, cut off, hard to read, too small, broken or without a name. `hemo resize 390x844 --touch then audit` does it for a phone.
+- `hemo audit` finds what the text can't show: things covered, out of reach, cut off, hard to read, too small, broken or without a name. It also checks for words missing from a button's name and limits on zoom. `hemo resize 390x844 --touch then audit` tries a phone.
 - `hemo styles e5` says why something looks as it does: its box, the CSS rules that apply to it, the strongest first, each with its file, line, layer and conditions, and what it inherits from what. `(lost)` stands behind what others decide, and typing errors and custom properties that nobody sets are named. `hemo styles e5 all` adds the computed values.
 
       e5 <button class="btn primary">

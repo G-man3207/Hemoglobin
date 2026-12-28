@@ -120,6 +120,10 @@ def patterns(words, shapes, calendar, clocks):
     ends = formats['intervalFormats']
     whole = re.sub('{.}', 'd', ends['intervalFormatFallback'])
     for i, pattern in enumerate((ends['d']['d'], ends['yMMMd']['y'], whole, ends['Hm']['H'])): words[f'dash{i}'] = dash(pattern)
+    # What only the second time has behind it: `9:07–15:30 Uhr`.
+    parts = split(ends['Hm']['H'])
+    letter, behind = parts[-1]
+    if not letter and sum(behind in text for letter, text in parts if not letter) == 1: words['dash3'] += ';' + plain(behind)
     words['join'] = plain(clocks['dateTimeFormats']['medium']).replace('{0}', '0').replace('{1}', '1')
     # Nothing where the pattern for the same fields says it already.
     for i, key in enumerate(('yMMMMEEEEd', 'yMMMMd', 'yMMMd')):

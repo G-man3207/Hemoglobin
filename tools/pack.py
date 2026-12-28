@@ -53,8 +53,7 @@ def runtime():
 
 def trained(folder):
     """The options for a build with a profile. Without one the program does the same, only slower."""
-    # What runs all the time on Windows is what does so on Linux.
-    name = 'hemo-linux-x86_64.profdata.xz' if WINDOWS else f'hemo-{platform.system()}-{CPU}.profdata.xz'.lower()
+    name = f'hemo-{platform.system()}-{CPU}.profdata.xz'.lower()
     if not PROFILES.get(name):
         return []
     here = int(re.search(r'version (\d+)', subprocess.run(['clang', '--version'], check=True, capture_output=True, text=True).stdout)[1])
@@ -78,10 +77,7 @@ def built(folder):
     hemo, options = folder / ('hemo.exe' if WINDOWS else 'hemo'), {}
     if not MAC and not WINDOWS:
         options['BLOOD_CC'] = str(clang_for_all(folder))
-    subprocess.run(['blood', 'build', 'hemo.main', '--symbols', '--lto', 'thin', *trained(folder), '-o', hemo], check=True, cwd=HERE, env={**os.environ, **options})
-    print([(x.name, x.stat().st_size) for x in folder.iterdir()], flush=True)
-    for x in folder.glob('*.pdb'): shutil.copy(x, HERE / 'out')
-    print(subprocess.run(f'llvm-readobj --sections {hemo} | grep Name:; llvm-nm {hemo} | head -5; llvm-nm {hemo} | wc -l'.replace(chr(92), '/'), shell=True, executable='bash' if not WINDOWS else None, capture_output=True, text=True), flush=True)
+    subprocess.run(['blood', 'build', 'hemo.main', '--lto', 'thin', *trained(folder), '-o', hemo], check=True, cwd=HERE, env={**os.environ, **options})
     return hemo
 
 

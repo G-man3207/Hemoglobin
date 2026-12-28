@@ -9,8 +9,8 @@ Chrome 159 has the data of 48.1.0. `language.blood` reads the table and says wha
 import collections, itertools, json, os, re, sys
 
 DIR = sys.argv[1]
-LANGUAGES = '''ar bg ca cs da de el es et fa fi fr he hi hr hu id is it ja ko lt lv ms nb nl nn no pl pt ro ru sk sl sr sv
-th tr uk vi zh'''.split()
+LANGUAGES = '''am ar bg bn ca cs da de el es et fa fi fil fr gu he hi hr hu id is it ja kn ko lt lv ml mr ms nb nl nn no pl pt ro ru sk sl sr sv
+sw ta te th tr uk ur vi zh'''.split()
 # In other letters, nobody's usual way to write, or the same as the language alone.
 LEFT_OUT = 'ca-ES-valencia el-polyton hi-Latn ms-Arab ms-Arab-BN zh-Latn sr-Cyrl zh-Hans'.split()
 CALENDARS = {'th': 'buddhist', 'fa': 'persian'}
@@ -26,9 +26,9 @@ ZONES = {'Europe_Central': 'Central European', 'Europe_Eastern': 'Eastern Europe
 EUROPEAN = {'Central European': 'CET/CEST', 'Eastern European': 'EET/EEST', 'Western European': 'WET/WEST'}
 # What things are called in each language, if that isn't as in English: all regions that `engine/js/display_names.blood` knows, and of the rest what pages
 # show most. Money also has the currencies of the places where a language is at home.
-SPOKEN = LANGUAGES + '''af am az be bn bs cy en eo eu ga gl gu hy ka kk km kn ku ky la lb lo mk ml mn mr mt my ne pa ps si so sq sw ta te ur uz yi yue zu fil
+SPOKEN = LANGUAGES + '''af az be bs cy en eo eu ga gl hy ka kk km ku ky la lb lo mk mn mt my ne pa ps si so sq uz yi yue zu
 en-US en-GB en-AU en-CA es-MX es-ES es-419 pt-BR pt-PT fr-CA fr-CH de-AT de-CH zh-Hans zh-Hant nl-BE ar-001 fa-AF'''.split()
-WRITTEN = 'Arab Cyrl Hans Hant Latn'.split()
+WRITTEN = 'Arab Cyrl Deva Hans Hant Latn'.split()
 MONEY = 'AUD CAD CHF CNY DKK EUR GBP JPY NOK PLN SEK USD'.split()
 LONG_UNITS = '''acre byte celsius centimeter degree fahrenheit foot gigabyte gram hectare inch kilobyte kilogram kilometer kilometer-per-hour liter megabyte
 meter meter-per-second mile mile-per-hour milliliter millimeter ounce percent pound terabyte'''.split()
@@ -210,7 +210,8 @@ def compact(formats, language):
     number: `3=0 tn;6=0 mn`."""
     out, last = [], None
     for power in range(3, 15):
-        forms = {k.split('-count-')[1]: v.replace("'", '') for k, v in formats.items() if k.startswith(str(10 ** power) + '-')}
+        # Swahili has another one for numbers below zero.
+        forms = {k.split('-count-')[1]: v.replace("'", '').split(';')[0] for k, v in formats.items() if k.startswith(str(10 ** power) + '-')}
         zeros = re.search('0+', forms['other'])[0]
         forms = {k: re.sub('0+', '0', v) for k, v in forms.items()}
         if forms['other'] == '0':
@@ -229,6 +230,8 @@ def main(tag, package, name):
     return next(v for k, v in x.items() if k != 'identity')
 
 parents = supplement('parentLocales')['parentLocales']['parentLocale']
+# `hu-Latn-HU` for `hu`.
+likely = supplement('likelySubtags')['likelySubtags']
 # Prices in money that ended lately, such as the Bulgarian lev, are still around.
 in_use = {code for region in supplement('currencyData')['currencyData']['region'].values() for entry in region
           for code, x in entry.items() if x.get('_to', '9') > '2023' and '_tender' not in x}
@@ -305,7 +308,7 @@ def called(tag):
     out['()'] = re.sub('[{}]', '', shape['localePattern']) + ';' + shape['localeSeparator'][3:-3]
     # Of the place that the tag names, or of all where the language is at home.
     paid = supplement('currencyData')['currencyData']['region']
-    homes = {tag.split('-')[-1]} if tag.split('-')[-1] in paid else {t.split('-')[-1] for t in tags if t.split('-')[0] == tag.split('-')[0]}
+    homes = {tag.split('-')[-1]} if tag.split('-')[-1] in paid else {t.split('-')[-1] for t in [*tags, likely[tag.split('-')[0]]] if t.split('-')[0] == tag.split('-')[0]}
     here = {code for t in homes for entry in paid.get(t, []) for code, x in entry.items() if '_to' not in x and '_tender' not in x}
     money = main(tag, 'numbers', 'currencies')['currencies']
     for c in sorted({*MONEY, *here}):

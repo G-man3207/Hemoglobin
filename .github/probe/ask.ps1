@@ -2,6 +2,15 @@
 mkdir out -Force | Out-Null
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms, UIAutomationClient, UIAutomationTypes
 Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
+Add-Type @"
+using System; using System.Runtime.InteropServices;
+public static class L {
+  [DllImport("user32", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(string k, string t); [DllImport("user32")] static extern bool SetForegroundWindow(IntPtr w); [DllImport("user32")] static extern bool ShowWindow(IntPtr w, int how); [DllImport("user32")] static extern void keybd_event(byte k, byte s, uint f, IntPtr m);
+  public static void Front(IntPtr w) { foreach (var k in new[] { "CASCADIA_HOSTING_WINDOW_CLASS", "ConsoleWindowClass" }) { var t = FindWindowW(k, null); if (t != IntPtr.Zero) ShowWindow(t, 6); } keybd_event(0x12, 0, 0, IntPtr.Zero); ShowWindow(w, 9); SetForegroundWindow(w); keybd_event(0x12, 0, 2, IntPtr.Zero); System.Threading.Thread.Sleep(600); }
+  [DllImport("user32")] static extern bool SetCursorPos(int x, int y); [DllImport("user32")] static extern void mouse_event(uint f, int x, int y, uint d, IntPtr m);
+  public static void Go(int x, int y) { SetCursorPos(x, y); mouse_event(1, 1, 0, 0, IntPtr.Zero); System.Threading.Thread.Sleep(15); mouse_event(1, -1, 0, 0, IntPtr.Zero); System.Threading.Thread.Sleep(15); } public static void Button(uint f) { mouse_event(f, 0, 0, 0, IntPtr.Zero); System.Threading.Thread.Sleep(30); }
+}
+"@
 [Hands]::Sharp(); $n = 0
 function shot($name) { $script:n++; [Hands]::Shot("$PWD\out\$('{0:00}' -f $script:n)-$name.png") }
 function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }
@@ -24,12 +33,12 @@ if ($env:ONLY -ne 'ours') {
   '=== Chrome'
   $c = 'C:\Program Files\Google\Chrome\Application\chrome.exe'; Add-Type -Name T -Namespace W -MemberDefinition '[DllImport("user32", CharSet = CharSet.Unicode)] public static extern int GetWindowTextW(System.IntPtr w, System.Text.StringBuilder t, int n); [DllImport("user32")] public static extern System.IntPtr GetForegroundWindow();'
   function front { $t = New-Object Text.StringBuilder 400; $null = [W.T]::GetWindowTextW([W.T]::GetForegroundWindow(), $t, 400); "$t" -replace [regex]::Escape($pc), 'NAME' -replace $pc.ToLower(), 'name' }
-  Start-Process $c '--no-first-run --no-default-browser-check --user-data-dir=C:\chrome-one about:blank'; Start-Sleep 8
+  Start-Process $c '--no-first-run --no-default-browser-check --user-data-dir=C:\chrome-one about:blank'; Start-Sleep 8; [L]::Front([L]::FindWindowW('Chrome_WidgetWin_1', $null))
   foreach ($x in 'S:\seite.html', "\\$pc\team\seite.html", "\\$pc\team\", "file://$pc/team/seite.html", "`"\\$pc\team\seite.html`"", 'C:\Users\Public\boese.html') { hands key ctrl+t wait 900 text $x key enter wait 2500; "  $($x.Replace($pc, 'NAME')): $(front)"; shot chrome }
   Get-Process chrome -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2
 }
 '=== ours: opened by the Explorer'
-foreach ($x in 'S:\seite.html', "\\$pc\team\seite.html") { Start-Process .\hemo.exe "--link `"$x`""; Start-Sleep 5; "  $($x.Replace($pc, 'NAME')): $(title)"; shot opened }
+foreach ($x in 'S:\seite.html', "\\$pc\team\seite.html") { Start-Process .\hemo.exe "--link `"$x`""; Start-Sleep 5; [L]::Front([L]::FindWindowW('Hemoglobin', $null)); "  $($x.Replace($pc, 'NAME')): $(title)"; shot opened }
 '=== from the address bar'
 foreach ($x in 'S:\seite.html', 'S:\', "\\$pc\team\seite.html", "\\$pc\team\", "\\$pc\team\sub", "file://$pc/team/seite.html", "`"\\$pc\team\seite.html`"", 'C:\Users\Public\boese.html') { hands key ctrl+t wait 500 text $x key enter wait 2000; "  $($x.Replace($pc, 'NAME')): $(title)"; shot bar }
 hands click 200 330 wait 2000; "  a link of that page there: $(title)"; shot link

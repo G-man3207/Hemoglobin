@@ -1,4 +1,5 @@
 # What Windows says of a script for proxies that names several ways, one after the other: the usual call, and the newer one that tells each of them, also DIRECT. With a build in
+$env:ONLY = 'crash'
 # next/: where ours and Edge go if nobody gets to the first one, how long that takes, and how long the next time.
 mkdir out -Force | Out-Null
 $src = (Get-Content .github\probe\way.cs -Raw); Add-Type -TypeDefinition $src
@@ -53,7 +54,7 @@ $web = Start-Process python '-m http.server 8765 --bind 127.0.0.1 --directory si
 $ErrorActionPreference = 'Continue'; Add-Type -AssemblyName System.Drawing, System.Windows.Forms; Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms; [Hands]::Sharp()
 $w = Start-Process .\hemo.exe 'http://refused.test:8765/a.html' -PassThru -RedirectStandardError out\window-says.txt; $null = $w.Handle; $t = [Diagnostics.Stopwatch]::StartNew()
 while ($t.Elapsed.TotalSeconds -lt 20 -and -not $w.HasExited -and [Hands]::Title() -notmatch 'by 3128') { Start-Sleep -Milliseconds 100 }; "the window, refused.test: '$([Hands]::Title())' after $([int]$t.Elapsed.TotalMilliseconds) ms$(if ($w.HasExited) { ", and it is GONE with $($w.ExitCode)" })"
-Get-Content out\window-says.txt | Select-Object -First 40 | ForEach-Object { "    $_" }; Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Application Error' } -MaxEvents 3 -ErrorAction SilentlyContinue | ForEach-Object { "    $($_.Message -replace '\s+', ' ')" }
+Get-Content out\window-says.txt | Select-Object -First 40 | ForEach-Object { "    $_" }; $pc = [regex]::Match((Get-Content out\window-says.txt -Raw), 'pc=(0x[0-9a-f]+)').Groups[1].Value; if ($pc) { python -m pip install -q pefile 2>&1 | Out-Null; "    $(python .github\probe\where.py $pc 2>&1)" }; Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Application Error' } -MaxEvents 3 -ErrorAction SilentlyContinue | ForEach-Object { "    $($_.Message -replace '\s+', ' ')" }
 Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1
 function log_from { $script:from = @(Get-Content $log).Count }
 function log_since { (@(Get-Content $log) | Select-Object -Skip $from | Where-Object { $_ -match 'test' } | Sort-Object -Unique) -join '; ' }

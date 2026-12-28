@@ -18,10 +18,9 @@ function shot($name) { $script:n++; [Hands]::Shot("$PWD\out\$('{0:00}' -f $scrip
 function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }
 $zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if ($zip) { & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; "ours: $(& .\hemo.exe --version), $((Get-CimInstance Win32_OperatingSystem).Caption)" }
 "`r`n127.0.0.1 krb.corp.test`r`n127.0.0.1 kdc.corp.test`r`n" | Add-Content "$env:SystemRoot\System32\drivers\etc\hosts"
-$java = @($env:JAVA_HOME_25_X64, $env:JAVA_HOME_21_X64) | Where-Object { $_ } | Select-Object -First 1; "java: $java"
-$env:JAVA_HOME = $java; & mvn -q -B dependency:copy-dependencies -f .github\probe\pom.xml "-DoutputDirectory=$PWD\lib" 2>&1 | Select-Object -Last 5; "libraries: $(@(Get-ChildItem lib -ErrorAction SilentlyContinue).Count)"
-Start-Process "$java\bin\java.exe" "-cp lib\* .github\probe\Firm.java $pw" -WindowStyle Hidden -RedirectStandardError out\java-errors.txt -RedirectStandardOutput out\java.txt
-foreach ($i in 1..60) { if (Test-Path out\firm.txt) { break }; Start-Sleep 1 }; "the firm: $(if (Test-Path out\firm.txt) { Get-Content out\firm.txt -Raw } else { "$(Get-Content out\java-errors.txt -Raw)" })"
+$built = & dotnet build .github\probe\firm.csproj -c Release -o firm --nologo -v q 2>&1 | Select-Object -Last 3; if (-not (Test-Path firm\firm.exe)) { "not built: $built" }
+Start-Process .\firm\firm.exe "out\firm.txt $pw" -WindowStyle Hidden -RedirectStandardError out\firm-errors.txt -RedirectStandardOutput out\firm-says.txt
+foreach ($i in 1..60) { if (Test-Path out\firm.txt) { break }; Start-Sleep 1 }; "the firm: $(if (Test-Path out\firm.txt) { Get-Content out\firm.txt -Raw } else { "$(Get-Content out\firm-errors.txt -Raw)" })"
 ksetup /addkdc CORP.TEST kdc.corp.test | Out-Null; ksetup /setrealmflags CORP.TEST tcpsupported | Out-Null; ksetup | ForEach-Object { "  $_" }
 function mark { $script:a = @(Get-Content out\firm.txt).Count }
 function tell { Start-Sleep -Milliseconds 400; Get-Content out\firm.txt | Select-Object -Skip $script:a | Select-Object -First 12 | ForEach-Object { "      $_" } }
@@ -43,6 +42,6 @@ if ($zip) {
   mark; go "$url/more"; "  another page: $([Hands]::Title())"; tell; gone
   Remove-Item $M -Recurse; mark; $r = [As]::Run('anna@CORP.TEST', $pw, $line, 0); "  not in the lists: $r"; Start-Sleep 5; [Hands]::Restore(); hands wait 500; "  $([Hands]::Title())"; tell; gone
 }
-"java: $((Get-Content out\java-errors.txt -Raw) -replace '(?s)^(.{0,1500}).*', '$1')"
-Get-Process java, hemo -ErrorAction SilentlyContinue | Stop-Process -Force
+"errors of the firm: $((Get-Content out\firm-errors.txt -Raw) -replace '(?s)^(.{0,1500}).*', '$1')"
+Get-Process firm, hemo -ErrorAction SilentlyContinue | Stop-Process -Force
 exit 0

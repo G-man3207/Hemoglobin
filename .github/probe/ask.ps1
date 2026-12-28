@@ -11,7 +11,8 @@ try { "  supported: $([Windows.Graphics.Capture.GraphicsCaptureSession, Windows.
 '=== the numbers of the interfaces'
 $k = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\Include' -Directory | Where-Object { Test-Path "$($_.FullName)\winrt\windows.graphics.capture.h" } | Sort-Object Name | Select-Object -Last 1
 "  $($k.Name)"
-foreach ($h in "$($k.FullName)\winrt\windows.graphics.capture.h", "$($k.FullName)\winrt\windows.graphics.capture.interop.h", "$($k.FullName)\winrt\windows.graphics.directx.direct3d11.interop.h", "$($k.FullName)\winrt\windows.graphics.directx.direct3d11.h", "$($k.FullName)\um\d3d11.h", "$($k.FullName)\um\shobjidl_core.h") {
+foreach ($name in 'windows.graphics.capture.h', 'windows.graphics.capture.interop.h', 'windows.graphics.directx.direct3d11.interop.h', 'windows.graphics.directx.direct3d11.h', 'd3d11.h', 'shobjidl_core.h') {
+  $h = Get-ChildItem $k.FullName -Recurse -Filter $name | Select-Object -First 1 -ExpandProperty FullName; if (-not $h) { "  no $name"; continue }
   $t = [IO.File]::ReadAllText($h); "--- $(Split-Path $h -Leaf)"
   foreach ($m in [regex]::Matches($t, '(?s)MIDL_INTERFACE\("([0-9a-fA-F-]+)"\)\s*(\w+) : public (\w+)\s*\{(.*?)\n\s*\};')) {
     $name = $m.Groups[2].Value

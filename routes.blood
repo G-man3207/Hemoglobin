@@ -9,7 +9,6 @@ struct Routes {
 }
 
 fn Routes.listen() -> Routes needs { Machine } {
-    // shortcut: keep assuming online on Windows until NotifyIpInterfaceChange can wake our poller.
     let fd = if std.os.target() is .Linux {
         // AF_NETLINK, SOCK_RAW, NETLINK_ROUTE. The first 12 bytes are sockaddr_nl: family, padding, pid, groups.
         let raw = std.os.Libc.socket(16, 3, 0) ?? return Routes {}
@@ -22,6 +21,8 @@ fn Routes.listen() -> Routes needs { Machine } {
     } else if std.os.target() is .MacOs {
         // PF_ROUTE, SOCK_RAW, all families.
         std.os.Libc.socket(17, 3, 0) ?? return Routes {}
+    } else if std.os.target() is .Windows {
+        return Routes { fd: new_worker(Win32.route_watcher()) ?? return Routes {}, offline: offline_now() ?? false }
     } else { return Routes {} }
     if (try std.sys.close_on_exec(fd)).is_err() || (try set_nonblocking(fd)).is_err() { std.sys.close_raw(fd); return Routes {} }
     Routes { fd, offline: offline_now() ?? false }
@@ -31,24 +32,62 @@ priv fn has_address(all: [std.sys.Ipv4Addr]) -> bool {
     all.any({ a => a.addr != 0 && a.addr >> 24 != 127 && a.addr >> 16 != 0xA9FE })
 }
 
-priv fn offline_now() -> Option<bool> needs { Machine } {
-    if std.os.target() is .Windows { return .None }
+fn offline_now() -> Option<bool> needs { net.Outside } {
+    // Addresses that nobody has, from RFC 5737 and RFC 3849.
+    let (four, six) = (std.sys.SocketAddr.v4(std.sys.Ipv4Addr { addr: 0xCB00_7101 }, 9), std.sys.SocketAddr.v6(std.sys.Ipv6Addr { hi: 0x2001_0DB8_0000_0000, lo: 1 }, 9))
+    // WSL, Hyper-V and other virtual machines have an address on Windows that never goes away, but there is no way out by that.
+    if std.os.target() is .Windows { return .Some(!has_way(four) && !has_way(six)) }
+    // This gives only IPv4.
     if has_address(std.sys.Net.local_addrs() ?? return .None) { return .Some(false) }
-    // local_addrs gives only IPv4. Connecting UDP to an IPv6 documentation address asks the OS for a route without sending anything.
-    let socket = std.sys.Net.socket(.V6, .Datagram) catch { std.sys.IoError { .. } => return .Some(true) }
+    .Some(!has_way(six))
+}
+
+/// Whether the system knows a way to there. Connecting a datagram socket asks for that, without sending anything.
+priv fn has_way(to: std.sys.SocketAddr) -> bool needs { net.Outside } {
+    let socket = std.sys.Net.socket(to.family(), .Datagram) catch { std.sys.IoError { .. } => return false }
+    let (place, size) = std.os.sockaddr_encode(to)
+    if std.os.target() is .Windows {
+        let found = std.os.with_win32_socket(socket.borrow(), { s => Win32.connect(s, place, size) == 0 }) ?? false
+        std.os.close_quiet(move socket)
+        return found
+    }
     let fd = std.os.into_raw(move socket)
-    let (to, size) = std.os.sockaddr_encode(std.sys.SocketAddr.v6(std.sys.Ipv6Addr { hi: 0x2001_0DB8_0000_0000, lo: 1 }, 9))
-    let offline = (try std.os.Libc.connect(fd, to, size)).is_err()
+    let found = (try std.os.Libc.connect(fd, place, size)).is_ok()
     std.sys.close_raw(fd)
-    .Some(offline)
+    found
+}
+
+/// Has Windows call `on_route` from now on. It does that in a thread of its own, so this one ends.
+@c_fn("hemo_watch_routes")
+priv fn watch_routes(socket: u64) -> u32 {
+    if !(std.os.target() is .Windows) { return 0 }
+    provide { std.Unsafe } { provide { Win32, Com, std.os.Libc } {
+        let (of_both_kinds, not_at_once, handle): (u64, u64, Vec<u64>) = (0, 0, [0])
+        if call_in("iphlpapi.dll", c"NotifyRouteChange2", [of_both_kinds, Win32.on_route().raw(), socket, not_at_once, at_words(handle)]) != 0 { std.sys.close_raw(socket.to_i32()) }
+        let _ = handle.len()
+    } }
+    0
+}
+
+/// A way came or went, or something about one is different now, such as how long it holds.
+@c_fn("hemo_on_route")
+priv fn on_route(socket: u64, _route: u64, what: u32) -> u32 {
+    if !(std.os.target() is .Windows) || what == 0 { return 0 }
+    provide { std.os.Libc } {
+        let end = std.os.from_raw(socket.to_i32())
+        let _ = try std.os.send_all(end, [1])
+        let _ = std.os.into_raw(move end)
+    }
+    0
 }
 
 /// One change of network can come in many pieces. The addresses after it settles are what count.
 fn Browser.hear_routes(mut b: Browser) needs { Machine } {
     b.routes.check_at = std.sys.Clock.now() + 500_000_000
-    let buf = [0u8; 64]
+    let news = std.bytes.Bytes.new()
     for _ in 0..32u32 {
-        match try std.os.Libc.read(b.routes.fd, mut buf) {
+        news.truncate(0)
+        match try read_more(b.routes.fd, mut news) {
             .Ok(n) if n > 0 => continue
             .Err(e) if e.code == std.os.EINTR || e.code == std.os.ENOBUFS => continue
             .Err(e) if e.code == std.os.EAGAIN => return

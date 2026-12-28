@@ -1,21 +1,49 @@
-# The clock of the computer jumps while ours and Edge are open, as on computers that also run Linux, or after a day in a bag: do timers, pictures, films and workers go on, and do pages see the new time? And do new pages open with it?
+# A tablet, or a laptop without its keyboard: does the keyboard of Windows come up when a finger taps into a field, in ours and in Edge, does it go again, and can one still see the field?
 mkdir out -Force | Out-Null
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms
 Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
 Add-Type @"
-using System; using System.Runtime.InteropServices;
-public static class Z { [DllImport("user32", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowW(string k, string t); [DllImport("user32")] static extern bool ShowWindow(IntPtr w, int how);
-  public static void Hide() { foreach (var k in new[] { "CASCADIA_HOSTING_WINDOW_CLASS", "ConsoleWindowClass" }) { var t = FindWindowW(k, null); if (t != IntPtr.Zero) ShowWindow(t, 6); } } }
+using System; using System.Collections.Generic; using System.Runtime.InteropServices; using System.Text; using System.Threading;
+public static class T {
+  [StructLayout(LayoutKind.Sequential)] public struct Box { public int l, t, r, b; }
+  [ComImport, Guid("5752238b-24f0-495a-82f1-2fd593056796"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)] interface IPane { [PreserveSig] int Advise(IntPtr w, IntPtr h, out int c); [PreserveSig] int AdviseWindow(IntPtr w, IntPtr h, out int c); [PreserveSig] int Unadvise(int c); [PreserveSig] int Location(out Box r); }
+  [DllImport("user32", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowW(string k, string t); [DllImport("user32")] static extern bool ShowWindow(IntPtr w, int how); [DllImport("user32")] static extern bool SetForegroundWindow(IntPtr w);
+  [DllImport("user32")] static extern bool InitializeTouchInjection(uint most, uint shows); [DllImport("user32", SetLastError = true)] static extern bool InjectTouchInput(uint count, byte[] all); [DllImport("user32")] static extern int GetSystemMetrics(int i); [DllImport("user32")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr c);
+  public static void Hide() { foreach (var k in new[] { "CASCADIA_HOSTING_WINDOW_CLASS", "ConsoleWindowClass" }) { var t = FindWindowW(k, null); if (t != IntPtr.Zero) ShowWindow(t, 6); } }
+  static IPane pane; static bool ready;
+  /// Where the keyboard on the screen is, or nothing.
+  public static string Where() { try { if (pane == null) pane = (IPane)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("d5120aa3-46ba-44c5-822d-ca8092c1fc72"))); Box r; int e = pane.Location(out r); return e != 0 ? "error " + e.ToString("x") : r.b == r.t ? "no keyboard" : "KEYBOARD at " + r.l + "," + r.t + " to " + r.r + "," + r.b; } catch (Exception e) { return e.Message; } }
+  public static string Kind() { return "touch " + GetSystemMetrics(94).ToString("x") + ", fingers " + GetSystemMetrics(95) + ", tablet mode " + (GetSystemMetrics(0x2003) == 0); }
+  /// A finger on this point of the screen.
+  public static string Tap(int x, int y) { SetThreadDpiAwarenessContext((IntPtr)(-4)); if (!ready) ready = InitializeTouchInjection(10, 1); var said = "";
+    for (int k = 0; k <= 4; k++) { var all = new byte[144]; Action<int, int> put = (at, v) => BitConverter.GetBytes(v).CopyTo(all, at); put(0, 2); put(12, k == 0 ? 0x10006 : k == 4 ? 0x40000 : 0x20006); put(32, x); put(36, y); put(100, 1); put(104, x - 2); put(108, y - 2); put(112, x + 2); put(116, y + 2); if (!InjectTouchInput(1, all)) said += " no finger: " + Marshal.GetLastWin32Error(); Thread.Sleep(16); } return said; }
+}
 "@
-[Hands]::Sharp(); $log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding utf8; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2; [Z]::Hide()
+[Hands]::Sharp(); function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }
+"$((Get-CimInstance Win32_OperatingSystem).Caption) $([Environment]::OSVersion.Version); $([T]::Kind())"; Get-Service TabletInputService, TextInputManagementService -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Name): $($_.Status), $($_.StartType)" }
+$k = 'HKCU:\Software\Microsoft\TabletTip\1.7'; if (!(Test-Path $k)) { New-Item $k -Force | Out-Null }; foreach ($v in @('EnableDesktopModeAutoInvoke', 1), @('TipbandDesiredVisibility', 1), @('TouchKeyboardTapInvoke', 2), @('DisableNewKeyboardExperience', 0)) { Set-ItemProperty $k $v[0] $v[1] -Type DWord }
+foreach ($s in 'TabletInputService', 'TextInputManagementService') { if (Get-Service $s -ErrorAction SilentlyContinue) { try { Set-Service $s -StartupType Manual -ErrorAction Stop; Start-Service $s -ErrorAction Stop; "$s runs" } catch { "$s`: $($_.Exception.Message)" } } }
+Get-Process TabTip, TextInputHost, ctfmon -ErrorAction SilentlyContinue | ForEach-Object { "runs: $($_.Name)" }
+Get-Process WWAHost, CloudExperienceHost*, UserOOBEBroker -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2
+$log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding utf8; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; foreach ($i in 1..40) { Start-Sleep -Milliseconds 500; try { if ((Invoke-WebRequest http://127.0.0.1:8765/tapped.html -UseBasicParsing -TimeoutSec 2).StatusCode -eq 200) { break } } catch {} }; [T]::Hide()
+# Once those questions are gone, Windows 11 opens the start menu.
+Start-Sleep 2; if ([Hands]::Front() -match 'CoreWindow') { hands key escape wait 1000 }; "in front: $([Hands]::Front())"
 $zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if ($zip) { & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; "ours: $(.\hemo.exe --version)" }
-Stop-Service w32time -ErrorAction SilentlyContinue; Get-Service vmictimesync -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Name): $($_.Status)"; Stop-Service $_ -Force -ErrorAction SilentlyContinue }
 $edge = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
-$watch = [Diagnostics.Stopwatch]::StartNew(); $real = Get-Date
-Start-Process $edge "--user-data-dir=$env:TEMP\settime --no-first-run --no-default-browser-check --window-position=0,0 --window-size=520,700 http://127.0.0.1:8765/settime.html?who=edge"; Start-Sleep 6; Start-Process .\hemo.exe 'http://127.0.0.1:8765/settime.html?who=ours'; Start-Sleep 8; [Z]::Hide()
-function mark($t) { Add-Content $log "### ---- $t; the computer says $((Get-Date).ToString('dd HH:mm:ss'))" -Encoding utf8 }
-mark 'before'; Start-Sleep 5
-foreach ($by in @('one hour back', -3600), @('three hours on', 10800), @('two days back', -172800), @('forty days on', 3456000)) { Set-Date -Adjust ([TimeSpan]::FromSeconds($by[1])) | Out-Null; mark $by[0]; Start-Sleep 9
-    & .\hemo.exe --session "s$($by[1])" --once open http://127.0.0.1:8765/settime.html?who=new then eval 'document.title + " " + new Date().toISOString()' 2>&1 | ForEach-Object { "  $($by[0]), a page without a window: $_" } }
-[Hands]::Shot("$PWD\out\1.png"); Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Set-Date ($real + $watch.Elapsed) | Out-Null; Start-Service w32time -ErrorAction SilentlyContinue
-Get-Content $log | Where-Object { $_ -match '^### (edge|ours|----)' }; Stop-Process $server -Force; exit 0
+function look($what, $name) { "  $what`: $([T]::Where())"; [Hands]::Shot("$PWD\out\$name.png") }
+foreach ($who in 'edge', 'ours') {
+    if ($who -eq 'ours' -and !$zip) { continue }
+    "=== $who"; [T]::Hide(); $url = "http://127.0.0.1:8765/tapped.html?who=$who"
+    if ($who -eq 'edge') { Start-Process $edge "--user-data-dir=$env:TEMP\tapped --no-first-run --no-default-browser-check --start-maximized $url" } else { Start-Process .\hemo.exe $url }
+    Start-Sleep 9; if ([Hands]::Front() -match 'CoreWindow') { hands key escape wait 1000 }; if ($who -eq 'ours') { hands key win+up wait 1500 }; [System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point 500, 400; hands key shift; [Hands]::Do(@('by', 3, 3, 'by', 3, 3)); Start-Sleep 1; $c = [System.Windows.Forms.Cursor]::Position
+    $m = [regex]::Matches((Get-Content $log -Raw), "$who`: mouse (-?\d+) (-?\d+) z (\d+) (\d+)") | Select-Object -Last 1; if (!$m) { "  no answer: $([Hands]::Front())"; [Hands]::Shot("$PWD\out\$who-lost.png"); continue }
+    $x0, $y0, $zx, $zy = 1..4 | ForEach-Object { [int]$m.Groups[$_].Value }; $x0 = $c.X - $x0; $y0 = $c.Y - $y0; "  the page begins at $x0 $y0"
+    function tap($x, $y) { $s = [T]::Tap($x0 + $x, $y0 + $y); if ($s) { "  $s" }; Start-Sleep 3 }
+    look 'before' "$who-0"; tap 170 80; look 'a finger in the field above' "$who-1"; hands key x wait 500; tap 170 200; look 'on the button' "$who-2"
+    tap 770 140; look 'in the field for numbers' "$who-3"; tap 770 200; look 'on words' "$who-4"; tap 170 140; look 'in the password' "$who-5"; tap 770 200; look 'on words' "$who-6"
+    tap 470 80; look 'in what is editable' "$who-7"; tap 770 200; look 'on words' "$who-8"; tap $zx $zy; look 'in the field below' "$who-9"; tap 770 200; look 'on words' "$who-10"
+    [T]::Tap(400, $(if ($who -eq 'edge') { $y0 - 20 } else { $y0 - 24 })) | Out-Null; Start-Sleep 3; look 'in the address bar' "$who-11"; tap 770 200; look 'on words' "$who-12"
+    hands click 500 400 wait 1500; look 'the mouse on nothing' "$who-13"
+    Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2; look 'closed' "$who-14"
+}
+Get-Content $log | Where-Object { $_ -match '^### \d' }; Stop-Process $server -Force; exit 0

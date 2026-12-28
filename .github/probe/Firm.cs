@@ -27,9 +27,14 @@ public class Firm : IRealmService, IRealmSettings, IPrincipalService, ITrustedRe
   public static async Task Main(string[] a) {
     log = a[0]; People["anna"] = a[1]; People[SITE] = "A long word for the site 1"; People["krbtgt"] = "A long word for the tickets 1";
     var options = new KdcServerOptions { DefaultRealm = REALM, IsDebug = true, Log = new Notes() }; Notes.To = Say; options.RealmLocator = r => new Firm { Configuration = options.Configuration };
-    options.Configuration.KdcDefaults.KdcTcpListenEndpoints.Clear(); options.Configuration.KdcDefaults.KdcTcpListenEndpoints.Add("127.0.0.1:88");
-    var kdc = new KdcServiceListener(options); _ = kdc.Start().ContinueWith(t => Say("KDC ends: " + t.Exception)); 
+    var server = new KdcServer(options); var kdc = new TcpListener(IPAddress.Loopback, 88); kdc.Start(); _ = Task.Run(async () => { while (true) { var c = await kdc.AcceptTcpClientAsync(); _ = Task.Run(() => Ticket(c, server)); } });
     var site = new TcpListener(IPAddress.Any, 8090); site.Start(); Say("listens"); while (true) { var c = await site.AcceptTcpClientAsync(); _ = Task.Run(() => Guest(c)); }
+  }
+  static bool All(Stream s, byte[] b) { for (int at = 0, k; at < b.Length; at += k) if ((k = s.Read(b, at, b.Length - at)) <= 0) return false; return true; }
+  // The listener of the package never answered Windows.
+  static async Task Ticket(TcpClient c, KdcServer kdc) {
+    try { using (c) { var s = c.GetStream(); while (true) { var n = new byte[4]; if (!All(s, n)) return; var m = new byte[n[0] << 24 | n[1] << 16 | n[2] << 8 | n[3]]; if (!All(s, m)) return; var r = (await kdc.ProcessMessage(m)).ToArray(); Say("KDC: " + m.Length + " bytes, answers " + r.Length); var o = new byte[r.Length + 4]; o[0] = (byte)(r.Length >> 24); o[1] = (byte)(r.Length >> 16); o[2] = (byte)(r.Length >> 8); o[3] = (byte)r.Length; r.CopyTo(o, 4); s.Write(o, 0, o.Length); } } }
+    catch (Exception e) { Say("KDC broken: " + e); }
   }
   static string Field(string head, string name) { foreach (var l in head.Split("\r\n")) if (l.StartsWith(name + ": ", StringComparison.OrdinalIgnoreCase)) return l.Substring(name.Length + 2); return ""; }
   static async Task Guest(TcpClient c) {

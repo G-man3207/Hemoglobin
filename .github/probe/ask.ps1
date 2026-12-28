@@ -1,62 +1,48 @@
-# Whether a list that scrolls and grows shows torn pictures: the old build (old/), the new one (next/) and Edge. The window is photographed as fast as that goes, only the ruler at its left, and each picture has to fit together.
-mkdir out, one, two -Force | Out-Null
+# Whether a website of a company gets a ticket of Kerberos from us, typed and by itself: Windows gets to know a realm without being in a domain (ksetup), and the browser runs with the tickets of anna (as runas /netonly does). curl of Windows and Edge beside it.
+mkdir out -Force | Out-Null
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms
 Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
 Add-Type @'
-using System; using System.Collections.Generic; using System.Runtime.InteropServices; using System.Threading;
-public static class Seams {
-  [DllImport("user32")] static extern IntPtr GetDC(IntPtr w); [DllImport("gdi32")] static extern IntPtr CreateCompatibleDC(IntPtr d); [DllImport("gdi32")] static extern IntPtr SelectObject(IntPtr d, IntPtr o);
-  [DllImport("gdi32")] static extern IntPtr CreateDIBSection(IntPtr d, int[] info, uint use, out IntPtr bits, IntPtr s, uint at); [DllImport("gdi32")] static extern bool BitBlt(IntPtr d, int x, int y, int w, int h, IntPtr s, int sx, int sy, uint how); [DllImport("gdi32")] static extern bool GdiFlush();
-  [DllImport("user32")] static extern bool SetCursorPos(int x, int y); [DllImport("user32")] static extern void mouse_event(uint f, int x, int y, int d, IntPtr m); [DllImport("winmm")] static extern uint timeBeginPeriod(uint ms); [DllImport("dwmapi")] static extern int DwmFlush();
-  public static int X, Y, H; static IntPtr screen, dc, bits; static int[] now;
-  static void Take(int x, int y, int w, int h) { if (dc == IntPtr.Zero) { timeBeginPeriod(1); screen = GetDC(IntPtr.Zero); dc = CreateCompatibleDC(screen); SelectObject(dc, CreateDIBSection(dc, new[] { 40, 1024, -768, 1 | 32 << 16, 0, 0, 0, 0, 0, 0 }, 0, out bits, IntPtr.Zero, 0)); now = new int[1024 * 768]; } BitBlt(dc, 0, 0, w, h, screen, x, y, 0xCC0020); GdiFlush(); Marshal.Copy(bits, now, 0, 1024 * h); }
-  static int B(int p) { return p & 255; } static int G(int p) { return p >> 8 & 255; } static int R(int p) { return p >> 16 & 255; }
-  static bool Ruler(int p) { return B(p) == 77 && G(p) >= 128 && G(p) < 132; }
-  /// Where the ruler is on the screen.
-  public static string Find() { Take(0, 0, 1024, 768); X = -1; int best = 100; for (int x = 0; x < 1000; x += 4) { int n = 0, top = -1, last = 0; for (int y = 0; y < 768; y++) if (Ruler(now[y * 1024 + x])) { n++; last = y; if (top < 0) top = y; } if (n > best) { best = n; X = x; Y = top; H = last - top + 1; break; } } if (X >= 0) X += 4; return X < 0 ? "no ruler" : X + "," + Y + " " + H + " high"; }
-  static List<int[]> all; static List<double> when;
-  static void Watch(object ms) { var w = System.Diagnostics.Stopwatch.StartNew(); int[] was = null; Shots = 0; while (w.ElapsedMilliseconds < (int)ms) { Take(X, Y, 72, H); Shots++; var p = new int[H * 3]; for (int y = 0; y < H; y++) { p[y * 3] = now[y * 1024 + 8]; p[y * 3 + 1] = now[y * 1024 + 32]; p[y * 3 + 2] = now[y * 1024 + 56]; } bool same = was != null; for (int i = 0; same && i < p.Length; i++) same = p[i] == was[i]; if (!same) { all.Add(p); when.Add(w.Elapsed.TotalMilliseconds); was = p; } } }
-  public static int Shots;
-  /// Looks for so many milliseconds while `does` goes on, and says what it saw.
-  public static string Look(int ms, Action does) {
-    all = new List<int[]>(); when = new List<double>(); var t = new Thread(Watch) { Priority = ThreadPriority.Highest }; t.Start(ms); does(); t.Join();
-    int torn = 0, holes = 0, back = 0, far = 0, moved = 0; string first = ""; double before = -1; double longest = 0;
-    for (int k = 0; k < all.Count; k++) {
-      var p = all[k]; bool bad = false, hole = false; string why = ""; double pos = -1;
-      for (int y = 0; y < H; y++) {
-        if (!Ruler(p[y * 3])) { hole = true; continue; }
-        int line = R(p[y * 3]) | G(p[y * 3]) - 128 << 8, row = R(p[y * 3 + 1]) | G(p[y * 3 + 1]) - 64 << 8, high = R(p[y * 3 + 2]) | G(p[y * 3 + 2]) << 8;
-        if (pos < 0 && y < 40) pos = row + line / (double)high;
-        if (y + 1 == H || !Ruler(p[y * 3 + 3])) continue;
-        int line2 = R(p[y * 3 + 3]) | G(p[y * 3 + 3]) - 128 << 8, row2 = R(p[y * 3 + 4]) | G(p[y * 3 + 4]) - 64 << 8;
-        if (row2 == row ? line2 != line + 1 : row2 != row + 1 || line2 != 0 || line != high - 1) { if (!bad) why = "at " + y + " of " + H + ": row " + row + " line " + line + " of " + high + ", then row " + row2 + " line " + line2; bad = true; }
-      }
-      if (bad) { torn++; if (first == "") first = why; } if (hole) holes++;
-      if (before >= 0 && pos >= 0) { if (pos < before - 0.004) { back++; far = Math.Max(far, (int)((before - pos) * 400)); } if (pos != before) moved++; }
-      if (k > 0) longest = Math.Max(longest, when[k] - when[k - 1]); if (pos >= 0) before = pos;
-    }
-    return string.Format("{0} different pictures of {1} looks, {2} torn, {3} with a hole, {4} steps back (the largest about {5} px), the longest stand {6:0} ms, from row {7:0.0} to {8:0.0}{9}", all.Count, Shots, torn, holes, back, far, longest, Row(0), Row(all.Count - 1), first == "" ? "" : "; " + first);
-  }
-  static double Row(int k) { if (all.Count == 0) return 0; var p = all[k]; for (int y = 0; y < H; y++) if (Ruler(p[y * 3])) return (R(p[y * 3 + 1]) | G(p[y * 3 + 1]) - 64 << 8) + (R(p[y * 3]) | G(p[y * 3]) - 128 << 8) / 400.0; return -1; }
-  public static void Wheel(int times, int each, int pause) { SetCursorPos(X + 300, Y + H / 2); for (int i = 0; i < times; i++) { mouse_event(0x800, 0, 0, each, IntPtr.Zero); Thread.Sleep(pause); } }
-  public static string ByWheel(int times, int each, int pause) { return Look(times * pause + 1500, () => Wheel(times, each, pause)); }
+using System; using System.ComponentModel; using System.Runtime.InteropServices;
+public static class As {
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct Start { public int size; public string a, desktop, title; public int x, y, w, h, cx, cy, fill, flags; public short show, more; public IntPtr b, i, o, e; }
+  [StructLayout(LayoutKind.Sequential)] struct Made { public IntPtr process, thread; public int id, tid; }
+  [DllImport("advapi32", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool CreateProcessWithLogonW(string user, string domain, string password, int how, string program, string line, int flags, IntPtr env, string folder, ref Start s, out Made m);
+  [DllImport("kernel32")] static extern uint WaitForSingleObject(IntPtr h, uint ms);
+  /// Runs a program here, whose word to others is that of this user: LOGON_NETCREDENTIALS_ONLY.
+  public static string Run(string user, string password, string line, int ms) { var s = new Start(); s.size = Marshal.SizeOf(typeof(Start)); Made m; if (!CreateProcessWithLogonW(user, null, password, 2, null, line, 0, IntPtr.Zero, Environment.CurrentDirectory, ref s, out m)) return new Win32Exception(Marshal.GetLastWin32Error()).Message; if (ms > 0) WaitForSingleObject(m.process, (uint)ms); return "runs"; }
 }
 '@
-[Hands]::Sharp()
-$log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding utf8
-$server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2
-$url = 'http://127.0.0.1:8765/seams.html'
-foreach ($x in @('one', 'old'), @('two', 'next')) { $zip = Get-ChildItem $x[1] -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if ($zip) { & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C $x[0] hemo.exe; "$($x[0]) ($($x[1])/): $(& ".\$($x[0])\hemo.exe" --version)" } }
-"$((Get-CimInstance Win32_Processor | Select-Object -First 1).Name) x $env:NUMBER_OF_PROCESSORS"
-function rounds($who, $has_fingers) {
-  Start-Sleep 1; "$who`: the ruler $([Seams]::Find())"; [Hands]::Shot("$PWD\out\$($who -replace '\W', '-').png"); if ([Seams]::X -lt 0) { return }
-  "$who, wheel slowly: $([Seams]::ByWheel(25, -120, 100))"; Start-Sleep 1; "$who, wheel fast: $([Seams]::ByWheel(80, -120, 20))"; Start-Sleep 1
-  "$who, a touchpad: $([Seams]::ByWheel(150, -40, 12))"; Start-Sleep 1; "$who, back up: $([Seams]::ByWheel(60, 120, 25))"; Start-Sleep 1
-  if ($has_fingers) { "$who, a finger: $([Seams]::Look(6000, [Action]{ foreach ($i in 1..6) { [Hands]::Do(@('fingers', 1, 300, 440, 300, 110)); Start-Sleep -Milliseconds 440 } }))" }
+[Environment]::CurrentDirectory = "$PWD"; [Hands]::Sharp(); $n = 0; $pw = 'Secret-12345'
+function shot($name) { $script:n++; [Hands]::Shot("$PWD\out\$('{0:00}' -f $script:n)-$name.png") }
+function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }
+$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if ($zip) { & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; "ours: $(& .\hemo.exe --version), $((Get-CimInstance Win32_OperatingSystem).Caption)" }
+"`r`n127.0.0.1 krb.corp.test`r`n127.0.0.1 kdc.corp.test`r`n" | Add-Content "$env:SystemRoot\System32\drivers\etc\hosts"
+$java = @($env:JAVA_HOME_25_X64, $env:JAVA_HOME_21_X64) | Where-Object { $_ } | Select-Object -First 1; "java: $java"
+$env:JAVA_HOME = $java; & mvn -q -B dependency:copy-dependencies -f .github\probe\pom.xml "-DoutputDirectory=$PWD\lib" 2>&1 | Select-Object -Last 5; "libraries: $(@(Get-ChildItem lib -ErrorAction SilentlyContinue).Count)"
+Start-Process "$java\bin\java.exe" "-cp lib\* .github\probe\Firm.java $pw" -WindowStyle Hidden -RedirectStandardError out\java-errors.txt -RedirectStandardOutput out\java.txt
+foreach ($i in 1..60) { if (Test-Path out\firm.txt) { break }; Start-Sleep 1 }; "the firm: $(if (Test-Path out\firm.txt) { Get-Content out\firm.txt -Raw } else { "$(Get-Content out\java-errors.txt -Raw)" })"
+ksetup /addkdc CORP.TEST kdc.corp.test | Out-Null; ksetup /setrealmflags CORP.TEST tcpsupported | Out-Null; ksetup | ForEach-Object { "  $_" }
+function mark { $script:a = @(Get-Content out\firm.txt).Count }
+function tell { Start-Sleep -Milliseconds 400; Get-Content out\firm.txt | Select-Object -Skip $script:a | Select-Object -First 12 | ForEach-Object { "      $_" } }
+$url = 'http://krb.corp.test:8090'
+'=== curl of Windows'
+mark; "  a typed name: $(curl.exe -s -m 30 --negotiate -u "anna@CORP.TEST:$pw" -o NUL -w '%{http_code}' $url/)"; tell
+Set-Content out\as.cmd "curl.exe -s -m 30 --negotiate -u : -o NUL -w %%{http_code} $url/as > out\as.txt 2>&1`r`nklist > out\klist.txt" -Encoding ascii
+mark; "  with her tickets: $([As]::Run('anna@CORP.TEST', $pw, "cmd /c out\as.cmd", 40000)) $(Get-Content out\as.txt -Raw)"; tell; Get-Content out\klist.txt | Where-Object { $_ -match '#|Server|Cached|KerbTicket' } | ForEach-Object { "      $_" }
+if ($zip) {
+  function gone { Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1 }
+  function go($url) { hands key ctrl+l wait 300 text $url key enter wait 2500 }
+  '=== ours, a typed name'
+  mark; Start-Process .\hemo.exe "$url/"; Start-Sleep 4; [Hands]::Restore(); hands wait 500; "  it asks: $([Hands]::Title())"; shot 'asks'; hands type 'anna@CORP.TEST' key tab type $pw key enter wait 4000; "  after that: $([Hands]::Title())"; tell; shot 'typed'
+  mark; go "$url/again"; "  another page: $([Hands]::Title())"; tell
+  mark; hands key enter wait 2500; hands key tab wait 100 key enter wait 2500; "  a form: $([Hands]::Title())"; tell; shot 'form'; gone
+  '=== ours, with her tickets, in the intranet by the lists of Windows'
+  $M = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings\ZoneMap\Domains\corp.test\krb'; New-Item $M -Force | Out-Null; Set-ItemProperty $M http 1 -Type DWord
+  mark; $line = "`"$PWD\hemo.exe`" $url/"; $r = [As]::Run('anna@CORP.TEST', $pw, $line, 0); "  $r"; Start-Sleep 5; [Hands]::Restore(); hands wait 500; "  $([Hands]::Title())"; tell; shot 'tickets'
+  mark; go "$url/more"; "  another page: $([Hands]::Title())"; tell; gone
+  Remove-Item $M -Recurse; mark; $r = [As]::Run('anna@CORP.TEST', $pw, $line, 0); "  not in the lists: $r"; Start-Sleep 5; [Hands]::Restore(); hands wait 500; "  $([Hands]::Title())"; tell; gone
 }
-foreach ($x in 'one', 'two', 'two', 'one') { if (-not (Test-Path ".\$x\hemo.exe")) { continue }
-  $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\seams-$(Get-Random)"; mkdir $env:LOCALAPPDATA | Out-Null; Start-Process ".\$x\hemo.exe" $url; $env:LOCALAPPDATA = $was; Start-Sleep 5; [Hands]::Restore(); rounds $x $true
-  Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 }
-Start-Process 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' "--user-data-dir=$env:TEMP\seams-edge", '--no-first-run', '--no-default-browser-check', '--window-size=960,680', '--window-position=20,20', $url; Start-Sleep 9; rounds 'Edge' $false
-Get-Process msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Stop-Process $server -Force
+"java: $((Get-Content out\java-errors.txt -Raw) -replace '(?s)^(.{0,1500}).*', '$1')"
+Get-Process java, hemo -ErrorAction SilentlyContinue | Stop-Process -Force
 exit 0

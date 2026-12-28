@@ -1,5 +1,5 @@
 # How many pictures of a list that scrolls and grows are torn, how even the steps are, beat by beat, and what each picture costs, on screens with real beats that pretend (only Windows 2022 can do that): each
-$env:ONLY = 'static&still&gaps=150,180,200,250&large 1920x1080@60,1920x1080@144'
+$env:ONLY = 'static&still&busy&large 1920x1080@60,1920x1080@144'
 # picture as the compositor made it (eye.c), the old build (old/), the new one (next/) and Edge. ONLY='QUERY SCREENS': the query is for seams.html ('x' for none, 'cost=0' without scripts that compute for 25 ms
 # with each new row, 'still' rows keep their height, 'large' the windows fill the screen: 'cost=0&large'), the screens as 1280x720@60,1920x1080@60*150 (at 150 %), or 144+60: two of them, the windows on the second.
 $s = Get-Content .github\probe\roll.ps1 -Raw; Invoke-Expression $s.Substring(0, $s.IndexOf('foreach ($size in $sizes) {'))

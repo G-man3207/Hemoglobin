@@ -21,7 +21,7 @@ public static class Look {
   public static string Colours(IntPtr w, int left, int wide, int row) {
     SetThreadDpiAwarenessContext((IntPtr)(-4)); var s = new StringBuilder(); int worst = 0; for (int i = 0; i < 8; i++) { int x = left + wide * (2 * i + 1) / 16, c = Grab(w, false, x, row, 1, 1)[0], g = Grab(w, true, x, row, 1, 1)[0]; for (int k = 0; k < 24; k += 8) worst = Math.Max(worst, Math.Abs((c >> k & 255) - (Want[i] >> k & 255))); s.Append(Hex(c) + "/" + Hex(g) + " "); }
     return s + "(screen/GDI), " + worst + " from what is right at the most"; }
-  public static int Green(IntPtr w, int x) { SetThreadDpiAwarenessContext((IntPtr)(-4)); R r; GetClientRect(w, out r); return Line(Grab(w, false, x, 90, 1, r.b - 90), r.b - 90) is int at && at >= 0 ? at + 90 : -1; }
+  public static int Green(IntPtr w, int x) { SetThreadDpiAwarenessContext((IntPtr)(-4)); R r; GetClientRect(w, out r); int at = Line(Grab(w, false, x, 90, 1, r.b - 90), r.b - 90); return at >= 0 ? at + 90 : -1; }
   static volatile bool stops; static Thread at_work; static string said;
   // Looks all the time whether the film begins right below the green line and ends `high` rows further down.
   public static void Watch(IntPtr w, int x, int high) { stops = false; at_work = new Thread(() => { SetThreadDpiAwarenessContext((IntPtr)(-4)); int looks = 0, whole = 0, apart = 0; var places = new HashSet<int>(); var s = new StringBuilder(); R r; GetClientRect(w, out r); int n = r.b - 90;

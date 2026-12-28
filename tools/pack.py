@@ -34,10 +34,10 @@ SHA256 = {'x86_64': '2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47e
 OLDEST = {'x86_64': (b'GLIBC_2.2.5\0', 0x09691A75), 'aarch64': (b'GLIBC_2.17\0', 0x06969197)}.get(CPU)
 # What tools/train.py found out about the program, so that clang can put what runs all the time together. An older clang than this can't read it, and Apple counts its own.
 CLANG = 17 if MAC else 20
-PROFILE = 'https://github.com/G-man3207/Hemoglobin/releases/download/profile-9/'
+PROFILE = 'https://github.com/G-man3207/Hemoglobin/releases/download/profile-10/'
 PROFILES = {
-    'hemo-linux-x86_64.profdata.xz': 'aa530c5f84b4b6be1b51c231b4b0b2cc529d8cd52b75361e88f2e604203b3a04',
-    'hemo-linux-aarch64.profdata.xz': '871dfeac7ba87c3ae2fd061503c6a700a2e4baaa9fa460a863b1fd3710deff73',
+    'hemo-linux-x86_64.profdata.xz': '6626a72a54a4c5e2df6c3c95832985836d4cfec2e3e259bd19d2f553f4522c51',
+    'hemo-linux-aarch64.profdata.xz': 'c4decfb27189781cc00c67adc33915ba6a534e701ca2de7ab2d08f969ca9e16f',
     'hemo-darwin-arm64.profdata.xz': 'f6c2d8f6e076f99e2a4444264e597a7c5551928bb84aed53761183435b003232',
 }
 HERE = pathlib.Path(__file__).resolve().parent.parent
@@ -95,8 +95,9 @@ def built(folder):
 
 def clang_for_all(folder):
     clang = folder / 'clang'
-    # Of two such options the linker follows the last. And only what the profile knows to run seldom is made small, not what it never saw, such as films.
-    more = '-Wl,-mllvm,-pgso-cold-code-only' if MAC else '-static-libgcc -Wl,-z,nopack-relative-relocs -Wl,-mllvm,-disable-constant-hoisting'
+    # Of two such options the linker follows the last. And only what the profile knows to run seldom is made small: neither what it never saw, such as films,
+    # nor all that isn't among the hottest, which LLVM makes small as well once a profile has more than 12,500 hot places.
+    more = '-Wl,-mllvm,-pgso-cold-code-only' + ('' if MAC else ' -static-libgcc -Wl,-z,nopack-relative-relocs -Wl,-mllvm,-disable-constant-hoisting')
     clang.write_text(f'''#!/bin/sh
 case " $* " in *" -c "*) exec clang "$@";; esac
 exec clang "$@" {more}

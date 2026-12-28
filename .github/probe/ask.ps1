@@ -1,19 +1,41 @@
-# The computer goes to another time zone while ours and Edge are open: what do their pages say, before and after somebody clicks on the window? And whether the ICU of Windows tells a program that runs already.
+# Virtual desktops: somebody has the browser on the first one and clicks a link in another program on the second one. Where does the page open? And where are the windows after a restart?
 mkdir out -Force | Out-Null
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms
 Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
 Add-Type @"
-using System; using System.Runtime.InteropServices; using System.Text;
-public static class Z { [DllImport("user32", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowW(string k, string t); [DllImport("user32")] static extern bool ShowWindow(IntPtr w, int how); [DllImport("kernel32", CharSet = CharSet.Unicode)] static extern IntPtr LoadLibraryExW(string n, IntPtr z, uint f); [DllImport("kernel32", CharSet = CharSet.Ansi)] static extern IntPtr GetProcAddress(IntPtr l, string n);
-  delegate int Zone(byte[] into, int room, ref int bad); delegate void Version(byte[] v);
+using System; using System.Collections.Generic; using System.Runtime.InteropServices; using System.Text;
+[ComImport, Guid("a5cd92ff-29be-454c-8d04-d82879fb3f1b"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)] interface IDesks { [PreserveSig] int IsHere(IntPtr w, out int here); [PreserveSig] int Which(IntPtr w, out Guid id); [PreserveSig] int Move(IntPtr w, ref Guid id); }
+public static class D {
+  delegate bool Each(IntPtr w, IntPtr a); [DllImport("user32")] static extern bool EnumWindows(Each f, IntPtr a); [DllImport("user32")] static extern bool IsWindowVisible(IntPtr w); [DllImport("user32")] static extern bool IsIconic(IntPtr w);
+  [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr w, StringBuilder s, int n); [DllImport("user32")] static extern uint GetWindowThreadProcessId(IntPtr w, out uint p); [DllImport("user32")] static extern IntPtr GetForegroundWindow();
+  [DllImport("user32", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowW(string k, string t); [DllImport("user32")] static extern bool ShowWindow(IntPtr w, int how); [DllImport("dwmapi")] static extern int DwmGetWindowAttribute(IntPtr w, int a, out int v, int n);
   public static void Hide() { foreach (var k in new[] { "CASCADIA_HOSTING_WINDOW_CLASS", "ConsoleWindowClass" }) { var t = FindWindowW(k, null); if (t != IntPtr.Zero) ShowWindow(t, 6); } }
-  public static string Ask() { var s = ""; foreach (var l in new[] { "icuin.dll", "icu.dll" }) { var h = LoadLibraryExW(l, IntPtr.Zero, 0x800); s += l + (h == IntPtr.Zero ? " isn't there; " : ": "); if (h == IntPtr.Zero) continue; var v = GetProcAddress(h, "u_getVersion"); if (v != IntPtr.Zero) { var b = new byte[4]; ((Version)Marshal.GetDelegateForFunctionPointer(v, typeof(Version)))(b); s += "version " + b[0] + "." + b[1] + ", "; }
-      foreach (var n in new[] { "ucal_getDefaultTimeZone", "ucal_getHostTimeZone" }) { var f = GetProcAddress(h, n); if (f == IntPtr.Zero) { s += n + " isn't in it, "; continue; } var into = new byte[260]; int bad = 0; int len = ((Zone)Marshal.GetDelegateForFunctionPointer(f, typeof(Zone)))(into, 128, ref bad); s += n + " " + Encoding.Unicode.GetString(into, 0, 2 * Math.Max(len, 0)) + " (" + bad + "), "; } } return s; } }
+  static IDesks desks = (IDesks)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("aa509086-5ca9-4c25-8f95-589d3c07b48a"))); static List<Guid> known = new List<Guid>();
+  // All windows of these programs: on which desktop, whether that is the one that shows, and which is in front.
+  public static string All(string programs) { var s = ""; var names = new HashSet<string>(programs.Split(' ')); EnumWindows((w, a) => { uint p; GetWindowThreadProcessId(w, out p); string n; try { n = System.Diagnostics.Process.GetProcessById((int)p).ProcessName.ToLower(); } catch { return true; }
+      if (!IsWindowVisible(w) || !names.Contains(n)) return true; var t = new StringBuilder(200); GetWindowTextW(w, t, 200); if (t.Length == 0) return true; int here; Guid id; int bad = desks.IsHere(w, out here), worse = desks.Which(w, out id); int cloaked; DwmGetWindowAttribute(w, 14, out cloaked, 4);
+      if (worse == 0 && id != Guid.Empty && !known.Contains(id)) known.Add(id);
+      s += "\n      " + n + " '" + t + "': desktop " + (worse == 0 ? (known.IndexOf(id) + 1).ToString() : "? " + worse.ToString("x")) + (bad == 0 ? here != 0 ? ", the one that shows" : ", not the one that shows" : ", bad " + bad.ToString("x")) + (cloaked != 0 ? ", cloaked " + cloaked : "") + (IsIconic(w) ? ", put away" : "") + (GetForegroundWindow() == w ? ", IN FRONT" : ""); return true; }, IntPtr.Zero); return s; } }
 "@
 [Hands]::Sharp(); function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }
-$log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding utf8; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2; [Z]::Hide()
-$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if ($zip) { & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe }
-$was = tzutil /g; tzutil /s 'W. Europe Standard Time'; "at home, $(tzutil /g): $([Z]::Ask())"
-$edge = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"; Start-Process $edge "--user-data-dir=$env:TEMP\travel --no-first-run --no-default-browser-check http://127.0.0.1:8765/travel.html?who=edge"; Start-Sleep 6; Start-Process .\hemo.exe 'http://127.0.0.1:8765/travel.html?who=ours'; Start-Sleep 5; [Z]::Hide()
-foreach ($to in 'Tokyo Standard Time', 'Eastern Standard Time') { "$((Get-Date).ToUniversalTime().ToString('HH:mm:ss')) to $to"; tzutil /s $to; Start-Sleep 4; "  $([Z]::Ask())"; "$((Get-Date).ToUniversalTime().ToString('HH:mm:ss')) a click on another window and back on ours"; $p = Start-Process notepad -PassThru; Start-Sleep 3; $p | Stop-Process -Force; Get-Process notepad -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1; [Hands]::Restore(); hands click 400 400 wait 3000 }
-Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; tzutil /s $was; Get-Content $log | Where-Object { $_ -match '^### \d' }; Stop-Process $server -Force; exit 0
+$log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding utf8; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2; [D]::Hide()
+$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if ($zip) { & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; "ours: $(.\hemo.exe --version)" }
+$edge = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"; $here = "$PWD"
+function start-one($who, $n, $more) { $url = "http://127.0.0.1:8765/desks.html?who=$who&n=$n"; if ($who -eq 'edge') { Start-Process $edge "--user-data-dir=$env:TEMP\desks --no-first-run --no-default-browser-check --hide-crash-restore-bubble $more $(if ($n) { $url })" } else { Start-Process .\hemo.exe $(if ($n) { $url } else { '--window' }) -WindowStyle Normal } }
+# As the shell opens a link for a program that the user is in: by the box of Win+R, which has the keyboard then.
+function link($who, $n) { $url = "http://127.0.0.1:8765/desks.html?who=$who&n=$n"; $line = if ($who -eq 'edge') { "`"$edge`" --user-data-dir=$env:TEMP\desks `"$url`"" } else { "`"$here\hemo.exe`" `"$url`"" }
+    [System.Windows.Forms.Clipboard]::SetText($line); hands key win+r wait 1500 key ctrl+a key ctrl+v wait 500 key enter wait 6000 }
+function say($what) { "   $what$([D]::All('hemo msedge notepad'))" }
+foreach ($who in $(if ($env:ONLY) { -split $env:ONLY } else { 'edge', 'ours' })) {
+    if ($who -eq 'ours' -and !$zip) { continue }
+    "=== $who"; start-one $who 1; Start-Sleep 8; say 'one window, one desktop'
+    hands key win+ctrl+d wait 2500; Start-Process notepad; Start-Sleep 4; say 'a second desktop with a notepad'
+    link $who 2; say 'a link of another program there'; [Hands]::Shot("$PWD\out\$who-2.png")
+    hands key win+ctrl+left wait 2500; say 'back on the first desktop'
+    link $who 3; say 'a link of another program there'; [Hands]::Shot("$PWD\out\$who-3.png")
+    hands key win+ctrl+right wait 2500; say 'on the second desktop'
+    link $who 4; say 'a link of another program there'
+    "   the browser ends and starts again on the second desktop"; Get-Process $(if ($who -eq 'edge') { 'msedge' } else { 'hemo' }) -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2; start-one $who $null '--restore-last-session'; Start-Sleep 9; say 'after that'; [Hands]::Shot("$PWD\out\$who-4.png")
+    Get-Process hemo, msedge, notepad -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1; hands key win+ctrl+f4 wait 2500
+}
+Get-Content $log | Where-Object { $_ -match '^### \d' }; Stop-Process $server -Force; exit 0

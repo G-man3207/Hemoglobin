@@ -4,7 +4,7 @@
 
 ## Commands and their answers
 
-- Commands wait until the page is at rest, 5 s at most. `wait Saved 20000` waits longer for a text or a target, and `wait 8000` for 8 s.
+- Commands wait until the page is at rest. If a new page has nothing to read or click but something is still on its way, it gets up to 5 s more. `wait Saved 20000` waits longer for a text or a target, and `wait 8000` for 8 s.
 - Answers tell what is new since the last one: `+` came, `-` went, and `~` is different now, also in frames and in the page around a frame. `sent:` and `copied:` say what went to the server and to the clipboard. Of a page that you come back to, or load again, only what is different is told, and `As before in tab 2 at /list?page=1` says so if it was like that elsewhere; `snapshot` shows all of it. The address of a page is told unless it is the very one that you opened. Where the focus went is told when it isn't where the command was, and what showed only until an answer came as `meanwhile: Loading…`. Of long lists only the first lines and the last one are told.
 - `e1` is a reference. It never means another thing later, and stays when the page makes the same thing anew. Commands also take a name or a text as answers have it, such as `Add` or `'button "Add"'`, a CSS selector, or a point of a screenshot such as `120,300`. `'dialog "Your cart" button "Remove"'` is a thing in another one. What the page doesn't have they look for in its frames.
 - What looks like the row of a table is told as one, whatever it is made of: `row: Tea | 2 € | button "Pay" e7`. So are short items of lists, and boxes of one kind: `item: Tea | 4.5 of 5`.

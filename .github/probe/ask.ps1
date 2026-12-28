@@ -57,7 +57,7 @@ foreach ($whose in 'own', 'of another process') {
   "  with a window ${whose}: $([Pick]::Begin($w))"; [Pick]::Rest(3500); shot "picker-$($whose.Substring(0, 3))"; "  status $([Pick]::Status()); windows: $(windows)"
   $A = [System.Windows.Automation.AutomationElement]; $S = [System.Windows.Automation.TreeScope]
   $p = $A::RootElement.FindAll($S::Children, [System.Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.ClassName -match 'ApplicationFrameWindow|CoreWindow|Picker' -or $_.Current.Name -match 'Choose|capture' } | Select-Object -First 1
-  if ($p) { foreach ($e in $p.FindAll($S::Descendants, [System.Windows.Automation.Condition]::TrueCondition)) { "    $($e.Current.ControlType.ProgrammaticName -replace '.*\.') '$($e.Current.Name)' $($e.Current.AutomationId) $([int]$e.Current.BoundingRectangle.X),$([int]$e.Current.BoundingRectangle.Y)" } }
+  if ($p) { foreach ($e in $p.FindAll($S::Descendants, [System.Windows.Automation.Condition]::TrueCondition)) { "    $($e.Current.ControlType.ProgrammaticName -replace '.*\.') '$($e.Current.Name)' $($e.Current.AutomationId) $($e.Current.BoundingRectangle)" } }
   [System.Windows.Forms.SendKeys]::SendWait('{TAB}'); [Pick]::Rest(300); [System.Windows.Forms.SendKeys]::SendWait('{RIGHT}'); [Pick]::Rest(300); [System.Windows.Forms.SendKeys]::SendWait(' '); [Pick]::Rest(500); shot 'chosen'; [System.Windows.Forms.SendKeys]::SendWait('{ENTER}'); [Pick]::Rest(1500); shot 'after'
   "  status $([Pick]::Status())"; if ([Pick]::Status() -ne 0) { "  $([Pick]::End())" } else { [System.Windows.Forms.SendKeys]::SendWait('{ESC}'); [Pick]::Rest(1000); "  after Escape $([Pick]::Status())" }
   $form.Close()

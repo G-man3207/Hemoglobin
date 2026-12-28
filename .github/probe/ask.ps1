@@ -1,13 +1,16 @@
-# Which tables the fonts of Windows have, tag and length: of the emoji font, and of all that have colours.
-mkdir out -Force | Out-Null
-function u16($d, $i) { $d[$i] * 256 + $d[$i + 1] }
-function u32($d, $i) { [long]$d[$i] * 16777216 + $d[$i + 1] * 65536 + $d[$i + 2] * 256 + $d[$i + 3] }
-foreach ($f in Get-ChildItem C:\Windows\Fonts -Include *.ttf, *.ttc, *.otf -Recurse) {
-  $d = [IO.File]::ReadAllBytes($f.FullName); $at = 0; if ([Text.Encoding]::ASCII.GetString($d, 0, 4) -eq 'ttcf') { $at = u32 $d 12 }
-  $t = [ordered]@{}; $n = u16 $d ($at + 4); for ($i = 0; $i -lt $n; $i++) { $e = $at + 12 + 16 * $i; $t[[Text.Encoding]::ASCII.GetString($d, $e, 4)] = @((u32 $d ($e + 8)), (u32 $d ($e + 12))) }
-  if ($f.Name -ne 'seguiemj.ttf' -and -not ($t.Keys | Where-Object { $_ -match 'COLR|CBDT|sbix|SVG ' })) { continue }
-  "$($f.Name) $($d.Length) bytes, version $($f.VersionInfo.FileVersion): $(($t.Keys | Sort-Object { -$t[$_][1] } | ForEach-Object { "$_ $($t[$_][1])" }) -join ', ')"
-  if ($t.Contains('COLR')) { $c = $t['COLR'][0]; "  COLR version $(u16 $d $c), $(u16 $d ($c + 2)) glyphs of version 0 with $(u16 $d ($c + 12)) layers$(if ((u16 $d $c) -ge 1) { $o = 14..33 | Where-Object { ($_ - 14) % 4 -eq 0 } | ForEach-Object { u32 $d ($c + $_) }; ", offsets of BaseGlyphList, LayerList, ClipList, VarIndexMap, VarStore: $($o -join ' '), BaseGlyphList has $(if ($o[0]) { u32 $d ($c + $o[0]) }), LayerList $(if ($o[1]) { u32 $d ($c + $o[1]) })" })" }
-  if ($t.Contains('maxp')) { "  glyphs $(u16 $d ($t['maxp'][0] + 4)), CPAL: $(if ($t.Contains('CPAL')) { $p = $t['CPAL'][0]; "$(u16 $d ($p + 2)) colours, $(u16 $d ($p + 4)) palettes" })" }
-}
-exit 0
+# Our window in a session of Remote Desktop, as companies, Hyper-V and the Windows Sandbox have it: a second user signs in to this machine over RDP, and run.ps1 has ours and Edge there.
+mkdir out, C:\remote\out -Force | Out-Null
+Add-Type -AssemblyName System.Drawing, System.Windows.Forms; Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms; [Hands]::Sharp()
+$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C C:\remote hemo.exe; Copy-Item .github\probe\* C:\remote -Recurse -Force; icacls C:\remote /grant 'Everyone:(OI)(CI)F' /T /Q | Out-Null
+$log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding utf8; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden
+$pass = 'Rdp-' + [guid]::NewGuid().ToString().Substring(0, 20); net user rdpuser $pass /add | Out-Null; net localgroup 'Remote Desktop Users' rdpuser /add | Out-Null
+$ts = 'HKLM:\System\CurrentControlSet\Control\Terminal Server'; Set-ItemProperty $ts fDenyTSConnections 0; Set-ItemProperty "$ts\WinStations\RDP-Tcp" UserAuthentication 0; Enable-NetFirewallRule -DisplayGroup 'Remote Desktop' -ErrorAction SilentlyContinue; Start-Service TermService -ErrorAction SilentlyContinue
+New-Item HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE -Force | Out-Null; Set-ItemProperty HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE DisablePrivacyExperience 1 -Type DWord
+Set-ItemProperty HKLM:\Software\Microsoft\Windows\CurrentVersion\Run Remote 'powershell -ExecutionPolicy Bypass -WindowStyle Minimized -File C:\remote\run.ps1'
+New-Item 'HKCU:\Software\Microsoft\Terminal Server Client' -Force | Out-Null; Set-ItemProperty 'HKCU:\Software\Microsoft\Terminal Server Client' AuthenticationLevelOverride 0 -Type DWord; cmdkey /generic:TERMSRV/127.0.0.2 /user:rdpuser "/pass:$pass" | Out-Null
+try { Set-DisplayResolution -Width 1600 -Height 1200 -Force } catch { "resolution: $_" }; Start-Sleep 2
+$from = Get-Date; Start-Process mstsc '/v:127.0.0.2 /w:1280 /h:800'
+foreach ($i in 1..60) { Start-Sleep 5; if ($i -in 2, 5, 9, 14, 20, 28) { [Hands]::Shot("$PWD\out\console-$i.png") }; if (Test-Path C:\remote\out\done.txt) { break } }
+"it took $([int]((Get-Date) - $from).TotalSeconds) s; $(query session 2>&1 | Out-String)"
+Copy-Item C:\remote\out\* out -Force; if (Test-Path out\run.txt) { Get-Content out\run.txt | Where-Object { $_ -notmatch '^(\*|Windows PowerShell transcript|Start time|Username|RunAs|Configuration|Machine|Host App|Process ID|PS|Edition|Build|CLR|WSMan|Serial|End time)' } }; Get-Content out\errors.txt -ErrorAction SilentlyContinue; Get-Content $log | Where-Object { $_ -match '^### ' }
+logoff (((query session rdpuser 2>$null) -match 'rdpuser' -split '\s+')[3]) 2>$null; Stop-Process $server -Force; exit 0

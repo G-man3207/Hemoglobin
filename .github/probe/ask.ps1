@@ -1,29 +1,23 @@
-# How many pictures of a list that scrolls and grows are torn, how even the steps are, beat by beat, and what each picture costs, on screens with real beats that pretend (only Windows 2022 can do that): each
-$env:ONLY = 'static&still 180+165,280+240,144+120,144+60'
-# picture as the compositor made it (eye.c), the old build (old/), the new one (next/) and Edge. ONLY='QUERY SCREENS': the query is for seams.html ('x' for none, 'cost=0' without scripts that compute for 25 ms
-# with each new row, 'still' rows keep their height, 'large' the windows fill the screen: 'cost=0&large'), the screens as 1280x720@60,1920x1080@60*150 (at 150 %), or 144+60: two of them, the windows on the second.
-$s = Get-Content .github\probe\roll.ps1 -Raw; Invoke-Expression $s.Substring(0, $s.IndexOf('foreach ($size in $sizes) {'))
-$page = "http://127.0.0.1:8765/seams.html$(if ($url -ne 'x') { "?$url" })"; $is_large = $url -match 'large'
-$s = (Get-Content .github\probe\seams.ps1 -Raw) -replace 'Add-Type -Path .*'; Invoke-Expression $s.Substring(0, $s.IndexOf("foreach (`$x in 'one', 'two', 'two', 'one')"))
-$vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
-cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && cl /nologo /O2 .\.github\probe\eye.c /Feeye.exe" | Select-String 'error|warning'
-[Seams]::Eye = "$PWD\eye.exe"; $left = 0
-if ($sizes -match '\+') { $left = 1280; Invoke-Expression "function pretended { $(${function:pretended}.ToString() -replace 'Set-Content C:', '$xml = $xml -replace ''<count>1</count>'', ''<count>2</count>'' -replace ''</global>'', ''HZ_HERE</global>''; Set-Content C:' -replace 'HZ_HERE', (([regex]::Matches("$sizes", '\d+') | ForEach-Object Value | Sort-Object -Unique | ForEach-Object { "<g_refresh_rate>$_</g_refresh_rate>" }) -join '')) }"; pretended; $both = @([regex]::Matches([Roll]::Devices(), '\\\\\.\\DISPLAY\d+(?= Virtual)') | ForEach-Object Value) }
-[Seams]::Left = $left
-# The window as large as it is asked for, and on the right screen.
-function put_window($kind) { $w = [Roll]::Find($kind); if ($left) { $null = [Roll]::MoveWindow($w, $left + 20, 10, 980, 660, $true) }; if ($is_large) { $null = [Roll]::ShowWindow($w, 3) }; Start-Sleep 1 }
-foreach ($size in $sizes) {
-  $where, $percent = $size -split '\*'; [Hands]::Scale(0)
-  if ($left) { $first, $rate = $where -split '\+'; "=== $size`: $([Roll]::Put($both[0], 0, 0, 1280, 720, [int]$first, $true)), $([Roll]::Put($both[1], 1280, 0, 1280, 720, [int]$rate, $false)), now $([Roll]::Devices())" }
-  else {
-    $part, $rate = $where -split '@'; $wide, $high = $part -split 'x' | ForEach-Object { [int]$_ }; if ($rate -and -not $has_one) { $has_one = $true; pretended }
-    "=== $size`: $([Roll]::Put([Roll]::First(), 0, 0, $wide, $high, [int]$rate, $false)), now $([Roll]::Devices())"
-  }
-  [Seams]::Hz = if ($rate) { [int]$rate } else { 64 }; Start-Sleep 3; if ($percent) { [Hands]::Scale([array]::IndexOf(@('100', '125', '150', '175', '200', '225'), $percent)); Start-Sleep 3 }
-  foreach ($x in 'one', 'two', 'one', 'two') { if (-not (Test-Path ".\$x\hemo.exe")) { continue }
-    $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\glass-$(Get-Random)"; mkdir $env:LOCALAPPDATA | Out-Null; Start-Process ".\$x\hemo.exe" $page; $env:LOCALAPPDATA = $was; Start-Sleep 5; [Hands]::Restore(); put_window 'Hemoglobin'; rounds $x $false
-    Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 }
-  Start-Process 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' "--user-data-dir=$env:TEMP\glass-edge", '--no-first-run', '--no-default-browser-check', '--window-size=960,680', '--window-position=20,20', $page; Start-Sleep 9; put_window 'Chrome_WidgetWin_1'; rounds 'Edge' $false
-  Get-Process msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2
-}
+# Issue 40: does each letter stand there when the text of a page in Microsoft YaHei changes, which sends its letters one by one, and several threads paint it? The old build (old/) and the new one (next/): of each box of a letter, whether the photograph has ink in it.
+mkdir out, one, two -Force | Out-Null
+Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
+Add-Type -ReferencedAssemblies System.Drawing @"
+using System; using System.Drawing; using System.Runtime.InteropServices; using System.Drawing.Imaging;
+public static class Y { [DllImport("user32", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowW(string k, string t); [DllImport("user32")] static extern bool ShowWindow(IntPtr w, int how); public static void Hide() { foreach (var k in new[] { "CASCADIA_HOSTING_WINDOW_CLASS", "ConsoleWindowClass" }) { var t = FindWindowW(k, null); if (t != IntPtr.Zero) ShowWindow(t, 6); } }
+  /// For each of these boxes the number of dark pixels in it.
+  public static int[] Ink(string file, int[] at, int w, int h) { using (var b = new Bitmap(file)) { var d = b.LockBits(new Rectangle(0, 0, b.Width, b.Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb); var p = new int[b.Width * b.Height]; Marshal.Copy(d.Scan0, p, 0, p.Length); b.UnlockBits(d); var o = new int[at.Length / 2];
+      for (int i = 0; i < o.Length; i++) for (int y = at[2 * i + 1]; y < at[2 * i + 1] + h && y < b.Height; y++) for (int x = at[2 * i]; x < at[2 * i] + w && x < b.Width; x++) if (y >= 0 && x >= 0 && (p[y * b.Width + x] >> 8 & 255) < 140) o[i]++; return o; } } }
+"@
+[Hands]::Sharp(); function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }
+$log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding utf8; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2; [Y]::Hide()
+"Microsoft YaHei is there: $(Test-Path C:\Windows\Fonts\msyh.ttc), bold: $(Test-Path C:\Windows\Fonts\msyhbd.ttc)"
+foreach ($x in @('old', 'one'), @('next', 'two')) { $zip = Get-ChildItem $x[0] -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if ($zip) { & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C $x[1] hemo.exe; "$($x[1]) ($($x[0])/): $(& ".\$($x[1])\hemo.exe" --version)" } }
+foreach ($x in 'one', 'two', 'one', 'two') { if (-not (Test-Path ".\$x\hemo.exe")) { continue }
+  $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\yahei-$(Get-Random)"; mkdir $env:LOCALAPPDATA | Out-Null; '' | Set-Content $log -Encoding utf8; Start-Process ".\$x\hemo.exe" 'http://127.0.0.1:8765/yahei.html'; $env:LOCALAPPDATA = $was; Start-Sleep 5; [Y]::Hide(); [Hands]::Restore(); Start-Sleep 1
+  $all = 0; $lost = 0; $o = @()
+  foreach ($k in 0..14) { if ($k) { hands key f8 wait 1500 }; $l = @(Get-Content $log -Encoding utf8 | Where-Object { $_ -match "^\{`"k`":$k," }) | Select-Object -Last 1; if (-not $l) { $o += "$k`: no word"; continue }
+    $f = "$PWD\out\$x-$k.png"; [Hands]::Shot($f); $r = [Hands]::Place(); $b = (ConvertFrom-Json $l).boxes; $at = New-Object System.Collections.Generic.List[int]; foreach ($q in $b) { $at.Add($r.X + $q[0] + 2); $at.Add($r.Y + 81 + $q[1] + 6) }
+    $ink = [Y]::Ink($f, $at.ToArray(), 26, 28); $n = 0; $which = ''; for ($i = 0; $i -lt $ink.Length; $i++) { if ($ink[$i] -lt 3) { $n++; if ($which.Length -lt 30) { $which += $b[$i][2] } } }; $all += $ink.Length; $lost += $n; if ($n) { $o += "set $k`: $n of $($ink.Length) without ink ($which)" } }
+  "$x`: $lost of $all letters aren't there$(if ($o) { ': ' + ($o -join '; ') })"; Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1 }
 Stop-Process $server -Force; exit 0

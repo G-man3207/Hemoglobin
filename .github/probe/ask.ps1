@@ -20,7 +20,8 @@ public static class S {
   [DllImport("user32")] public static extern bool SetCursorPos(int x, int y); [DllImport("user32")] static extern void mouse_event(uint f, int x, int y, uint d, IntPtr m); public static void Nudge() { mouse_event(1, 1, 0, 0, IntPtr.Zero); System.Threading.Thread.Sleep(30); mouse_event(1, -1, 0, 0, IntPtr.Zero); System.Threading.Thread.Sleep(30); }
   delegate bool EachWindow(IntPtr w, IntPtr with); [DllImport("user32")] static extern bool EnumWindows(EachWindow f, IntPtr with); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr w, StringBuilder t, int n); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr w, StringBuilder t, int n); [DllImport("user32")] static extern bool IsWindowVisible(IntPtr w); [DllImport("dwmapi")] static extern int DwmGetWindowAttribute(IntPtr w, int what, out Rect r, int size); [DllImport("user32")] static extern uint GetDpiForWindow(IntPtr w);
   /// Every window of ours, and dialogs of Windows.
-  public static string Windows() { var o = new List<string>(); EnumWindows((w, x) => { StringBuilder k = new StringBuilder(100), t = new StringBuilder(400); GetClassNameW(w, k, 100); if (IsWindowVisible(w) && (k.ToString() == "Hemoglobin" || k.ToString() == "#32770")) { Rect r; DwmGetWindowAttribute(w, 9, out r, 16); GetWindowTextW(w, t, 400); o.Add(string.Format("{0} at {1},{2} {3}x{4} dpi {5}: {6}", k, r.left, r.top, r.right - r.left, r.bottom - r.top, GetDpiForWindow(w), t)); } return true; }, IntPtr.Zero); return string.Join("\n      ", o); }
+  public static string Kind = "Hemoglobin";
+  public static string Windows() { var o = new List<string>(); EnumWindows((w, x) => { StringBuilder k = new StringBuilder(100), t = new StringBuilder(400); GetClassNameW(w, k, 100); if (IsWindowVisible(w) && (k.ToString() == Kind || k.ToString() == "#32770")) { Rect r; DwmGetWindowAttribute(w, 9, out r, 16); GetWindowTextW(w, t, 400); o.Add(string.Format("{0} at {1},{2} {3}x{4} dpi {5}: {6}", k, r.left, r.top, r.right - r.left, r.bottom - r.top, GetDpiForWindow(w), t)); } return true; }, IntPtr.Zero); return string.Join("\n      ", o); }
   public static string Devices() { var o = new List<string>(); var d = new Device { size = Marshal.SizeOf(typeof(Device)) }; for (int i = 0; EnumDisplayDevicesW(null, i, ref d, 0); i++) o.Add(d.name + " " + d.text + ((d.flags & 1) != 0 ? " on" : "") + ((d.flags & 4) != 0 ? " first" : "")); return string.Join("; ", o); }
   public static string Second() { var d = new Device { size = Marshal.SizeOf(typeof(Device)) }; for (int i = 0; EnumDisplayDevicesW(null, i, ref d, 0); i++) if (d.text.Contains("USB") || d.text.Contains("Virtual") || d.text.Contains("Amyuni")) return d.name; return null; }
   public static string First() { var d = new Device { size = Marshal.SizeOf(typeof(Device)) }; for (int i = 0; EnumDisplayDevicesW(null, i, ref d, 0); i++) if ((d.flags & 4) != 0) return d.name; return null; }
@@ -37,7 +38,7 @@ public static class S {
   }
 }
 "@
-[Hands]::Sharp(); $n = 0
+[Hands]::Sharp(); [Hands]::WholeWindows(); $n = 0
 function shot($name) { $script:n++; [Hands]::Shot("$PWD\out\$('{0:00}' -f $script:n)-$name.png") }
 function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }
 $log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding utf8
@@ -52,11 +53,19 @@ driver install usbmmidd.inf usbmmidd; driver enableidd 1; Start-Sleep 5
 "devices: $([S]::Devices())"; $two = [S]::Second(); $one = [S]::First(); "first $one, second $two"
 if (-not $two) { 'no second screen'; Stop-Process $server -Force; exit 1 }
 "put: $([S]::Put($two, 1024, 0, 1920, 1080))"; Start-Sleep 3; "scale: $([S]::Scale($two, 150))"; Start-Sleep 3; "now: $([S]::Screens())"
-$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe
 $page = 'http://127.0.0.1:8765/screens.html?ours'
+if (-not $env:ONLY) {
+    '=== Chrome'; [S]::Kind = 'Chrome_WidgetWin_1'
+    $chrome = 'C:\Program Files\Google\Chrome\Application\chrome.exe'; $a = "--user-data-dir=$env:TEMP\screens --no-first-run --no-default-browser-check http://127.0.0.1:8765/screens.html?chrome"
+    Start-Process $chrome "--window-position=40,20 --window-size=975,654 $a"; Start-Sleep 6; hands click 400 400 wait 400; state 'opens'
+    hands key win+shift+right wait 900; state 'Win+Shift+Right'; hands key win+shift+left wait 900; state 'and back'; hands key win+shift+right wait 900; state 'there again'
+    hands key ctrl+n wait 2000; state 'Ctrl+N'; hands key alt+f4 wait 900; hands key ctrl+shift+n wait 2500; state 'a private window'; hands key alt+f4 wait 900
+    hands key alt+f4 wait 2500; Start-Process $chrome $a; Start-Sleep 5; state 'started again'; Get-Process chrome -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1; [S]::Kind = 'Hemoglobin'
+}
+$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe
 '=== opens'; Start-Process .\hemo.exe $page; Start-Sleep 5; hands by 1 1; state 'on the first screen'; shot opens
 hands click 50 98 wait 300; said
-'=== Win+Shift+Right and back'; hands key win+shift+right wait 800; state 'on the second'; shot second; hands click 640 640 wait 300; said; hands key win+shift+left wait 800; state 'back'
+'=== Win+Shift+Right and back'; hands key win+shift+right wait 800; state 'on the second'; shot second; hands click 640 640 wait 300; said; hands key win+shift+left wait 800; state 'back'; hands key win+shift+right wait 800 key win+shift+left wait 800; state 'there and back once more'
 # The page's button b: its place in the page and on the screen have to be the same thing on both.
 '=== dragged by its title, step by step'
 $r = [Hands]::Place(); $x0 = $r.X + 560; $y0 = $r.Y + 16; [S]::SetCursorPos($x0, $y0) | Out-Null; [S]::Nudge(); hands down 560 16
@@ -66,6 +75,7 @@ $r = [Hands]::Place(); hands click ([int](1.5 * 440)) ([int](1.5 * 218) + 132) w
 '=== larger and smaller there'; hands key win+up wait 900; state 'maximized'; shot max; hands key f11 wait 1200; state 'F11'; shot full; hands key f11 wait 900 key win+down wait 900; state 'as before'
 '=== what opens from there'; hands key ctrl+n wait 1500; state 'Ctrl+N'; shot new; hands key ctrl+w wait 900
 hands click 190 134 wait 1800; state 'window.open'; shot small; said; hands key ctrl+w wait 900
+hands key ctrl+shift+n wait 3000; state 'a private window'; shot private; hands key alt+f4 wait 900
 hands key alt+f wait 700; shot menu; hands key escape wait 300 key ctrl+o wait 2500; state 'Ctrl+O'; shot chooser; hands key escape wait 700
 '=== it ends there and starts again'; hands key alt+f4 wait 2500; state 'ended'; Start-Process .\hemo.exe $page; Start-Sleep 4; state 'started'; shot again
 '=== the scale changes under it'; "$([S]::Scale($two, 100))"; Start-Sleep 2; state 'the second at 100 %'; "$([S]::Scale($two, 200))"; Start-Sleep 2; state 'at 200 %'; shot at-200; "$([S]::Scale($two, 150))"; Start-Sleep 2

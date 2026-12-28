@@ -1,4 +1,5 @@
 # How evenly a website goes by on Windows under the wheel and under small steps as a touchpad gives them: 0.6.3 (old/), the build in next/ and Edge, on screens of several sizes. A strip of the screen is
+$env:ONLY = 'https://www.hemoglobin.io/ 1280x720@60,1280x720@144,1280x720@165'
 # photographed as fast as that goes, of ours out of its window (some thousand times a second), of Edge off the screen, which waits for the compositor each time, so some of its pictures are missed; by its
 # rows it says how far each new picture went. For ours it is counted for each beat of the screen what the compositor finds there then. And what each process took meanwhile, by its cycles.
 # The animations of Windows are on, as at home: on a server they are off, and then nothing glides and websites hold still.
@@ -89,7 +90,7 @@ public static class Roll {
   public static string First() { var d = new Device { size = Marshal.SizeOf(typeof(Device)) }; for (int i = 0; EnumDisplayDevicesW(null, i, ref d, 0); i++) if ((d.flags & 4) != 0) return d.name; return null; }
   /// Gives a screen this size and rate; `first`: and makes it the first one, with 0 by 0 it goes off.
   public static string Put(string device, int x, int y, int w, int h, int rate, bool first) { var m = new Mode { size = (short)Marshal.SizeOf(typeof(Mode)) }; if (!EnumDisplaySettingsW(device, -1, ref m)) EnumDisplaySettingsW(device, 0, ref m); m.width = w; m.height = h; m.x = x; m.y = y; m.bits = 32; m.fields = 0x20 | 0x40000 | 0x80000 | 0x100000; if (rate > 0) { m.rate = rate; m.fields |= 0x400000; } int a = ChangeDisplaySettingsExW(device, ref m, IntPtr.Zero, 0x10000001 | (first ? 0x10 : 0), IntPtr.Zero), b = ChangeDisplaySettingsExW(null, IntPtr.Zero, IntPtr.Zero, 0, IntPtr.Zero); return a + "/" + b; }
-  public static string Rates(string device) { var o = new SortedSet<string>(); var m = new Mode { size = (short)Marshal.SizeOf(typeof(Mode)) }; for (int i = 0; EnumDisplaySettingsW(device, i, ref m); i++) if (m.width >= 1900) o.Add(m.width.ToString("0000") + "x" + m.height + "@" + m.rate); return string.Join(" ", o); }
+  public static string Rates(string device) { var o = new SortedSet<string>(); var m = new Mode { size = (short)Marshal.SizeOf(typeof(Mode)) }; for (int i = 0; EnumDisplaySettingsW(device, i, ref m); i++) if (m.width >= 1280) o.Add(m.width.ToString("0000") + "x" + m.height + "@" + m.rate); return string.Join(" ", o); }
 }
 '@
 [Hands]::Sharp(); "animations on: $([Roll]::Animate())"
@@ -104,8 +105,17 @@ function round($who, $w, $wide, $high, $name) {
     [Hands]::Do(@('key', 'ctrl+home', 'wait', '1500')); $a = costs; $t = Get-Date; $said = [Roll]::Go($way[1], $way[2], $way[3], $way[4], $beat, "$PWD\out\$who-$name-$($way[0] -replace '\W', '').txt"); $b = costs; $s = ((Get-Date) - $t).TotalSeconds
     "    $($way[0]): $said"; "        ms of the processor a second: $(($b.Keys | Sort-Object { $a[$_] - $b[$_] } | ForEach-Object { "$_ $([int](($b[$_] - $a[$_]) / $s))" }) -join ', ')"; Start-Sleep 1 }
 }
+# A size as 1280x720@144 is for a screen that only pretends, as GitHub's own knows 64 pictures a second and no others: https://github.com/VirtualDrivers/Virtual-Display-Driver. It is the only one then.
+function pretended {
+  Invoke-WebRequest https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/25.5.2/Signed-Driver-v24.12.24-x64.zip -OutFile vdd.zip -UseBasicParsing; Expand-Archive vdd.zip vdd -Force; Invoke-WebRequest https://github.com/nefarius/nefcon/releases/download/v1.21.1/nefcon_v1.21.1.zip -OutFile nefcon.zip -UseBasicParsing; Expand-Archive nefcon.zip nefcon -Force
+  $inf = (Get-ChildItem vdd -Recurse -Filter MttVDD.inf | Select-Object -First 1).FullName; $tool = (Get-ChildItem nefcon -Recurse -Filter nefconc.exe | Where-Object FullName -Match 'x64' | Select-Object -First 1).FullName
+  mkdir C:\VirtualDisplayDriver -Force | Out-Null; $xml = Get-Content (Get-ChildItem vdd -Recurse -Filter vdd_settings.xml | Select-Object -First 1).FullName -Raw; $xml = $xml -replace '<resolution>\s*<width>1366</width>\s*<height>768</height>', '<resolution><width>1280</width><height>720</height>'; Set-Content C:\VirtualDisplayDriver\vdd_settings.xml $xml -Encoding utf8
+  $signer = (Get-AuthenticodeSignature (Get-ChildItem vdd -Recurse -Filter *.cat | Select-Object -First 1).FullName).SignerCertificate; $s = New-Object System.Security.Cryptography.X509Certificates.X509Store 'TrustedPublisher', 'LocalMachine'; $s.Open('ReadWrite'); $s.Add($signer); $s.Close()
+  "  by $($signer.Subject -replace ',.*'): $(& $tool --create-device-node --hardware-id 'Root\MttVDD' --class-name Display --class-guid '4D36E968-E325-11CE-BFC1-08002BE10318' 2>&1) $(& $tool --install-driver --inf-path $inf 2>&1)"; Start-Sleep 8
+  $first = [Roll]::First(); $two = [Roll]::Named('Virtual'); if (-not $two) { "  no such screen: $([Roll]::Devices())"; return $false }; "  it can: $([Roll]::Rates($two))"; "  beside it: $([Roll]::Put($two, 2000, 0, 1280, 720, 60, $false))"; Start-Sleep 3; "  alone: $([Roll]::Put($first, 0, 0, 0, 0, 0, $false)), $([Roll]::Devices())"; Start-Sleep 3
+}
 foreach ($size in $sizes) {
-  $part, $rate = $size -split '@'; $wide, $high = $part -split 'x' | ForEach-Object { [int]$_ }
+  $part, $rate = $size -split '@'; $wide, $high = $part -split 'x' | ForEach-Object { [int]$_ }; if ($rate -and -not $has_one) { $has_one = $true; pretended }
   "=== $size`: $([Roll]::Put([Roll]::First(), 0, 0, $wide, $high, [int]$rate, $false)), now $([Roll]::Devices())"; Start-Sleep 3
   foreach ($x in 'one', 'two', 'Edge') {
     if ($x -eq 'Edge') { Start-Process 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' "--user-data-dir=$env:TEMP\roll-edge", '--no-first-run', '--no-default-browser-check', '--start-maximized', $url; $kind = 'Chrome_WidgetWin_1' }

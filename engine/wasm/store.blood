@@ -25,6 +25,8 @@ pub struct Store {
     free_tables: Vec<u32> = []
     free_memories: Vec<u32> = []
     free_globals: Vec<u32> = []
+    /// Modules that went to other threads before there was any: `Store.send`.
+    sends: Vec<u32> = []
     /// Whether there are objects or exceptions that can have functions in them.
     pub hides_functions: bool = false
     /// The places of all calls at work, and who called whom.
@@ -40,6 +42,8 @@ pub struct Store {
     top: u32
     /// Where on the stack the result of an instruction goes that waits or wakes others: `Stop.Waits`.
     pub answer: u64 = 0
+    /// The page can share memories with its Workers, so modules get instructions that find one in `js.Commons`, too.
+    pub shares: bool = false
     /// How many calls and jumps back are left before `go_on` rests.
     pub fuel: u64 = std.u64.MAX
     /// What `null` is for whoever gives us values from outside.
@@ -84,6 +88,8 @@ pub struct Table { pub type: TableType, pub items: Vec<u64> }
 
 pub struct Memory {
     pub bytes: Vec<u8>
+    /// Where they are once other threads have them, too, as in `js.Buffer`.
+    pub common: Option<js.Common> = .None
     /// In pages.
     pub limits: Limits
     /// How often it got new bytes. Whoever looks at them has to look again.
@@ -91,7 +97,10 @@ pub struct Memory {
 }
 
 /// Another number than before after it grew. Others can make one larger whose bytes they share, so there it is the size.
-pub fn Memory.version(m: Memory) -> u32 { if m.limits.shared { (m.bytes.len() / PAGE).to_u32() } else { m.grown } }
+pub fn Memory.version(m: Memory) -> u32 { if m.limits.shared { (m.len() / PAGE).to_u32() } else { m.grown } }
+
+/// Its length in bytes, as of the last look.
+pub fn Memory.len(m: Memory) -> u64 { if m.common is .Some(own) { own.size } else { m.bytes.len() } }
 
 /// `high`: the upper half of a value of 128 bits.
 pub struct Global { pub type: GlobalType, pub value: u64, high: u64 = 0 }
@@ -168,6 +177,7 @@ pub fn Store.trade_code(mut s: Store, mut other: Store) {
     std.mem.swap(mut s.numbers, mut other.numbers)
     std.mem.swap(mut s.groups, mut other.groups)
     std.mem.swap(mut s.modules, mut other.modules)
+    std.mem.swap(mut s.sends, mut other.sends)
     std.mem.swap(mut s.hides_functions, mut other.hides_functions)
 }
 
@@ -360,7 +370,14 @@ pub fn Store.add_tag(mut s: Store, signature: u32) -> u32 {
 }
 
 /// Makes a memory larger by so many pages, and answers how many it had. Nothing when that is too much.
-pub fn Store.grow_memory(mut s: Store, m: u32, more: u64) -> Option<u64> {
+pub fn Store.grow_memory(mut s: Store, vm: js.Vm, m: u32, more: u64) -> Option<u64> {
+    if s.memories[m].common is .Some(before) {
+        if more > MOST_PAGES { return .None }
+        let own = before.clone()
+        let old = (js.with_commons(vm.commons, { c => c.grow(mut own, more * PAGE, true) }) ?? .None)?
+        s.memories[m].common = .Some(own)
+        return .Some(old / PAGE)
+    }
     let old = s.memories[m].bytes.len() / PAGE
     if more > MOST_PAGES || old + more > std.num.min(s.memories[m].limits.max ?? MAX_PAGES, MOST_PAGES) || !s.take(more * PAGE) { return .None }
     s.memories[m].bytes.append_move(Vec.zeroed_u8(more * PAGE))
@@ -388,7 +405,7 @@ fn Store.check_import(s: Store, m: Module, what: Item, given: Item) -> Option<st
     match (what, given) {
         (.Func(i), .Func(k)) => if !s.is_below(.Kind(s.funcs[k].signature), .Kind(m.funcs[i])) { .Some("imported function does not match the expected type") } else { .None }
         (.Table(i), .Table(k)) => if s.tables[k].type.kind != m.tables[i].kind || !fits_in(s.tables[k].items.len(), s.tables[k].type.limits, m.tables[i].limits) { .Some("table import has another type or size") } else { .None }
-        (.Memory(i), .Memory(k)) => if !fits_in(s.memories[k].bytes.len() / PAGE, s.memories[k].limits, m.memories[i]) { .Some("memory import has another size") } else { .None }
+        (.Memory(i), .Memory(k)) => if !fits_in(s.memories[k].len() / PAGE, s.memories[k].limits, m.memories[i]) { .Some("memory import has another size") } else { .None }
         (.Global(i), .Global(k)) => {
             let (have, want) = (s.globals[k].type, m.globals[i])
             if have == want || !have.changes && !want.changes && s.fits(have.kind, want.kind) { .None } else { .Some("imported global does not match the expected type") }
@@ -457,10 +474,10 @@ pub fn Store.instantiate(mut s: Store, mut vm: js.Vm, number: u32, given: Vec<It
     for i in 0..s.modules[module].data.len() { s.instances[number].data.push(s.modules[module].data[i].bytes) }
 }
 
-/// What a segment of the running instance still holds.
-fn Store.segment(s: Store, i: u64) -> [u8] from { s } {
+/// What a segment of the running instance still holds. `source`: that of its module.
+fn Store.segment(s: Store, source: [u8], i: u64) -> [u8] from { source } {
     let x: view Instance = s.instances[s.instance]
-    s.modules[x.module].source[x.data[i].from..x.data[i].to]
+    source[x.data[i].from..x.data[i].to]
 }
 
 /// Whether `n` places from `at` on are all among the first `size`.
@@ -499,8 +516,9 @@ pub fn Store.fill(mut s: Store, mut vm: js.Vm, instance: u32) -> Option<u32> fai
         let m = s.instances[instance].memories[memory]
         let all = std.mem.replace(mut s.instances[instance].data[i], Part {})
         let n = all.to - all.from
-        if !has_room(s.memories[m].bytes.len(), at, n) { fail Trap.Data }
-        let _ = std.slice.copy_bytes(mut s.memories[m].bytes.slice_mut(at, at + n), s.modules[module].source[all.from..all.to])
+        if !has_room(s.memories[m].len(), at, n) { fail Trap.Data }
+        let bytes = s.modules[module].bytes_of(all)
+        if s.memories[m].common is .Some(own) { js.with_commons(vm.commons, { c => c.put(own, at, bytes) }) ?? () } else { let _ = std.slice.copy_bytes(mut s.memories[m].bytes.slice_mut(at, at + n), bytes) }
     }
     let start = s.modules[module].start ?? return .None
     .Some(s.instances[instance].funcs[start])

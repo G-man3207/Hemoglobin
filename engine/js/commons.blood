@@ -1,0 +1,478 @@
+/// Memory that several threads have together: what a page shares with its Workers, each of which has a thread and a heap of its own. Besides messages nothing else leads
+/// from one to another. All of it is read and written as `Atomic` words of 4 bytes, so scripts can do in there what they want at the same time, and each reads what one of
+/// them wrote. As other browsers have it: numbers of up to 4 bytes never come in halves, larger ones may, and `Atomics` are in one order for all.
+namespace js
+
+/// So many bytes are handed out at once: a page of WebAssembly. What is at most half as long shares them with others of its size, of which the smallest takes `LEAST`.
+pub const PIECE: u64 = 65536
+priv const PIECE_WORDS: u64 = PIECE / 4
+priv const LEAST: u64 = 64
+/// How long memory that no heap has any more stays: a message may be on its way with it, in milliseconds.
+// shortcut: count the messages if somebody sends so much new memory that this gets too much
+priv const ON_ITS_WAY: f64 = 60_000.0
+/// So many threads can have it, the one of the page among them.
+pub const MOST_THREADS: u64 = 200
+
+pub struct Commons {
+    words: Vec<std.sync.Atomic<u32>>
+    desk: std.sync.Mutex<Desk>
+    /// Whoever changes 8 bytes in one go has this meanwhile.
+    // shortcut: who changes 4 of the same 8 at that moment can get lost, use words of 8 bytes for a program that does both
+    wide: std.sync.Mutex<u32>
+    /// Where each thread hears what the browser says to it, and `None` when another one woke it. The first is that of the page.
+    rooms: Vec<std.sync.Channel<Option<page.In>>>
+    /// WebAssembly that went from one thread to another, for good.
+    pub programs: std.sync.Mutex<Vec<wasm.Sent>>
+}
+
+/// What a heap knows of a memory in there.
+@derive(Default)
+pub struct Common {
+    pub id: u64 = 0
+    /// Which pieces it has, one after the other, and how far behind the start of the first it begins: 0 when it has whole ones.
+    pub pieces: Vec<u32> = []
+    pub from: u64 = 0
+    /// Its length when somebody last looked. It only gets longer.
+    pub size: u64 = 0
+}
+
+priv struct Plot {
+    own: Common
+    /// How long it can get.
+    most: u64
+    /// How many heaps have it, and since when none has.
+    users: u32
+    left: f64 = 0.0
+}
+
+/// Somebody who waits for `Atomics.notify` at a place.
+@derive(Copy)
+priv struct Sleeper { number: u64, id: u64, at: u64, thread: u32 }
+
+priv struct Desk {
+    /// By `id`, which nothing else ever has again.
+    plots: Vec<Plot> = []
+    next_id: u64 = 1
+    /// The first piece that nobody had yet, and those that somebody gave back. They still have what was in them.
+    fresh: u64 = 0
+    free: Vec<u32> = []
+    /// Free parts of pieces, by size: `LEAST`, twice that and so on. Each is the number of its piece, times 1024, and its place in there.
+    parts: [Vec<u32>; 10] = [[], [], [], [], [], [], [], [], [], []]
+    /// Who waits, the first one first.
+    sleepers: Vec<Sleeper> = []
+    next_sleeper: u64 = 1
+}
+
+/// `bytes`: all that there ever can be. The system gives memory only for what somebody writes.
+pub fn Commons.new(bytes: u64) -> Commons {
+    let rooms: Vec<std.sync.Channel<Option<page.In>>> = Vec.new_linear()
+    for _ in 0..MOST_THREADS { rooms.push_linear(std.sync.Channel.new(0)) }
+    Commons { words: Vec.zeroed_atomic_u32(bytes / PIECE * PIECE_WORDS), desk: std.sync.Mutex.new(Desk {}), wide: std.sync.Mutex.new(0u32), rooms: move rooms, programs: std.sync.Mutex.new(Vec.new_linear()) }
+}
+
+pub fn Commons.end(move c: Commons) {
+    let Commons { desk, wide, rooms, programs, .. } = move c
+    for x in move std.sync.Mutex.into_inner(move programs) { x.release() }
+    for x in move rooms { x.release() }
+    let _ = std.sync.Mutex.into_inner(move desk)
+    let _ = std.sync.Mutex.into_inner(move wide)
+}
+
+priv const KEY: std.hot.BoxKey<std.sync.Shared<Commons>> = std.hot.box_key<std.sync.Shared<Commons>>()
+
+/// Makes one, and answers a thread's hold on it, for `Vm.commons`: a number, since nothing in a page can have a view. 0 if there can't be one. `bytes`: see `Commons.new`.
+pub fn new_commons(bytes: u64) -> u64 { hold(std.sync.Shared.new(Commons.new(bytes))) }
+
+priv fn hold(move all: std.sync.Shared<Commons>) -> u64 {
+    let made = std.hot.try_box_new_shared(move all)
+    match move made {
+        .Ok(key) => key
+        .Err(all) => {
+            all.release_with({ move c => c.end() })
+            0
+        }
+    }
+}
+
+/// Another hold on the same, for another thread.
+pub fn hold_too(key: u64) -> u64 {
+    let got = std.hot.try_box_take<std.sync.Shared<Commons>>(key)
+    let all = match move got { .Some(all) => all, .None => return 0 }
+    let other = all.share()
+    std.hot.box_put(key, move all)
+    hold(move other)
+}
+
+/// The last one ends it.
+pub fn drop_commons(key: u64) {
+    let got = std.hot.try_box_into_inner<std.sync.Shared<Commons>>(key)
+    if move got is .Some(all) { all.release_with({ move c => c.end() }) }
+}
+
+/// Does something with it. Nothing while that already happens further out, or when there is none.
+@inline(always)
+pub fn with_commons<R: ?Discard>(key: u64, f: |Commons| -> R from { f }) -> Option<R> {
+    if key == 0 { return .None }
+    let got = std.hot.try_box_ticket(key, KEY)
+    match move got {
+        .Claimed(t) => {
+            let (lease, all) = std.hot.box_open(move t)
+            let r = all.with(f)
+            std.hot.box_restore(move lease, move all)
+            .Some(r)
+        }
+        .Busy | .Invalid => .None
+    }
+}
+
+/// Where a thread waits for news.
+pub fn Commons.room(c: Commons, thread: u32) -> std.sync.Receiver<Option<page.In>> { c.rooms.view_linear()[thread].with_receiver({ r => r.share() }) }
+
+/// Hands on what the browser says to a thread. Without anything it only wakes that, so that it looks whether it still has to wait.
+pub fn Commons.tell(c: Commons, thread: u32, move m: Option<page.In>) { let _ = c.rooms.view_linear()[thread].try_send(move m) }
+
+// --- Who has what -------------------------------------------------------------------------------
+
+/// Memory of `size` zeros that can grow to `most` bytes, for one heap. Nothing when there is no room left.
+pub fn Commons.add(c: Commons, size: u64, most: u64, now: f64) -> Option<Common> {
+    c.desk.with { mut d =>
+        d.sweep(now)
+        let own = Common { id: d.next_id, size }
+        let class = class_of(most)
+        if class is .Some(k) {
+            if d.parts[k].is_empty() {
+                let piece = d.take_piece(c.words)?
+                for i in 0..PIECE / (LEAST << k) { d.parts[k].push(piece * 1024 + i.to_u32()) }
+            }
+            let part = d.parts[k].try_pop()?
+            own.pieces = [part / 1024]
+            own.from = (part % 1024).to_u64() * (LEAST << k)
+            for i in 0..(LEAST << k) / 4 { c.words[part.to_u64() / 1024 * PIECE_WORDS + own.from / 4 + i].store(0, .Relaxed) }
+        } else if !d.add_pieces(c.words, mut own, size) { return .None }
+        d.next_id += 1
+        d.plots.push(Plot { own: own.clone(), most, users: 1 })
+        .Some(own)
+    }
+}
+
+/// Which list of `Desk.parts` is for memory of this size, or none if it takes whole pieces.
+priv fn class_of(most: u64) -> Option<u64> {
+    for k in 0..10u64 { if most <= LEAST << k { return .Some(k) } }
+    .None
+}
+
+/// A piece of zeros.
+priv fn Desk.take_piece(mut d: Desk, words: [std.sync.Atomic<u32>]) -> Option<u32> {
+    if d.free.try_pop() is .Some(k) {
+        for i in 0..PIECE_WORDS { words[k.to_u64() * PIECE_WORDS + i].store(0, .Relaxed) }
+        return .Some(k)
+    }
+    if (d.fresh + 1) * PIECE_WORDS > words.len { return .None }
+    d.fresh += 1
+    .Some((d.fresh - 1).to_u32())
+}
+
+/// As many more as it needs for `size` bytes. Answers whether there were enough.
+priv fn Desk.add_pieces(mut d: Desk, words: [std.sync.Atomic<u32>], mut own: Common, size: u64) -> bool {
+    let before = own.pieces.len()
+    while own.pieces.len() * PIECE < size {
+        if d.take_piece(words) is .Some(k) { own.pieces.push(k) } else {
+            while own.pieces.len() > before { if own.pieces.try_pop() is .Some(k) { d.free.push(k) } }
+            return false
+        }
+    }
+    own.size = size
+    true
+}
+
+priv fn Desk.find(d: Desk, id: u64) -> Option<u64> {
+    let i = d.plots.view_of().partition_point({ x => x.own.id < id })
+    if i < d.plots.len() && d.plots[i].own.id == id { .Some(i) } else { .None }
+}
+
+/// Another heap has it, too: a message brought its number. Nothing when it is long gone.
+pub fn Commons.join(c: Commons, id: u64) -> Option<Common> {
+    c.desk.with { mut d =>
+        let i = d.find(id)?
+        d.plots[i].users += 1
+        .Some(d.plots[i].own.clone())
+    }
+}
+
+/// A heap has it no longer.
+pub fn Commons.leave(c: Commons, id: u64, now: f64) {
+    c.desk.with { mut d =>
+        if d.find(id) is .Some(i) {
+            d.plots[i].users -= 1
+            d.plots[i].left = now
+        }
+    }
+}
+
+/// Memory that nobody has any more, and that isn't on its way to anybody either, is for others.
+priv fn Desk.sweep(mut d: Desk, now: f64) {
+    let i: u64 = 0
+    while i < d.plots.len() {
+        if d.plots[i].users > 0 || now < d.plots[i].left + ON_ITS_WAY {
+            i += 1
+            continue
+        }
+        let x = d.plots.try_remove(i) ?? return
+        if class_of(x.most) is .Some(k) { d.parts[k].push(x.own.pieces[0] * 1024 + (x.own.from / (LEAST << k)).to_u32()) } else { d.free.append_copy(x.own.pieces) }
+    }
+}
+
+/// How long it is by now.
+pub fn Commons.size_of(c: Commons, own: Common) -> u64 { c.desk.with { d => if d.find(own.id) is .Some(i) { d.plots[i].own.size } else { own.size } } }
+
+/// Looks how long it is by now, and where what is new of it lies.
+pub fn Commons.look(c: Commons, mut own: Common) {
+    c.desk.with { d => if d.find(own.id) is .Some(i) && d.plots[i].own.size != own.size { own = d.plots[i].own.clone() } }
+}
+
+/// What there is to know of it by now, if another thread made it as long as that since a heap looked last.
+priv fn Commons.up_to(c: Commons, own: Common, end: u64) -> Option<Common> {
+    let now = own.clone()
+    c.look(mut now)
+    if end <= now.size { .Some(now) } else { .None }
+}
+
+/// Makes it longer for all: to `size` bytes, or by so many when it `adds`. Answers how long it was before, or nothing when that can't be.
+pub fn Commons.grow(c: Commons, mut own: Common, size: u64, adds: bool) -> Option<u64> {
+    c.desk.with { mut d =>
+        let i = d.find(own.id)?
+        let (before, most) = (d.plots[i].own.size, d.plots[i].most)
+        if size > most { return .None }
+        let next = if adds { before + size } else { size }
+        if next < before || next > most { return .None }
+        let grown = d.plots[i].own.clone()
+        if grown.pieces.len() * PIECE < next && class_of(most).is_none() { if !d.add_pieces(c.words, mut grown, next) { return .None } } else { grown.size = next }
+        d.plots[i].own = grown.clone()
+        own = move grown
+        .Some(before)
+    }
+}
+
+// --- Bytes --------------------------------------------------------------------------------------
+
+/// All words, for `load_common` and `store_common`.
+@inline(always)
+pub fn Commons.all(c: Commons) -> [std.sync.Atomic<u32>] from { c } { c.words.view_of() }
+
+/// The word that has the byte at `x`, counted from the start of the first piece.
+@inline(always)
+@overflow(wrap)
+priv fn common_word(pieces: [u32], x: u64) -> u64 { pieces[x / PIECE].to_u64() * PIECE_WORDS + x % PIECE / 4 }
+
+/// The number of `size` bytes, which is 1, 2, 4 or 8, at `x`. The caller made sure that all of them are there.
+@inline(always)
+@overflow(wrap)
+pub fn load_common(words: [std.sync.Atomic<u32>], pieces: [u32], x: u64, size: u64) -> u64 {
+    let word = words[common_word(pieces, x)].load(.Relaxed).to_u64()
+    if x % 4 + size <= 4 { word >> x % 4 * 8 & std.u64.MAX >> 64 - size * 8 } else { load_apart(words, pieces, x, size) }
+}
+
+/// The same for one that lies in several words.
+@inline(never)
+@overflow(wrap)
+priv fn load_apart(words: [std.sync.Atomic<u32>], pieces: [u32], x: u64, size: u64) -> u64 {
+    if x % 4 == 0 { return load_common(words, pieces, x, 4) | load_common(words, pieces, x + 4, 4) << 32 }
+    let v: u64 = 0
+    for i in 0..size { v |= load_common(words, pieces, x + i, 1) << i * 8 }
+    v
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn store_common(words: [std.sync.Atomic<u32>], pieces: [u32], x: u64, size: u64, v: u64) {
+    if x % 4 == 0 && size == 4 { words[common_word(pieces, x)].store(v.to_u32(), .Relaxed) } else { store_apart(words, pieces, x, size, v) }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn store_apart(words: [std.sync.Atomic<u32>], pieces: [u32], x: u64, size: u64, v: u64) {
+    if x % 4 + size <= 4 { store_part(words, pieces, x, size, v) } else if x % 4 == 0 {
+        store_common(words, pieces, x, 4, v)
+        store_common(words, pieces, x + 4, 4, v >> 32)
+    } else { for i in 0..size { store_common(words, pieces, x + i, 1, v >> i * 8) } }
+}
+
+/// `store_common` for 1 or 2 bytes that lie in one word.
+@inline(always)
+@overflow(wrap)
+pub fn store_part(words: [std.sync.Atomic<u32>], pieces: [u32], x: u64, size: u64, v: u64) {
+    let (k, shift) = (common_word(pieces, x), (x % 4 * 8).to_u32())
+    let mask = std.u32.MAX >> (32 - size * 8).to_u32() << shift
+    let now = words[k].load(.Relaxed)
+    loop {
+        let (found, done) = words[k].compare_exchange(now, now & ~mask | v.to_u32() << shift & mask, .Relaxed, .Relaxed)
+        if done { return }
+        now = found
+    }
+}
+
+/// What `Atomics` do with a number.
+@derive(Copy, Eq)
+pub enum Change { Load, Add, Sub, And, Or, Xor, Exchange, Compare }
+
+/// `y`: for `Compare` what comes there, if it is `x` so far.
+@inline(always)
+@overflow(wrap)
+pub fn Change.made(how: Change, old: u64, x: u64, y: u64) -> u64 {
+    match how {
+        .Load => old
+        .Add => old + x
+        .Sub => old - x
+        .And => old & x
+        .Or => old | x
+        .Xor => old ^ x
+        .Exchange => x
+        .Compare => if old == x { y } else { old }
+    }
+}
+
+/// The same for whoever knows the memory. What isn't there reads as 0, and isn't written.
+pub fn Commons.load(c: Commons, own: Common, at: u64, size: u64) -> u64 {
+    if at + size <= own.size { return load_common(c.words, own.pieces, own.from + at, size) }
+    if c.up_to(own, at + size) is .Some(now) { load_common(c.words, now.pieces, now.from + at, size) } else { 0 }
+}
+
+pub fn Commons.store(c: Commons, own: Common, at: u64, size: u64, v: u64) {
+    if at + size <= own.size { return store_common(c.words, own.pieces, own.from + at, size, v) }
+    if c.up_to(own, at + size) is .Some(now) { store_common(c.words, now.pieces, now.from + at, size, v) }
+}
+
+/// Changes a part of a word, and nothing else in there. Answers what it was.
+@overflow(wrap)
+priv fn change_word(word: std.sync.Atomic<u32>, shift: u32, size: u64, how: Change, x: u32, y: u32) -> u32 {
+    let mask = std.u32.MAX >> 32 - (size * 8).to_u32()
+    let now = word.load(.SeqCst)
+    loop {
+        let old = now >> shift & mask
+        let new = how.made(old.to_u64(), (x & mask).to_u64(), y.to_u64()).to_u32() & mask
+        if how == .Load || how == .Compare && old != x & mask { return old }
+        let (found, done) = word.compare_exchange(now, now & ~(mask << shift) | new << shift, .SeqCst, .Relaxed)
+        if done { return old }
+        now = found
+    }
+}
+
+/// Does that in one go, and in an order that all threads agree on. `at` is a multiple of `size`. Answers what was there.
+@overflow(wrap)
+pub fn Commons.change(c: Commons, own: Common, at: u64, size: u64, how: Change, a: u64, b: u64) -> u64 {
+    if at + size > own.size { return if c.up_to(own, at + size) is .Some(now) { c.change(now, at, size, how, a, b) } else { 0 } }
+    let x = own.from + at
+    let k = common_word(own.pieces, x)
+    if size < 8 { return change_word(c.words[k], (x % 4 * 8).to_u32(), size, how, a.to_u32(), b.to_u32()).to_u64() }
+    c.wide.with { _ =>
+        let old = c.words[k].load(.SeqCst).to_u64() | c.words[k + 1].load(.SeqCst).to_u64() << 32
+        let new = how.made(old, a, b)
+        if new != old {
+            c.words[k].store(new.to_u32(), .SeqCst)
+            c.words[k + 1].store((new >> 32).to_u32(), .SeqCst)
+        }
+        old
+    }
+}
+
+/// A copy of the bytes from `from` to `to`.
+pub fn Commons.bytes(c: Commons, own: Common, from: u64, to: u64) -> Vec<u8> {
+    if to > own.size { return if c.up_to(own, to) is .Some(now) { c.bytes(now, from, to) } else { Vec.zeroed_u8(to - from) } }
+    let (out, i, n) = (Vec.zeroed_u8(to - from), 0u64, to - from)
+    while i < n {
+        let x = own.from + from + i
+        let row = c.row(own, x, n - i)
+        if row.is_empty() {
+            out[i] = load_common(c.words, own.pieces, x, 1).to_u8()
+            i += 1
+        }
+        for j in 0..row.len { std.bytes.store_u32_le_slice(mut out, i + j * 4, row[j].load(.Relaxed)) }
+        i += row.len * 4
+    }
+    out
+}
+
+/// The words that lie beside each other from `x` on, as many as fit into `n` bytes. None when no word begins there.
+@overflow(wrap)
+priv fn Commons.row(c: Commons, own: Common, x: u64, n: u64) -> [std.sync.Atomic<u32>] from { c } {
+    if x % 4 != 0 || n < 4 { return c.words.view_of()[0..0] }
+    let k = common_word(own.pieces, x)
+    c.words.view_of()[k..k + std.num.min(PIECE - x % PIECE, n) / 4]
+}
+
+/// Writes these bytes from `at` on.
+pub fn Commons.put(c: Commons, own: Common, at: u64, bytes: [u8]) {
+    if at + bytes.len > own.size {
+        if c.up_to(own, at + bytes.len) is .Some(now) { c.put(now, at, bytes) }
+        return
+    }
+    let i: u64 = 0
+    while i < bytes.len {
+        let x = own.from + at + i
+        let row = c.row(own, x, bytes.len - i)
+        if row.is_empty() {
+            store_common(c.words, own.pieces, x, 1, bytes[i].to_u64())
+            i += 1
+        }
+        for j in 0..row.len { row[j].store(std.bytes.load_u32_le(bytes, i + j * 4), .Relaxed) }
+        i += row.len * 4
+    }
+}
+
+/// Copies `n` bytes within one memory, where the two stretches may overlap.
+pub fn Commons.shift(c: Commons, own: Common, to: u64, from: u64, n: u64) {
+    let done: u64 = 0
+    while done < n {
+        let some = std.num.min(n - done, PIECE)
+        // From the end on if what is still to be read comes behind.
+        let at = if to > from { n - done - some } else { done }
+        c.put(own, to + at, c.bytes(own, from + at, from + at + some))
+        done += some
+    }
+}
+
+pub fn Commons.fill(c: Commons, own: Common, at: u64, n: u64, v: u8) {
+    let some: Vec<u8> = Vec.filled(std.num.min(n, PIECE), v)
+    let done: u64 = 0
+    while done < n {
+        let part = std.num.min(n - done, PIECE)
+        c.put(own, at + done, some.view_of()[..part])
+        done += part
+    }
+}
+
+// --- Waiting ------------------------------------------------------------------------------------
+
+/// `thread` waits at a place, if that still has these bits. Answers the number of its wait, or nothing when something else is there. In one go: whoever changes it and
+/// wakes others then finds it on the list.
+pub fn Commons.sleep(c: Commons, own: Common, at: u64, size: u64, bits: u64, thread: u32) -> Option<u64> {
+    if at + size > own.size { return c.sleep(c.up_to(own, at + size)?, at, size, bits, thread) }
+    c.desk.with { mut d =>
+        if c.change(own, at, size, .Load, 0, 0) != bits { return .None }
+        let number = d.next_sleeper
+        d.next_sleeper += 1
+        d.sleepers.push(Sleeper { number, id: own.id, at, thread })
+        .Some(number)
+    }
+}
+
+/// Whether it still waits: nobody has woken it.
+pub fn Commons.sleeps(c: Commons, number: u64) -> bool { c.desk.with { d => d.sleepers.any({ s => s.number == number }) } }
+
+/// It doesn't wait any longer. Answers whether it still did.
+pub fn Commons.rise(c: Commons, number: u64) -> bool {
+    c.desk.with { mut d =>
+        let i = d.sleepers.find_index({ s => s.number == number }) ?? return false
+        let _ = d.sleepers.try_remove(i)
+        true
+    }
+}
+
+/// Wakes the first ones at a place, `most` at the most. Answers whose threads they are, as often as each waited there.
+pub fn Commons.wake(c: Commons, own: Common, at: u64, most: f64) -> Vec<u32> {
+    c.desk.with { mut d =>
+        let woken: Vec<u32> = []
+        for s in std.mem.take(mut d.sleepers) { if s.id == own.id && s.at == at && woken.len().to_f64() < most { woken.push(s.thread) } else { d.sleepers.push(s) } }
+        woken
+    }
+}

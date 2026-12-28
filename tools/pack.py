@@ -96,9 +96,8 @@ def built(folder):
 def clang_for_all(folder):
     clang = folder / 'clang'
     # Of two such options the linker follows the last. And only what the profile knows to run seldom is made small: neither what it never saw, such as films,
-    # nor all that isn't among the hottest, which LLVM makes small as well once a profile has more than 12,500 hot places. And in very large functions it
-    # looks at what uses an address only up to 100 times, unless told otherwise: the interpreter of scripts read its largest lists by a detour by that.
-    more = '-Wl,-mllvm,-pgso-cold-code-only -Wl,-mllvm,-cgp-max-address-users-to-scan=100000' + ('' if MAC else ' -static-libgcc -Wl,-z,nopack-relative-relocs -Wl,-mllvm,-disable-constant-hoisting')
+    # nor all that isn't among the hottest, which LLVM makes small as well once a profile has more than 12,500 hot places.
+    more = '-Wl,-mllvm,-pgso-cold-code-only' + ('' if MAC else ' -static-libgcc -Wl,-z,nopack-relative-relocs -Wl,-mllvm,-disable-constant-hoisting')
     clang.write_text(f'''#!/bin/sh
 case " $* " in *" -c "*) exec clang "$@";; esac
 exec clang "$@" {more}
@@ -149,7 +148,7 @@ int main(int count, char **all) {
     static char again[65536], between[4096];
     char *words = GetCommandLineA(), *in = all[count - 1], *out = "";
     words += *words == '"' ? strcspn(words + 1, "\"") + 2 : strcspn(words, " ");
-    if (!strstr(words, " -c ")) return run("", "", words, " -Wl,/mllvm:-pgso-cold-code-only -Wl,/mllvm:-cgp-max-address-users-to-scan=100000");
+    if (!strstr(words, " -c ")) return run("", "", words, " -Wl,/mllvm:-pgso-cold-code-only");
     if (!strstr(words, "-flto=thin") || !has(in, " x i16>")) return run("", "", words, "");
     for (int i = 1; i < count; i++) if (!strcmp(all[i], "-o")) out = all[i + 1];
     snprintf(between, sizeof between, "%s.bc", out);

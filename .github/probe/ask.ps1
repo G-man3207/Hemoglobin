@@ -55,18 +55,28 @@ $A = [System.Windows.Automation.AutomationElement]; $S = [System.Windows.Automat
 function picker { $A::RootElement.FindAll($S::Children, $any) | Where-Object { $_.Current.Name -match '^Capture with' } | Select-Object -First 1 }
 function part($p, $id) { $p.FindFirst($S::Descendants, (New-Object System.Windows.Automation.PropertyCondition $A::AutomationIdProperty, $id)) }
 function item($p, $name) { $p.FindAll($S::Descendants, $any) | Where-Object { $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::ListItem -and $_.Current.Name -match $name } | Select-Object -First 1 }
-foreach ($how in 'never shown', 'shown, but clear', 'shown, but clear, for a screen', 'never shown, for a screen') {
-  $form = New-Object System.Windows.Forms.Form; $form.Text = 'Hemoglobin'; $w = $form.Handle; $form.StartPosition = 'Manual'; $form.Location = '300,200'
-  if ($how -match '^shown') { $form.ShowInTaskbar = $false; $form.FormBorderStyle = 'None'; $form.Opacity = 0; $form.Show() }
-  # Somebody else has the keyboard, as the window of the browser would.
-  [Hands]::Do(@('wait', 100)); [Pick]::Rest(300)
-  "--- ${how}: $([Pick]::Begin($form.Handle))"; [Pick]::Rest(3500); shot "asks"; $p = picker; "  status $([Pick]::Status()), in front: $([Hands]::Front())"
-  if (-not $p) { '  no picker'; "  $([Pick]::End())"; $form.Close(); continue }
-  if ($how -match 'screen') { $c = part $p 'ItemFilterComboBox'; $c.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern).Expand(); [Pick]::Rest(700); "  kinds: $(($c.FindAll($S::Descendants, $any) | Where-Object { $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::ListItem } | ForEach-Object { $_.Current.Name }) -join ', ')"; $x = $c.FindAll($S::Children, $any) | Where-Object { $_.Current.Name -match 'screen|display' } | Select-Object -First 1; if ($x) { $x.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select() }; [Pick]::Rest(1500); shot 'screens' }
-  $x = if ($how -match 'screen') { item $p 'Display|Screen [0-9]|DISPLAY' } else { item $p 'Notepad' }
+Add-Type @"
+using System; using System.Runtime.InteropServices;
+public static class Clear {
+  [DllImport("user32", CharSet = CharSet.Unicode)] static extern IntPtr CreateWindowExW(uint ex, string kind, string title, uint style, int x, int y, int w, int h, IntPtr owner, IntPtr menu, IntPtr program, IntPtr p);
+  [DllImport("user32")] static extern bool SetLayeredWindowAttributes(IntPtr w, uint key, byte alpha, uint how); [DllImport("user32")] public static extern bool ShowWindow(IntPtr w, int how); [DllImport("user32")] public static extern bool DestroyWindow(IntPtr w);
+  [DllImport("user32", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowW(string k, string t); [DllImport("user32")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32")] static extern IntPtr SendMessageTimeoutW(IntPtr w, uint m, IntPtr a, IntPtr b, uint how, uint ms, out IntPtr r);
+  public static IntPtr Make(uint ex) { var w = CreateWindowExW(ex, "Static", "Hemoglobin", 0x80000000, 200, 150, 700, 500, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero); SetLayeredWindowAttributes(w, 0, 0, 2); ShowWindow(w, 5); return w; }
+  public static string Front(IntPtr w) { IntPtr r; SendMessageTimeoutW(FindWindowW(null, "The browser"), 0x8005, w, IntPtr.Zero, 2, 2000, out r); return r + ", in front is " + (GetForegroundWindow() == w ? "ours" : "another"); }
+}
+"@
+Start-Process powershell '-ExecutionPolicy Bypass -File .github\probe\browser.ps1' -WindowStyle Hidden; Start-Sleep 4
+$b = [Pick]::FindWindowW($null, 'The browser'); [Hands]::Do(@('wait', 50)); Add-Type -AssemblyName Microsoft.VisualBasic
+foreach ($how in @('a tool window that lets the mouse through', 0x800A0, 'window'), @('a tool window', 0x80080, 'screen'), @('without a word to the browser', 0x800A0, 'window')) {
+  try { [Microsoft.VisualBasic.Interaction]::AppActivate('The browser') } catch { "  $_" }; [Pick]::Rest(700)
+  "--- $($how[0]): in front before: $([Hands]::Front())"; $w = [Clear]::Make($how[1]); if ($how[0] -notmatch 'without') { "  asked the browser: $([Clear]::Front($w))" }
+  "  $([Pick]::Begin($w))"; [Pick]::Rest(3500); shot asks; $p = picker; "  status $([Pick]::Status()), in front: $([Hands]::Front())"
+  if (-not $p) { "  no picker: $([Pick]::End())"; $null = [Clear]::DestroyWindow($w); continue }
+  if ($how[2] -eq 'screen') { $c = part $p 'ItemFilterComboBox'; $c.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern).Expand(); [Pick]::Rest(700); $x = $c.FindAll($S::Children, $any) | Where-Object { $_.Current.Name -match 'screen|display' } | Select-Object -First 1; if ($x) { $x.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select() }; [Pick]::Rest(800); [System.Windows.Forms.SendKeys]::SendWait('{ENTER}'); [Pick]::Rest(1500); shot screens; $p = picker }
   "  items: $(($p.FindAll($S::Descendants, $any) | Where-Object { $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::ListItem } | ForEach-Object { $_.Current.Name }) -join ' | ')"
-  if ($x) { $x.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select(); [Pick]::Rest(500) }; shot 'chosen'
-  try { (part $p 'AcceptButton').GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() } catch { "  $_" }; [Pick]::Rest(1500)
-  "  status $([Pick]::Status()): $(if ([Pick]::Status() -ne 0) { [Pick]::End() })"; shot 'after'; $form.Close(); [Pick]::Rest(500)
+  $x = if ($how[2] -eq 'screen') { item $p '^Display' } else { item $p 'Notepad' }; if ($x) { $x.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select(); [Pick]::Rest(700) }; shot chosen
+  foreach ($k in 1..3) { try { (part (picker) 'AcceptButton').GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); break } catch { "  $_"; [Pick]::Rest(500) } }; [Pick]::Rest(1500)
+  "  status $([Pick]::Status()): $(if ([Pick]::Status() -ne 0) { [Pick]::End() }), in front: $([Hands]::Front())"; $null = [Clear]::ShowWindow($w, 0); [Pick]::Rest(400); "  without that window: $([Hands]::Front())"; $null = [Clear]::DestroyWindow($w); shot after
 }
 exit 0

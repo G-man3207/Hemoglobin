@@ -83,6 +83,8 @@ priv struct Builder {
     fresh: Span = Span {}
     /// Where the code ended when the last word was an instruction of its own, that the next one can go along with.
     whole: u64 = std.u64.MAX
+    /// The same if it is the second of a pair.
+    paired: u64 = std.u64.MAX
     cond: Option<Test> = .None
     /// Only what start values may have.
     constant: bool = false
@@ -97,15 +99,20 @@ fn Builder.is_dead(b: Builder) -> bool { b.blocks[b.blocks.len() - 1].dead }
 
 fn Builder.emit(mut b: Builder, op: Op, x: u64, y: u64, z: u64) {
     if b.is_dead() { return }
-    let (n, x, y, z) = (b.code.len(), x, y, z)
+    let (n, u, v, w) = (b.code.len(), x, y, z)
     if b.whole == n && both(kind_of(b.code[n - 1]), op) is .Some((two, takes)) {
         let made = b.code[n - 1].a.to_u64()
         if takes && is_even(op) {
-            if op is .JumpEq | .JumpNe { if y == made { std.mem.swap(mut x, mut y) } } else if z == made { std.mem.swap(mut y, mut z) }
+            if op is .JumpEq | .JumpNe { if v == made { std.mem.swap(mut u, mut v) } } else if w == made { std.mem.swap(mut v, mut w) }
         }
-        if !takes || (if looks_at_a(op) { x } else { y }) == made { b.code[n - 1].op = Op.index(two).to_u16() }
+        if !takes || (if looks_at_a(op) { u } else { v }) == made {
+            b.code[n - 1].op = Op.index(two).to_u16()
+            // What neural nets do most: a lane times a vector, added to another one.
+            if two == .F32x4MulAdd && b.paired == n && kind_of(b.code[n - 2]) == .F32x4LaneMul { b.code[n - 2].op = Op.index(.F32x4LaneMulAdd).to_u16() }
+            b.paired = n + 1
+        }
     }
-    b.code.push(js.Word.of(Op.index(op) | x << 16 | y << 32 | z << 48))
+    b.code.push(js.Word.of(Op.index(op) | u << 16 | v << 32 | w << 48))
     b.whole = n + 1
 }
 
@@ -156,6 +163,13 @@ priv fn both(x: Op, y: Op) -> Option<(Op, bool)> {
         .I64ShlK => match y { .I64Xor => (.ShlK64Xor, true), _ => return .None }
         .I64ShrUK => match y { .I64Xor => (.ShrK64Xor, true), _ => return .None }
         .GetGlobal => match y { .JumpIf => (.GlobalJumpIf, true), _ => return .None }
+        .F32x4Mul => match y { .F32x4Add => (.F32x4MulAdd, true), _ => return .None }
+        .I32x4SplatLane => match y { .F32x4Mul => (.F32x4LaneMul, true), _ => return .None }
+        .I16x8ShlK => match y { .I16x8ShrSK => (.I16x8ShlShrS, true), _ => return .None }
+        .I16x8ShrSK => match y { .I16x8Mul => (.I16x8ShrSMul, true), _ => return .None }
+        .I16x8Mul => match y { .I16x8AddSatS => (.I16x8MulAddSatS, true), _ => return .None }
+        .I32x4Dot => match y { .I32x4Add => (.I32x4DotSum, true), _ => return .None }
+        .I32x4ExtaddPairwiseS => match y { .I32x4Add => (.I32x4ExtaddSum, true), _ => return .None }
         _ => return .None
     })
 }
@@ -164,7 +178,7 @@ priv fn both(x: Op, y: Op) -> Option<(Op, bool)> {
 priv fn looks_at_a(op: Op) -> bool { op is .Store8 | .Store16 | .Store32 | .Store64 | .JumpIf | .JumpIfNot | .JumpEq | .JumpNe | .SetGlobal }
 
 /// Whether it makes no difference which of two values is the first.
-priv fn is_even(op: Op) -> bool { op is .JumpEq | .JumpNe | .I32Add | .I32Mul | .I32And | .I32Or | .I32Xor | .I64Eq | .I64Add | .I64Mul | .I64And | .I64Or | .I64Xor }
+priv fn is_even(op: Op) -> bool { op is .JumpEq | .JumpNe | .I32Add | .I32Mul | .I32And | .I32Or | .I32Xor | .I64Eq | .I64Add | .I64Mul | .I64And | .I64Or | .I64Xor | .F32x4Mul | .F32x4Add | .I16x8Mul | .I16x8AddSatS | .I32x4Add }
 
 fn Builder.word(mut b: Builder, w: u64) { if !b.is_dead() { b.code.push(js.Word.of(w)) } }
 
@@ -1271,6 +1285,14 @@ fn Builder.threads(mut b: Builder, s: Store, mut r: Reader, m: Module) fails { B
     b.fresh = Span {}
 }
 
+priv const ONES: u64 = 0x0001_0001_0001_0001
+
+/// The lane of 32 bits that a shuffle puts into all, those of the second value behind those of the first.
+priv fn one_lane(bytes: [u8]) -> Option<u64> {
+    for i in 0..16u64 { if bytes[i].to_u64() != (bytes[0] & 0x1C).to_u64() + (i & 3) { return .None } }
+    .Some(bytes[0].to_u64() / 4)
+}
+
 /// The instructions behind 0xFD: those of `simd.blood`.
 fn Builder.vectors(mut b: Builder, s: Store, mut r: Reader, m: Module) fails { Bad } {
     let code = r.u32()?.to_u64()
@@ -1285,7 +1307,9 @@ fn Builder.vectors(mut b: Builder, s: Store, mut r: Reader, m: Module) fails { B
             let y = b.pop(s, r, .Some(.V128))?
             let x = b.pop(s, r, .Some(.V128))?
             let left = b.read(x)
-            b.make(op, left, b.read(y), .V128)
+            let right = b.read(y)
+            if one_lane(bytes) is .Some(lane) { return b.make(.I32x4SplatLane, if lane < 4 { left } else { right }, lane & 3, .V128) }
+            b.make(op, left, right, .V128)
         }
         for i in 0..2u64 { b.word(std.bytes.load_u64_le(bytes, i * 8)) }
         b.fresh.to = b.code.len()
@@ -1341,6 +1365,14 @@ fn Builder.vectors(mut b: Builder, s: Store, mut r: Reader, m: Module) fails { B
         } else { places[k] = b.read(x) }
     }
     let gives: Type = match kind { .Test => .I32, .Extract(t, _) => t, _ => .V128 }
+    // A product with ones, and the sums of two that are neighbours: that is only the sums. The ones stand right before it.
+    if op == .I32x4Dot && b.fresh.to == b.code.len() && !b.is_dead() && kind_of(b.code[b.fresh.from]) == .ConstTwo && b.code[b.fresh.from].a.to_u64() == places[1]
+        && b.code[b.fresh.from + 1].bits() == ONES && b.code[b.fresh.from + 2].bits() == ONES {
+        b.code.truncate(b.fresh.from)
+        b.whole = std.u64.MAX
+        op = .I32x4ExtaddPairwiseS
+        places[1] = 0
+    }
     match kind {
         .Three => b.make_with(op, places[0], places[1], places[2], gives)
         .Replace(_, _) => b.make_with(op, places[0], places[1], lane, gives)

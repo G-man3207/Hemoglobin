@@ -14,8 +14,10 @@ $map = [IO.MemoryMappedFiles.MemoryMappedFile]::CreateOrOpen('hemo_pads', 80); $
 $pads = 0..3 | ForEach-Object { @{ there = 0; n = 0; b = 0; lt = 0; rt = 0; lx = 0; ly = 0; rx = 0; ry = 0 } }
 function set_pad($i, $what) { $p = $pads[$i]; foreach ($k in $what.Keys) { $p[$k] = $what[$k] }; $p.n++; $o = $i * 20; $at.Write($o + 4, [uint32]$p.n); $at.Write($o + 8, [uint16]$p.b); $at.Write($o + 10, [byte]$p.lt); $at.Write($o + 11, [byte]$p.rt); $j = 12; foreach ($k in 'lx', 'ly', 'rx', 'ry') { $at.Write($o + $j, [int16]$p[$k]); $j += 2 }; $at.Write($o, [byte]$p.there) }
 $bits = [ordered]@{ B = 0x2000; X = 0x4000; Y = 0x8000; LB = 0x100; RB = 0x200; Back = 0x20; Start = 0x10; LeftStick = 0x40; RightStick = 0x80; Up = 1; Down = 2; Left = 4; Right = 8; Guide = 0x400 }
-function through($who, $open) {
-  "=== $who"; & $open "http://127.0.0.1:8765/pads.html?$who"; Start-Sleep 7; "  $(said)"
+Add-Type 'using System.Runtime.InteropServices; public static class XI { [DllImport("XInput1_4.dll")] static extern uint XInputGetState(uint i, byte[] s); public static string Say(uint i) { var s = new byte[16]; uint a = XInputGetState(i, s); return a + ": " + System.BitConverter.ToString(s); } }'
+"nothing there says $([XI]::Say(0))"; set_pad 0 @{ there = 1; b = 0x1000; lt = 7; lx = -2 }; "and one says $([XI]::Say(0))"; set_pad 0 @{ there = 0; b = 0; lt = 0; lx = 0 }
+function through($who, $open, $before = $false) {
+  "=== $who$(if ($before) { ', plugged in before' })"; if ($before) { set_pad 0 @{ there = 1 } }; & $open "http://127.0.0.1:8765/pads.html?$who"; Start-Sleep 7; "  $(said)"
   set_pad 0 @{ there = 1 }; Start-Sleep 4; "  plugged in: $(said)"
   set_pad 0 @{ b = 0x1000 }; Start-Sleep -Milliseconds 300; "  A down: $(said)"; set_pad 0 @{ b = 0 }; "  A up: $(said)"
   foreach ($n in $bits.Keys) { set_pad 0 @{ b = $bits[$n] }; Start-Sleep -Milliseconds 120; $x1 = said; set_pad 0 @{ b = 0 }; Start-Sleep -Milliseconds 60; $null = said; "  ${n}: $x1" }
@@ -32,6 +34,6 @@ $zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorA
 if ($zip) { & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; through 'ours' { param($url) Start-Process .\hemo.exe $url; Start-Sleep 4; [Hands]::Restore() }; Get-Process hemo | Stop-Process -Force }
 # Chrome asks Windows.Gaming.Input today, which knows nothing of ours. Firefox asks XInput.
 if ($env:ONLY -ne 'ours') { mkdir ff -Force | Out-Null; 'user_pref("browser.aboutwelcome.enabled", false); user_pref("datareporting.policy.dataSubmissionEnabled", false); user_pref("browser.shell.checkDefaultBrowser", false);' | Set-Content ff\user.js -Encoding ascii
-  through 'firefox' { param($url) Start-Process "$env:ProgramFiles\Mozilla Firefox\firefox.exe" "-no-remote -profile $PWD\ff $url"; Start-Sleep 6 }; Get-Process firefox | Stop-Process -Force }
+  through 'firefox' { param($url) Start-Process "$env:ProgramFiles\Mozilla Firefox\firefox.exe" "-no-remote -profile $PWD\ff $url"; Start-Sleep 6 } $true; Get-Process firefox | Stop-Process -Force }
 Stop-Process $server -Force
 exit 0

@@ -13,10 +13,10 @@ public static class As {
   public static string Run(string user, string password, string line, int ms) { var s = new Start(); s.size = Marshal.SizeOf(typeof(Start)); Made m; if (!CreateProcessWithLogonW(user, null, password, 2, null, line, 0, IntPtr.Zero, Environment.CurrentDirectory, ref s, out m)) return new Win32Exception(Marshal.GetLastWin32Error()).Message; if (ms > 0) WaitForSingleObject(m.process, (uint)ms); return "runs"; }
 }
 '@
-[Environment]::CurrentDirectory = "$PWD"; [Hands]::Sharp(); $n = 0; $pw = 'Secret-12345'
+$system = (Get-CimInstance Win32_OperatingSystem).Caption; [Environment]::CurrentDirectory = "$PWD"; [Hands]::Sharp(); $n = 0; $pw = 'Secret-12345'
 function shot($name) { $script:n++; [Hands]::Shot("$PWD\out\$('{0:00}' -f $script:n)-$name.png") }
 function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }
-$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if ($zip) { & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; "ours: $(& .\hemo.exe --version), $((Get-CimInstance Win32_OperatingSystem).Caption)" }
+$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if ($zip) { & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; "ours: $(& .\hemo.exe --version), $system" }
 "`r`n127.0.0.1 krb.corp.test`r`n127.0.0.1 kdc.corp.test`r`n" | Add-Content "$env:SystemRoot\System32\drivers\etc\hosts"
 $built = & dotnet build .github\probe\firm.csproj -c Release -o firm --nologo -v q 2>&1 | Select-Object -Last 3; if (-not (Test-Path firm\firm.exe)) { "not built: $built" }
 Start-Process .\firm\firm.exe "out\firm.txt $pw" -WindowStyle Hidden -RedirectStandardError out\firm-errors.txt -RedirectStandardOutput out\firm-says.txt
@@ -25,11 +25,11 @@ ksetup /addkdc CORP.TEST kdc.corp.test | Out-Null; ksetup /setrealmflags CORP.TE
 function mark { $script:a = @(Get-Content out\firm.txt).Count }
 function tell { Start-Sleep -Milliseconds 400; Get-Content out\firm.txt | Select-Object -Skip $script:a | Select-Object -First 24 | ForEach-Object { "      $_" } }
 $url = 'http://krb.corp.test:8090'
-'=== curl of Windows'
+# On 2022 the service of Windows for signing in (lsass) ends soon after the first ticket of this KDC, also with curl alone, and then nothing goes on there: only a typed name, and ours first.
+$tickets = $system -notmatch '2022'
+if ($tickets) { '=== curl of Windows'
 mark; "  a typed name: $(curl.exe -s -m 30 --negotiate -u "anna@CORP.TEST:$pw" -o NUL -w '%{http_code}' $url/)"; tell
-# On 2022 the service of Windows for signing in (lsass) ends as soon as a program begins with tickets from this KDC, also with curl, and the whole computer with it: there only a typed name.
-$tickets = (Get-CimInstance Win32_OperatingSystem).Caption -notmatch '2022'
-if ($tickets) { Set-Content out\as.cmd "curl.exe -s -m 30 --negotiate -u : -o NUL -w %%{http_code} $url/as > out\as.txt 2>&1`r`nklist > out\klist.txt" -Encoding ascii
+Set-Content out\as.cmd "curl.exe -s -m 30 --negotiate -u : -o NUL -w %%{http_code} $url/as > out\as.txt 2>&1`r`nklist > out\klist.txt" -Encoding ascii
 mark; "  with her tickets: $([As]::Run('anna@CORP.TEST', $pw, "cmd /c out\as.cmd", 40000)) $(Get-Content out\as.txt -Raw)"; tell; Get-Content out\klist.txt | Where-Object { $_ -match '#|Server|Cached|KerbTicket' } | ForEach-Object { "      $_" } }
 if ($zip) {
   function gone { Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1; [Hands].GetField('last', 'NonPublic,Static').SetValue($null, [IntPtr]::Zero) }

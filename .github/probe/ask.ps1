@@ -1,4 +1,5 @@
 # What people paste out of Word and Excel: what a page gets to read, and what stands in its editor afterwards, in Chrome, Edge and ours (next/).
+$env:ONLY = 'Chrome|Edge'
 mkdir out -Force | Out-Null
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms
 Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
@@ -37,7 +38,7 @@ foreach ($b in $browsers) {
     "=== $($b[0]) $(if ($b[0] -eq 'ours') { & $b[1] --version } else { (Get-Item $b[1]).VersionInfo.ProductVersion })"
     $page = "http://127.0.0.1:8765/paste.html?$($b[0])"
     Start-Process $b[1] $(if ($b[0] -eq 'ours') { $page } else { "--user-data-dir=$env:TEMP\paste-$($b[0]) --no-first-run --no-default-browser-check --window-position=40,20 --window-size=900,680 $page" }); Start-Sleep 7
-    [L]::Front([L]::FindWindowW($b[2], $null)); if ($b[0] -eq 'ours') { [Hands]::Do(@('click', '400', '400', 'wait', '300')) }
+    [L]::Front([L]::FindWindowW($b[2], $null)); [Hands]::Do(@('click', '440', '600', 'wait', '500', 'click', '440', '600', 'wait', '300'))
     foreach ($s in $samples) {
         "--- $($s[0])"; copies @s
         [Hands]::Do(@('key', 'f8', 'wait', '200', 'key', 'ctrl+v', 'wait', '1000')); shot "$($b[0])-$($s[0])"; [Hands]::Do(@('key', 'f9', 'wait', '200', 'key', 'ctrl+v', 'wait', '700', 'key', 'f8', 'wait', '200', 'key', 'ctrl+shift+v', 'wait', '700')); said

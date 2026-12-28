@@ -32,13 +32,12 @@ RUNTIME = f'https://github.com/AppImage/type2-runtime/releases/download/20251108
 SHA256 = {'x86_64': '2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d', 'aarch64': '00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444'}.get(CPU)
 # The first version of glibc for it, and what the loader looks for in its place.
 OLDEST = {'x86_64': (b'GLIBC_2.2.5\0', 0x09691A75), 'aarch64': (b'GLIBC_2.17\0', 0x06969197)}.get(CPU)
-# What tools/train.py found out about the program, so that clang can put what runs all the time together. An older clang than this can't read it, and Apple counts its own.
-CLANG = 17 if MAC else 20
+# What tools/train.py found out about the program, so that clang can put what runs all the time together. An older clang than this can't read it.
+CLANG = 20
 PROFILE = 'https://github.com/G-man3207/Hemoglobin/releases/download/profile-7/'
 PROFILES = {
     'hemo-linux-x86_64.profdata.xz': '108d37149a4993e3d3515049a70c52a765272492fe97f768df38f6ad6c8c2fb5',
     'hemo-linux-aarch64.profdata.xz': '73104b291b513a08fe4deaa33b7fb6d5e357f6c937b08c2bb9baebd48a7e3cc3',
-    'hemo-darwin-arm64.profdata.xz': 'c8301cb4b10082b650e1352e858af1fe066e3bd03ad9f81eb486b25646f9dbfe',
 }
 HERE = pathlib.Path(__file__).resolve().parent.parent
 SHARE = pathlib.Path('usr/share')
@@ -54,8 +53,7 @@ def runtime():
 
 def trained(folder):
     """The options for a build with a profile. Without one the program does the same, only slower."""
-    # What runs all the time on Windows is what does so on Linux.
-    name = 'hemo-linux-x86_64.profdata.xz' if WINDOWS else f'hemo-{platform.system()}-{CPU}.profdata.xz'.lower()
+    name = f'hemo-{platform.system()}-{CPU}.profdata.xz'.lower()
     if not PROFILES.get(name):
         return []
     here = int(re.search(r'version (\d+)', subprocess.run(['clang', '--version'], check=True, capture_output=True, text=True).stdout)[1])
@@ -76,83 +74,21 @@ def trained(folder):
 def built(folder):
     """A release build. That for Linux has its relocations unpacked, as only glibc 2.36 and later can read them otherwise, and has in it what
     it needs of libgcc, as that is from GCC 12. Its constants stay where they are used: the loop of the interpreter has no registers for them."""
-    hemo = folder / ('hemo.exe' if WINDOWS else 'hemo')
-    clang = clang_for_windows(folder) if WINDOWS else clang_for_all(folder)
-    subprocess.run(['blood', 'build', 'hemo.main', '--lto', 'thin', *trained(folder), '-o', hemo], check=True, cwd=HERE, env={**os.environ, 'BLOOD_CC': str(clang)})
+    hemo, options = folder / ('hemo.exe' if WINDOWS else 'hemo'), {}
+    if not MAC and not WINDOWS:
+        options['BLOOD_CC'] = str(clang_for_all(folder))
+    subprocess.run(['blood', 'build', 'hemo.main', '--lto', 'thin', *trained(folder), '-o', hemo], check=True, cwd=HERE, env={**os.environ, **options})
     return hemo
 
 
 def clang_for_all(folder):
     clang = folder / 'clang'
-    # Of two such options the linker follows the last. And only what the profile knows to run seldom is made small, not what it never saw, such as films.
-    more = '-Wl,-mllvm,-pgso-cold-code-only' if MAC else '-static-libgcc -Wl,-z,nopack-relative-relocs -Wl,-mllvm,-disable-constant-hoisting'
-    clang.write_text(f'''#!/bin/sh
+    # Of two such options the linker follows the last.
+    clang.write_text('''#!/bin/sh
 case " $* " in *" -c "*) exec clang "$@";; esac
-exec clang "$@" {more}
+exec clang "$@" -static-libgcc -Wl,-z,nopack-relative-relocs -Wl,-mllvm,-disable-constant-hoisting
 ''')
     clang.chmod(0o755)
-    return clang
-
-
-def clang_for_windows(folder):
-    """Where all parts of the program are put together, LLVM leaves out for Windows, until version 22, what makes vectors of numbers that are handled one
-    beside the other: SLPVectorization in lld/COFF/LTO.cpp. Films took twice as long by that, and pictures longer, too. So the parts with vectors of 16 bits
-    are optimized as if each were all there is, and then once more with the others. The profile has never seen a film: only what it knows to run seldom is
-    made small there."""
-    source, clang = folder / 'clang.c', folder / 'clang.exe'
-    source.write_text(r'''
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <windows.h>
-static int run(const char *more, const char *out, const char *words, const char *in) {
-    static char line[65536];
-    STARTUPINFOA how;
-    PROCESS_INFORMATION it;
-    DWORD code = 1;
-    snprintf(line, sizeof line, "\"%s\" %s%s%s%s", CLANG, more, out, words, in);
-    GetStartupInfoA(&how);
-    if (!CreateProcessA(CLANG, line, 0, 0, 1, 0, 0, 0, &how, &it)) return 1;
-    WaitForSingleObject(it.hProcess, INFINITE);
-    GetExitCodeProcess(it.hProcess, &code);
-    return code;
-}
-static int has(const char *name, const char *what) {
-    FILE *file = strstr(name, ".ll") ? fopen(name, "rb") : 0;
-    if (!file) return 0;
-    fseek(file, 0, SEEK_END);
-    long size = ftell(file);
-    char *text = calloc(size + 1, 1);
-    rewind(file);
-    fread(text, 1, size, file);
-    fclose(file);
-    return strstr(text, what) != 0;
-}
-static void leave_out(char *words, const char *word) {
-    char *at = strstr(words, word);
-    if (at) memset(at, ' ', strcspn(at, " "));
-}
-int main(int count, char **all) {
-    static char again[65536], between[4096];
-    char *words = GetCommandLineA(), *in = all[count - 1], *out = "";
-    words += *words == '"' ? strcspn(words + 1, "\"") + 2 : strcspn(words, " ");
-    if (!strstr(words, "-flto=thin") || !has(in, " x i16>")) return run("", "", words, "");
-    for (int i = 1; i < count; i++) if (!strcmp(all[i], "-o")) out = all[i + 1];
-    snprintf(between, sizeof between, "%s.bc", out);
-    strcpy(again, words);
-    leave_out(again, "-fprofile-use=");
-    leave_out(again, in);
-    leave_out(words, "-flto=thin");
-    leave_out(words, "-o ");
-    leave_out(words, out);
-    int code = run("-mllvm -pgso-cold-code-only -emit-llvm -o ", between, words, "");
-    if (!code) code = run("", "", again, between);
-    DeleteFileA(between);
-    return code;
-}
-''')
-    real = pathlib.Path(shutil.which('clang')).as_posix()
-    subprocess.run(['clang', '-O1', '-Wno-deprecated-declarations', f'-DCLANG="{real}"', source, '-o', clang], check=True)
     return clang
 
 

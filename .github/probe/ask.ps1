@@ -1,13 +1,16 @@
-# Which addresses programs from the Store (packages) say they open, whether the registry has them where we look (HKEY_CLASSES_ROOT\SCHEME, 'URL Protocol'), and what Windows itself answers (AssocQueryStringW).
-mkdir out -Force | Out-Null
-Add-Type @"
-using System; using System.Runtime.InteropServices; using System.Text;
-public static class S { [DllImport("shlwapi", CharSet = CharSet.Unicode)] static extern int AssocQueryStringW(uint how, int what, string of, string verb, StringBuilder into, ref uint n);
-  /// 4: the name of the program, 2: its file, 20: the number of the program among packages. 0x1000: `of` is a scheme.
-  public static string Ask(string scheme, int what) { uint n = 1000; var b = new StringBuilder(1000); int got = AssocQueryStringW(0x1000, what, scheme, null, b, ref n); return got == 0 ? b.ToString() : got.ToString("X"); } }
-"@
-$seen = @{}
-foreach ($p in Get-AppxPackage) { $m = Join-Path $p.InstallLocation 'AppxManifest.xml'; if (-not (Test-Path $m)) { continue }; foreach ($x in [regex]::Matches((Get-Content $m -Raw), '<\w+:Protocol\b[^>]*\bName="([^"]+)"')) { $seen[$x.Groups[1].Value] = $p.Name } }
-foreach ($s in @($seen.Keys | Sort-Object) + 'mailto', 'tel', 'ms-word', 'zoommtg', 'http', 'nothing-has-this') { $k = "Registry::HKEY_CLASSES_ROOT\$s"; $has = if (Test-Path $k) { if ((Get-Item $k).GetValueNames() -contains 'URL Protocol') { 'yes' } else { 'a key without' } } else { 'no key' }
-  "$s ($($seen[$s])): registry $has; Windows: program '$([S]::Ask($s, 4))', file '$([S]::Ask($s, 2))'" }
-exit 0
+# Our window in a session of Remote Desktop, as companies, Hyper-V and the Windows Sandbox have it: a second user signs in to this machine over RDP, and run.ps1 has ours and Edge there.
+mkdir out, C:\remote\out -Force | Out-Null
+Add-Type -AssemblyName System.Drawing, System.Windows.Forms; Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms; [Hands]::Sharp()
+$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C C:\remote hemo.exe; Copy-Item .github\probe\* C:\remote -Recurse -Force; icacls C:\remote /grant 'Everyone:(OI)(CI)F' /T /Q | Out-Null
+$log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding utf8; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden
+$pass = 'Rdp!' + [guid]::NewGuid().ToString().Substring(0, 8); net user rdpuser $pass /add | Out-Null; net localgroup 'Remote Desktop Users' rdpuser /add | Out-Null
+$ts = 'HKLM:\System\CurrentControlSet\Control\Terminal Server'; Set-ItemProperty $ts fDenyTSConnections 0; Set-ItemProperty "$ts\WinStations\RDP-Tcp" UserAuthentication 0; Enable-NetFirewallRule -DisplayGroup 'Remote Desktop' -ErrorAction SilentlyContinue; Start-Service TermService -ErrorAction SilentlyContinue
+New-Item HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE -Force | Out-Null; Set-ItemProperty HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE DisablePrivacyExperience 1 -Type DWord
+Set-ItemProperty HKLM:\Software\Microsoft\Windows\CurrentVersion\Run Remote 'powershell -ExecutionPolicy Bypass -WindowStyle Minimized -File C:\remote\run.ps1'
+New-Item 'HKCU:\Software\Microsoft\Terminal Server Client' -Force | Out-Null; Set-ItemProperty 'HKCU:\Software\Microsoft\Terminal Server Client' AuthenticationLevelOverride 0 -Type DWord; cmdkey /generic:TERMSRV/127.0.0.2 /user:rdpuser "/pass:$pass" | Out-Null
+try { Set-DisplayResolution -Width 1600 -Height 1200 -Force } catch { "resolution: $_" }; Start-Sleep 2
+$from = Get-Date; Start-Process mstsc '/v:127.0.0.2 /w:1280 /h:800'
+foreach ($i in 1..60) { Start-Sleep 5; if ($i -in 1, 2, 3, 5, 8, 11, 14, 20, 28) { [Hands]::Shot("$PWD\out\console-$i.png") }; if (Test-Path C:\remote\out\done.txt) { break } }
+"it took $([int]((Get-Date) - $from).TotalSeconds) s; $(query session 2>&1 | Out-String)"
+Copy-Item C:\remote\out\* out -Force; if (Test-Path out\run.txt) { Get-Content out\run.txt | Where-Object { $_ -notmatch '^(\*|Windows PowerShell transcript|Start time|Username|RunAs|Configuration|Machine|Host App|Process ID|PS|Edition|Build|CLR|WSMan|Serial|End time)' } }; Get-Content out\errors.txt -ErrorAction SilentlyContinue; Get-Content $log | Where-Object { $_ -match '^### ' }
+logoff (((query session rdpuser 2>$null) -match 'rdpuser' -split '\s+')[3]) 2>$null; Stop-Process $server -Force; exit 0

@@ -24,6 +24,7 @@ public static class T {
 $k = 'HKCU:\Software\Microsoft\TabletTip\1.7'; if (!(Test-Path $k)) { New-Item $k -Force | Out-Null }; foreach ($v in @('EnableDesktopModeAutoInvoke', 1), @('TipbandDesiredVisibility', 1), @('TouchKeyboardTapInvoke', 2), @('DisableNewKeyboardExperience', 0)) { Set-ItemProperty $k $v[0] $v[1] -Type DWord }
 foreach ($s in 'TabletInputService', 'TextInputManagementService') { if (Get-Service $s -ErrorAction SilentlyContinue) { try { Set-Service $s -StartupType Manual -ErrorAction Stop; Start-Service $s -ErrorAction Stop; "$s runs" } catch { "$s`: $($_.Exception.Message)" } } }
 Get-Process TabTip, TextInputHost, ctfmon -ErrorAction SilentlyContinue | ForEach-Object { "runs: $($_.Name)" }
+Get-Process WWAHost, CloudExperienceHost*, UserOOBEBroker -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2
 $log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding utf8; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2; [T]::Hide()
 $zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if ($zip) { & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; "ours: $(.\hemo.exe --version)" }
 $edge = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
@@ -32,9 +33,9 @@ foreach ($who in 'edge', 'ours') {
     if ($who -eq 'ours' -and !$zip) { continue }
     "=== $who"; [T]::Hide(); $url = "http://127.0.0.1:8765/tapped.html?who=$who"
     if ($who -eq 'edge') { Start-Process $edge "--user-data-dir=$env:TEMP\tapped --no-first-run --no-default-browser-check --start-maximized $url" } else { Start-Process .\hemo.exe $url }
-    Start-Sleep 8; if ($who -eq 'ours') { hands key win+up wait 1500 }; hands move 500 400 move 510 410 wait 800
-    $m = [regex]::Matches((Get-Content $log -Raw), "$who`: zero (-?\d+) (-?\d+) z (\d+) (\d+)") | Select-Object -Last 1; if (!$m) { "  no answer: $([Hands]::Front())"; [Hands]::Shot("$PWD\out\$who-lost.png"); continue }
-    $x0, $y0, $zx, $zy = 1..4 | ForEach-Object { [int]$m.Groups[$_].Value }; "  the page begins at $x0 $y0"
+    Start-Sleep 8; if ($who -eq 'ours') { hands key win+up wait 1500 }; [System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point 500, 400; hands key shift; [Hands]::Do(@('by', 3, 3, 'by', 3, 3)); Start-Sleep 1; $c = [System.Windows.Forms.Cursor]::Position
+    $m = [regex]::Matches((Get-Content $log -Raw), "$who`: mouse (-?\d+) (-?\d+) z (\d+) (\d+)") | Select-Object -Last 1; if (!$m) { "  no answer: $([Hands]::Front())"; [Hands]::Shot("$PWD\out\$who-lost.png"); continue }
+    $x0, $y0, $zx, $zy = 1..4 | ForEach-Object { [int]$m.Groups[$_].Value }; $x0 = $c.X - $x0; $y0 = $c.Y - $y0; "  the page begins at $x0 $y0"
     function tap($x, $y) { $s = [T]::Tap($x0 + $x, $y0 + $y); if ($s) { "  $s" }; Start-Sleep 3 }
     look 'before' "$who-0"; tap 170 80; look 'a finger in the field above' "$who-1"; hands key x wait 500; tap 170 200; look 'on the button' "$who-2"
     tap 770 140; look 'in the field for numbers' "$who-3"; tap 770 200; look 'on words' "$who-4"; tap 170 140; look 'in the password' "$who-5"; tap 770 200; look 'on words' "$who-6"

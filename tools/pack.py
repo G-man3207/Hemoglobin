@@ -103,6 +103,7 @@ def clang_for_windows(folder):
     source, clang = folder / 'clang.c', folder / 'clang.exe'
     source.write_text(r'''
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <windows.h>
 static int run(const char *more, const char *out, const char *words, const char *in) {
@@ -128,6 +129,7 @@ int main(int count, char **all) {
     words += *words == '"' ? strcspn(words + 1, "\"") + 2 : strcspn(words, " ");
     if (!strstr(words, "-flto=thin")) return run("", "", words, "");
     if (!strstr(in, ".ll")) return run("-Wl,-mllvm:-pgso-cold-code-only", "", words, "");
+    { FILE *f = fopen(in, "rb"); fseek(f, 0, SEEK_END); long n = ftell(f); rewind(f); char *text = calloc(n + 1, 1); fread(text, 1, n, f); fclose(f); if (!strstr(text, " x i16>")) return run("", "", words, ""); }
     for (int i = 1; i < count; i++) if (!strcmp(all[i], "-o")) out = all[i + 1];
     snprintf(between, sizeof between, "%s.bc", out);
     strcpy(again, words);

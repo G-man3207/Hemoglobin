@@ -1,5 +1,4 @@
 # Windows 11 on ARM (ON=windows-11-arm), whose emulator runs our program for Intel: do pages open, how quick is it beside Edge, which is made for that processor, what do films cost, what does it take. For each candidate. ONLY=released: does the website's line install what people get. ONLY=aarch64: the program for ARM itself, of a run of win-arm-pack.sh.
-$env:ONLY = 'aarch64'
 mkdir out, .github\probe\films -Force | Out-Null; $ProgressPreference = 'SilentlyContinue'
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms
 Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms

@@ -34,10 +34,10 @@ SHA256 = {'x86_64': '2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47e
 OLDEST = {'x86_64': (b'GLIBC_2.2.5\0', 0x09691A75), 'aarch64': (b'GLIBC_2.17\0', 0x06969197)}.get(CPU)
 # What tools/train.py found out about the program, so that clang can put what runs all the time together. An older clang than this can't read it.
 CLANG = 20
-PROFILE = 'https://github.com/G-man3207/Hemoglobin/releases/download/profile-5/'
+PROFILE = 'https://github.com/G-man3207/Hemoglobin/releases/download/profile-6/'
 PROFILES = {
-    'hemo-linux-x86_64.profdata.xz': 'dc773a3c7980948ff28933e14580939b9f2cf1ae4ba70ed70253515463aa5369',
-    'hemo-linux-aarch64.profdata.xz': 'e013930989c9d6e848607a0a72cce689fbc404ecb9d7436a5ac9dfc61a30bce4',
+    'hemo-linux-x86_64.profdata.xz': 'e8f5356513984bcc2f4db1cbb9f83fbacb631ffe01a7741afd21c9475f8dd526',
+    'hemo-linux-aarch64.profdata.xz': '54685af349357e7b26cc4575686699e7deb9379e5ae1922af05a52fee3b0de09',
 }
 HERE = pathlib.Path(__file__).resolve().parent.parent
 SHARE = pathlib.Path('usr/share')

@@ -34,11 +34,11 @@ SHA256 = {'x86_64': '2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47e
 OLDEST = {'x86_64': (b'GLIBC_2.2.5\0', 0x09691A75), 'aarch64': (b'GLIBC_2.17\0', 0x06969197)}.get(CPU)
 # What tools/train.py found out about the program, so that clang can put what runs all the time together. An older clang than this can't read it, and Apple counts its own.
 CLANG = 17 if MAC else 20
-PROFILE = 'https://github.com/G-man3207/Hemoglobin/releases/download/profile-8/'
+PROFILE = 'https://github.com/G-man3207/Hemoglobin/releases/download/profile-9/'
 PROFILES = {
-    'hemo-linux-x86_64.profdata.xz': '396cf8fee8bcad0ac8dc585d5d491fc05f1664c71165091eef422c3033f16030',
-    'hemo-linux-aarch64.profdata.xz': 'ace665e293ec11a82f55837936a60233a93e10ad25782568c988c3ea110a25eb',
-    'hemo-darwin-arm64.profdata.xz': '7b700f993c8b187a46aabe041d69e80109659edae8c644908ee58ce29bd48865',
+    'hemo-linux-x86_64.profdata.xz': 'aa530c5f84b4b6be1b51c231b4b0b2cc529d8cd52b75361e88f2e604203b3a04',
+    'hemo-linux-aarch64.profdata.xz': '871dfeac7ba87c3ae2fd061503c6a700a2e4baaa9fa460a863b1fd3710deff73',
+    'hemo-darwin-arm64.profdata.xz': 'f6c2d8f6e076f99e2a4444264e597a7c5551928bb84aed53761183435b003232',
 }
 HERE = pathlib.Path(__file__).resolve().parent.parent
 SHARE = pathlib.Path('usr/share')
@@ -78,7 +78,18 @@ def built(folder):
     it needs of libgcc, as that is from GCC 12. Its constants stay where they are used: the loop of the interpreter has no registers for them."""
     hemo = folder / ('hemo.exe' if WINDOWS else 'hemo')
     clang = clang_for_windows(folder) if WINDOWS else clang_for_all(folder)
-    subprocess.run(['blood', 'build', 'hemo.main', '--lto', 'thin', *trained(folder), '-o', hemo], check=True, cwd=HERE, env={**os.environ, 'BLOOD_CC': str(clang)})
+    build = subprocess.Popen(['blood', 'build', 'hemo.main', '--lto', 'thin', *trained(folder), '-o', hemo], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=HERE, env={**os.environ, 'BLOOD_CC': str(clang)})
+    said = b''
+    for line in build.stdout:
+        sys.stdout.buffer.write(line)
+        sys.stdout.flush()
+        said += line
+    if build.wait():
+        sys.exit(build.returncode)
+    # A function that changed since the profile was made is built as if there were none. Nothing breaks by that, so somebody has to be told.
+    lost = max(map(int, re.findall(rb'stale fn.*?up to (\d+) count', said)), default=0)
+    if lost > 300_000_000:
+        print(f'::warning::This build is slower than it could be: what changed since the profile was made ran {lost:,} times in it. Run tools/train.py again', flush=True)
     return hemo
 
 

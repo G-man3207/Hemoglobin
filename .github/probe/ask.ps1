@@ -1,33 +1,50 @@
-# Game controllers in Chrome and in ours (next/, if there): a driver that pretends one of an Xbox, ViGEmBus. What a page hears when it is plugged in, of each button and stick, and when it is gone, and what looking costs.
+# What the live scanning of Windows Defender costs, which every user has and GitHub's machines have not: a page of 300 small files, fetched, and from the disk after a new start, and the first start of a program that is new here. Ours beside Chrome.
+$env:ONLY = 'on'
 mkdir out -Force | Out-Null
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms
 Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
-[Hands]::Sharp(); function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }
-$log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding utf8
-$server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2
-function said { Start-Sleep -Milliseconds 350; $script:from = if ($script:from) { $script:from } else { 0 }; $all = @(Get-Content $log -Encoding utf8 | Where-Object { $_ -and $_ -notmatch '^### ' }); ($all | Select-Object -Skip $from | ForEach-Object { $_ -replace '^\w+: ' }) -join ' | '; $script:from = $all.Count }
-Invoke-WebRequest https://github.com/nefarius/ViGEmBus/releases/download/v1.22.0/ViGEmBus_1.22.0_x64_x86_arm64.exe -OutFile vigem.exe -UseBasicParsing
-$p = Start-Process .\vigem.exe '/exenoui', '/qn', '/norestart' -PassThru -Wait; "the driver: status $($p.ExitCode); $((Get-Service ViGEmBus -ErrorAction SilentlyContinue).Status); $(Get-PnpDevice -FriendlyName '*ViGEm*' -ErrorAction SilentlyContinue | ForEach-Object { "$($_.FriendlyName) $($_.Status)" })"
-Invoke-WebRequest https://www.nuget.org/api/v2/package/Nefarius.ViGEm.Client/1.21.256 -OutFile client.zip -UseBasicParsing; Expand-Archive client.zip client; Get-ChildItem client -Recurse -Filter *.dll | ForEach-Object { $_.FullName -replace '.*client\\' }
-Add-Type -Path (Get-ChildItem client -Recurse -Filter Nefarius.ViGEm.Client.dll | Select-Object -First 1).FullName
-$client = New-Object Nefarius.ViGEm.Client.ViGEmClient
-$B = [Nefarius.ViGEm.Client.Targets.Xbox360.Xbox360Button]; $S = [Nefarius.ViGEm.Client.Targets.Xbox360.Xbox360Slider]; $X = [Nefarius.ViGEm.Client.Targets.Xbox360.Xbox360Axis]
-function through($who, $open) {
-  "=== $who"; & $open "http://127.0.0.1:8765/pads.html?$who"; Start-Sleep 7; "  $(said)"
-  $pad = $client.CreateXbox360Controller(); $pad.Connect(); Start-Sleep 4; "  plugged in: $(said)"
-  $pad.SetButtonState($B::A, $true); Start-Sleep -Milliseconds 300; "  A down: $(said)"; $pad.SetButtonState($B::A, $false); "  A up: $(said)"
-  foreach ($n in 'B', 'X', 'Y', 'LeftShoulder', 'RightShoulder', 'Back', 'Start', 'LeftThumb', 'RightThumb', 'Up', 'Down', 'Left', 'Right', 'Guide') { $pad.SetButtonState($B::$n, $true); Start-Sleep -Milliseconds 120; $x1 = said; $pad.SetButtonState($B::$n, $false); Start-Sleep -Milliseconds 60; $null = said; "  ${n}: $x1" }
-  foreach ($n in 'LeftTrigger', 'RightTrigger') { foreach ($v in 20, 128, 255) { $pad.SetSliderValue($S::$n, [byte]$v); Start-Sleep -Milliseconds 120; "  $n $v`: $(said)" }; $pad.SetSliderValue($S::$n, [byte]0); $null = said }
-  foreach ($n in 'LeftThumbX', 'LeftThumbY', 'RightThumbX', 'RightThumbY') { foreach ($v in 32767, -32768, 8000) { $pad.SetAxisValue($X::$n, [int16]$v); Start-Sleep -Milliseconds 120; "  $n $v`: $(said)" }; $pad.SetAxisValue($X::$n, [int16]0); $null = said }
-  $all = @(); foreach ($k in 1..20) { $t = [Diagnostics.Stopwatch]::StartNew(); $had = @(Get-Content $log).Count; $pad.SetButtonState($B::A, ($k % 2 -eq 1)); while (@(Get-Content $log).Count -le $had -and $t.ElapsedMilliseconds -lt 1000) { }; $all += $t.ElapsedMilliseconds; Start-Sleep -Milliseconds 37 }; $null = said; "  from the button to the server: median $(($all | Sort-Object)[10]) ms, at most $(($all | Measure-Object -Maximum).Maximum)"
-  $names = if ($who -eq 'ours') { 'hemo' } else { 'chrome' }; $t0 = (Get-Process $names | Measure-Object TotalProcessorTime.TotalMilliseconds -ErrorAction SilentlyContinue); $cost = { (Get-Process $names -ErrorAction SilentlyContinue | ForEach-Object { $_.TotalProcessorTime.TotalMilliseconds } | Measure-Object -Sum).Sum }
-  $a = & $cost; Start-Sleep 5; "  looking costs $([int]((& $cost) - $a)) ms of the processor in 5 s"
-  $second = $client.CreateXbox360Controller(); $second.Connect(); Start-Sleep 4; $second.SetButtonState($B::Y, $true); Start-Sleep -Milliseconds 200; "  a second one: $(said)"; $pad.Disconnect(); Start-Sleep 4; "  the first unplugged: $(said)"
-  hands key ctrl+t wait 1500; $second.SetButtonState($B::Y, $false); $second.SetButtonState($B::X, $true); "  with another tab in front: $(said)"; $a = & $cost; Start-Sleep 5; "  and costs $([int]((& $cost) - $a)) ms in 5 s"; hands key ctrl+w wait 1200; "  back: $(said)"
-  $second.Disconnect(); Start-Sleep 4; "  the second unplugged: $(said)"
+[Hands]::Sharp()
+$log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding ascii
+# Ours keeps only what came from the Internet, so the server has an address that looks like that.
+netsh interface ipv4 add address 'Loopback Pseudo-Interface 1' 93.184.216.34 255.255.255.255 store=active | Out-Null; Start-Sleep 3; "the server has 93.184.216.34: $([bool](Get-NetIPAddress -IPAddress 93.184.216.34 -ErrorAction SilentlyContinue))"
+$server = Start-Process node ".github\probe\serve300.js `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2
+$t = Get-Date; foreach ($i in 1..100) { try { $null = Invoke-WebRequest 'http://93.184.216.34:8766/' -UseBasicParsing -TimeoutSec 2; break } catch { Start-Sleep -Milliseconds 200 } }; "the server answers after $([int]((Get-Date) - $t).TotalMilliseconds) ms"
+$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe
+$chrome = "$env:ProgramFiles\Google\Chrome\Application\chrome.exe"; $url = 'http://93.184.216.34:8766/'
+function now { [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
+function count { @(Get-Content $log | Where-Object { $_ }).Count }
+function scanned { $d = Get-Process MsMpEng -ErrorAction SilentlyContinue; if ($d) { [int]$d.TotalProcessorTime.TotalMilliseconds } else { 0 } }
+# Starts it with this profile, waits until the page is there, and closes it as people do. Answers: ms from the start to there, ms of the page by itself, how many files were kept, ms of processor that Defender took.
+function load($who, $folder, $program = '.\hemo.exe') {
+  $had = count; $d = scanned; $t = now
+  if ($who -eq 'chrome') { $null = Start-Process $chrome "--no-first-run --no-default-browser-check --user-data-dir=$PWD\p\$folder $url" -PassThru } else { $null = Start-Process $program "--profile $folder $url" -PassThru }
+  foreach ($i in 1..1200) { if ((count) -gt $had) { break }; Start-Sleep -Milliseconds 50 }
+  if ((count) -le $had) {
+    "  NOTHING CAME of $who $folder in 60 s: '$([Hands]::Title())'" | Out-Host; [Hands]::Shot("$PWD\out\nothing-$who-$folder-$had.png")
+    Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^(hemo|chrome|node)' } | ForEach-Object { "    $($_.ProcessId) $($_.Name) $([int]($_.UserModeTime / 10000)) ms $($_.CommandLine)" } | Select-Object -First 12 | Out-Host
+    Get-Process chrome, hemo -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1; return [pscustomobject]@{ all = 60000; page = 60000; kept = 0; scan = 0 }
+  }
+  $said = @(Get-Content $log | Where-Object { $_ })[-1]; $at = [long]($said -split ' ')[0]; $x = ($said -split ' ', 2)[1] | ConvertFrom-Json; Start-Sleep 3
+  Get-Process chrome, hemo -ErrorAction SilentlyContinue | Where-Object MainWindowHandle -ne 0 | ForEach-Object { $null = $_.CloseMainWindow() }; Start-Sleep 3; Get-Process chrome, hemo -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep 1
+  [pscustomobject]@{ all = $at - $t; page = $x.page; kept = $x.kept; scan = (scanned) - $d }
 }
-$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1
-if ($zip) { & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; through 'ours' { param($url) Start-Process .\hemo.exe $url; Start-Sleep 4; [Hands]::Restore() }; Get-Process hemo | Stop-Process -Force }
-if ($env:ONLY -ne 'ours') { through 'chrome' { param($url) Start-Process "$env:ProgramFiles\Google\Chrome\Application\chrome.exe" "--no-first-run --no-default-browser-check --user-data-dir=$PWD\p $url" }; Get-Process chrome | Stop-Process -Force }
-Stop-Process $server -Force
+function median($all) { $s = @($all | Sort-Object); $s[[int][math]::Floor($s.Count / 2)] }
+function rounds($name) {
+  "=== $name"
+  foreach ($who in 'ours', 'chrome') {
+    $first = @(); $second = @(); $third = @()
+    foreach ($k in 1..3) { $f = "$name$who$k"; $first += load $who $f; $second += load $who $f; $third += load $who $f }
+    foreach ($x in @('fetched, with an empty profile', $first), @('from the disk after a new start', $second), @('and once more', $third)) { "  {0,-7} {1,-32} page {2,5} ms, from the start {3,5} ms, Defender {4,5} ms, kept {5}   ({6})" -f $who, $x[0], (median $x[1].page), (median $x[1].all), (median $x[1].scan), (median $x[1].kept), (($x[1] | ForEach-Object { $_.page }) -join ' ') }
+  }
+}
+function fresh($name) { foreach ($k in 1..2) { mkdir "C:\$name$k" -Force | Out-Null; $bytes = [IO.File]::ReadAllBytes("$PWD\hemo.exe"); $more = New-Object byte[] 16; (New-Object Random).NextBytes($more); [IO.File]::WriteAllBytes("C:\$name$k\hemo.exe", $bytes + $more); $x = load 'ours' "fresh$name$k" "C:\$name$k\hemo.exe"; $y = load 'ours' "fresh$name$k" "C:\$name$k\hemo.exe"; "  a program that is new here, $name $k`: page after $($x.all) ms, Defender $($x.scan) ms; the second time $($y.all) ms" } }
+function state { $s = Get-MpComputerStatus; "Defender: live $($s.RealTimeProtectionEnabled), on access $($s.OnAccessProtectionEnabled), downloads $($s.IoavProtectionEnabled), behaviour $($s.BehaviorMonitorEnabled); exclusions: $((Get-MpPreference).ExclusionPath -join ', ')" }
+state; $null = load 'ours' 'warm'; $null = load 'chrome' 'warmc'
+if ($env:ONLY -ne 'on') { rounds 'off'; fresh 'off' }
+Remove-MpPreference -ExclusionPath (Get-MpPreference).ExclusionPath -ErrorAction SilentlyContinue
+try { Set-MpPreference -DisableRealtimeMonitoring $false -DisableIOAVProtection $false -DisableBehaviorMonitoring $false -DisableScriptScanning $false -ErrorAction Stop } catch { "it says: $_" }
+foreach ($i in 1..30) { if ((Get-MpComputerStatus).RealTimeProtectionEnabled) { break }; Start-Sleep 2 }; Start-Sleep 5; state
+$null = load 'ours' 'warm2'; $null = load 'chrome' 'warmc2'
+rounds 'on'; fresh 'on'
+Stop-Process $server -Force -ErrorAction SilentlyContinue
 exit 0

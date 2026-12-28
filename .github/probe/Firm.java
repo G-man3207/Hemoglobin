@@ -1,13 +1,14 @@
 // A company with Kerberos: the realm CORP.TEST with anna in it, whose password is in the arguments, and a website that takes tickets, on port 8090.
 import com.sun.net.httpserver.*; import java.io.*; import java.net.*; import java.nio.file.*; import java.util.*; import java.util.concurrent.*; import javax.security.auth.*; import javax.security.auth.login.*;
-import org.apache.hadoop.minikdc.MiniKdc; import org.ietf.jgss.*;
+import org.apache.kerby.kerberos.kerb.server.*; import org.ietf.jgss.*;
 public class Firm {
   static synchronized void say(String s) { try { Files.writeString(Path.of("out", "firm.txt"), s + "\n", StandardOpenOption.CREATE, StandardOpenOption.APPEND); } catch (IOException e) { } }
   public static void main(String[] a) throws Exception {
-    Properties conf = MiniKdc.createConf(); conf.setProperty(MiniKdc.ORG_NAME, "CORP"); conf.setProperty(MiniKdc.ORG_DOMAIN, "TEST"); conf.setProperty(MiniKdc.KDC_PORT, "88"); conf.setProperty(MiniKdc.KDC_BIND_ADDRESS, "127.0.0.1");
-    File home = new File("kdc"); home.mkdirs(); MiniKdc kdc = new MiniKdc(conf, home); kdc.start();
-    kdc.createPrincipal("anna", a[0]); File keys = new File(home, "http.keytab"); kdc.createPrincipal(keys, "HTTP/krb.corp.test");
-    System.setProperty("java.security.krb5.conf", kdc.getKrb5conf().getAbsolutePath()); System.setProperty("javax.security.auth.useSubjectCredsOnly", "true");
+    File home = new File("kdc"); home.mkdirs(); SimpleKdcServer kdc = new SimpleKdcServer(); kdc.setWorkDir(home); kdc.setKdcRealm("CORP.TEST"); kdc.setKdcHost("127.0.0.1"); kdc.setKdcTcpPort(88); kdc.setAllowUdp(false);
+    // Windows doesn't get along with the way in which this one asks for more before it gives a ticket.
+    kdc.getKdcConfig().setBoolean(KdcConfigKey.PREAUTH_REQUIRED, false); kdc.init(); kdc.start();
+    kdc.createPrincipal("anna", a[0]); File keys = new File(home, "http.keytab"); kdc.createPrincipal("HTTP/krb.corp.test"); kdc.exportPrincipal("HTTP/krb.corp.test", keys);
+    System.setProperty("java.security.krb5.conf", new File(home, "krb5.conf").getAbsolutePath()); System.setProperty("javax.security.auth.useSubjectCredsOnly", "true");
     Map<String, String> how = Map.of("useKeyTab", "true", "keyTab", keys.getAbsolutePath(), "principal", "HTTP/krb.corp.test@CORP.TEST", "storeKey", "true", "isInitiator", "false", "doNotPrompt", "true");
     LoginContext login = new LoginContext("site", new Subject(), null, new Configuration() { public AppConfigurationEntry[] getAppConfigurationEntry(String n) { return new AppConfigurationEntry[] { new AppConfigurationEntry("com.sun.security.auth.module.Krb5LoginModule", AppConfigurationEntry.LoginModuleControlFlag.REQUIRED, how) }; } });
     login.login(); Subject me = login.getSubject();

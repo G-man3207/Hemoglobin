@@ -1,5 +1,5 @@
 # How many pictures of a list that scrolls and grows are torn, on screens with real beats (roll.ps1, 'x 1280x720@60,1280x720@144', or 'cost=0 1280x720@144' for a list whose scripts don't compute for 25 ms with each new row, or 'cost=0 144+60': two such screens, the windows on the second: they pretend, and only Windows 2022 can do that): each picture as the compositor made it (eye.c), and how even its steps are, beat by beat: the old build (old/), the new one (next/) and Edge.
-$env:ONLY = 'cost=0&still 1280x720@60,1280x720@144'
+$env:ONLY = 'cost=0 144+60,60+144,60+60'
 $s = Get-Content .github\probe\roll.ps1 -Raw; Invoke-Expression $s.Substring(0, $s.IndexOf('foreach ($size in $sizes) {'))
 $page = "http://127.0.0.1:8765/seams.html$(if ($url -ne 'x') { "?$url" })"
 $s = (Get-Content .github\probe\seams.ps1 -Raw) -replace 'Add-Type -Path .*'; Invoke-Expression $s.Substring(0, $s.IndexOf("foreach (`$x in 'one', 'two', 'two', 'one')"))

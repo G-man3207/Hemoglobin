@@ -418,14 +418,17 @@ if (part Where) {
     $store = 'SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location'
     function put($machine, $user, $desktop) { foreach ($x in @('HKLM:', $machine, ''), @('HKCU:', $user, ''), @('HKCU:', $desktop, '\NonPackaged')) { New-Item "$($x[0])\$store$($x[2])" -Force -ErrorAction SilentlyContinue | Out-Null; Set-ItemProperty "$($x[0])\$store$($x[2])" Value $x[1] }; Set-Service lfsvc -StartupType Manual; Restart-Service lfsvc -ErrorAction SilentlyContinue; Start-Sleep 2 }
     function buttons { @((window_of).FindAll($Scope::Descendants, (New-Object System.Windows.Automation.PropertyCondition $A::ControlTypeProperty, ([System.Windows.Automation.ControlType]::Button))) | ForEach-Object { $_.Current.Name }) -join ' | ' }
+    # Windows 11 asks the user itself, over the whole screen, when location is off for the computer: on a screen of 1024x768 its Yes is at 364,462 and its No at 656,462.
+    function windows_asks($say) { $f = [Hands]::Front(); if ($f -match '^(Hemoglobin|CASCADIA|Console)') { return "Windows doesn't ask" }; "Windows asks: $f"; shot "where-windows-$say"; $r = [Hands]::Place(); hands click ($(if ($say -eq 'yes') { 364 } else { 656 }) - $r.X) (462 - $r.Y) wait 3000 }
     put 'Deny' 'Allow' 'Allow'
     hands key ctrl+t wait 500 type 'http://127.0.0.1:8765/where.html' key enter wait 2000 click 160 160 wait 1500; title 'asked'; "buttons: $(buttons)"; shot 'where-asks'
-    $yes = one 'Allow'; if (-not $yes) { $yes = one 'Yes' }; if ($yes) { $yes.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); hands wait 3000 } else { 'nobody to say yes to' }
-    title 'Windows says no'; shot 'where-off'; hands key q; title 'the permission'
-    put 'Allow' 'Allow' 'Deny'; hands click 160 160 wait 3000; title 'not for desktop programs'
+    $yes = one 'Allow'; if ($yes) { $yes.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); hands wait 3000 } else { 'nobody to say yes to' }
+    windows_asks 'no'; title 'Windows says no'; shot 'where-off'; hands key q; title 'the permission'
+    hands click 160 160 wait 3000; windows_asks 'yes'; hands wait 4000; title 'once more, and yes to Windows'; shot 'where-on'
+    put 'Allow' 'Allow' 'Deny'; hands click 160 160 wait 3000; windows_asks 'no'; title 'not for desktop programs'
     put 'Allow' 'Allow' 'Allow'; hands click 160 160 wait 4000; title 'all on'; shot 'where-there'; hands key w wait 3000; title 'watched'; hands wait 5000; title 'five seconds later'
-    "what Windows noted: $(Get-ChildItem "HKCU:\$store\NonPackaged" -ErrorAction SilentlyContinue | Get-ChildItem | ForEach-Object { $k = Get-ItemProperty $_.PSPath; "$($_.PSChildName -replace '.*#') start $($k.LastUsedTimeStart) stop $($k.LastUsedTimeStop)" })"
-    hands key ctrl+w wait 2000; "after its tab closed: $(Get-ChildItem "HKCU:\$store\NonPackaged" -ErrorAction SilentlyContinue | Get-ChildItem | ForEach-Object { $k = Get-ItemProperty $_.PSPath; "$($_.PSChildName -replace '.*#') start $($k.LastUsedTimeStart) stop $($k.LastUsedTimeStop)" })"
+    $noted = { "$((Get-ChildItem "HKCU:\$store\NonPackaged" -ErrorAction SilentlyContinue | ForEach-Object { $k = Get-ItemProperty $_.PSPath; "$($_.PSChildName -replace '.*#') $($k.Value) start $($k.LastUsedTimeStart) stop $($k.LastUsedTimeStop)" }) -join '; ')" }
+    "what Windows noted: $(& $noted)"; hands key ctrl+w wait 2500; "after its tab closed: $(& $noted)"
 }
 if (part Folder) {
     # A website that takes a folder, by the chooser of Windows.

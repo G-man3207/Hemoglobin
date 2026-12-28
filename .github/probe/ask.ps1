@@ -1,41 +1,45 @@
-# When Windows' compositor reads a window that is drawn with BitBlt, as ours: a window gets a new plain colour so many milliseconds after each beat of the screen, in one BitBlt, and the screen is photographed.
-# A picture with two colours was read while it was written.
+# Everyday websites on Windows, one after the other in tabs, ours (next/) and then Edge, each over the whole screen of 1920x1080: a picture of the top and one after the wheel turned.
+# $env:PART of $env:PARTS says which lines of sites.txt.
 mkdir out -Force | Out-Null
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms
-Add-Type -ReferencedAssemblies System.Drawing, System.Windows.Forms @'
-using System; using System.Collections.Generic; using System.Diagnostics; using System.Runtime.InteropServices; using System.Threading; using System.Windows.Forms;
-public static class Phase {
-  [DllImport("user32")] static extern IntPtr GetDC(IntPtr w); [DllImport("user32")] static extern int ReleaseDC(IntPtr w, IntPtr d); [DllImport("gdi32")] static extern IntPtr CreateCompatibleDC(IntPtr d); [DllImport("gdi32")] static extern bool DeleteDC(IntPtr d); [DllImport("gdi32")] static extern IntPtr SelectObject(IntPtr d, IntPtr o);
-  [DllImport("gdi32")] static extern IntPtr CreateDIBSection(IntPtr d, int[] info, uint use, out IntPtr bits, IntPtr s, uint at); [DllImport("gdi32")] static extern bool BitBlt(IntPtr d, int x, int y, int w, int h, IntPtr s, int sx, int sy, uint how); [DllImport("gdi32")] static extern bool GdiFlush();
-  [DllImport("winmm")] static extern uint timeBeginPeriod(uint ms); [DllImport("dwmapi")] static extern int DwmGetCompositionTimingInfo(IntPtr w, byte[] about); [DllImport("dwmapi")] static extern int DwmFlush(); [DllImport("user32")] static extern bool SetProcessDPIAware();
-  static long[] Row() { var b = new byte[296]; BitConverter.GetBytes(292).CopyTo(b, 0); DwmGetCompositionTimingInfo(IntPtr.Zero, b); return new[] { BitConverter.ToInt64(b, 28), BitConverter.ToInt64(b, 12) }; }
-  static volatile bool ends; static volatile int torn, looks, news; static double copy, copies; static Form f; static IntPtr h; static int W, H; static volatile bool by_flush; static double phase;
-  static void Draw() {
-    timeBeginPeriod(1); Thread.CurrentThread.Priority = ThreadPriority.Highest; IntPtr bits; var dc = CreateCompatibleDC(IntPtr.Zero); SelectObject(dc, CreateDIBSection(dc, new[] { 40, W, -H, 1 | 32 << 16, 0, 0, 0, 0, 0, 0 }, 0, out bits, IntPtr.Zero, 0)); var row = new int[W]; int n = 0; double freq = Stopwatch.Frequency / 1000.0; long last = 0; copy = 0; copies = 0;
-    while (!ends) {
-      n++; int c = 0xff << 24 | (n * 53 & 255) << 16 | (n * 97 & 255) << 8 | (n * 151 & 255); for (int i = 0; i < W; i++) row[i] = c; for (int y = 0; y < H; y++) Marshal.Copy(row, 0, bits + y * W * 4, W);
-      if (by_flush) DwmFlush(); else { var r = Row(); long now = Stopwatch.GetTimestamp(), due = r[0] + (long)(phase * freq); while (due <= now || due <= last + r[1] / 2) due += r[1]; last = due; while (true) { double left = (due - Stopwatch.GetTimestamp()) / freq; if (left <= 0) break; if (left > 2.5) Thread.Sleep(1); } }
-      long a = Stopwatch.GetTimestamp(); var to = GetDC(h); BitBlt(to, 0, 0, W, H, dc, 0, 0, 0xCC0020); ReleaseDC(h, to); GdiFlush(); copy += (Stopwatch.GetTimestamp() - a) / freq; copies++;
-    }
-    DeleteDC(dc);
-  }
-  static void Look(object where) {
-    var p = (int[])where; IntPtr bits; var screen = GetDC(IntPtr.Zero); var dc = CreateCompatibleDC(screen); SelectObject(dc, CreateDIBSection(dc, new[] { 40, 2, -H, 1 | 32 << 16, 0, 0, 0, 0, 0, 0 }, 0, out bits, IntPtr.Zero, 0)); var now = new int[2 * H]; int was = 0;
-    while (!ends) { BitBlt(dc, 0, 0, 2, H, screen, p[0], p[1], 0xCC0020); GdiFlush(); Marshal.Copy(bits, now, 0, 2 * H); looks++; bool two = false; for (int y = 1; y < H && !two; y++) two = now[2 * y] != now[0]; if (two) torn++; if (now[0] != was) news++; was = now[0]; }
-    DeleteDC(dc); ReleaseDC(IntPtr.Zero, screen);
-  }
-  /// `ms` after each beat, or right after DwmFlush below 0.
-  public static string Try(double ms, int seconds) { torn = looks = news = 0; ends = false; by_flush = ms < 0; phase = ms; var a = new Thread(Draw); var b = new Thread(Look) { Priority = ThreadPriority.AboveNormal }; a.Start(); Thread.Sleep(300); var at = f.PointToScreen(new System.Drawing.Point(W / 3, 0)); b.Start(new[] { at.X, at.Y }); var w = Stopwatch.StartNew(); while (w.ElapsedMilliseconds < seconds * 1000) { Application.DoEvents(); Thread.Sleep(5); } ends = true; a.Join(); b.Join(); return string.Format("{0}: {1} torn of {2} new pictures ({3} looks), one copy {4:0.0} ms, {5:0} a second", ms < 0 ? "after DwmFlush" : ms.ToString("0.0") + " ms after the beat", torn, news, looks, copy / copies, copies / (seconds + 0.3)); }
-  public static string Open(int w, int h2) { SetProcessDPIAware(); W = w; H = h2; f = new Form { FormBorderStyle = FormBorderStyle.None, StartPosition = FormStartPosition.Manual, Left = 10, Top = 10, Width = w, Height = h2, TopMost = true }; f.Show(); Application.DoEvents(); h = f.Handle; var r = Row(); return w + "x" + h2 + ", a beat of " + (r[1] * 1000.0 / Stopwatch.Frequency).ToString("0.00") + " ms"; }
-  public static void Close() { f.Close(); Application.DoEvents(); }
+Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
+Add-Type @"
+using System; using System.Drawing; using System.Runtime.InteropServices; using System.Text;
+public static class W {
+  delegate bool Each(IntPtr w, IntPtr m); [DllImport("user32")] static extern bool EnumWindows(Each f, IntPtr m); [DllImport("user32")] static extern bool IsWindowVisible(IntPtr w); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr w, StringBuilder t, int n);
+  [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr w, StringBuilder t, int n); [DllImport("user32")] static extern bool SetForegroundWindow(IntPtr w); [DllImport("user32")] static extern bool ShowWindow(IntPtr w, int how); [DllImport("user32")] static extern void keybd_event(byte k, byte s, uint f, IntPtr m);
+  [DllImport("user32")] static extern bool SetCursorPos(int x, int y); [DllImport("user32")] static extern void mouse_event(uint f, int x, int y, int d, IntPtr m);
   [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct Mode { [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string name; public short version, driver, size, extra; public int fields, x, y, turned, fixedOut; public short color, duplex, yres, tt, collate; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string form; public short logPixels; public int bits, width, height, flags, rate, a, b, c, d, e, f, g, h; }
   [DllImport("user32", CharSet = CharSet.Unicode)] static extern bool EnumDisplaySettingsW(string device, int which, ref Mode m); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int ChangeDisplaySettingsW(ref Mode m, int how);
   public static int Set(int w, int h) { var m = new Mode { size = (short)Marshal.SizeOf(typeof(Mode)) }; for (int i = 0; EnumDisplaySettingsW(null, i, ref m); i++) if (m.width == w && m.height == h) return ChangeDisplaySettingsW(ref m, 0); return -9; }
+  public static IntPtr Find(string kind) { IntPtr found = IntPtr.Zero; EnumWindows((w, m) => { var t = new StringBuilder(100); GetClassNameW(w, t, 100); if (IsWindowVisible(w) && t.ToString() == kind) { var n = new StringBuilder(300); GetWindowTextW(w, n, 300); if (n.Length > 0) { found = w; return false; } } return true; }, IntPtr.Zero); return found; }
+  public static string Title(IntPtr w) { var n = new StringBuilder(400); GetWindowTextW(w, n, 400); return n.ToString(); }
+  public static void Front(IntPtr w) { keybd_event(0x12, 0, 0, IntPtr.Zero); ShowWindow(w, 3); SetForegroundWindow(w); keybd_event(0x12, 0, 2, IntPtr.Zero); System.Threading.Thread.Sleep(300); }
+  /// Turns the wheel over the middle of the screen.
+  public static void Down(int times) { SetCursorPos(960, 640); for (int i = 0; i < times; i++) { mouse_event(0x800, 0, 0, -120, IntPtr.Zero); System.Threading.Thread.Sleep(60); } }
+  public static void Away() { SetCursorPos(1916, 700); mouse_event(1, 0, 1, 0, IntPtr.Zero); }
 }
-'@
-"$((Get-CimInstance Win32_OperatingSystem).Caption), $((Get-CimInstance Win32_Processor | Select-Object -First 1).Name)"
-foreach ($size in @(1024, 768, 980, 700), @(1920, 1080, 1880, 1000)) {
-  "screen $($size[0])x$($size[1]): $([Phase]::Set($size[0], $size[1]))"; Start-Sleep 2; "=== a window of $([Phase]::Open($size[2], $size[3]))"
-  foreach ($ms in -1, 0, 1, 2, 3, 4, 5, 6, 8, 10, 12, 14) { "  $([Phase]::Try($ms, 6))" }; [Phase]::Close()
+"@
+[Hands]::Sharp(); "the screen: $([W]::Set(1920, 1080))"; Start-Sleep 3
+$jpeg = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object MimeType -eq 'image/jpeg'; $how = New-Object System.Drawing.Imaging.EncoderParameters 1; $how.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter ([System.Drawing.Imaging.Encoder]::Quality), 82L
+function picture($name) { $b = New-Object System.Drawing.Bitmap 1920, 1080; $g = [System.Drawing.Graphics]::FromImage($b); $g.CopyFromScreen(0, 0, 0, 0, $b.Size); $b.Save("$PWD\out\$name.jpg", $jpeg, $how); $g.Dispose(); $b.Dispose() }
+$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe
+$edge = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
+"ours $(.\hemo.exe --version), Edge $((Get-Item $edge).VersionInfo.ProductVersion), $((Get-CimInstance Win32_Processor | Select-Object -First 1).Name) x $env:NUMBER_OF_PROCESSORS, $((Get-CimInstance Win32_OperatingSystem).Caption)"
+$all = @(Get-Content .github\probe\sites.txt | Where-Object { $_ -and $_ -notmatch '^#' }); $mine = for ($i = [int]$env:PART - 1; $i -lt $all.Count; $i += [int]$env:PARTS) { $all[$i] }
+$has = "--user-data-dir=$env:TEMP\sites-edge", '--no-first-run', '--no-default-browser-check', '--start-maximized', '--hide-crash-restore-bubble'
+foreach ($who in 'ours', 'edge') {
+  "=== $who"
+  if ($who -eq 'ours') { Start-Process .\hemo.exe 'about:blank'; $kind = 'Hemoglobin' } else { Start-Process $edge ($has + 'about:blank'); $kind = 'Chrome_WidgetWin_1' }
+  Start-Sleep 7
+  foreach ($line in $mine) {
+    $name, $url = $line -split ' ', 2
+    if ($who -eq 'ours') { Start-Process .\hemo.exe $url } else { Start-Process $edge ($has + $url) }
+    Start-Sleep 3; $w = [W]::Find($kind); [W]::Front($w); [W]::Away(); Start-Sleep 9; picture "$name-1-$who"; $t = [W]::Title($w)
+    [W]::Down(12); [W]::Away(); Start-Sleep 4; picture "$name-2-$who"
+    "$name`: $t"
+    try { [Hands]::Do(@('key', 'ctrl+w', 'wait', '900')) } catch { "  $_" }
+  }
+  $p = Get-Process $(if ($who -eq 'ours') { 'hemo' } else { 'msedge' }) -ErrorAction SilentlyContinue; "$who at the end: $(@($p).Count) processes, $([int](($p | Measure-Object PrivateMemorySize64 -Sum).Sum / 1MB)) MB"; $p | Stop-Process -Force; Start-Sleep 2
 }
 exit 0

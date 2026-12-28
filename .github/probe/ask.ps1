@@ -20,6 +20,8 @@ $zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Selec
 $edge = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
 foreach ($who in 'ours', 'edge') { $url = "http://127.0.0.1:8765/jumps.html?who=$who"; if ($who -eq 'ours') { if (-not (Test-Path hemo.exe)) { continue }; Start-Process .\hemo.exe $url } else { Start-Process $edge "--user-data-dir=$env:TEMP\jumps --no-first-run --no-default-browser-check $url" }; Start-Sleep 6; [W]::Hide()
   "the window: $([Hands]::Place())"; hands click 300 400 wait 1500
-  foreach ($round in 1..4) { [W]::Begin(); Start-Sleep -Milliseconds 30; [W]::Steps(30, 60, $(if ($round -lt 3) { 5 } else { 12 })); Start-Sleep -Milliseconds 60; $x = [W]::End(); hands type s wait 300; "--- $who round $round"; $x; Get-Content $log -Tail 1; Start-Sleep -Milliseconds 700 }
+  # As probe-steps does it: some small steps, a key, and then 30 large ones with the short sleep of hands between them. Every second round nobody looks at the pointer meanwhile.
+  foreach ($round in 1..14) { hands by 30 10 wait 60 by -5 7 wait 60; foreach ($i in 1..9) { hands by 1 0 wait 40 }; hands wait 300 type s wait 500; $x = ''; if ($round % 2) { [W]::Begin() }; foreach ($i in 1..30) { hands by 60 0 wait 5 }; hands wait 200; if ($round % 2) { $x = [W]::End() }; hands type s wait 400
+    $l = Get-Content $log -Tail 1; "--- $who round $round"; $l; if ($l -match ' -\d' -and $x) { $x } }
   hands key escape wait 300; Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1 }
 Stop-Process $server -Force; exit 0

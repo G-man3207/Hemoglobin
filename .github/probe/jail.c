@@ -57,6 +57,7 @@ static void feed(HANDLE to, const WCHAR *file) {
   for (int k = 0;; k++) { DWORD flags; LONGLONG at; IMFSample *s = 0; if (FAILED(IMFSourceReader_ReadSample(r, MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, 0, &flags, &at, &s)) || flags & MF_SOURCE_READERF_ENDOFSTREAM) break; if (!s) continue; IMFMediaBuffer *m; IMFSample_ConvertToContiguousBuffer(s, &m); BYTE *p; DWORD n; IMFMediaBuffer_Lock(m, &p, 0, &n);
     UINT32 more = k ? 0 : heads; struct { LONGLONG time; UINT32 bytes, zero; } h = { at, n + more, 0 }; if (!WriteFile(to, &h, sizeof h, &w, 0) || (more && !WriteFile(to, head, more, &w, 0)) || !WriteFile(to, p, n, &w, 0)) { printf("    it stopped listening at packet %d (%lu)\n", k, GetLastError()); break; } IMFMediaBuffer_Unlock(m); IMFMediaBuffer_Release(m); IMFSample_Release(s); }
 }
+static HANDLE ending; static DWORD WINAPI end_late(void *x) { Sleep(25000); printf("    IT HANGS, and is ended after 25 s\n"); TerminateProcess(ending, 9); return 0; }
 static void run(const char *name, const WCHAR *file, int container, int less, DWORD64 policy) {
   printf("  %s:\n", name); fflush(stdout); SECURITY_ATTRIBUTES sa = { sizeof sa, 0, TRUE }; HANDLE in, to; CreatePipe(&in, &to, &sa, 1 << 20); SetHandleInformation(to, HANDLE_FLAG_INHERIT, 0);
   SIZE_T n = 0; InitializeProcThreadAttributeList(0, 5, 0, &n); LPPROC_THREAD_ATTRIBUTE_LIST list = malloc(n); InitializeProcThreadAttributeList(list, 5, 0, &n); SECURITY_CAPABILITIES caps = { 0 }; DWORD one = 1;
@@ -64,7 +65,7 @@ static void run(const char *name, const WCHAR *file, int container, int less, DW
   if (policy) UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, &policy, 8, 0, 0); if (container) UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, &one, 4, 0, 0);
   STARTUPINFOEXW s = { { sizeof s } }; s.StartupInfo.dwFlags = STARTF_USESTDHANDLES; s.StartupInfo.hStdInput = in; s.StartupInfo.hStdOutput = s.StartupInfo.hStdError = GetStdHandle(STD_OUTPUT_HANDLE); s.lpAttributeList = list; PROCESS_INFORMATION p; WCHAR me[MAX_PATH], words[] = L"jail --help-it"; GetModuleFileNameW(0, me, MAX_PATH);
   if (!CreateProcessW(me, words, 0, 0, TRUE, EXTENDED_STARTUPINFO_PRESENT, 0, L"C:\\Windows", &s.StartupInfo, &p)) { printf("    it doesn't start: %lu\n", GetLastError()); CloseHandle(in); CloseHandle(to); return; }
-  CloseHandle(in); feed(to, file); CloseHandle(to); DWORD code; if (WaitForSingleObject(p.hProcess, 60000)) { printf("    it hangs\n"); TerminateProcess(p.hProcess, 9); } GetExitCodeProcess(p.hProcess, &code); if (code) printf("    ended with %08lx\n", code);
+  CloseHandle(in); ending = p.hProcess; HANDLE watch = CreateThread(0, 0, end_late, 0, 0, 0); feed(to, file); CloseHandle(to); DWORD code; WaitForSingleObject(p.hProcess, 60000); TerminateThread(watch, 0); GetExitCodeProcess(p.hProcess, &code); if (code) printf("    ended with %08lx\n", code);
 }
 int main(int c, char **v) {
   setvbuf(stdout, 0, _IONBF, 0); if (c > 1 && !strcmp(v[1], "--help-it")) return help(); CoInitializeEx(0, COINIT_MULTITHREADED); MFStartup(MF_VERSION, MFSTARTUP_FULL); WCHAR file[MAX_PATH]; MultiByteToWideChar(CP_UTF8, 0, v[1], -1, file, MAX_PATH);

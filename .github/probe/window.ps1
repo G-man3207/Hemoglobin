@@ -71,7 +71,7 @@ foreach ($start in 'first', 'again', 'last') {
     "The $start window came after $([int]((Get-Date) - $from).TotalMilliseconds) ms"
     foreach ($ms in 300, 700, 1500, 4000) { Start-Sleep -Milliseconds ([Math]::Max(1, $ms - ((Get-Date) - $from).TotalMilliseconds)); shot "$start-$ms" }
     "It took $([int]((Get-Process -Id $hemo.Id).CPU * 1000)) ms of the processor, and the list of fonts was there after $([int]((Get-Item $fonts).LastWriteTime - $from).TotalMilliseconds) ms"
-    if ($start -ne 'last') { $r = (in_points); [Hands]::Do(@('click', ($r.Width - 23), 18)); "it ended: $($hemo.WaitForExit(5000)), status $($hemo.ExitCode)" }
+    if ($start -ne 'last') { $r = (in_points); hands click ($r.Width - 23) 18; "it ended: $($hemo.WaitForExit(5000)), status $($hemo.ExitCode)" }
 }
 "There are $((Get-ChildItem C:\Windows\Fonts -Include *.ttf, *.ttc, *.otf -Recurse).Count) fonts"
 "It is at $(place), and has $([Hands]::Things())"

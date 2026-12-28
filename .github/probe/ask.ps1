@@ -14,7 +14,10 @@ function point($name) { $e = named $name | Where-Object { -not $_.Current.IsOffs
 $zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe
 $usual = New-Object -ComObject WScript.Network; $all = @(); $sent = 0
 $jobs = "$PWD\out\jobs.txt"; '' | Set-Content $jobs -Encoding utf8; $ipp = Start-Process python ".github\probe\ipp.py 8631 `"$jobs`"" -PassThru -WindowStyle Hidden; Start-Sleep 2
-try { Add-Printer 'In the network' -IppURL 'http://127.0.0.1:8631/ipp/print' -ErrorAction Stop; Start-Sleep 5; $all += , @('In the network', $jobs); "In the network: $((Get-Printer 'In the network' | Select-Object DriverName, PortName, PrinterStatus | ConvertTo-Json -Compress)) $((Get-PrintConfiguration 'In the network' | Select-Object DuplexingMode, Collate, PaperSize | ConvertTo-Json -Compress))" } catch { "In the network: $_" }
+$known = @(Get-Printer | ForEach-Object { $_.Name })
+try { Add-Printer -IppURL 'http://127.0.0.1:8631/ipp/print' -ErrorAction Stop } catch { "In the network: $_" }
+$net = $null; foreach ($k in 1..20) { $net = Get-Printer | Where-Object { $_.Name -notin $known } | Select-Object -First 1; if ($net) { break }; Start-Sleep 1 }
+if ($net) { Start-Sleep 3; $all += , @($net.Name, $jobs); "In the network: $((Get-Printer $net.Name | Select-Object Name, DriverName, PortName | ConvertTo-Json -Compress)) $((Get-PrintConfiguration $net.Name -ErrorAction SilentlyContinue | Select-Object DuplexingMode, Collate, PaperSize | ConvertTo-Json -Compress))" } else { "no new printer: $((Get-Printer | ForEach-Object { $_.Name }) -join ', ')"; Get-Content $jobs | Select-Object -Last 5 }
 if ($env:ONLY -ne 'ipp') { foreach ($p in @('To PDF', 'Microsoft Print To PDF', 'pdf'), @('To PostScript', 'Microsoft PS Class Driver', 'ps'), @('To PCL', 'Microsoft PCL6 Class Driver', 'pcl')) {
   $f = "C:\Users\Public\paper.$($p[2])"
   try { if (-not (Get-PrinterDriver $p[1] -ErrorAction SilentlyContinue)) { Add-PrinterDriver $p[1] -ErrorAction Stop }; Add-PrinterPort $f -ErrorAction Stop; Add-Printer $p[0] -DriverName $p[1] -PortName $f -ErrorAction Stop; $all += , @($p[0], $f); "$($p[0]): $((Get-PrintConfiguration $p[0] | Select-Object DuplexingMode, Collate, PaperSize | ConvertTo-Json -Compress))" } catch { "$($p[0]): $_" }

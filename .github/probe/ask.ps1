@@ -1,25 +1,37 @@
-# Something else uses all of the processor, as a compiler does, or the scanner for viruses: how many pictures, timers and turns of workers does a page get then, in ours and in Edge, in front and beside another window?
-mkdir out -Force | Out-Null
-Add-Type -AssemblyName System.Drawing, System.Windows.Forms
-Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
-Add-Type @"
-using System; using System.Runtime.InteropServices;
-public static class Z { [DllImport("user32", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowW(string k, string t); [DllImport("user32")] static extern bool ShowWindow(IntPtr w, int how);
-  public static void Hide() { foreach (var k in new[] { "CASCADIA_HOSTING_WINDOW_CLASS", "ConsoleWindowClass" }) { var t = FindWindowW(k, null); if (t != IntPtr.Zero) ShowWindow(t, 6); } } }
-"@
-# A program of its own that spins on so many threads, with the usual priority of Windows.
-Add-Type -OutputType ConsoleApplication -OutputAssembly "$PWD\spin.exe" @"
-using System.Threading; public static class P { static double x; public static void Main(string[] a) { for (int i = 0; i < int.Parse(a[0]); i++) new Thread(() => { double y = 1; while (true) { for (int k = 0; k < 1000000; k++) y = y * 1.0000001 + 0.5; x = y; } }).Start(); } }
-"@
-[Hands]::Sharp(); $log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding utf8; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; $server.PriorityClass = 'High'; Start-Sleep 2; [Z]::Hide()
-$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if ($zip) { & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; "ours: $(.\hemo.exe --version)" }
-$edge = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"; $cores = [Environment]::ProcessorCount; "$cores processors"; (Get-Process -Id $PID).PriorityClass = 'High'
-function part($who, $what, $s = 7) { Add-Content $log "### ---- $who, $what" -Encoding utf8; Start-Sleep $s }
-foreach ($who in 'edge', 'ours', 'edge', 'ours') {
-    $url = "http://127.0.0.1:8765/load.html?who=$who"; if ($who -eq 'edge') { Start-Process $edge "--user-data-dir=$env:TEMP\load --no-first-run --no-default-browser-check --window-position=0,0 --window-size=700,600 $url" } else { Start-Process .\hemo.exe $url }; Start-Sleep 7; [Z]::Hide(); Start-Sleep 1
-    part $who 'nothing else runs'
-    foreach ($n in 1, 2) { $p = Start-Process .\spin.exe "$($n * $cores)" -PassThru -WindowStyle Hidden; Start-Sleep 1; part $who "$($n * $cores) threads spin"; Stop-Process $p -Force; Start-Sleep 1 }
-    $pad = Start-Process notepad -PassThru; Start-Sleep 2; $p = Start-Process .\spin.exe "$(2 * $cores)" -PassThru -WindowStyle Hidden; Start-Sleep 1; part $who "$(2 * $cores) threads spin, and another window is in front"; Stop-Process $p, $pad -Force
-    Add-Content $log "### ---- end" -Encoding utf8; Get-Process hemo, msedge, notepad -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2
+# How many pictures of a list that scrolls and grows are torn, how even the steps are, beat by beat, and what each picture costs, on screens with real beats that pretend (only Windows 2022 can do that): each
+$env:ONLY = 'static&still&large&spin=2 1920x1080@60'
+# picture as the compositor made it (eye.c), the old build (old/), the new one (next/) and Edge. ONLY='QUERY SCREENS': the query is for seams.html ('x' for none, 'cost=0' without scripts that compute for 25 ms
+# with each new row, 'still' rows keep their height, 'large' the windows fill the screen: 'cost=0&large', 'spin=2': another program spins on twice as many threads as there are processors), the screens as 1280x720@60,1920x1080@60*150 (at 150 %), or 144+60: two of them, the windows on the second.
+$s = Get-Content .github\probe\roll.ps1 -Raw; Invoke-Expression $s.Substring(0, $s.IndexOf('foreach ($size in $sizes) {'))
+$page = "http://127.0.0.1:8765/seams.html$(if ($url -ne 'x') { "?$url" })"; $is_large = $url -match 'large'
+$s = (Get-Content .github\probe\seams.ps1 -Raw) -replace 'Add-Type -Path .*'; Invoke-Expression $s.Substring(0, $s.IndexOf("foreach (`$x in 'one', 'two', 'two', 'one')"))
+$vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && cl /nologo /O2 .\.github\probe\eye.c /Feeye.exe" | Select-String 'error|warning'
+[Seams]::Eye = "$PWD\eye.exe"; $left = 0
+if ($sizes -match '\+') { $left = 1280; Invoke-Expression "function pretended { $(${function:pretended}.ToString() -replace 'Set-Content C:', '$xml = $xml -replace ''<count>1</count>'', ''<count>2</count>'' -replace ''</global>'', ''HZ_HERE</global>''; Set-Content C:' -replace 'HZ_HERE', (([regex]::Matches("$sizes", '\d+') | ForEach-Object Value | Sort-Object -Unique | ForEach-Object { "<g_refresh_rate>$_</g_refresh_rate>" }) -join '')) }"; pretended; $both = @([regex]::Matches([Roll]::Devices(), '\\\\\.\\DISPLAY\d+(?= Virtual)') | ForEach-Object Value) }
+[Seams]::Left = $left
+if ("$env:ONLY" -match 'spin=(\d+)') {
+  $threads = [int]$Matches[1] * [Environment]::ProcessorCount; (Get-Process -Id $PID).PriorityClass = 'High'
+  Add-Type -OutputType ConsoleApplication -OutputAssembly "$PWD\spin.exe" 'using System.Threading; public static class P { static double x; public static void Main(string[] a) { for (int i = 0; i < int.Parse(a[0]); i++) new Thread(() => { double y = 1; while (true) { for (int k = 0; k < 1000000; k++) y = y * 1.0000001 + 0.5; x = y; } }).Start(); } }'
+  $quiet = ${function:rounds}.ToString(); ${function:calm_rounds} = $quiet
+  # The program that looks and the one that turns the wheel have to be there in time.
+  function rounds($x, $y) { $spin = Start-Process .\spin.exe $threads -PassThru -WindowStyle Hidden; Start-Sleep 1; calm_rounds $x $y; Stop-Process $spin -Force }
+  "$threads threads spin meanwhile"
 }
-Get-Content $log | Where-Object { $_ -match '^### (edge|ours|----)' }; Stop-Process $server -Force; exit 0
+# The window as large as it is asked for, and on the right screen.
+function put_window($kind) { $w = [Roll]::Find($kind); if ($left) { $null = [Roll]::MoveWindow($w, $left + 20, 10, 980, 660, $true) }; if ($is_large) { $null = [Roll]::ShowWindow($w, 3) }; Start-Sleep 1 }
+foreach ($size in $sizes) {
+  $where, $percent = $size -split '\*'; [Hands]::Scale(0)
+  if ($left) { $first, $rate = $where -split '\+'; "=== $size`: $([Roll]::Put($both[0], 0, 0, 1280, 720, [int]$first, $true)), $([Roll]::Put($both[1], 1280, 0, 1280, 720, [int]$rate, $false)), now $([Roll]::Devices())" }
+  else {
+    $part, $rate = $where -split '@'; $wide, $high = $part -split 'x' | ForEach-Object { [int]$_ }; if ($rate -and -not $has_one) { $has_one = $true; pretended }
+    "=== $size`: $([Roll]::Put([Roll]::First(), 0, 0, $wide, $high, [int]$rate, $false)), now $([Roll]::Devices())"
+  }
+  [Seams]::Hz = if ($rate) { [int]$rate } else { 64 }; Start-Sleep 3; if ($percent) { [Hands]::Scale([array]::IndexOf(@('100', '125', '150', '175', '200', '225'), $percent)); Start-Sleep 3 }
+  foreach ($x in 'one', 'two', 'one', 'two') { if (-not (Test-Path ".\$x\hemo.exe")) { continue }
+    $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\glass-$(Get-Random)"; mkdir $env:LOCALAPPDATA | Out-Null; Start-Process ".\$x\hemo.exe" $page; $env:LOCALAPPDATA = $was; Start-Sleep 5; [Hands]::Restore(); put_window 'Hemoglobin'; rounds $x $false
+    Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 }
+  Start-Process 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' "--user-data-dir=$env:TEMP\glass-edge", '--no-first-run', '--no-default-browser-check', '--window-size=960,680', '--window-position=20,20', $page; Start-Sleep 9; put_window 'Chrome_WidgetWin_1'; rounds 'Edge' $false
+  Get-Process msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2
+}
+Stop-Process $server -Force; exit 0

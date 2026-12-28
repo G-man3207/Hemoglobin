@@ -1,0 +1,131 @@
+/// The network settings of GNOME and Plasma. The environment, if set, still comes first.
+namespace hemo.net
+
+struct LinuxDesktop {
+    file: str
+    kde: bool
+    bus: str
+    near: str
+    changed: i64 = -1
+}
+
+fn LinuxDesktop.here(near: str) -> Option<LinuxDesktop> needs { std.sys.Env } {
+    let desk = std.sys.Env.var("XDG_CURRENT_DESKTOP") ?? ""
+    let kde = desk.contains("KDE")
+    let runtime = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    let bus = std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") ?? if runtime != "" { "unix:path=$runtime/bus" } else { "" }
+    if desk == "" && bus == "" { return .None }
+    let home = std.sys.Env.var("XDG_CONFIG_HOME") ?? "${std.sys.Env.var("HOME") ?? return .None}/.config"
+    .Some(LinuxDesktop { file: if kde { "$home/kioslaverc" } else { "$home/dconf/user" }, kde, bus, near: near.clone() })
+}
+
+/// No clock running while the browser is idle. Both desktops replace their file when a setting changes.
+fn Net.ask_linux(n: Net, mut a: Asked) needs { Outside } {
+    let now = std.sys.Clock.now()
+    if now < a.due { return }
+    a.due = now + 3 * SECOND
+    let (desk, network) = std.sync.Shared.with_mutex(n.state, { mut s => (s.proxies.desktop.clone(), s.network.clone()) })
+    let d = desk ?? return
+    let changed = if (try std.sys.Fs.stat(d.file)) is .Ok(s) { s.modified.ns } else { 0 }
+    if changed == d.changed && a.network == .Some(network.clone()) { return }
+    a.network = .Some(move network)
+    let bytes = if changed == 0 { [] } else { (std.sys.Fs.read_regular_bounded(d.file, 16 * 1024 * 1024) ?? return).into_vec() }
+    let p = if d.kde { plasma_proxies(std.text.from_utf8_lossy(bytes)) } else { gnome_proxies(gnome_settings(bytes)) }
+    for x in Proxies.of("", "", "", d.near).near { p.near.push(x.clone()) }
+    d.changed = changed
+    p.desktop = .Some(move d)
+    std.sync.Shared.with_mutex(n.state, { mut s => if s.proxies.desktop.is_some() { s.proxies = p.clone() } })
+}
+
+/// A KDE proxy is a URL followed by a space and its port.
+priv fn plasma_proxies(text: str) -> Proxies {
+    let (inside, kind, secure, plain, all, near, script) = (false, "", "", "", "", "", "")
+    for line in text.lines() {
+        let t = line.trim()
+        if t.starts_with("[") { inside = t == "[Proxy Settings]"; continue }
+        if !inside { continue }
+        let at = t.find("=") ?? continue
+        let value = t[at + 1..].trim().clone()
+        match t[..at].trim() {
+            "ProxyType" => kind = value
+            "Proxy Config Script" => script = value
+            "NoProxyFor" => near = value
+            "httpProxy" => plain = value.replace(" ", ":")
+            "httpsProxy" => secure = value.replace(" ", ":")
+            "socksProxy" => if value != "" { all = value.replace(" ", ":") }
+            _ => {}
+        }
+    }
+    if kind == "1" { return Proxies.of(secure, plain, all, near) }
+    if kind == "2" || kind == "3" { return Proxies { script: if kind == "2" { script } else { BY_NETWORK.clone() }, ..Proxies.of("", "", "", near) } }
+    Proxies {}
+}
+
+priv fn gnome_proxies(settings: Map<str, str>) -> Proxies {
+    let mode = settings.get_cloned("mode") ?? ""
+    if mode == "auto" { return Proxies { script: settings.get_cloned("autoconfig-url") ?? BY_NETWORK.clone() } }
+    if mode != "manual" { return Proxies {} }
+    let ways = ["", "", ""]
+    for (i, kind, port) in [(0u64, "https", "8080"), (1, "http", "8080"), (2, "socks", "1080")] {
+        let host = settings.get_cloned("$kind/host") ?? continue
+        if host == "" { continue }
+        let name = if host.contains(":") && !host.starts_with("[") { "[$host]" } else { host.clone() }
+        ways[i] = "${if i == 2 { "socks5" } else { "http" }}://$name:${settings.get_cloned("$kind/port") ?? port}"
+    }
+    if ways[0] == "" && ways[2] == "" { ways[0] = ways[1].clone() }
+    Proxies.of(ways[0], ways[1], ways[2], settings.get_cloned("ignore-hosts") ?? "")
+}
+
+/// The root table of a dconf file (GVDB): a bloom filter, buckets, then 24 bytes per entry. Only values under /system/proxy/ count.
+priv fn gnome_settings(data: [u8]) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    if data.len < 24 || !std.bytes.eq(data[..8], b"GVariant") { return out }
+    let (root, end) = (std.bytes.load_u32_le(data, 16).to_u64(), std.bytes.load_u32_le(data, 20).to_u64())
+    if root + 8 > end || end > data.len { return out }
+    let from = root + 8 + 4 * ((std.bytes.load_u32_le(data, root).to_u64() & 0x7FF_FFFF) + std.bytes.load_u32_le(data, root + 4).to_u64())
+    if from >= end { return out }
+    let n = (end - from) / 24
+    for i in 0..n {
+        let at = from + 24 * i
+        if data[at + 14] != 'v' { continue }
+        let (key, j) = ("", i)
+        for _ in 0..5 {
+            if j >= n { break }
+            let item = from + j * 24
+            let start = std.bytes.load_u32_le(data, item + 8).to_u64()
+            let stop = start + std.bytes.load_u16_le(data, item + 12).to_u64()
+            if stop > data.len || stop - start > 32 { break }
+            key = "${std.text.from_utf8_lossy(data[start..stop])}$key"
+            j = std.bytes.load_u32_le(data, item + 4).to_u64()
+        }
+        if !key.starts_with("/system/proxy/") { continue }
+        let name = key[14..].clone()
+        if !(name is "mode" | "autoconfig-url" | "ignore-hosts" | "http/host" | "http/port" | "https/host" | "https/port" | "socks/host" | "socks/port") { continue }
+        let (a, b) = (std.bytes.load_u32_le(data, at + 16).to_u64(), std.bytes.load_u32_le(data, at + 20).to_u64())
+        if a + 3 > b || b > data.len || b - a > 65536 { continue }
+        if data[b - 1] == 'i' && b - a == 6 { out.insert(name, "${std.bytes.load_u32_le(data, a)}") }
+        else if data[b - 1] == 's' && data[b - 2] == 0 && data[b - 3] == 0 { out.insert(name, std.text.from_utf8_lossy(data[a..b - 3])) }
+        else if std.bytes.eq(data[b - 3..b], b"\0as") && b - a >= 4 {
+            // In an array of strings the final offset is the end of the last string.
+            let size = if b - a - 3 <= 255 { data[b - 4].to_u64() } else { std.bytes.load_u16_le(data, b - 5).to_u64() }
+            if a + size < b - 3 { out.insert(name, std.text.from_utf8_lossy(data[a..a + size]).replace("\0", ",")) }
+        }
+    }
+    out
+}
+
+/// The desktop knows which addresses go directly, and runs its own script. Without a portal the named proxies still count.
+fn Net.ask_portal(n: Net, u: url.Url) needs { Outside } {
+    let (now, place) = (std.sys.Clock.now(), place_of(u))
+    let active: Option<LinuxDesktop> = std.sync.Shared.with_mutex(n.state, { mut s =>
+        if s.proxies.desktop.is_some() && (s.proxies.script != "" || s.proxies.plain.is_some() || s.proxies.secure.is_some()) && !(s.proxies.chosen.get_cloned(place) is .Some(c) && c.until > now) { s.proxies.desktop.clone() } else { .None }
+    })
+    let desk = active ?? return
+    if desk.bus == "" || is_here(bare_host(u.host ?? "")) { return }
+    let said = hemo.window.proxy_at(desk.bus, "$place/")
+    let c = Choice { way: proxy_in(said ?? ""), is_known: said.is_some(), until: now + if said.is_some() { 300 * SECOND } else { 30 * SECOND } }
+    std.sync.Shared.with_mutex(n.state, { mut s => if s.proxies.desktop is .Some(d) && d.changed == desk.changed {
+        if s.proxies.chosen.len() > 1000 { s.proxies.chosen = Map.new() }
+        s.proxies.chosen.insert(place.clone(), c.clone())
+    } })
+}

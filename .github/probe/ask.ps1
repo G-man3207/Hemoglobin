@@ -1,82 +1,57 @@
-# Showing others a window or the screen: whether the picker of Windows is there, how it looks, what comes of it, and the numbers of its interfaces.
+# Habits of Windows, in Chrome, Edge and ours (next/): how far words go for the caret and for a double click, copying with Insert, and scrolling by a press of the wheel.
+$env:ONLY = 'ours'
 mkdir out -Force | Out-Null
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms
 Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
-[Hands]::Sharp(); $n = 0
-function shot($name) { $script:n++; [Hands]::Shot("$PWD\out\$('{0:00}' -f $script:n)-$name.png") }
-'=== what is there'
-"  $((Get-CimInstance Win32_OperatingSystem).Caption) $((Get-CimInstance Win32_OperatingSystem).Version)"
-"  packages: $((Get-AppxPackage -AllUsers *CapturePicker* | ForEach-Object { $_.PackageFullName }) -join ', '); folder: $(Test-Path C:\Windows\SystemApps\Microsoft.Windows.CapturePicker_cw5n1h2txyewy)"
-try { "  supported: $([Windows.Graphics.Capture.GraphicsCaptureSession, Windows.Graphics.Capture, ContentType = WindowsRuntime]::IsSupported())" } catch { "  $_" }
-'=== the numbers of the interfaces'
-$k = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\Include' -Directory | Where-Object { Test-Path "$($_.FullName)\winrt\windows.graphics.capture.h" } | Sort-Object Name | Select-Object -Last 1
-"  $($k.Name)"
-foreach ($name in 'windows.graphics.capture.h', 'windows.graphics.capture.interop.h', 'windows.graphics.directx.direct3d11.interop.h', 'windows.graphics.directx.direct3d11.h', 'd3d11.h', 'shobjidl_core.h') {
-  $h = Get-ChildItem $k.FullName -Recurse -Filter $name | Select-Object -First 1 -ExpandProperty FullName; if (-not $h) { "  no $name"; continue }
-  $t = [IO.File]::ReadAllText($h); "--- $(Split-Path $h -Leaf)"
-  foreach ($m in [regex]::Matches($t, '(?s)MIDL_INTERFACE\("([0-9a-fA-F-]+)"\)\s*(\w+) : public (\w+)\s*\{(.*?)\n\s*\};')) {
-    $name = $m.Groups[2].Value
-    if ($name -notmatch 'Capture|IDirect3D|^ID3D11(Device|DeviceContext|Texture2D|Resource)$|IInitializeWithWindow|Dxgi') { continue }
-    $methods = [regex]::Matches($m.Groups[4].Value, 'virtual\s+(?:/\*.*?\*/\s*)?[\w ]*?(\w+)\s*\(') | ForEach-Object { $_.Groups[1].Value }
-    "  $name $($m.Groups[1].Value) : $($m.Groups[3].Value) { $($methods -join ', ') }"
-  }
-  foreach ($m in [regex]::Matches($t, '(?m)^.*(?:TypedEventHandler|IAsyncOperation)[^\n]*GraphicsCaptureItem[^\n]*$')) { if ($m.Value -match 'MIDL_INTERFACE|DECLSPEC_UUID|struct') { "  $($m.Value.Trim().Substring(0, [Math]::Min(260, $m.Value.Trim().Length)))" } }
-  foreach ($m in [regex]::Matches($t, '(?s)struct (?:__declspec\(uuid\(|DECLSPEC_UUID\()"([0-9a-fA-F-]+)"\)+\s*(\w+)<(.{0,200}?)>\s*:')) { "  $($m.Groups[2].Value)<$($m.Groups[3].Value -replace '\s+', ' ')> $($m.Groups[1].Value)" }
-}
-'=== the picker'
-Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing -TypeDefinition @"
-using System; using System.Runtime.InteropServices; using System.Windows.Forms; using System.Threading;
-public static class Pick {
-  [DllImport("combase")] static extern int RoActivateInstance(IntPtr name, out IntPtr o);
-  [DllImport("combase", CharSet = CharSet.Unicode)] static extern int WindowsCreateString(string s, int n, out IntPtr h);
-  [DllImport("combase")] static extern IntPtr WindowsGetStringRawBuffer(IntPtr h, out int n);
-  [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int One(IntPtr me, IntPtr a);
-  [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int Out(IntPtr me, out IntPtr a);
-  [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int Num(IntPtr me, out int a);
-  [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int Big(IntPtr me, out long a);
-  static T At<T>(IntPtr o, int k) where T : class { return Marshal.GetDelegateForFunctionPointer(Marshal.ReadIntPtr(Marshal.ReadIntPtr(o), k * IntPtr.Size), typeof(T)) as T; }
-  static IntPtr As(IntPtr o, string id) { var g = new Guid(id); IntPtr x; int r = Marshal.QueryInterface(o, ref g, out x); if (r != 0) throw new Exception("no " + id + ": " + r.ToString("x")); return x; }
-  static IntPtr op, info;
-  public static string Begin(IntPtr window) {
-    IntPtr name, o; WindowsCreateString("Windows.Graphics.Capture.GraphicsCapturePicker", 46, out name); int r = RoActivateInstance(name, out o); if (r != 0) return "no picker: " + r.ToString("x");
-    r = At<One>(As(o, "3E68D4BD-7135-4D10-8018-9FB6D9F33FA1"), 3)(As(o, "3E68D4BD-7135-4D10-8018-9FB6D9F33FA1"), window); string s = "window given: " + r.ToString("x");
-    r = At<Out>(o, 6)(o, out op); s += ", asked: " + r.ToString("x"); if (r != 0) return s; info = As(op, "00000036-0000-0000-C000-000000000046"); return s;
-  }
-  public static int Status() { int s; At<Num>(info, 7)(info, out s); return s; }
-  public static string End() { int e; At<Num>(info, 8)(info, out e); IntPtr item; int r = At<Out>(op, 8)(op, out item); if (item == IntPtr.Zero) return "nothing: " + r.ToString("x") + " " + e.ToString("x"); IntPtr t; At<Out>(item, 6)(item, out t); int n; string name = Marshal.PtrToStringUni(WindowsGetStringRawBuffer(t, out n)); long z; At<Big>(item, 7)(item, out z); return "'" + name + "' " + (int)z + "x" + (int)(z >> 32); }
-  public static void Rest(int ms) { var until = DateTime.Now.AddMilliseconds(ms); do { Application.DoEvents(); Thread.Sleep(5); } while (DateTime.Now < until); }
-  [DllImport("user32", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(string k, string t);
-}
-"@
-Start-Process notepad; Start-Sleep 3
-function windows { $A = [System.Windows.Automation.AutomationElement]; ($A::RootElement.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition) | ForEach-Object { "$($_.Current.ClassName) '$($_.Current.Name)' $($_.Current.ProcessId)" }) -join '; ' }
-Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
-$A = [System.Windows.Automation.AutomationElement]; $S = [System.Windows.Automation.TreeScope]; $any = [System.Windows.Automation.Condition]::TrueCondition
-function picker { $A::RootElement.FindAll($S::Children, $any) | Where-Object { $_.Current.Name -match '^Capture with' } | Select-Object -First 1 }
-function part($p, $id) { $p.FindFirst($S::Descendants, (New-Object System.Windows.Automation.PropertyCondition $A::AutomationIdProperty, $id)) }
-function item($p, $name) { $p.FindAll($S::Descendants, $any) | Where-Object { $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::ListItem -and $_.Current.Name -match $name } | Select-Object -First 1 }
 Add-Type @"
 using System; using System.Runtime.InteropServices;
-public static class Clear {
-  [DllImport("user32", CharSet = CharSet.Unicode)] static extern IntPtr CreateWindowExW(uint ex, string kind, string title, uint style, int x, int y, int w, int h, IntPtr owner, IntPtr menu, IntPtr program, IntPtr p);
-  [DllImport("user32")] static extern bool SetLayeredWindowAttributes(IntPtr w, uint key, byte alpha, uint how); [DllImport("user32")] public static extern bool ShowWindow(IntPtr w, int how); [DllImport("user32")] public static extern bool DestroyWindow(IntPtr w);
-  [DllImport("user32", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowW(string k, string t); [DllImport("user32")] public static extern IntPtr GetForegroundWindow();
-  [DllImport("user32")] static extern IntPtr SendMessageTimeoutW(IntPtr w, uint m, IntPtr a, IntPtr b, uint how, uint ms, out IntPtr r);
-  public static IntPtr Make(uint ex) { var w = CreateWindowExW(ex, "Static", "Hemoglobin", 0x80000000, 200, 150, 700, 500, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero); SetLayeredWindowAttributes(w, 0, 0, 2); ShowWindow(w, 5); return w; }
-  public static string Front(IntPtr w) { IntPtr r; SendMessageTimeoutW(FindWindowW(null, "The browser"), 0x8005, w, IntPtr.Zero, 2, 2000, out r); return r + ", in front is " + (GetForegroundWindow() == w ? "ours" : "another"); }
+public static class L {
+  [DllImport("user32", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(string k, string t); [DllImport("user32")] static extern bool SetForegroundWindow(IntPtr w); [DllImport("user32")] static extern bool ShowWindow(IntPtr w, int how); [DllImport("user32")] static extern void keybd_event(byte k, byte s, uint f, IntPtr m);
+  public static void Front(IntPtr w) { foreach (var k in new[] { "CASCADIA_HOSTING_WINDOW_CLASS", "ConsoleWindowClass" }) { var t = FindWindowW(k, null); if (t != IntPtr.Zero) ShowWindow(t, 6); } keybd_event(0x12, 0, 0, IntPtr.Zero); ShowWindow(w, 9); SetForegroundWindow(w); keybd_event(0x12, 0, 2, IntPtr.Zero); System.Threading.Thread.Sleep(600); }
+  [DllImport("user32")] static extern bool SetCursorPos(int x, int y); [DllImport("user32")] static extern void mouse_event(uint f, int x, int y, uint d, IntPtr m);
+  public static void Go(int x, int y) { SetCursorPos(x, y); mouse_event(1, 1, 0, 0, IntPtr.Zero); System.Threading.Thread.Sleep(15); mouse_event(1, -1, 0, 0, IntPtr.Zero); System.Threading.Thread.Sleep(15); } public static void Button(uint f) { mouse_event(f, 0, 0, 0, IntPtr.Zero); System.Threading.Thread.Sleep(30); }
 }
 "@
-Start-Process powershell '-ExecutionPolicy Bypass -File .github\probe\browser.ps1' -WindowStyle Hidden; Start-Sleep 4
-$b = [Pick]::FindWindowW($null, 'The browser'); [Hands]::Do(@('wait', 50)); Add-Type -AssemblyName Microsoft.VisualBasic
-foreach ($how in @('a tool window that lets the mouse through', 0x800A0, 'window'), @('a tool window', 0x80080, 'screen'), @('without a word to the browser', 0x800A0, 'window')) {
-  try { [Microsoft.VisualBasic.Interaction]::AppActivate('The browser') } catch { "  $_" }; [Pick]::Rest(700)
-  "--- $($how[0]): in front before: $([Hands]::Front())"; $w = [Clear]::Make($how[1]); if ($how[0] -notmatch 'without') { "  asked the browser: $([Clear]::Front($w))" }
-  "  $([Pick]::Begin($w))"; [Pick]::Rest(3500); shot asks; $p = picker; "  status $([Pick]::Status()), in front: $([Hands]::Front())"
-  if (-not $p) { "  no picker: $([Pick]::End())"; $null = [Clear]::DestroyWindow($w); continue }
-  if ($how[2] -eq 'screen') { $c = part $p 'ItemFilterComboBox'; $c.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern).Expand(); [Pick]::Rest(700); $x = $c.FindAll($S::Children, $any) | Where-Object { $_.Current.Name -match 'screen|display' } | Select-Object -First 1; if ($x) { $x.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select() }; [Pick]::Rest(800); [System.Windows.Forms.SendKeys]::SendWait('{ENTER}'); [Pick]::Rest(1500); shot screens; $p = picker }
-  "  items: $(($p.FindAll($S::Descendants, $any) | Where-Object { $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::ListItem } | ForEach-Object { $_.Current.Name }) -join ' | ')"
-  $x = if ($how[2] -eq 'screen') { item $p '^Display' } else { item $p 'Notepad' }; if ($x) { $x.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select(); [Pick]::Rest(700) }; shot chosen
-  foreach ($k in 1..3) { try { (part (picker) 'AcceptButton').GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); break } catch { "  $_"; [Pick]::Rest(500) } }; [Pick]::Rest(1500)
-  "  status $([Pick]::Status()): $(if ([Pick]::Status() -ne 0) { [Pick]::End() }), in front: $([Hands]::Front())"; $null = [Clear]::ShowWindow($w, 0); [Pick]::Rest(400); "  without that window: $([Hands]::Front())"; $null = [Clear]::DestroyWindow($w); shot after
+[Hands]::Sharp(); $n = 0
+function shot($name) { $script:n++; [Hands]::Shot("$PWD\out\$('{0:00}' -f $script:n)-$name.png") }
+function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }
+$log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding utf8
+$server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2
+function said { Start-Sleep -Milliseconds 150; $script:from = if ($script:from) { $script:from } else { 0 }; $all = @(Get-Content $log -Encoding utf8 | Where-Object { $_ -and $_ -notmatch '^###' }); $o = $all | Select-Object -Skip $from; $script:from = $all.Count; $o }
+function state($what) { hands key f8 wait 120; "  ${what}: $((said) -join ' ')" }
+function went($what) { hands key f9 wait 200; $l = (said) -join ' '; $a = @(); try { $a = $l | ConvertFrom-Json } catch { }; "  ${what}: $($a.Count) steps: $l" }
+function at($x, $y) { [L]::Go($script:o[0] + $x, $script:o[1] + $y) }
+$browsers = @(@('Chrome', 'C:\Program Files\Google\Chrome\Application\chrome.exe', 'Chrome_WidgetWin_1'), @('Edge', 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe', 'Chrome_WidgetWin_1'))
+$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($zip) { & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; $browsers += , @('ours', "$PWD\hemo.exe", 'Hemoglobin') }
+if ($env:ONLY) { $browsers = @($browsers | Where-Object { $_[0] -match $env:ONLY }) }
+foreach ($b in $browsers) {
+    "=== $($b[0]) $(if ($b[0] -eq 'ours') { & $b[1] --version } else { (Get-Item $b[1]).VersionInfo.ProductVersion })"
+    $page = "http://127.0.0.1:8765/habits.html?$($b[0])"
+    Start-Process $b[1] $(if ($b[0] -eq 'ours') { $page } else { "--user-data-dir=$env:TEMP\habits-$($b[0]) --no-first-run --no-default-browser-check --window-position=20,10 --window-size=960,700 $page" }); Start-Sleep 7; [L]::Front([L]::FindWindowW($b[2], $null))
+    $there = (said) | Select-Object -Last 1 | ConvertFrom-Json; if ($b[0] -eq 'ours') { $r = [Hands]::Place(); $script:o = @(($r.X + 1), ($r.Y + 81)) } else { $script:o = @([int]$there.x, [int]$there.y) }; "  the page is at $($script:o -join ','), $($there.view -join 'x')"
+    at 700 60; [L]::Button(2); [L]::Button(4); Start-Sleep -Milliseconds 400
+    '--- words'
+    foreach ($f in @('textarea', 'f2'), @('editor', 'f4')) {
+        hands key f7 key $f[1]; foreach ($i in 1..4) { hands key ctrl+right; state "$($f[0]), Ctrl+Right $i" }; hands key ctrl+left; state 'Ctrl+Left'; hands key ctrl+left; state 'Ctrl+Left again'
+        hands key f7 key $f[1] key ctrl+shift+right; state 'Ctrl+Shift+Right'; hands key ctrl+shift+right; state 'once more'; hands key f7 key $f[1] key ctrl+delete; state 'Ctrl+Delete'; hands key ctrl+delete; state 'once more'; hands key end key ctrl+backspace; state 'End, Ctrl+Backspace'
+    }
+    '--- a double click'
+    hands key f7; at 75 172; [L]::Button(2); [L]::Button(4); [L]::Button(2); [L]::Button(4); state 'on "beta"'; Start-Sleep -Milliseconds 600; at 130 172; [L]::Button(2); [L]::Button(4); [L]::Button(2); [L]::Button(4); state 'on "gamma."'; Start-Sleep -Milliseconds 600
+    at 22 172; [L]::Button(2); [L]::Button(4); [L]::Button(2); at 80 172; at 82 172; [L]::Button(4); state 'on "alpha", held and moved onto "beta"'; Start-Sleep -Milliseconds 600; at 65 32; [L]::Button(2); [L]::Button(4); [L]::Button(2); [L]::Button(4); state 'in the textarea on "two"'; Start-Sleep -Milliseconds 600; at 65 112; [L]::Button(2); [L]::Button(4); [L]::Button(2); [L]::Button(4); state 'in the editor on "two"'; Start-Sleep -Milliseconds 600
+    '--- Insert'
+    hands key f7 key f2 key shift+end key ctrl+insert key end key shift+insert; state 'Ctrl+Insert, Shift+Insert'; hands key f7 key f2 key ctrl+shift+right key shift+delete; state 'Shift+Delete'; hands key shift+insert; state 'and back'
+    '--- the wheel pressed once'
+    hands key f7; at 700 300; [L]::Button(0x20); [L]::Button(0x40); Start-Sleep -Milliseconds 300; shot "$($b[0])-wheel"
+    foreach ($d in 10, 20, 40, 80, 160, 300) { at 700 (300 + $d); hands wait 200 key f13 wait 800; if ($d -eq 80) { shot "$($b[0])-wheel-down" }; "  ${d} below: " }
+    at 700 200; Start-Sleep -Milliseconds 700; shot "$($b[0])-wheel-up"; [L]::Button(2); [L]::Button(4); Start-Sleep -Milliseconds 200; went 'all of it'; at 700 400; Start-Sleep -Milliseconds 500; went 'after a click'; state 'heard'
+    foreach ($d in 20, 40, 80, 160, 300) { hands key f7; at 700 300; [L]::Button(0x20); [L]::Button(0x40); at 700 (300 + $d); Start-Sleep -Milliseconds 1500; [L]::Button(2); [L]::Button(4); Start-Sleep -Milliseconds 100; went "$d below for 1.5 s" }
+    '--- held and moved'
+    hands key f7; at 700 300; [L]::Button(0x20); at 700 340; at 700 400; Start-Sleep -Milliseconds 800; [L]::Button(0x40); Start-Sleep -Milliseconds 100; went 'held, 100 below'; at 700 500; Start-Sleep -Milliseconds 500; went 'after it was let go'; state 'heard'
+    '--- in a box, on a link, with a key'
+    hands key f7; at 100 280; [L]::Button(0x20); [L]::Button(0x40); at 200 380; Start-Sleep -Milliseconds 800; shot "$($b[0])-box"; hands key escape wait 100; went 'a box, 100 to the right and below'; at 300 480; Start-Sleep -Milliseconds 400; went 'after Escape'
+    hands key f7; at 60 212; [L]::Button(0x20); [L]::Button(0x40); at 60 312; Start-Sleep -Milliseconds 800; state 'a link'; went 'a link'; "  $((said) -join ' ')"
+    if ($b[0] -eq 'ours') { Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force } else { Get-Process chrome, msedge -ErrorAction SilentlyContinue | Stop-Process -Force }; Start-Sleep 1
 }
+Stop-Process $server -Force
 exit 0

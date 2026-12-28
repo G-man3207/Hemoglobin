@@ -5,6 +5,8 @@ namespace hemo
 priv struct Call {
     /// What the client calls it, as JSON.
     id: str
+    /// It came in the newest revision of the protocol.
+    is_new: bool = false
     script: Script
     room: Room = .Own
     /// The content of the answer so far, as JSON, and what the steps said.
@@ -15,6 +17,16 @@ priv struct Call {
 /// Where a call works: in the browser of this process, in the tab in front of the user, or in tabs of ours behind their window.
 @derive(Copy, Eq)
 priv enum Room { Own, Front, Behind }
+
+/// What a message is: nothing for us, one with an answer that is there already, a call, or the end of one, by what the client calls it.
+priv enum Meant { Nothing, Reply(str), Call(Call), Cancel(str) }
+
+/// The revisions of the protocol that we speak, the newest first. Since that one each message says for itself which it is in, and who sends it. Before that
+/// a client did so once, with `initialize`.
+const REVISIONS: [str; 5] = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+
+/// How its names in `_meta` begin.
+const OWN_META: str = "io.modelcontextprotocol/"
 
 const TOOLS: str = r##"
 [{"name":"open","description":"Loads an address and answers with what is on the page, or with what is different there if you saw it before. The first line is the title, with the address if it is another one than yours. References in it such as e12 are targets for the other tools, and never mean another thing later.","inputSchema":{"type":"object","properties":{"url":{"type":"string"},"new_tab":{"type":"boolean"},"window":{"type":"string","enum":["front","behind"]},"as_user":{"type":"boolean","description":"behind: with the sign-in of the user at that website, if they agree"}},"required":["url"]}},
@@ -28,7 +40,7 @@ priv struct Client {
     way: Way
     inbox: std.bytes.Bytes = std.bytes.Bytes.new()
     /// They wait for each other: they are about the same page.
-    calls: std.VecDeque<Call> = std.VecDeque.new()
+    calls: Vec<Call> = []
     /// As long as this is open, our tabs behind the window of the user are there.
     behind: i32 = -1
 }
@@ -56,23 +68,26 @@ priv fn Client.hear(mut c: Client, mut b: Browser, n: News) -> bool needs { Mach
         .Ready(fd) if fd == b.host.input => {
             if (read_more(fd, mut c.inbox) ?? 0) == 0 { b.look_at(-1) }
             while take_line(mut c.inbox) is .Some(line) {
-                let call = hear_client(line, mut c.way) ?? continue
-                c.calls.push_back(move call)
-                if c.calls.len() == 1 { c.begin_call(mut b) }
+                match hear_client(line, mut c.way) {
+                    .Nothing => {}
+                    .Reply(text) => say(text)
+                    .Call(call) => {
+                        c.calls.push(call)
+                        if c.calls.len() == 1 { c.begin_call(mut b) }
+                    }
+                    .Cancel(id) => c.cancel(mut b, id)
+                }
             }
         }
         .Answer(a) => {
-            let call = c.calls.pop_front() ?? return false
-            if call.script.run != a.id {
-                c.calls.push_front(move call)
-                return false
-            }
+            if c.calls.is_empty() || c.calls[0].script.run != a.id { return false }
+            let call = c.calls.try_remove(0) ?? return false
             call.take(mut b, a)
             if !a.failed && call.script.begin(mut b) {
-                c.calls.push_front(move call)
+                c.calls.insert(0, move call) ?? ()
                 return true
             }
-            answer(call.id, "{\"content\":[${std.text.join(call.parts, ",")}],\"isError\":${a.failed}}")
+            say(call.answer(a.failed))
             c.begin_call(mut b)
         }
         _ => return false
@@ -84,7 +99,7 @@ priv fn Client.hear(mut c: Client, mut b: Browser, n: News) -> bool needs { Mach
 /// Starts the first call in the line that has something to do in our own browser. Those before it are for that of the user.
 // shortcut: meanwhile nothing goes on in ours, watch the socket of the window in `wait` once somebody needs both at a time
 priv fn Client.begin_call(mut c: Client, mut b: Browser) needs { Machine, std.sys.Unix, std.sys.Stdio } {
-    while c.calls.pop_front() is .Some(call) {
+    while c.calls.try_remove(0) is .Some(call) {
         if call.room != .Own {
             let there = Way { window: true, behind: call.room == .Behind, session: "", ..c.way.clone() }
             let fd = if there.behind { c.behind } else { -1 }
@@ -100,13 +115,24 @@ priv fn Client.begin_call(mut c: Client, mut b: Browser) needs { Machine, std.sy
                 failed = a.failed
             }
             if r is .Err(e) { call.parts.push("{\"type\":\"text\",\"text\":${quoted(e.why)}}") }
-            answer(call.id, "{\"content\":[${std.text.join(call.parts, ",")}],\"isError\":${failed || r.is_err()}}")
+            say(call.answer(failed || r.is_err()))
             continue
         }
-        if call.script.begin(mut b) { return c.calls.push_front(move call) }
-        answer(call.id, "{\"content\":[]}")
+        if call.script.begin(mut b) { return c.calls.insert(0, move call) ?? () }
+        say(call.answer(false))
     }
 }
+
+/// The client gave up on a call: nobody answers it, and no other step of it begins. What the page does already goes on there.
+priv fn Client.cancel(mut c: Client, mut b: Browser, id: str) needs { Machine, std.sys.Unix, std.sys.Stdio } {
+    let i = c.calls.find_index({ x => x.id == id }) ?? return
+    let call = c.calls.try_remove(i) ?? return
+    if i > 0 { return }
+    b.runs.retain({ r => r.id != call.script.run })
+    c.begin_call(mut b)
+}
+
+priv fn Call.answer(c: Call, failed: bool) -> str { answer(c.id, c.is_new, "\"content\":[${std.text.join(c.parts, ",")}],\"isError\":$failed") }
 
 /// Takes what the step at hand gave. Nobody could do much with a PDF in the answer, so it is saved, and so is a picture that has a name.
 priv fn Call.take(mut c: Call, mut b: Browser, a: Answer) needs { Machine } {
@@ -130,41 +156,47 @@ priv fn Call.add(mut c: Call, a: Answer) {
 /// Clients refuse answers that are much longer, such as the HTML of a large page.
 const MAX_TEXT: u64 = 50_000
 
-/// Answers a message, or gives the call it makes.
-priv fn hear_client(line: str, mut way: Way) -> Option<Call> needs { std.sys.Stdio } {
-    let m = std.json.Value.parse(line) catch {
-        std.json.Bad { .. } => {
-            refuse("null", -32700, "This is no JSON")
-            return .None
-        }
-    }
+priv fn hear_client(line: str, mut way: Way) -> Meant {
+    let m = std.json.Value.parse(line) catch { std.json.Bad { .. } => return .Reply(refuse("null", -32700, "This is no JSON")) }
     let p = Params { all: move m }
+    let (method, given) = (p.text("method") ?? "", Params { all: p.all.get("params") ?? std.json.Value.Null })
     // What has no number wants no answer.
-    let id = if p.all.get_view("id") is .Some(x) { x.encode() } else { return .None }
-    let given = Params { all: p.all.get("params") ?? std.json.Value.Null }
-    match p.text("method") ?? "" {
+    let .Some(id) = p.all.get_view("id") else { return if method == "notifications/cancelled" && given.all.get_view("requestId") is .Some(x) { .Cancel(x.encode()) } else { .Nothing } }
+    let id = id.encode()
+    let meta = Params { all: given.all.get("_meta") ?? std.json.Value.Null }
+    let revision = meta.text("${OWN_META}protocolVersion")
+    if revision is .Some(x) && !REVISIONS.any({ r => r == x }) {
+        return .Reply(refuse(id, -32022, "We don't speak this revision", ",\"data\":{\"supported\":[${std.text.join([quoted(r) for r in REVISIONS], ",")}],\"requested\":${quoted(x)}}"))
+    }
+    let is_new = revision == .Some(REVISIONS[0])
+    if is_new && meta.all.get_view("${OWN_META}clientCapabilities").is_none() { return .Reply(refuse(id, -32602, "\"${OWN_META}clientCapabilities\" is missing")) }
+    let client = Params { all: if is_new { meta.all.get("${OWN_META}clientInfo") ?? std.json.Value.Null } else { given.all.get("clientInfo") ?? std.json.Value.Null } }
+    let title = client.text("title") ?? client.text("name") ?? ""
+    if title != "" { way.title = title }
+    // So long a client may keep what is the same until the next version of us.
+    let stays = if is_new { ",\"ttlMs\":3600000,\"cacheScope\":\"public\"" } else { "" }
+    match method {
+        "server/discover" if is_new => .Reply(answer(id, true, "\"supportedVersions\":[${std.text.join([quoted(r) for r in REVISIONS], ",")}],\"capabilities\":{\"tools\":{}}$stays"))
         "initialize" => {
-            let version = given.text("protocolVersion") ?? "2025-06-18"
-            let client = Params { all: given.all.get("clientInfo") ?? std.json.Value.Null }
-            way.title = client.text("title") ?? client.text("name") ?? ""
-            answer(id, "{\"protocolVersion\":${quoted(version)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"hemo\",\"version\":\"$VERSION\"}}")
+            let wanted = given.text("protocolVersion") ?? ""
+            let version = if wanted != REVISIONS[0] && REVISIONS.any({ r => r == wanted }) { wanted } else { REVISIONS[1] }
+            .Reply(answer(id, false, "\"protocolVersion\":${quoted(version)},\"capabilities\":{\"tools\":{}},\"serverInfo\":${server_info()}"))
         }
-        "ping" => answer(id, "{}")
+        "ping" if !is_new => .Reply(answer(id, false, ""))
         "tools/list" => {
             let commands = std.text.join([usage(i) for i in 0..COMMANDS.len()], "; ")
-            answer(id, "{\"tools\":${TOOLS.replace("\n", "").replace("COMMANDS", commands)}}")
+            .Reply(answer(id, is_new, "\"tools\":${TOOLS.replace("\n", "").replace("COMMANDS", commands)}$stays"))
         }
         "tools/call" => {
             let input = Params { all: given.all.get("arguments") ?? std.json.Value.Null }
             match try steps_of(given.text("name") ?? "", input) {
                 // Before there was more than one way, it was only true.
-                .Ok(steps) => return .Some(Call { id, script: Script { steps }, room: match input.text("window") ?? "false" { "false" | "" => .Own, "behind" => .Behind, _ => .Front } })
-                .Err(e) => answer(id, "{\"content\":[{\"type\":\"text\",\"text\":${quoted(e.why)}}],\"isError\":true}")
+                .Ok(steps) => .Call(Call { id, is_new, script: Script { steps }, room: match input.text("window") ?? "false" { "false" | "" => .Own, "behind" => .Behind, _ => .Front } })
+                .Err(e) => .Reply(Call { id, is_new, script: Script { steps: [] }, parts: ["{\"type\":\"text\",\"text\":${quoted(e.why)}}"] }.answer(true))
             }
         }
-        x => refuse(id, -32601, "There is no method $x")
+        x => .Reply(refuse(id, -32601, "There is no method $x"))
     }
-    .None
 }
 
 /// What a tool does, in commands.
@@ -205,10 +237,44 @@ priv fn take_line(mut inbox: std.bytes.Bytes) -> Option<str> {
     }
 }
 
-priv fn answer(id: str, result: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}\n") ?? () }
+priv fn server_info() -> str { "{\"name\":\"hemo\",\"version\":\"$VERSION\"}" }
 
-priv fn refuse(id: str, code: i32, why: str) needs { std.sys.Stdio } {
-    std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${quoted(why)}}}\n") ?? ()
+/// An answer with these fields. In the newest revision each one says whether it is all of it, and who gives it.
+priv fn answer(id: str, is_new: bool, fields: str) -> str {
+    let more = if is_new { "\"resultType\":\"complete\",\"_meta\":{\"${OWN_META}serverInfo\":${server_info()}}," } else { "" }
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{$more$fields}}"
+}
+
+priv fn refuse(id: str, code: i32, why: str, data: str = "") -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${quoted(why)}$data}}" }
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? () }
+
+/// What we answer at once to a message with this method and these fields in `params`, or a word for what it is.
+priv fn replied(method: str, params: str) -> str {
+    match hear_client("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"$method\",\"params\":{$params}}", mut Way { session: "", view: DEFAULT_VIEW }) { .Reply(x) => x, .Call(c) => "call ${c.id} ${c.is_new}", .Cancel(x) => "cancel $x", .Nothing => "" }
+}
+
+priv fn meta_in(revision: str) -> str { "\"_meta\":{\"${OWN_META}protocolVersion\":\"$revision\",\"${OWN_META}clientInfo\":{\"name\":\"Ada\"},\"${OWN_META}clientCapabilities\":{}}" }
+
+test "clients that say hello first, and those that say in each message who they are" {
+    let now = meta_in("2026-07-28")
+    // Each answer is JSON, and says what it is and who gives it.
+    for (method, has) in [("server/discover", "supportedVersions"), ("tools/list", "tools")] {
+        let r = std.json.Value.parse(replied(method, now))?.get("result")?
+        assert r.get("resultType")?.as_str() == .Some("complete") && r.get_view("ttlMs").is_some() && r.get_view("cacheScope").is_some() && r.get("_meta")?.get("${OWN_META}serverInfo")?.get("name")?.as_str() == .Some("hemo") && r.get(has)?.len() > 3
+    }
+    assert replied("tools/call", "\"name\":\"open\",$now") == "call 7 true" && replied("tools/call", "\"name\":\"open\"") == "call 7 false"
+    assert replied("tools/call", "\"name\":\"x\",$now").contains("\"isError\":true") && replied("ping", now).contains("-32601")
+    let other = std.json.Value.parse(replied("tools/list", meta_in("1900-01-01")))?.get("error")?
+    assert other.get("code")?.as_i64() == .Some(-32022) && other.get("data")?.get("supported")?.at(0)?.as_str() == .Some("2026-07-28") && other.get("data")?.get("requested")?.as_str() == .Some("1900-01-01")
+    assert replied("tools/list", "\"_meta\":{\"${OWN_META}protocolVersion\":\"2026-07-28\"}").contains("-32602")
+    // As before that: nothing in an answer that older clients don't know.
+    assert replied("ping", "").ends_with("\"result\":{}}") && !replied("tools/list", "").contains("ttlMs") && replied("server/discover", "").contains("-32601")
+    for (asked, given) in [("2025-06-18", "2025-06-18"), ("2026-07-28", "2025-11-25"), ("1", "2025-11-25")] { assert replied("initialize", "\"protocolVersion\":\"$asked\"").contains("\"protocolVersion\":\"$given\"") }
+    let way = Way { session: "", view: DEFAULT_VIEW }
+    assert hear_client("{\"id\":1,\"method\":\"tools/list\",\"params\":{$now}}", mut way) is .Reply(_) && way.title == "Ada"
+    assert hear_client("{\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":\"a1\"}}", mut way) is .Cancel(x) && x == "\"a1\""
+    assert hear_client("{\"method\":\"notifications/initialized\"}", mut way) is .Nothing && hear_client("[", mut way) is .Reply(_)
 }
 
 test "tools in commands" {

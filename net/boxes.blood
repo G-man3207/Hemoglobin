@@ -1,0 +1,181 @@
+/// Answers on the disk, for the next time the browser runs. They lie one behind the other in a few files that stay open: with a file for each, Windows
+/// Defender looked into each of them, and took 28 ms for a small script.
+namespace hemo.net
+
+/// A box takes no more answers from this size on. The oldest goes as a whole when there is too much.
+const BOX: u64 = 8 * 1024 * 1024
+/// So long is a line of the list: the key of an answer and that of its origin, the number of its box, its size, where it begins there, and a sum of its bytes: after a
+/// power cut the list can know of more than what is there. The last line about an answer counts, and one without a size says that it is gone.
+priv const LINE: u64 = 40
+/// The first line. Nobody can read what another version left.
+priv const VERSION: str = "What Hemoglobin keeps, version 1        "
+
+@derive(Copy)
+priv struct Place { origin: u64, box: u32, size: u32, at: u64, sum: u64 }
+
+@derive(Copy)
+priv struct Box { number: u32, file: i32, size: u64 }
+
+struct Boxes {
+    folder: str = ""
+    /// The open file with the list and how long that is, or -1.
+    list: i32 = -1
+    listed: u64 = 0
+    places: Map<u64, Place> = Map.new()
+    /// The oldest first.
+    all: Vec<Box> = []
+    /// What else lies in the folder: every answer had a file of its own once. For whoever has the time to remove them.
+    others: Vec<str> = []
+}
+
+/// What an answer is called, and all of an origin for the same pages.
+fn key_of(owner: str, address: str) -> u64 { std.bytes.load_u64_le(std.crypto.sha256("$owner\n$address"), 0) }
+
+/// Opens those of this folder, unless they are open already.
+fn Boxes.be_in(mut b: Boxes, folder: str) needs { std.sys.Fs } {
+    if b.folder == folder { return }
+    b.close()
+    b = Boxes.open(folder)
+}
+
+/// Has what is there, or nothing where another browser has it.
+priv fn Boxes.open(folder: str) -> Boxes needs { std.sys.Fs } {
+    let (b, lines) = (Boxes { folder: folder.clone() }, std.bytes.Bytes.new())
+    let list = std.sys.Fs.open("$folder/list", .ReadWriteCreate) ?? return b
+    // A folder on a server may know no locks.
+    if (try std.sys.Fs.lock(list, .ExclusiveNonBlocking)) is .Err(e) && (std.os.windows() || e.kind is .WouldBlock) {
+        std.sys.Fs.close_quiet(move list)
+        return b
+    }
+    let _ = std.sys.Fs.read_at(list, 0, std.sys.Fs.size(list) ?? 0, mut lines) ?? 0
+    b.list = std.os.into_raw(move list)
+    b.listed = lines.len() / LINE * LINE
+    for e in std.sys.Fs.list(folder) ?? [] {
+        let number = std.num.parse_u64(e.name.replace(".box", "")) ?? 0
+        if number == 0 || number > 0xFFFF_FFFF || e.name != "$number.box" {
+            if e.name != "list" { b.others.push(e.name.clone()) }
+            continue
+        }
+        let file = std.sys.Fs.open("$folder/${e.name}", .ReadWrite) ?? continue
+        let size = std.sys.Fs.size(file) ?? 0
+        b.all.push(Box { number: number.to_u32(), file: std.os.into_raw(move file), size })
+    }
+    if b.listed < LINE || lines.view_range(0, LINE) != std.bytes.of_str(VERSION) {
+        b.clear()
+        return b
+    }
+    b.all.sort_by_key { x => x.number }
+    for i in 1..b.listed / LINE {
+        let (line, at) = (lines.view_of(), i * LINE)
+        let p = Place { origin: std.bytes.load_u64_le(line, at + 8), box: std.bytes.load_u32_le(line, at + 16), size: std.bytes.load_u32_le(line, at + 20), at: std.bytes.load_u64_le(line, at + 24), sum: std.bytes.load_u64_le(line, at + 32) }
+        let is_there = p.size > 0 && b.all.any({ x => x.number == p.box && p.at <= x.size && p.size.to_u64() <= x.size - p.at })
+        if is_there { b.places.insert(std.bytes.load_u64_le(line, at), p) } else { let _ = b.places.remove(std.bytes.load_u64_le(line, at)) }
+    }
+    b
+}
+
+/// What lies there, and whether it should come into a newer box, since its own is one of the next to go.
+fn Boxes.find(b: Boxes, key: u64, most: u64 = MAX_FILED) -> Option<(std.bytes.Bytes, bool)> needs { std.sys.Fs } {
+    let p = b.places.get_cloned(key)?
+    let i = b.all.find_index({ x => x.number == p.box })?
+    let (file, out) = (std.os.from_raw(b.all[i].file), std.bytes.Bytes.new())
+    let n = std.sys.Fs.read_at(file, p.at, p.size.to_u64(), mut out) ?? 0
+    let _ = std.os.into_raw(move file)
+    if n != p.size.to_u64() || std.hash.wyhash(out.view_of(), 0) != p.sum { return .None }
+    .Some((move out, b.all.len() - i > most / BOX * 3 / 4))
+}
+
+/// Puts one behind all others.
+fn Boxes.put(mut b: Boxes, key: u64, origin: u64, bytes: [u8], most: u64 = MAX_FILED) needs { std.sys.Fs } {
+    if b.list < 0 || bytes.is_empty() { return }
+    b.drop(key)
+    if (b.all.is_empty() || b.all[b.all.len() - 1].size + bytes.len() > BOX) && !b.begin(most) { return }
+    let last = b.all.len() - 1
+    let at = b.all[last].size
+    if !write_at(b.all[last].file, at, bytes) { return }
+    b.all[last].size = at + bytes.len()
+    b.note(key, Place { origin, box: b.all[last].number, size: bytes.len().to_u32(), at, sum: std.hash.wyhash(bytes, 0) })
+}
+
+/// Begins another box, and lets the oldest go when there are enough.
+priv fn Boxes.begin(mut b: Boxes, most: u64) -> bool needs { std.sys.Fs } {
+    let number = if b.all.is_empty() { 1u32 } else { b.all[b.all.len() - 1].number + 1 }
+    let file = std.sys.Fs.open("${b.folder}/$number.box", .ReadWriteCreateTrunc) ?? return false
+    b.all.push(Box { number, file: std.os.into_raw(move file), size: 0 })
+    if b.all.len() <= std.num.max(most / BOX, 1) { return true }
+    b.let_go(0)
+    let (first, lines) = (b.all[0].number, std.bytes.Bytes.new())
+    lines.push_bytes(std.bytes.of_str(VERSION))
+    b.places.retain({ _, p => p.box >= first })
+    for key in b.places.keys() { if b.places.get_cloned(key) is .Some(p) { push_line(mut lines, key, p) } }
+    // Emptied before, or an old line could count that is still behind the new ones.
+    b.listed = 0
+    cut_at(b.list, 0)
+    if write_at(b.list, 0, lines.view_of()) { b.listed = lines.len() }
+    true
+}
+
+/// Removes a box.
+priv fn Boxes.let_go(mut b: Boxes, i: u64) needs { std.sys.Fs } {
+    let x = b.all.try_remove(i) ?? return
+    std.sys.Fs.close_quiet(std.os.from_raw(x.file))
+    std.sys.Fs.remove("${b.folder}/${x.number}.box") ?? ()
+}
+
+/// Forgets one, and leaves nothing of what it said.
+fn Boxes.drop(mut b: Boxes, key: u64) needs { std.sys.Fs } {
+    let p = b.places.get_cloned(key) ?? return
+    if b.all.find_index({ x => x.number == p.box }) is .Some(i) { let _ = write_at(b.all[i].file, p.at, Vec.zeroed_u8(p.size.to_u64())) }
+    b.note(key, Place { size: 0, ..p })
+}
+
+/// The same for all of an origin.
+fn Boxes.drop_origin(mut b: Boxes, origin: u64) needs { std.sys.Fs } { for key in b.places.keys() { if b.places.get_cloned(key) is .Some(p) && p.origin == origin { b.drop(key) } } }
+
+/// Forgets all of them.
+fn Boxes.clear(mut b: Boxes) needs { std.sys.Fs } {
+    while !b.all.is_empty() { b.let_go(0) }
+    b.places = Map.new()
+    b.listed = 0
+    if b.list < 0 { return }
+    cut_at(b.list, 0)
+    if write_at(b.list, 0, std.bytes.of_str(VERSION)) { b.listed = LINE }
+}
+
+fn Boxes.close(mut b: Boxes) needs { std.sys.Fs } {
+    for x in b.all { std.sys.Fs.close_quiet(std.os.from_raw(x.file)) }
+    if b.list >= 0 { std.sys.Fs.close_quiet(std.os.from_raw(b.list)) }
+    b = Boxes {}
+}
+
+/// Writes a line, and minds it.
+priv fn Boxes.note(mut b: Boxes, key: u64, p: Place) needs { std.sys.Fs } {
+    let line = std.bytes.Bytes.new()
+    push_line(mut line, key, p)
+    if write_at(b.list, b.listed, line.view_of()) { b.listed += LINE }
+    if p.size == 0 { let _ = b.places.remove(key) } else { b.places.insert(key, p) }
+}
+
+priv fn push_line(mut to: std.bytes.Bytes, key: u64, p: Place) {
+    for x in [key, p.origin] { to.push_u64_le(x) }
+    for x in [p.box, p.size] { to.push_u32_le(x) }
+    for x in [p.at, p.sum] { to.push_u64_le(x) }
+}
+
+/// Answers whether all of it is there. Nobody waits until it is on the disk.
+priv fn write_at(raw: i32, at: u64, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    let (file, done) = (std.os.from_raw(raw), 0u64)
+    while done < bytes.len() {
+        let n = std.sys.Fs.write_at(file, at + done, bytes[done..]) ?? 0
+        if n == 0 { break }
+        done += n
+    }
+    let _ = std.os.into_raw(move file)
+    done == bytes.len()
+}
+
+priv fn cut_at(raw: i32, size: u64) needs { std.sys.Fs } {
+    let file = std.os.from_raw(raw)
+    std.sys.Fs.truncate(file, size) ?? ()
+    let _ = std.os.into_raw(move file)
+}

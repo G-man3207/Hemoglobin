@@ -43,10 +43,37 @@ test "Windows says which proxy is for what" {
 }
 
 test "a proxy that wants to know who asks says how" {
-    for (asks, want) in [("Basic realm=\"x\"", "name and a password"), ("Negotiate\r\nProxy-Authenticate: Basic", "name and a password"), ("Negotiate\r\nProxy-Authenticate: NTLM", "signed in to this computer (Negotiate, NTLM)")] {
-        let (heard, seen) = (std.bytes.Bytes.new(), 0u64)
+    for (asks, want) in [("Basic realm=\"x\"", "https_proxy=http://name:password@"), ("Negotiate\r\nProxy-Authenticate: Basic", "name and a password"), ("Negotiate\r\nProxy-Authenticate: NTLM", "signed in to this computer (Negotiate, NTLM)")] {
+        let (heard, seen, asked) = (std.bytes.Bytes.new(), 0u64, false)
         heard.push_str("HTTP/1.1 407 No\r\nProxy-Authenticate: $asks\r\nContent-Length: 0\r\n\r\n")
-        assert (try is_through(mut heard, mut seen)) is .Err(.Failed(why)) && why.contains(want)
+        assert (try is_through(mut heard, mut seen, mut asked)) is .Err(.Failed(why)) && why.contains(want)
+        assert asked == asks.contains("Basic")
+    }
+}
+
+test "the login of a proxy is for this proxy and user only, never for a website" {
+    provide { std.sys.Host, std.os.Libc, hemo.Win32 } {
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller) ?? ()
+        let net = Net.new(poller.waker(CALL)?, "Tester/1.0", [])
+        defer net.close()
+        let key = net.add_page(1, Who { user: 7 })
+        let other = net.add_page(2, Who { user: 8 })
+        let p = Proxy { kind: "http", host: "proxy.example", port: 3128 }
+        assert !net.sign_in_at_proxy(1, p.gate(), "me", "pw")
+        net.ask_login(key, p.gate())
+        assert net.proxy_asking(1) == "proxy.example:3128" && net.proxy_asking(2) == ""
+        assert net.sign_in_at_proxy(1, p.gate(), "me", "pw")
+        assert net.proxy_asking(1) == "" && !net.sign_in_at_proxy(1, p.gate(), "other", "pw")
+        assert net.proxy_credentials(key, p) == "Basic bWU6cHc=" && net.proxy_credentials(other, p) == ""
+        assert net.proxy_credentials(key, Proxy { port: 80, ..p.clone() }) == ""
+        assert net.proxy_credentials(key, Proxy { host: "other.example", ..p.clone() }) == ""
+        let u = at("http://site.example/")
+        assert std.text.from_utf8_lossy(net.head_of(key, .Some(p.clone()), "GET", u, []).view_of()).contains("Proxy-Authorization: Basic bWU6cHc=\r\n")
+        assert !std.text.from_utf8_lossy(net.head_of(key, .None, "GET", u, []).view_of()).contains("Proxy-Authorization")
+        assert !std.text.from_utf8_lossy(net.head_of(key, .Some(p.clone()), "GET", at("https://site.example/"), []).view_of()).contains("Proxy-Authorization")
+        net.forget_logins("", 7)
+        assert net.proxy_credentials(key, p) == ""
     }
 }
 
@@ -95,6 +122,53 @@ test "a script chooses the proxy, for each server alone" {
     ] { assert (if p.find(at(address)) is .Some(x) { x.host.clone() } else { "" }) == host }
     // If there is none that we can speak to, somebody has to hear of it.
     assert first_usable("https://c.example:3130") is .Some(x) && x.kind == "https"
+}
+
+test "a process of ours has macOS run the script, and after it the next one" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.os.Libc, hemo.Sockets, std.tasks.PoolTasks } {
+        let lines = [(hemo.new_line()?, "c.example:3130;socks5://[fd00::1]:1080"), (hemo.new_line()?, "")]
+        assert online { net, mut _l, _site, _seen =>
+            let (script, place) = ("http://b.example/a.pac", "https://a.example/")
+            assert net.ask_guide(script, place) is .None
+            for ((ours, theirs), want) in lines {
+                // It answers before it is asked, as this is one thread.
+                let (said, heard) = (std.buf.new<u8>(), std.bytes.Bytes.new())
+                hemo.add_letter(mut said, Option<str>.Some(want.clone()))
+                let end = std.os.from_raw(theirs)
+                assert (try std.os.send_all(end, said.view_of())).is_ok()
+                net.use_guide(ours)
+                assert net.ask_guide(script, place) == .Some(want.clone())
+                assert (try hemo.read_more(theirs, mut heard)).is_ok() && (try hemo.next_letter<(str, str)>(mut heard)) is .Ok(.Some(asked)) && asked == (script.clone(), place.clone())
+                std.os.close_quiet(move end)
+            }
+            // The last one is gone by now.
+            assert net.ask_guide(script, place) is .None
+        }
+    }
+}
+
+test "once the desktop names a script, the loop starts who asks for it" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.Host, std.os.Libc, hemo.Sockets, std.tasks.PoolTasks } {
+        let (ours, theirs) = hemo.new_line()?
+        assert online { net, mut _l, _site, _seen =>
+            let u = at("https://a.example/")
+            net.use_proxies(Proxies { script: "http://b.example/a.pac", desktop: .Some(LinuxDesktop { file: "", kde: true, bus: "unix:path=/nowhere", near: "" }) })
+            scope {
+                let asks: std.tasks.Task<(), std.tasks.NoError> = fork { net.ask_script(u) }
+                while !net.wants_guide() { std.sys.Clock.sleep(std.time.millis(1)) }
+                let said = std.buf.new<u8>()
+                hemo.add_letter(mut said, Option<str>.Some("http://c.example:3130"))
+                let end = std.os.from_raw(theirs)
+                assert (try std.os.send_all(end, said.view_of())).is_ok()
+                net.use_guide(ours)
+                std.tasks.Task.join_ok(move asks)
+                std.os.close_quiet(move end)
+            }
+            assert (try net.proxy_for(u)) is .Ok(.Some(p)) && p.host == "c.example"
+        }
+    }
 }
 
 test "requests and sockets go through an HTTP proxy" {

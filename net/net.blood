@@ -38,6 +38,8 @@ pub struct Net {
     /// For the disk: `Net.file`. It has a lock of its own, so nobody waits for it who needs nothing from there.
     priv filings: std.sync.Channel<Stored>
     priv boxes: std.sync.Shared<std.sync.Mutex<Boxes>>
+    /// The descriptor of `Net.ask_guide`, or -1. Whoever has it asks.
+    priv guide: std.sync.Shared<std.sync.Mutex<i32>>
     priv waker: std.sys.Waker
     priv agent: str
     /// `en-US,en;q=0.9`
@@ -70,6 +72,8 @@ struct State {
     jars: Vec<(u32, Jar)> = []
     cache: Cache = Cache {}
     strict: Vec<Strict> = []
+    /// The one that asked last comes last.
+    lookers: Vec<Looker> = []
     /// Hosts for which trying HTTPS first didn't work, only until the browser ends.
     plain: Vec<(str, i64)> = []
     consents: Vec<Consent> = []
@@ -95,6 +99,9 @@ struct State {
     /// Origins that turned us away once, and whether they serve us by our own name: `Net.agent_at`.
     by_own_name: Map<str, bool>
     proxies: Proxies = Proxies {}
+    /// Another one that nobody asked yet, or -1. And whether somebody waits for one.
+    guide: i32 = -1
+    wants_guide: bool = false
     hurdles: Vec<Hurdle> = []
     watch: Watch = Watch {}
     /// `Entry.turn`
@@ -122,6 +129,8 @@ struct Tab {
     who: Who = Who {}
     /// Nothing until the document's answer begins.
     document: Option<Document> = .None
+    /// Only a proxy on the connection of this document can ask the window for a login.
+    proxy_asking: str = ""
     held: bool = false
     /// Bytes of messages from sockets that the loop hasn't taken yet.
     coming: u64 = 0
@@ -191,6 +200,19 @@ pub struct Strict {
 }
 
 priv const MAX_STRICT: u64 = 2000
+
+/// A website that wants to hear before each page whether that shall be dark, for one of the users: `Accept-CH`.
+@derive(bind.Pack)
+pub struct Looker {
+    pub user: u32
+    pub host: str
+    pub port: Option<u16>
+    /// When it asked last, in seconds since 1970.
+    pub since: i64
+}
+
+/// https://wicg.github.io/user-preference-media-features-headers/
+priv const LOOK: str = "Sec-CH-Prefers-Color-Scheme"
 
 /// A request in the log of a page.
 @derive(Eq, Show)
@@ -269,7 +291,7 @@ pub fn Net.new(move waker: std.sys.Waker, user_agent: str, languages: [str]) -> 
     }
     Net {
         state: std.sync.Shared.new_mutex(State { jobs: Vec.new_linear(), idle: Vec.new_linear(), trunks: Vec.new_linear(), whole: Set.new(), rusty: Set.new(), single: Set.new(), doubted: Map.new(), let_in: Map.new(), by_own_name: Map.new(), lent: Map.new() }),
-        orders: std.sync.Channel.new(0), answers: std.sync.Channel.new(MAX_ANSWERS), filings: std.sync.Channel.new(0), boxes: std.sync.Shared.new_mutex(Boxes {}), waker: move waker,
+        orders: std.sync.Channel.new(0), answers: std.sync.Channel.new(MAX_ANSWERS), filings: std.sync.Channel.new(0), boxes: std.sync.Shared.new_mutex(Boxes {}), guide: std.sync.Shared.new_mutex(-1), waker: move waker,
         agent: user_agent.clone(), languages: move accept,
     }
 }
@@ -312,6 +334,7 @@ pub fn Net.run(n: Net) needs { Outside, std.tasks.Tasks } {
                         network.note(n, wall.saturating_sub(std.sys.Clock.now()), (try std.sys.Net.local_addrs()).ok())
                     }
                     if std.os.target() is .Windows { n.ask_windows(mut asked) }
+                    if std.os.target() is .Linux { n.ask_linux(mut asked) }
                     let task: std.tasks.Task<(), std.tasks.NoError> = fork { n.work(key) }
                     hands.push_linear(Working { key, task: move task })
                 }
@@ -352,9 +375,12 @@ priv fn Working.join(move w: Working) needs { std.tasks.Tasks } {
 pub fn Net.stop(n: Net) { let _ = n.orders.try_send(.Stop) }
 
 pub fn Net.close(move n: Net) needs { Outside } {
-    let Net { state, orders, answers, filings, boxes, waker, .. } = move n
+    n.use_guide(-1)
+    let Net { state, orders, answers, filings, boxes, guide, waker, .. } = move n
     std.sync.Shared.with_mutex(boxes, { mut b => b.close() })
     std.sync.Shared.release_mutex(move boxes)
+    std.sync.Shared.with_mutex(guide, { mut fd => std.sys.close_raw(fd) })
+    std.sync.Shared.release_mutex(move guide)
     std.sync.Shared.release_mutex_with(move state, { move s =>
         let State { jobs, idle, trunks, roots, .. } = move s
         for j in move jobs { j.release() }
@@ -428,6 +454,7 @@ pub fn Net.drop_user(n: Net, user: u32) {
     std.sync.Shared.with_mutex(n.state, { mut s =>
         s.jars.retain({ j => j.0 != user })
         s.logins.retain({ l => l.user != user })
+        s.lookers.retain({ x => x.user != user })
         s.cache.drop_user(user)
     })
 }
@@ -1040,8 +1067,43 @@ pub fn Net.clear_https(n: Net, host: str, since: i64 = 0) {
     std.sync.Shared.with_mutex(n.state, { mut s =>
         s.strict.retain({ x => x.since < since || host != "" && !is_within(x.host, host) })
         s.plain.retain({ x => x.1 < since || host != "" && !is_within(x.0, host) })
+        s.lookers.retain({ x => x.since < since || host != "" && !is_within(x.host, host) })
     })
 }
+
+/// Whether the document of a tab is asked for, and nobody on the way can read that.
+priv fn Quest.opens_safely(q: Quest) -> bool { q.mode is .Navigate && q.frame.is_none() && !q.is_inside && q.to.scheme == "https" }
+
+/// Who asks here, in the list of those who want to know.
+priv fn State.looker(s: State, q: Quest) -> Option<u64> { s.lookers.find_index({ x => x.user == q.who.user && x.port == q.to.port && q.to.host is .Some(host) && host == x.host }) }
+
+/// `Sec-CH-Prefers-Color-Scheme`, for a website that asked for it. Its pages can see the same by CSS, but only once they are there.
+fn Net.look_for(n: Net, q: Quest) -> Option<(str, str)> {
+    if !q.opens_safely() || std.sync.Shared.with_mutex(n.state, { mut s => s.looker(q) }).is_none() { return .None }
+    .Some((LOOK, if q.who.dark { "dark" } else { "light" }))
+}
+
+priv fn names_look(a: Answer, name: str) -> bool { a.headers.any({ h => h.0 == name && h.1.split(",").any({ x => std.text.eq_ignore_ascii_case(x.trim(), LOOK) }) }) }
+
+/// Takes in `Accept-CH` (RFC 8942). Answers whether the website can't do without what it asks for now for the first time (`Critical-CH`).
+fn Net.take_hints(n: Net, q: Quest, a: Answer, now: i64) -> bool {
+    let host = q.to.host ?? return false
+    if !q.opens_safely() || header(a.headers, "accept-ch").is_none() { return false }
+    let (asks, needs_it) = (names_look(a, "accept-ch"), names_look(a, "critical-ch"))
+    std.sync.Shared.with_mutex(n.state, { mut s =>
+        let known = s.looker(q)
+        if known is .Some(i) { let _ = s.lookers.try_remove(i) }
+        if asks {
+            if s.lookers.len() >= MAX_STRICT { let _ = s.lookers.try_remove(0) }
+            s.lookers.push(Looker { user: q.who.user, host: host.clone(), port: q.to.port, since: now })
+        }
+        asks && needs_it && known.is_none()
+    })
+}
+
+/// Those that outlive the browser: what agents and tests have in tabs of their own doesn't.
+pub fn Net.save_lookers(n: Net) -> Vec<Looker> { std.sync.Shared.with_mutex(n.state, { mut s => [x.clone() for x in s.lookers if hemo.is_ours(x.user)] }) }
+pub fn Net.load_lookers(n: Net, all: [Looker]) { std.sync.Shared.with_mutex(n.state, { mut s => s.lookers = [x.clone() for x in all[..std.num.min(MAX_STRICT, all.len())]] }) }
 
 fn Net.is_strict(n: Net, host: str) -> bool needs { std.sys.Clock } {
     let now = wall_seconds()

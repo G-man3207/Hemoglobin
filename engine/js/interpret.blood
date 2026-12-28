@@ -117,6 +117,23 @@ priv fn seen_own(objs: Vec<ObjCell>, strs: Vec<StrCell>, lookups: Vec<Lookup>, x
     if key != NO_KEY && hit.shape == shape && hit.key == key { Value.bool(hit.slot != NO_SLOT) } else { EMPTY }
 }
 
+/// `k in x`, if `Vm.lookups` knows it, or else `EMPTY`.
+@inline(never)
+priv fn seen_in(objs: Vec<ObjCell>, strs: Vec<StrCell>, shapes: Vec<Shape>, lookups: Vec<Lookup>, k: Value, x: Value) -> Value {
+    let key = if k.is_str() { strs[k.as_str().id].key } else if k.is_symbol() { k.as_key() } else { NO_KEY }
+    if !x.is_obj() || key == NO_KEY { return EMPTY }
+    let o = x.index()
+    for _ in 0..8u32 {
+        let shape = objs[o].shape
+        let hit = lookups[lookup_place(shape, key)]
+        if objs[o].flags & EXOTIC != 0 || hit.shape != shape || hit.key != key { return EMPTY }
+        if hit.slot != NO_SLOT { return TRUE }
+        o = shapes[shape].proto.id
+        if o == NO_OBJECT.id { return FALSE }
+    }
+    EMPTY
+}
+
 /// What `c` says about a property of `x`, whose shape is the one that `c` has.
 @inline(always)
 priv fn cached_prop(objs: Vec<ObjCell>, slots: Vec<Value>, epoch: u32, x: Value, c: view Cache) -> Option<Value> {
@@ -146,7 +163,7 @@ priv fn known_prop(
 /// `x.name = v`, if an instruction with the words `w` and `more` knows where that is. Answers whether it did it.
 @inline(always)
 @overflow(wrap)
-priv fn set_known(mut objs: Vec<ObjCell>, mut slots: Vec<Value>, sites: Vec<Site>, epoch: u32, x: Value, w: Word, more: Word, v: Value) -> bool {
+priv fn set_known(mut objs: Vec<ObjCell>, mut slots: Vec<Value>, mut kept: Kept, sites: Vec<Site>, epoch: u32, x: Value, w: Word, more: Word, v: Value) -> bool {
     if !x.is_obj() { return false }
     let (o, slot) = (x.index(), w.c.to_u64())
     if objs[o].shape != more.high() {
@@ -162,6 +179,7 @@ priv fn set_known(mut objs: Vec<ObjCell>, mut slots: Vec<Value>, sites: Vec<Site
         }
     }
     slots[objs[o].base.to_u64() + slot] = v
+    kept.note(o)
     true
 }
 
@@ -267,8 +285,12 @@ priv fn run_quick(mut vm: Vm, mut pc: u64, mut base: u64) -> bool {
                 let i = vm.objs[registers[w.b].index()].base.to_u64() + w.c.to_u64()
                 if vm.slots[i] == EMPTY { return false }
                 vm.slots[i] = registers[w.a]
+                vm.kept.note(registers[w.b].index())
             }
-            .InitSlot => { vm.slots[vm.objs[registers[w.b].index()].base.to_u64() + w.c.to_u64()] = registers[w.a] }
+            .InitSlot => {
+                vm.slots[vm.objs[registers[w.b].index()].base.to_u64() + w.c.to_u64()] = registers[w.a]
+                vm.kept.note(registers[w.b].index())
+            }
             .GetOuter => {
                 let v = vm.slots[vm.objs[outer_cell(vm.objs, registers[0].index(), w.b.to_u64())].base.to_u64() + w.c.to_u64()]
                 if v == EMPTY { return false }
@@ -412,6 +434,12 @@ priv fn run_quick(mut vm: Vm, mut pc: u64, mut base: u64) -> bool {
                 let (x, y) = (registers[w.b].as_num(), registers[w.c].as_num())
                 if no_order(x, y) { return false }
                 registers[w.a] = Value.bool(x >= y)
+            }
+
+            .In => {
+                let v = seen_in(vm.objs, vm.strs, vm.shapes, vm.lookups, registers[w.b], registers[w.c])
+                if v == EMPTY { return false }
+                registers[w.a] = v
             }
 
             // --- Jumps
@@ -649,7 +677,7 @@ priv fn run_quick(mut vm: Vm, mut pc: u64, mut base: u64) -> bool {
             }
             .SetProp => {
                 let v = if w.op & (OF_SPECIAL | OF_INT) == 0 { registers[w.b] } else { constant_of(w) }
-                if !set_known(mut vm.objs, mut vm.slots, vm.exec.sites, vm.epoch, registers[w.a], w, code[pc + 1], v) { return false }
+                if !set_known(mut vm.objs, mut vm.slots, mut vm.kept, vm.exec.sites, vm.epoch, registers[w.a], w, code[pc + 1], v) { return false }
                 pc += 1
             }
             .GetPropSet => {
@@ -657,7 +685,7 @@ priv fn run_quick(mut vm: Vm, mut pc: u64, mut base: u64) -> bool {
                 registers[w.a] = v
                 pc += 2
                 let next: view Word = code[pc]
-                if !set_known(mut vm.objs, mut vm.slots, vm.exec.sites, vm.epoch, registers[next.a], next, code[pc + 1], v) { return false }
+                if !set_known(mut vm.objs, mut vm.slots, mut vm.kept, vm.exec.sites, vm.epoch, registers[next.a], next, code[pc + 1], v) { return false }
                 pc += 1
             }
             .GetPrivate => {
@@ -674,6 +702,7 @@ priv fn run_quick(mut vm: Vm, mut pc: u64, mut base: u64) -> bool {
                 let c = vm.exec.sites[code[pc + 1].low()].last
                 if !x.is_obj() || vm.objs[x.index()].shape != c.shape || c.epoch != k.bits { return false }
                 vm.slots[vm.objs[x.index()].base.to_u64() + c.slot.to_u64()] = registers[w.c]
+                vm.kept.note(x.index())
                 pc += 1
             }
             .GetItem => {
@@ -720,7 +749,10 @@ priv fn run_quick(mut vm: Vm, mut pc: u64, mut base: u64) -> bool {
                 if i.to_f64() == k.as_num() {
                     if vm.objs[cell].kind is .Array {
                         done = i < vm.objs[cell].items.len() && vm.objs[cell].items[i] != EMPTY && vm.objs[cell].flags & (FROZEN | USED_AS_PROTO) == 0
-                        if done { vm.objs[cell].items[i] = v }
+                        if done {
+                            vm.objs[cell].items[i] = v
+                            vm.kept.note(cell)
+                        }
                     } else if vm.objs[cell].kind is .View(s) && v.is_num() { done = poke_view(mut vm.buffers, s, i.to_u64(), v.as_num()) }
                 }
                 if !done {
@@ -1079,6 +1111,7 @@ priv fn interpret_more(mut p: page.Page, w: Word) -> bool fails { Throw } {
             let slot = next_word(mut p).to_u32()
             let cell = outer_cell(p.vm.objs, p.vm.exec.stack[b].index(), rc.to_u64())
             p.vm.slots[p.vm.objs[cell].base + slot] = p.vm.exec.stack[a]
+            p.vm.kept.note(cell)
         }
         .BadAssign => { fail type_error(mut p, "Assignment to constant variable.") }
         .GetImport => {
@@ -1233,6 +1266,7 @@ priv fn interpret_rest(mut p: page.Page, w: Word) -> bool fails { Throw } {
             let o = p.vm.exec.stack[a].index()
             p.vm.debt += rc.to_u64() * 8
             for i in 0..rc { p.vm.objs[o].items.push(p.vm.exec.stack[b + i]) }
+            p.vm.kept.note(o)
         }
         .AppendAll => {
             let more = next_word(mut p)
@@ -1282,6 +1316,7 @@ priv fn interpret_rest(mut p: page.Page, w: Word) -> bool fails { Throw } {
             let i = p.vm.objs[cell].base + slot
             if p.vm.slots[i] != EMPTY { fail reference_error(mut p, "Super constructor may only be called once") }
             p.vm.slots[i] = p.vm.exec.stack[a]
+            p.vm.kept.note(cell)
         }
         .InitFields => begin_fields(mut p, p.vm.exec.stack[a], p.vm.exec.stack[b])?
         .StartFields => {
@@ -1415,6 +1450,7 @@ priv fn set_slot(mut p: page.Page, cell: u32, slot: u32, v: Value) fails { Throw
     let i = p.vm.objs[cell].base + slot
     if p.vm.slots[i] == EMPTY { fail unset_error(mut p) }
     p.vm.slots[i] = v
+    p.vm.kept.note(cell)
 }
 
 pub fn Vm.new_scope(mut vm: Vm, parent: Object, slots: u32, unset: u32, names: u32) -> Object {

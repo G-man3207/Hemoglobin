@@ -123,7 +123,7 @@ priv fn fetch<T: Dot + std.Copy, O: Dot + std.Copy>(
     let is_same = x.h.scales[from] == (1 << 14, 1 << 14)
     if wide >= 8 && high >= 8 && !x.h.is_whole {
         let warp: Option<Warp> = if b.motion == 2 && b.warp > 0 { .Some(t.warps[b.warp]) } else if is_same && b.mode is MV_GLOBAL | MV_BOTH_GLOBAL { m.warps[from] } else { .None }
-        if warp is .Some(w) { return warp_block(s, p, place, size, w, has_two, mut half, mut out, at, stride) }
+        if warp is .Some(w) { return warp_block(s, p, place, size, w, has_two, mut out, at, stride) }
     }
     let (by, taps_x, taps_y) = (b.moves[which], taps_for(b.filters[1], wide), taps_for(b.filters[0], high))
     if !is_same { return fetch_scaled(s, x, p, place, size, by, x.h.scales[from], (taps_x, taps_y), has_two, mut half, mut out, at, stride) }
@@ -337,12 +337,14 @@ priv fn placed_in(place: u64, by: i16, half: u64, scale: u32) -> i64 {
 
 /// Takes a block from another picture as the samples there are turned and stretched: clause 7.11.3.5.
 @overflow(wrap)
-priv fn warp_block<T: Dot + std.Copy, O: Dot + std.Copy>(s: Shot1<T>, p: u64, place: (u64, u64), size: (u64, u64), w: Warp, has_two: bool, mut half: Halfway, mut out: [O], at: u64, stride: u64) {
+priv fn warp_block<T: Dot + std.Copy, O: Dot + std.Copy>(s: Shot1<T>, p: u64, place: (u64, u64), size: (u64, u64), w: Warp, has_two: bool, mut out: [O], at: u64, stride: u64) {
     let (sx, sy) = s.q.halves(p)
     let (wide, high) = s.plane(p)
     let (last_x, last_y) = (wide.to_i64() - 1, high.to_i64() - 1)
     let (shift, after) = shifts_for(s.q.depth, has_two)
-    let most = Dot.most<O>(s.q.depth)
+    let (round, half, most) = (all8(1 << (shift - 1)), all8(1 << (after - 1)), all8(Dot.most<O>(s.q.depth)))
+    // Of eight samples those at even places come first, and then those between them. `pairs` has each two rows of these beside each other.
+    let (taps, pairs, last) = ([many(0); 4], [many(0); 14], all8(0))
     for i8 in 0..size.1 / 8 {
         for j8 in 0..size.0 / 8 {
             let (from_x, from_y) = ((place.0 + j8 * 8 + 4 << sx).to_i64(), (place.1 + i8 * 8 + 4 << sy).to_i64())
@@ -350,28 +352,66 @@ priv fn warp_block<T: Dot + std.Copy, O: Dot + std.Copy>(s: Shot1<T>, p: u64, pl
             let y4 = w.by[4].to_i64() * from_x + w.by[5].to_i64() * from_y + w.by[1].to_i64() >> sy.to_i64()
             let (part_x, part_y) = ((x4 & 65535).to_i32(), (y4 & 65535).to_i32())
             let x0 = (x4 >> 16) - 7
-            // What the rows become goes down here, so that both ways take eight that are beside each other.
             for i in 0..15u64 {
                 let (row, line) = (s.row(p, std.num.clamp((y4 >> 16) + i.to_i64() - 7, 0, last_y).to_u64()), [0i16; 16])
                 if x0 >= 0 && x0 + 16 <= last_x { line = dots16(s.data, row + x0.to_u64()).to_array() } else { for k in 0..15u64 { line[k] = dot_at(s.data, row + std.num.clamp(x0 + k.to_i64(), 0, last_x).to_u64()).to_i16() } }
-                let turn = part_x + w.beta * (i.to_i32() - 7) + 512
-                for k in 0..8u64 { half.between[k * 16 + i] = (eight_taps(line, k, turn + w.alpha * (k.to_i32() - 4)) + (1 << (shift - 1)) >> shift).to_i16() }
+                if i == 0 || w.beta != 0 { taps = warp_taps(part_x + w.beta * (i.to_i32() - 7), w.alpha) }
+                let x = round
+                for j in 0..4u64 { x = x + some_rows(line, j * 2, 1, 8).madd(taps[j]) }
+                x = x >> shift
+                if i > 0 { pairs[i - 1] = in_turns(last, x) }
+                last = x
             }
             for i in 0..8u64 {
-                let turn = part_y + w.delta * (i.to_i32() - 4) + 512
-                for k in 0..8u64 {
-                    let c = eight_taps(half.between[k * 16..k * 16 + 16], i, turn + w.gamma * (k.to_i32() - 4)) + (1 << (after - 1)) >> after
-                    put_dot(mut out, at + (i8 * 8 + i) * stride + j8 * 8 + k, if has_two { c - BIAS } else { std.num.clamp(c, 0, most) })
-                }
+                if i == 0 || w.delta != 0 { taps = warp_taps(part_y + w.delta * (i.to_i32() - 4), w.gamma) }
+                let x = half
+                for j in 0..4u64 { x = x + pairs[i + j * 2].madd(taps[j]) }
+                x = x >> after
+                put_dots8(mut out, at + (i8 * 8 + i) * stride + j8 * 8, in_order(if has_two { x - all8(BIAS) } else { x.max(all8(0)).min(most) }))
             }
         }
     }
 }
 
-/// Eight numbers of a row from `at` on, each times its tap for this part of a sample.
+/// Four pairs of taps for each of eight samples, in the order that `warp_block` has. `turn` belongs to the fifth of them, and grows by `by` from one to the next.
 @inline(always)
 @overflow(wrap)
-priv fn eight_taps(row: [i16], at: u64, turn: i32) -> i32 { std.simd.i16x8.load_slice(row, at).madd(std.simd.i16x8.load_slice(WARP_TAPS[(turn >> 10).to_u64() + 64], 0)).reduce_add() }
+priv fn warp_taps(turn: i32, by: i32) -> [simd<i16, 16>; 4] {
+    let first = (turn - by * 4 + 512 + (64 << 10)).to_u32()
+    let at = (std.simd.u32x8.from_array([0, 2, 4, 6, 1, 3, 5, 7]) * std.simd.u32x8.splat(by.to_u32()) + std.simd.u32x8.splat(first) >> 10).to_array()
+    let x = [many(0); 4]
+    for k in 0..4u64 {
+        let both = [0u8; 32]
+        std.simd.i16x8.load_slice(WARP_TAPS[at[k].to_u64()], 0).store(mut both, 0)
+        std.simd.i16x8.load_slice(WARP_TAPS[at[k + 4].to_u64()], 0).store(mut both, 16)
+        x[k] = std.simd.i16x16.load(both, 0)
+    }
+    // Each has all taps of two samples now, and in the end one pair for all eight.
+    for _ in 0..2 { x = [woven8(x[0], x[2], 0), woven8(x[0], x[2], 8), woven8(x[1], x[3], 0), woven8(x[1], x[3], 8)] }
+    x
+}
+
+/// Two pairs of each half of `a` and of `b` in turns: the first two, or the last ones if `from` is 8.
+@inline(always)
+priv fn woven8(a: simd<i16, 16>, b: simd<i16, 16>, from: u8) -> simd<i16, 16> {
+    let (x, y, out) = ([0u8; 32], [0u8; 32], [0u8; 32])
+    a.store(mut x, 0)
+    b.store(mut y, 0)
+    let twice = std.simd.u8x32.from_array([0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 6, 7, 4, 5, 6, 7, 0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 6, 7, 4, 5, 6, 7]) + all32(from)
+    let second = std.simd.u8x32.from_array([0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1]) > all32(0)
+    std.simd.u8x32.select(second, std.simd.u8x32.swizzle(std.simd.u8x32.load(y, 0), twice), std.simd.u8x32.swizzle(std.simd.u8x32.load(x, 0), twice)).store(mut out, 0)
+    std.simd.i16x16.load(out, 0)
+}
+
+/// Eight numbers in their own order again, with 16 bits each.
+@inline(always)
+@overflow(wrap)
+priv fn in_order(v: simd<i32, 8>) -> simd<i16, 8> {
+    let all = [0u8; 32]
+    v.store(mut all, 0)
+    (std.simd.i32x4.load(all, 0) & std.simd.i32x4.splat(0xFFFF) | std.simd.i32x4.load(all, 16) << 16).store(mut all, 0)
+    std.simd.i16x8.load(all, 0)
+}
 
 // --- Several guesses ----------------------------------------------------------------------------
 

@@ -1,69 +1,64 @@
-# What people hear on Windows: the pages of tools/access-day with real screen readers. NVDA with ours (next/) and Chrome, each word that it says, and Narrator with ours.
-# With 'Debug' among the Readers NVDA writes down each event of UI Automation and what it makes of that: out/nvda-*.log.
-param([string]$Who = 'ours Chrome', [string]$Readers = 'NVDA Narrator', [string]$Pages = 'book live values')
-$both = $Who -split ' '; mkdir out, site -Force | Out-Null
-Add-Type -AssemblyName System.Drawing, System.Windows.Forms, UIAutomationClient, UIAutomationTypes, WindowsBase
+# Contrast themes and "Make text bigger": what Chrome and Edge make of them, live and after a new start, and ours, if there is a build in next/.
+$env:ONLY = 'ours'
+$env:PART = 'contrast'
+mkdir out -Force | Out-Null
+Add-Type -AssemblyName System.Drawing, System.Windows.Forms, UIAutomationClient, UIAutomationTypes
 Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
 Add-Type @"
 using System; using System.Runtime.InteropServices; using System.Text;
-public static class W {
-  delegate bool Each(IntPtr w, IntPtr m); [DllImport("user32")] static extern bool EnumWindows(Each f, IntPtr m); [DllImport("user32")] static extern bool IsWindowVisible(IntPtr w); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr w, StringBuilder t, int n); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr w, StringBuilder t, int n);
-  [DllImport("user32")] public static extern bool SetForegroundWindow(IntPtr w); [DllImport("user32")] public static extern bool ShowWindow(IntPtr w, int how); [DllImport("user32")] public static extern void keybd_event(byte k, byte s, uint f, IntPtr m);
-  public static IntPtr Find(string kind) { IntPtr found = IntPtr.Zero; EnumWindows((w, m) => { var t = new StringBuilder(100); GetClassNameW(w, t, 100); if (IsWindowVisible(w) && t.ToString() == kind) { var n = new StringBuilder(300); GetWindowTextW(w, n, 300); if (n.Length > 0) { found = w; return false; } } return true; }, IntPtr.Zero); return found; }
+public static class L {
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct Contrast { public int size, flags; public IntPtr scheme; }
+  [DllImport("user32", CharSet = CharSet.Unicode)] static extern bool SystemParametersInfoW(int what, int a, ref Contrast c, int how); [DllImport("user32")] static extern uint GetSysColor(int i);
+  [DllImport("user32", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(string k, string t); [DllImport("user32")] public static extern bool SetForegroundWindow(IntPtr w); [DllImport("user32")] public static extern bool MoveWindow(IntPtr w, int x, int y, int a, int b, bool r);
+  [DllImport("user32")] public static extern uint GetDpiForWindow(IntPtr w); [DllImport("user32")] public static extern bool ShowWindow(IntPtr w, int how);
+  public static string Says() { var c = new Contrast { size = 16 }; SystemParametersInfoW(0x42, 16, ref c, 0); var s = new StringBuilder("contrast flags " + c.flags.ToString("x") + " scheme '" + (c.scheme == IntPtr.Zero ? "" : Marshal.PtrToStringUni(c.scheme)) + "', colours");
+    string[] n = { "window", "windowtext", "hotlight", "graytext", "highlight", "highlighttext", "3dface", "btntext" }; int[] i = { 5, 8, 26, 17, 13, 14, 15, 18 }; for (int k = 0; k < i.Length; k++) { uint v = GetSysColor(i[k]); s.AppendFormat(" {0}=#{1:x2}{2:x2}{3:x2}", n[k], v & 255, v >> 8 & 255, v >> 16 & 255); } return s.ToString(); }
 }
 "@
-[Hands]::Sharp(); Copy-Item .github\probe\*.html site; $n = 0
-function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }
+[Hands]::Sharp(); $n = 0
 function shot($name) { $script:n++; [Hands]::Shot("$PWD\out\$('{0:00}' -f $script:n)-$name.png") }
-$server = Start-Process python '-m http.server 8765 --bind 127.0.0.1 --directory site' -PassThru -WindowStyle Hidden; Start-Sleep 2
+$log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding utf8
+$server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2
+$browsers = @(@('Chrome', 'C:\Program Files\Google\Chrome\Application\chrome.exe', 'Chrome_WidgetWin_1'), @('Edge', 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe', 'Chrome_WidgetWin_1'))
 $zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1
-if ($zip) { & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe }
-$chrome = 'C:\Program Files\Google\Chrome\Application\chrome.exe'
-"--- ours $(.\hemo.exe --version), Chrome $((Get-Item $chrome).VersionInfo.ProductVersion), Windows $((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').CurrentBuild).$((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').UBR)"
-function opens($who, $page) {
-    $url = "http://127.0.0.1:8765/$page.html"
-    if ($who -eq 'ours') { $script:p = Start-Process .\hemo.exe $url -PassThru -NoNewWindow; $class = 'Hemoglobin' } else { $script:p = Start-Process $chrome "--user-data-dir=$env:TEMP\access-$(Get-Random) --no-first-run --no-default-browser-check --window-position=40,20 --window-size=940,700 $url" -PassThru; $class = 'Chrome_WidgetWin_1' }
-    foreach ($i in 1..100) { $script:w = [W]::Find($class); if ($script:w -ne [IntPtr]::Zero) { break }; Start-Sleep -Milliseconds 100 }; Start-Sleep 4; [W]::SetForegroundWindow($script:w) | Out-Null; Start-Sleep 1
+if ($zip) { & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; $browsers += , @('ours', "$PWD\hemo.exe", 'Hemoglobin') }
+if ($env:ONLY) { $browsers = @($browsers | Where-Object { $_[0] -match $env:ONLY }) }
+function said { $script:from = if ($script:from) { $script:from } else { 0 }; $all = @(Get-Content $log -Encoding utf8); $all | Select-Object -Skip $from | ForEach-Object { "    $_" }; $script:from = $all.Count }
+$open = @{}
+function opens($b) { $a = if ($b[0] -eq 'ours') { "http://127.0.0.1:8765/looks.html?$($b[0])" } else { "--user-data-dir=$env:TEMP\looks-$($b[0]) --no-first-run --no-default-browser-check --window-position=40,20 --window-size=900,680 http://127.0.0.1:8765/looks.html?$($b[0])" }; $open[$b[0]] = Start-Process $b[1] $a -PassThru; Start-Sleep 7 }
+function ends($b) { if ($b[0] -eq 'ours') { Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force } else { Get-Process chrome, msedge -ErrorAction SilentlyContinue | Stop-Process -Force }; Start-Sleep 1 }
+function away { Get-Process SystemSettings, ApplicationFrameHost -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep 1 }
+function theme($path) { Start-Process $path; Start-Sleep 6; away; "  Windows: $([L]::Says())" }
+# Our own window: a second tab, the menu, what the address offers, the find bar, the settings and tabs at the side.
+function window($t) {
+    [L]::SetForegroundWindow([L]::FindWindowW('Hemoglobin', $null)) | Out-Null; $hands = { param($a) [Hands]::Do($a) }
+    & $hands @('key', 'ctrl+t', 'wait', '900'); shot "ours-$t-new"; & $hands @('type', 'lo', 'wait', '700', 'key', 'down', 'wait', '300'); shot "ours-$t-typed"; & $hands @('key', 'escape', 'key', 'escape', 'key', 'alt+f', 'wait', '700', 'key', 'down', 'wait', '300'); shot "ours-$t-menu"
+    & $hands @('key', 'escape', 'key', 'ctrl+,', 'wait', '1000'); shot "ours-$t-settings"; & $hands @('key', 'ctrl+w', 'wait', '400', 'key', 'ctrl+w', 'wait', '500', 'key', 'ctrl+f', 'type', 'i', 'wait', '600'); shot "ours-$t-find"; & $hands @('key', 'escape', 'key', 'ctrl+shift+s', 'wait', '900'); shot "ours-$t-side"; & $hands @('key', 'ctrl+shift+s', 'wait', '700')
 }
-function ends { Get-Process hemo, chrome -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 }
-# The steps that access wrote down, for each page: keys, and what they are about.
-$steps = @{
-    book = @(@('it came'), @('Tab to the reference', 'key', 'tab'), @('Enter, nothing in it', 'key', 'enter'), @('ab and Enter', 'type', 'ab', 'key', 'enter'), @('123', 'key', 'ctrl+a', 'type', '123'), @('Tab to the date', 'key', 'tab'), @('up', 'key', 'up'), @('right', 'key', 'right'), @('up', 'key', 'up'), @('right', 'key', 'right'), @('up', 'key', 'up'), @('Tab on', 'key', 'tab'), @('Space', 'key', 'space'), @('Escape', 'key', 'escape'), @('Tab to the seat', 'key', 'tab'), @('down', 'key', 'down'), @('Tab to the tick', 'key', 'tab'), @('Space', 'key', 'space'), @('Tab to the button', 'key', 'tab'), @('Enter', 'key', 'enter'))
-    live = @(@('it came'), @('Tab to the button', 'key', 'tab')) + @(1..9 | ForEach-Object { , @("Space $_", 'key', 'space', 'wait', '900') })
-    values = @(@('it came'), @('Tab 1', 'key', 'tab'), @('Tab 2', 'key', 'tab'), @('Tab 3', 'key', 'tab'))
+$eases = 'C:\Windows\Resources\Ease of Access Themes'; "themes: $((Get-ChildItem $eases).Name -join ' ')"
+if ($env:PART -ne 'text') { foreach ($b in $browsers) {
+    "=== $($b[0]) $(if ($b[0] -eq 'ours') { & $b[1] --version } else { (Get-Item $b[1]).VersionInfo.ProductVersion })"
+    "--- as usual: $([L]::Says())"; opens $b; said; shot "$($b[0])-usual"
+    foreach ($t in 'hcblack', 'hcwhite', 'hc1') { "--- $t while it runs"; theme "$eases\$t.theme"; Start-Sleep 1; said; shot "$($b[0])-$t"; if ($b[0] -eq 'ours') { window $t } }
+    '--- none again'; theme 'C:\Windows\Resources\Themes\aero.theme'; said; shot "$($b[0])-again"
+    ends $b; '--- hcblack before it starts'; theme "$eases\hcblack.theme"; opens $b; said; shot "$($b[0])-hcblack-start"; ends $b; theme 'C:\Windows\Resources\Themes\aero.theme'; said
+} }
+# "Make text bigger" as people do it: the slider and the button in the settings of Windows, and what that leaves in the registry.
+$A = [System.Windows.Automation.AutomationElement]; $S = [System.Windows.Automation.TreeScope]
+function find($type, $name) {
+    $any = [System.Windows.Automation.Condition]::TrueCondition; $kind = New-Object System.Windows.Automation.PropertyCondition ($A::ControlTypeProperty, [System.Windows.Automation.ControlType]::$type)
+    foreach ($w in $A::RootElement.FindAll($S::Children, $any)) { if ($w.Current.Name -notmatch 'Settings') { continue }; foreach ($e in $w.FindAll($S::Descendants, $kind)) { if ($e.Current.Name -match $name) { return $e } } }
 }
-if ($Readers -match 'NVDA') {
-    $by = if ($env:GH_TOKEN) { @{ Authorization = "Bearer $env:GH_TOKEN" } } else { @{} }
-    Invoke-WebRequest (((Invoke-RestMethod https://api.github.com/repos/nvaccess/nvda/releases/latest -Headers $by).assets | Where-Object name -like 'nvda_*.exe' | Select-Object -First 1).browser_download_url) -OutFile C:\nvda.exe -UseBasicParsing
-    Start-Process C:\nvda.exe '--create-portable-silent --portable-path=C:\nvda --minimal' -Wait
-    mkdir C:\nvda\userConfig -Force | Out-Null; "[general]`n`tshowWelcomeDialogAtStartup = False`n[update]`n`tautoCheck = False`n`taskedAllowUsageStats = True$(if ($Readers -match 'Debug') { "`n[debugLog]`n`tUIA = True`n`tevents = True" })" | Set-Content C:\nvda\userConfig\nvda.ini -Encoding ascii
-    $quoted = '''((?:[^''\\]|\\.)*)''|"((?:[^"\\]|\\.)*)"'
-    function says($what) {
-        hands wait 1100; $all = @(Get-Content C:\nvda.log -Encoding utf8); $new = @($all | Select-Object -Skip $script:read); $script:read = $all.Count
-        $words = @($new | Where-Object { $_ -like 'Speaking *' } | ForEach-Object { @([regex]::Matches($_, $script:quoted) | ForEach-Object { $_.Groups[1].Value + $_.Groups[2].Value } | Where-Object { $_ -notmatch '^en(_US)?$' }) -join ', ' })
-        "    $what`: " + ($words -join ' | '); $new | Where-Object { $_ -match '^(ERROR|CRITICAL)' } | Select-Object -First 2 | ForEach-Object { "      $_" }
-    }
-    foreach ($who in $both) { foreach ($page in $Pages -split ' ') {
-        "=== NVDA $([Diagnostics.FileVersionInfo]::GetVersionInfo('C:\nvda\nvda.exe').ProductVersion), $who, $page"
-        opens $who $page; Remove-Item C:\nvda.log -ErrorAction SilentlyContinue; Start-Process C:\nvda\nvda.exe "--log-level=$(if ($Readers -match 'Debug') { 10 } else { 12 }) --log-file=C:\nvda.log --minimal --disable-addons"; hands wait 9000; $script:read = 0; [W]::SetForegroundWindow($script:w) | Out-Null; hands wait 1500
-        foreach ($s in $steps[$page]) { if ($s.Count -gt 1) { hands $s[1..($s.Count - 1)] }; says $s[0] }
-        shot "nvda-$who-$page"; Copy-Item C:\nvda.log "out\nvda-$who-$page.log"; Start-Process C:\nvda\nvda.exe '--quit' -Wait; ends
-    } }
+function bigger($percent) {
+    Start-Process 'ms-settings:easeofaccess-display'; Start-Sleep 5; if (-not (find 'Slider' 'text|Text')) { Start-Process 'ms-settings:easeofaccess-textsize'; Start-Sleep 4 }
+    $it = find 'Slider' 'text|Text'; if (-not $it) { '    no slider for text'; shot 'settings'; away; return }
+    $it.GetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern).SetValue($percent); Start-Sleep 1; $k = find 'Button' '^Apply'; if ($k) { $k.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() } else { '    no Apply' }
+    Start-Sleep 5; shot "settings-$percent"; away
+    "  Windows: TextScaleFactor $((Get-ItemProperty 'HKCU:\Software\Microsoft\Accessibility' -ErrorAction SilentlyContinue).TextScaleFactor)"
 }
-if ($Readers -match 'Narrator') {
-    New-Item HKCU:\Software\Microsoft\Narrator\NarratorHome -Force | Out-Null; Set-ItemProperty HKCU:\Software\Microsoft\Narrator\NarratorHome AutoStart 0; Set-ItemProperty HKCU:\Software\Microsoft\Narrator\NarratorHome MinimizeType 0
-    # All that it said since it began, from its own list (Narrator+Alt+X, Windows 2025), and otherwise what it said last (Narrator+Ctrl+X).
-    $A = [System.Windows.Automation.AutomationElement]
-    function recap { hands key caps+alt+x wait 1500; $found = foreach ($x in $A::RootElement.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)) { if ($x.Current.Name -match 'recap|Recap') { $x } }; if (-not $found) { return $null }
-        $texts = @(foreach ($e in $found.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)) { $v = $null; if ($e.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$v)) { $v.DocumentRange.GetText(-1) } elseif ($e.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$v)) { $v.Current.Value } elseif ($e.Current.ControlType -eq [System.Windows.Automation.ControlType]::Text) { $e.Current.Name } }); shot 'recap'; hands key alt+f4 wait 500; $texts }
-    # The first time it has a window of its own to show, somewhere in between.
-    Start-Process narrator; hands wait 25000 key enter wait 1000; Get-Process Narrator, *narrator* -ErrorAction SilentlyContinue | Stop-Process -Force; hands wait 1000
-    foreach ($page in $Pages -split ' ') {
-        "=== Narrator, ours, $page"; opens 'ours' $page; Start-Process narrator; hands wait 9000; Get-Process *narratorhome* -ErrorAction SilentlyContinue | Stop-Process; [W]::ShowWindow($script:w, 9) | Out-Null; [W]::SetForegroundWindow($script:w) | Out-Null; hands wait 2500
-        foreach ($s in $steps[$page]) { if ($s.Count -gt 1) { hands $s[1..($s.Count - 1)] }; hands wait 1700; Set-Clipboard '-'; hands key caps+ctrl+x wait 400; "    $($s[0]): $(Get-Clipboard)" }
-        shot "narrator-$page"; $all = recap; if ($all) { "    ALL THAT IT SAID:"; $all | ForEach-Object { $_ -split "`n" } | Where-Object { $_.Trim() } | Select-Object -Last 160 | ForEach-Object { "      $($_.Trim())" } } else { '    (it has no list of what it said here)' }
-        Get-Process Narrator, *narrator* -ErrorAction SilentlyContinue | Stop-Process -Force; ends
-    }
-}
+if ($env:PART -ne 'contrast') { foreach ($b in $browsers) {
+    "=== $($b[0]): text"; opens $b; shot "$($b[0])-text-100"; said; '--- 150 % while it runs'; bigger 150; $w = [L]::FindWindowW($b[2], $null); "  dpi of its window: $([L]::GetDpiForWindow($w))"; [L]::SetForegroundWindow($w) | Out-Null; [Hands]::Do(@('wait', '500')); said; shot "$($b[0])-text-150"
+    ends $b; '--- 150 % before it starts'; opens $b; said; shot "$($b[0])-text-150-start"; ends $b; '--- 100 % again'; bigger 100; said
+} }
 Stop-Process $server -Force
 exit 0

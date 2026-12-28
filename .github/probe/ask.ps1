@@ -11,7 +11,7 @@ $n = 0; function shot($name) { $script:n++; [Hands]::Shot("$PWD\out\$('{0:00}' -
 $zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1
 "Defender: $((Get-MpComputerStatus -ErrorAction SilentlyContinue | Select-Object RealTimeProtectionEnabled, AntivirusEnabled, IoavProtectionEnabled, BehaviorMonitorEnabled | ConvertTo-Json -Compress)), exclusions: $((Get-MpPreference -ErrorAction SilentlyContinue).ExclusionPath -join ', ')"
 $page = 'file:///' + ("$PWD\.github\probe\cold.html" -replace '\\', '/')
-function start($name, $exe, $profile) {
+function begin_it($name, $exe, $profile) {
   $a = @(); if ($profile) { $a += '--profile', $profile }; $a += $page
   $t0 = Get-Date; Start-Process $exe $a; $w = $null; $l = $null; $seen = @{}
   foreach ($k in 1..1200) {
@@ -25,15 +25,15 @@ function start($name, $exe, $profile) {
 }
 mkdir C:\one, C:\two, C:\three -Force | Out-Null
 & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C C:\one hemo.exe
-start 'the first time' C:\one\hemo.exe
-start 'the second time' C:\one\hemo.exe
-start 'with a new profile' C:\one\hemo.exe 'fresh'
+begin_it 'the first time' C:\one\hemo.exe
+begin_it 'the second time' C:\one\hemo.exe
+begin_it 'with a new profile' C:\one\hemo.exe 'fresh'
 & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C C:\two hemo.exe
-start 'another copy of the same' C:\two\hemo.exe 'fresh2'
+begin_it 'another copy of the same' C:\two\hemo.exe 'fresh2'
 $b = [IO.File]::ReadAllBytes('C:\two\hemo.exe'); $b = $b + [byte[]](1, 2, 3, 4); [IO.File]::WriteAllBytes('C:\three\hemo.exe', $b)
-start 'a copy that is another program for whoever looks at its bytes' C:\three\hemo.exe 'fresh3'
-start 'that again' C:\three\hemo.exe 'fresh3'
+begin_it 'a copy that is another program for whoever looks at its bytes' C:\three\hemo.exe 'fresh3'
+begin_it 'that again' C:\three\hemo.exe 'fresh3'
 try { Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop; Start-Sleep 3; "Defender off: $((Get-MpComputerStatus).RealTimeProtectionEnabled)" } catch { "Defender stays: $_" }
 $b = $b + [byte[]](9, 8, 7); mkdir C:\four -Force | Out-Null; [IO.File]::WriteAllBytes('C:\four\hemo.exe', $b)
-start 'and one more of these without Defender' C:\four\hemo.exe 'fresh4'
+begin_it 'and one more of these without Defender' C:\four\hemo.exe 'fresh4'
 exit 0

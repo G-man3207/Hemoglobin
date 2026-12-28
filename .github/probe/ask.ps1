@@ -1,5 +1,5 @@
 # How evenly a website goes by on Windows under the wheel and under small steps as a touchpad gives them: 0.6.3 (old/), the build in next/ and Edge, on screens of several sizes. A strip of the screen is
-$env:ONLY = 'https://www.bbc.com/ 1920x1080@60'
+$env:ONLY = 'https://www.theguardian.com/international 1920x1080@60'
 # photographed as fast as that goes, of ours out of its window (some thousand times a second), of Edge off the screen, which waits for the compositor each time, so some of its pictures are missed; by its
 # rows it says how far each new picture went. For ours it is counted for each beat of the screen what the compositor finds there then. And what each process took meanwhile, by its cycles.
 # The animations of Windows are on, as at home: on a server they are off, and then nothing glides and websites hold still.

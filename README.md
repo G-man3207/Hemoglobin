@@ -16,9 +16,9 @@ Nothing in it comes from another browser. The HTML and CSS engines, layout, font
 
     curl -fsSL https://raw.githubusercontent.com/G-man3207/Hemoglobin/main/install.sh | sh
 
-This puts the [newest release](https://github.com/G-man3207/Hemoglobin/releases/latest) into `~/.local`, and the same line again updates it. It is for Linux with glibc 2.34, from 2021, or later, on arm64 or on x86-64 with AVX2. The AppImage there runs as it is. To remove it, delete `~/.local/bin/hemo` and `~/.local/share/applications/hemoglobin.desktop`, and with them `~/.local/share/hemo` and `~/.cache/hemo`, where it keeps your bookmarks, cookies and passwords.
+This puts the [newest release](https://github.com/G-man3207/Hemoglobin/releases/latest) into `~/.local`, and the same line again updates it. It is for Linux with glibc 2.34, from 2021, or later, on arm64 or on x86-64 with AVX2. The AppImage there runs as it is, and in the archive it is `bin/hemo`. To remove it, delete `~/.local/bin/hemo` and `~/.local/share/applications/hemoglobin.desktop`. What it kept for you, such as bookmarks, cookies and passwords, stays in `~/.local/share/hemo` and `~/.cache/hemo` until you delete those, too.
 
-On a Mac with a chip of Apple and macOS 15 or later the same line puts the app into `~/Applications`, and `hemo` beside it. With Homebrew it is `brew install --cask g-man3207/tap/hemoglobin`. The window is new there. VoiceOver reads it.
+On a Mac with a chip of Apple and macOS 15 or later the same line puts the app into `~/Applications`, and the command into `~/.local/bin`. With Homebrew it is `brew install --cask g-man3207/tap/hemoglobin`. The window is new there. VoiceOver reads it.
 
 On Windows 10 and 11 it is one line in PowerShell, and again for an update:
 
@@ -26,14 +26,21 @@ On Windows 10 and 11 it is one line in PowerShell, and again for an update:
 
 This puts Hemoglobin into the start menu and into `%LOCALAPPDATA%\Programs\Hemoglobin`, and `hemo` into your `Path`, without administrator rights. It is for x86-64 with AVX2. The window is new there, too. Narrator and NVDA read it. "Installed apps" in the settings removes it again, but for what it kept for you: `%LOCALAPPDATA%\Hemoglobin`.
 
+Then it opens like any other program, or in a terminal:
+
+    hemo                            # opens a window
+    hemo news.ycombinator.com       # opens a page in it
+
+If the terminal doesn't know `hemo` yet, open a new one, or use the path that the installer printed.
+
 ## Share a tab with your agent
 
-Tell Claude Code and Codex about it once:
+Tell your agent about it once. From then on it starts `hemo mcp` by itself:
 
-    claude mcp add --scope user hemo -- hemo mcp
-    codex mcp add hemo -- hemo mcp
+    claude mcp add --scope user hemo -- hemo mcp    # Claude Code
+    codex mcp add hemo -- hemo mcp                  # Codex
 
-Then open a page with `hemo`, and say something like "I'm on this page, and the total is wrong. Could you look?" Your window asks whether the agent may come in. Once you allow it, both of you are on the same page, signed in as you are:
+Then open a page in Hemoglobin, and tell your agent something like "Use hemo. I'm on this page, and the total is wrong. Could you look?" Your window asks whether the agent may come in. Once you allow it, both of you are on the same page, signed in as you are:
 
     The user has selected "NaN" in e6 <span id="total">
     The user has the mouse on button "Pay now" e5
@@ -41,7 +48,7 @@ Then open a page with `hemo`, and say something like "I'm on this page, and the 
 
 - What you allow is this one tab, at this one website. If it goes elsewhere, whoever led it there, the agent only hears where that is, and you are asked again. Your other tabs, your cookies for other websites and the settings of your browser are out of its reach.
 - The toolbar says what it does right now, a ring shows where it clicks and types, and `End` sends it away. So does closing the tab. Until then every program that runs as you could use your yes, as the window can't tell them apart.
-- It can do on that website what you can do there. It waits while you type or click in the page, never takes the keyboard from the address bar, and doesn't hear what forms sent, as your password may be in there.
+- It can do on that website what you can do there, so let in only an agent that you trust. It waits while you type or click in the page, never takes the keyboard from the address bar, and doesn't hear what forms sent, as your password may be in there.
 - At a terminal, `hemo --window snapshot` does the same, and so do most of the commands below.
 
 ### Or let it work behind your window
@@ -74,18 +81,15 @@ Twelve news sites in tabs of a window, each with a yes to its question about coo
 
 | For agents | `hemo mcp` | Playwright MCP |
 |---|---:|---:|
-| A first look at 17 well-known pages | 77,000 tokens | 191,000 tokens |
+| A first look at 17 well-known pages, version 0.1.0 | 77,000 tokens | 191,000 tokens |
 | How many of their words that has | 94% | 100% |
 | The description of the tools | 700 tokens | 4,700 tokens |
 
-Agents that looked for bugs hidden in three web apps found as many with `hemo mcp` as with Playwright MCP, 88 and 89 of 90, in two thirds of the time, but they read half as much again.
+Agents that looked for 90 bugs hidden in three web apps found 88 with `hemo mcp` and 89 with Playwright MCP. With `hemo mcp` they took two thirds of the time, and read half as much again.
 
 [`bench/`](bench) has the scripts, the pages one by one, how we chose them, and the hunt for bugs.
 
 ## Browse
-
-    hemo                            # opens a window
-    hemo news.ycombinator.com
 
 <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/window-dark.png">
@@ -130,7 +134,7 @@ Screen readers such as Orca read the pages and the window itself, over AT-SPI. N
 
 `F7` puts a caret in the page. Move it with the arrows, `Home`, `End`, `Page Up` and `Page Down`. Hold `Shift` as you go to select text. `Enter` opens the link at the caret. `F7` again turns it off. The first time it asks, and your profile remembers the choice.
 
-`F6` leads from the page to its address, on to the tabs, and back. While a website waits for an answer, such as whether it may know where you are, it leads there first; the page goes on meanwhile. Move between the tabs with the left and right arrows, or up and down at the side. `Enter` goes to one, `Shift+F10` opens its menu, and `Escape` goes back.
+`F6` leads from the page to its address, on to the tabs, and back. While a website waits for an answer, such as whether it may know where you are, or the browser asks to save a password, it leads to the question first. The page goes on meanwhile. Move between the tabs with the left and right arrows, or up and down at the side. `Enter` goes to one, `Shift+F10` opens its menu, and `Escape` goes back.
 
 `Ctrl+L` address, `Ctrl+T` new tab, `Ctrl+W` close, `Ctrl+Shift+T` open it again, `Ctrl+N` new window, `Ctrl+Shift+N` private window, `Ctrl+F` find, `Ctrl+D` bookmark, `Ctrl+Shift+O` all bookmarks, `Ctrl+Shift+B` a bar of them, `Ctrl` with `+` and `-` zoom, `Alt+Left` back, `F5` reload, `F11` full screen, `Ctrl+P` print, `Ctrl+S` save, `Ctrl+Alt+S` a picture of the page, `Ctrl+Shift+S` tabs at the side, `Ctrl+O` open a file, `Ctrl+H` history, `Ctrl+J` downloads, `Ctrl+Shift+Delete` clear history and data, `Ctrl+,` settings, `F12` developer tools.
 
@@ -166,7 +170,7 @@ Every command prints what an agent, or a person at a terminal, wants to know nex
 - `e1` is a reference, which never means another thing later. Commands also take a name, a text, a CSS selector or a point of a screenshot.
 - Actions go the way of a real mouse and keyboard. What a person couldn't click, because it is hidden, disabled or covered, is refused with the reason.
 - Lines with `!` say what went wrong meanwhile: errors in the console, failed requests, a page that scrolls sideways, crashes. `hemo audit` finds what the text can't show: things that are covered, cut off, hard to read, too small, broken or without a name. `hemo styles e5` says why something looks as it does: its box, and the CSS rules that apply to it with their files and lines.
-- `hemo mcp` offers the same over MCP: `claude mcp add hemo -- hemo mcp`, or `codex mcp add hemo -- hemo mcp`.
+- `hemo mcp` offers the same over MCP: `claude mcp add --scope user hemo -- hemo mcp`, or `codex mcp add hemo -- hemo mcp`.
 - Playwright and Puppeteer start `hemo` themselves, and Selenium and WebdriverIO find a driver at `hemo driver`:
 
       use: { browserName: 'firefox', channel: 'moz-firefox', launchOptions: { executablePath: 'hemo' } }    // playwright.config.js

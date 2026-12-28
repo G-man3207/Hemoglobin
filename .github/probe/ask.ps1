@@ -82,15 +82,15 @@ if (part Usual) {
     shot settings-after; choice; Get-Process SystemSettings, ApplicationFrameHost -ErrorAction SilentlyContinue | Stop-Process -Force
     if ((choice | Out-String) -notmatch 'HemoglobinPage') {
         Start-Process 'http://127.0.0.1:8765/first.html?asked'; Start-Sleep 5; shot asks; "  asks: $([Hands]::Front())"
-        # Nobody can read that window from outside, so by keys: ours is the first of the others, then "Always use this app".
-        hands key down wait 400; shot asks-ours; hands key tab wait 300 key space wait 300; shot asks-always; hands key enter wait 5000; shot asked; "  after that: $([Hands]::Front())"; choice
+        # Nobody can read that window from outside, but it always comes to the same place of a screen of 1024 by 768.
+        hands click 439 391 wait 500; shot asks-ours; hands click 347 589 wait 500; shot asks-always; hands click 578 645 wait 5000; shot asked; "  after that: $([Hands]::Front())"; choice
     }
     foreach ($a in 'http://127.0.0.1:8765/first.html?a=1&b=%20x#frag%C3%A9', 'http://127.0.0.1:8765/first.html?second') { Start-Process $a; Start-Sleep 5; "  $a -> $([Hands]::Front())" }; shot links; said
     Set-Content "$env:USERPROFILE\Desktop\Seite & Co.html" '<title>From the desk</title>x'; Start-Process "$env:USERPROFILE\Desktop\Seite & Co.html"; Start-Sleep 4; "  a file: $([Hands]::Front())"; shot file
     Get-Process Hemoglobin, hemo -ErrorAction SilentlyContinue | Stop-Process -Force
 }
 if (part Marked) {
-    '=== a file that came by a browser'; hands key escape wait 500; Invoke-WebRequest https://github.com/G-man3207/Hemoglobin/releases/latest/download/hemoglobin-windows-x86_64.zip -OutFile "$env:USERPROFILE\Downloads\h.zip" -UseBasicParsing
+    '=== a file that came by a browser'; try { hands key escape wait 500 } catch { }; Invoke-WebRequest https://github.com/G-man3207/Hemoglobin/releases/latest/download/hemoglobin-windows-x86_64.zip -OutFile "$env:USERPROFILE\Downloads\h.zip" -UseBasicParsing
     Set-Content "$env:USERPROFILE\Downloads\h.zip" -Stream Zone.Identifier "[ZoneTransfer]`r`nZoneId=3`r`nReferrerUrl=https://github.com/`r`nHostUrl=https://github.com/x.zip"
     mkdir "$env:USERPROFILE\Downloads\h" -Force | Out-Null; $sh = New-Object -ComObject Shell.Application; $sh.NameSpace("$env:USERPROFILE\Downloads\h").CopyHere($sh.NameSpace("$env:USERPROFILE\Downloads\h.zip").Items(), 0x14); Start-Sleep 5
     Get-ChildItem "$env:USERPROFILE\Downloads\h" | ForEach-Object { "  $($_.Name) $($_.Length) mark: $((Get-Item $_.FullName -Stream Zone.Identifier -ErrorAction SilentlyContinue) -ne $null)" }

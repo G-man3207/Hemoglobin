@@ -31,7 +31,6 @@ A web browser written from scratch in [Blood](https://blood-lang.org), for Linux
 | `engine/web/` | `web` | What scripts see of the page: `document`, events, `fetch` |
 | `engine/page/` | `page` | One page as a whole, its event loop, and the protocol with the browser |
 | `access/` | `hemo.access` | The window and its pages for screen readers, over D-Bus |
-| `ui/` | `hemo.ui` | Tabs, menus and Settings (a tab without an address). For a checkbox follow `name="places"` in `interface.blood` through `describe_settings` and `change_setting` in `shell.blood`. Test it with `settings_shown` in `ui_tests.blood` |
 | `cocoa/` | `cocoa` | The windows on macOS: AppKit, in a process of its own that decides nothing. `window/desk.blood` does |
 | `user32/` | `user32` | The same on Windows: USER32 and its neighbours |
 | `desk/` | `desk` | What the two of them say to each other |

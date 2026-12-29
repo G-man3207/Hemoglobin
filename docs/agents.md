@@ -55,7 +55,7 @@ The same at a terminal, and with the tools of `hemo mcp`:
 Commands work in a browser of their own unless you say otherwise. `--window`, over MCP `window: "front"`, asks for the tab in front of the user and stays with it if they switch tabs. `--behind`, over MCP `window: "behind"`, gives you tabs behind their window: `hemo --behind open localhost:3000`.
 
 - Each `--session NAME` has its own tabs, cookies and storage until `hemo --behind --session NAME quit`, 30 minutes without a command, or the end of `hemo mcp`. Tabs still in a window then belong to the user.
-- While the user has such a tab in front of them, actions wait for a second of quiet, and `close`, `move`, `zoom` and `resize` are theirs. What they typed into fields is told as `(filled in by the user)`, and `network` leaves out what the page sent meanwhile; a script of yours could still read it in the page.
+- While the user has such a tab in front of them, actions wait for a second of quiet, and `close`, `move`, `zoom` and `resize` are theirs. What they typed into a field or an editor is told as `(filled in by the user)`, with all else that is in it, until you `fill` it, and `network` leaves out what the page sent meanwhile; a script of yours could still read it in the page.
 - `show "Please sign in here"` asks them to do something and waits up to 45 s for the tab back. A number after the text sets the wait in milliseconds (under 1,000 means seconds), at most 10 minutes. Repeat the same words to wait on without telling them twice. In a browser of your own, `show` alone opens a window until they close it or you run `hide`.
 - `hemo --behind --session NAME open https://mail.example --as-user` asks for a tab there with their own sign-in, and nothing loads before they agree. The question stands for 45 s, and longer if you try again. The yes counts for that tab, that website and you, until the tab closes. If it goes elsewhere, whoever led it there, you hear only which website that is, and `open` asks before it does so. `cookies`, `login` and `network slow` don't work there, links open no tabs, and files of other websites aren't kept. Over MCP it needs no NAME.
 - Commands see ads and trackers, but not in the tab of a user who wants none, nor where you work as them. `hemo --window network` says what was blocked there.
@@ -64,7 +64,7 @@ In a sandbox whose only way out is a proxy, `HTTPS_PROXY`, `ALL_PROXY` and `NO_P
 
 ## Playwright, Puppeteer, Selenium and WebdriverIO
 
-Playwright and Puppeteer start `hemo` over [WebDriver BiDi](https://w3c.github.io/webdriver-bidi/). Both need a path, not just a command on `PATH`. Use `./hemo` from its folder or give the full path:
+Playwright, from version 1.57 on, and Puppeteer start `hemo` over [WebDriver BiDi](https://w3c.github.io/webdriver-bidi/). Both need a path, not just a command on `PATH`. Use `./hemo` from its folder or give the full path:
 
     use: { browserName: 'firefox', channel: 'moz-firefox', launchOptions: { executablePath: './hemo' } }    // playwright.config.js
     puppeteer.launch({ browser: 'firefox', executablePath: './hemo' })

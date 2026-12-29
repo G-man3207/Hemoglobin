@@ -15,6 +15,8 @@ pub struct Loader {
     pub modified: str = ""
     /// `Origin-Agent-Cluster: ?1`
     pub is_alone: bool = false
+    /// What it says itself about the referrer, by its place in `REFERRER_POLICIES`.
+    pub policy: u8 = 0
     /// The server had no document: `Out.Missing`.
     pub is_missing: bool = false
     loads: Vec<Load>
@@ -292,16 +294,21 @@ const PICTURE_WAIT: f64 = 3000.0
 /// And for so long because a view transition leads here, and elements that take part may still come.
 const REST_WAIT: f64 = 300.0
 
-/// Nothing is shown before there is a body, the stylesheets above it and what has `blocking=render`, unless that takes long.
-/// Until then the browser goes on showing the page before. Answers how long that can take.
+/// Nothing is shown before there is a body, the stylesheets above it and what has `blocking=render`, unless that takes long. What stands above
+/// the one that the parser waits for shows. Until then the browser goes on showing the page before. Answers how long that can take.
 fn Page.holds_picture(p: Page) -> Option<f64> {
     let l: view Loader = p.loader
     if l.parsing == .Idle { return .Some(std.f64.INFINITY) }
     if l.stage == .Loaded { return .None }
-    let waits = l.stage == .Parsing && p.dom.body().is_none() || !l.blocking.is_empty() || l.late.any({ n => p.is_awaited(n) }) || l.any_order.any({ x => p.is_awaited(x.node) })
+    let waits = l.stage == .Parsing && p.dom.body().is_none() || l.blocking.any({ n => n != l.waiting }) || l.late.any({ n => p.is_awaited(n) }) || l.any_order.any({ x => p.is_awaited(x.node) })
         || l.in_order.any({ n => p.is_awaited(n) }) || l.loads.any({ x => x.what is .Sheet(n) && p.is_awaited(n) }) || l.stage == .Parsing && l.expects.any({ x => p.is_missing(x.1) })
     let until = l.began + (if waits { PICTURE_WAIT } else if l.stage == .Parsing && p.web.crossing.came.is_some() { REST_WAIT } else { return .None })
     if p.now < until { .Some(until) } else { .None }
+}
+
+/// When the parser goes on behind a stylesheet in the body: once that is there, or as soon as nothing holds up the picture any more.
+fn Page.passes_at(p: Page, n: dom.NodeId) -> f64 {
+    if !p.dom.is_tag(n, .Link) { std.f64.INFINITY } else if p.loader.blocking.contains(n) { p.loader.began + PICTURE_WAIT } else { 0.0 }
 }
 
 /// Whether what this name stands for isn't there, or not all of it.
@@ -618,9 +625,9 @@ pub fn Page.load_track(mut p: Page, n: dom.NodeId, address: str) -> u32 {
     id
 }
 
-/// While a script holds up the parser, ask for scripts, sheets, fonts and pictures marked as important.
+/// While a script holds up the parser, ask for scripts, sheets, fonts and pictures marked as important. Behind a sheet for all pictures: nothing there has a say in those.
 fn Page.look_ahead(mut p: Page) {
-    let found = p.loader.scout.look(p.loader.parser)
+    let found = p.loader.scout.look(p.loader.parser, false, p.dom.is_tag(p.loader.waiting, .Link))
     p.ask_ahead(found, true)
 }
 
@@ -684,7 +691,20 @@ priv fn Page.ask_ahead(mut p: Page, found: Vec<htm.Find>, blocked: bool) {
         if u.starts_with("data:") || u.starts_with("blob:") || purpose != .Image && p.loader.loads.any({ l => l.asked == u }) || p.loader.ahead.any({ l => l.asked == u }) { continue }
         let what: What = .Ahead { purpose, mode: how.mode, credentials: how.credentials, integrity: integrity.clone() }
         let urgency: Urgency = if purpose == .Image && (f.attr("fetchpriority") ?? "").eq_ignore_ascii_case("high") { .First } else if purpose == .Script && (how.is_module || f.attr("async").is_some() || f.attr("defer").is_some()) { .Later } else { .Usual }
-        p.load(u, purpose, move what, Manner { holds: false, important: purpose == .Image, urgency, policy: referrer_policy_in(f.attr("referrerpolicy") ?? ""), ..how }, integrity)
+        let before = p.out.len()
+        p.load(u, purpose, move what, Manner { holds: false, important: urgency == .First, urgency, policy: referrer_policy_in(f.attr("referrerpolicy") ?? ""), ..how }, integrity)
+        if p.out.len() > before { p.put_first() }
+    }
+}
+
+/// What the page just asked for goes in front of the ordinary pictures right before it, if it is a sheet or an important picture. Never past a different message, such as a
+/// change of policy.
+priv fn Page.put_first(mut p: Page) {
+    let at = p.out.len() - 1
+    if !(p.out[at] is .Fetch(r) && (r.purpose == .Style || r.purpose == .Image && r.urgency == .First)) { return }
+    while at > 0 && p.out[at - 1] is .Fetch(other) && other.purpose == .Image && other.urgency != .First {
+        p.out.swap(at - 1, at)
+        at -= 1
     }
 }
 
@@ -1001,6 +1021,8 @@ priv fn Page.begin_document(mut p: Page, h: Head) {
     if h.headers.find({ x => x.0 == "last-modified" }) is .Some(x) { p.loader.modified = x.1.clone() }
     if h.headers.find({ x => x.0 == "refresh" }) is .Some(x) && p.opening.kind != .Worker { p.plan_refresh(x.1.trim()) }
     p.loader.is_alone = web.is_secure(p) && h.headers.any({ x => x.0 == "origin-agent-cluster" && x.1.split(";")[0].trim() == "?1" })
+    // Of several the last one counts.
+    for x in h.headers { if x.0 == "referrer-policy" && referrer_policy_in(x.1) != 0 { p.loader.policy = referrer_policy_in(x.1) } }
     if h.headers.find({ x => x.0 == "content-language" }) is .Some(x) { p.dom.speak(x.1.split(",")[0].trim()) }
     if p.opening.url == "about:srcdoc" || p.loader.shape is .Text | .Picture | .Film { p.loader.parser.be_modern() }
     match p.loader.shape {
@@ -1129,7 +1151,7 @@ fn Page.refuse_worker(mut p: Page, e: js.Value) {
 fn Page.parse(mut p: Page) {
     if p.loader.before.is_some() { return p.prepare(std.mem.replace(mut p.loader.before, dom.NONE), true) }
     let step = if std.mem.replace(mut p.loader.makes, false) { htm.Step.Custom } else { p.parse_on() }
-    while step is .Custom | .Placed {
+    while step is .Custom | .Placed || step is .Link(n) && (p.now >= p.passes_at(n) || !p.has_above(n)) {
         if step == .Custom {
             // Promises come before it, as before a script.
             if p.vm.exec.is_idle() && !p.vm.jobs.is_empty() && !p.run_jobs() {
@@ -1144,6 +1166,7 @@ fn Page.parse(mut p: Page) {
     if begins { p.begin_plugins() }
     match step {
         .Custom | .Placed => {}
+        .Link(n) => p.block_on(n)
         .Hungry => { p.loader.parsing = .Hungry }
         .Script(n) => {
             p.loader.before = n
@@ -1319,6 +1342,9 @@ pub fn Page.restore_scroll(mut p: Page, y: f32) {
     p.scroll_back()
 }
 
+/// How much of the address of this page others may hear when a page of this process goes somewhere for it. The browser would take that one's rules.
+pub fn Page.referrer_policy(p: Page) -> str { if p.loader.policy == 0 { "strict-origin-when-cross-origin" } else { REFERRER_POLICIES[p.loader.policy].clone() } }
+
 /// The realm of the other window that a navigation is for, if that lives here, shows a page of its own, and has something to do with it.
 priv fn Page.led_here(p: Page, n: Navigation) -> Option<u8> {
     let realm = p.realm
@@ -1333,6 +1359,16 @@ priv fn Page.led_here(p: Page, n: Navigation) -> Option<u8> {
     if realm == p.realm || p.near.seats[realm].waits || !p.near.seats[realm].held || !web.minds_going(p.of_realm(realm), n.url) { .None } else { .Some(realm) }
 }
 
+/// `opener = null`. Of a page that the browser doesn't know yet it hears that from the one that made it.
+pub fn Page.cut_opener(mut p: Page) {
+    let own = p.realm
+    let by: Option<(u8, u32)> = if p.is_stopgap() { p.opener } else { .None }
+    let .Some((home, id)) = by else { return p.out.push(.CutOpener(0)) }
+    js.turn(mut p, home)
+    p.out.push(.CutOpener(id))
+    js.turn(mut p, own)
+}
+
 /// Asks the browser for another document, here or in another window.
 pub fn Page.leave(mut p: Page, move n: Navigation) {
     // What is in a sandbox asks the browser.
@@ -1340,7 +1376,7 @@ pub fn Page.leave(mut p: Page, move n: Navigation) {
         let (home, cause) = (p.realm, std.mem.replace(mut p.web.api.cause, web.Cause {}))
         js.turn(mut p, realm)
         p.web.api.cause = cause
-        web.led(mut p, Navigation { window: 0, target: "", ..n }, home)
+        web.led(mut p, Navigation { window: 0, target: "", policy: if n.policy == "" { p.of_realm(home).referrer_policy() } else { n.policy.clone() }, ..n }, home)
         p.web.api.cause = web.Cause {}
         return js.turn(mut p, home)
     }
@@ -1416,7 +1452,7 @@ pub fn Page.write(mut p: Page, text: str) {
         let step = p.loader.parser.run_written(mut p.dom, true)
         p.took_news(true)
         if step == .Custom { p.loader.parser.make(web.custom_for_parser(mut p, p.loader.parser.wanted())) }
-        if step is .Custom | .Placed { continue }
+        if step is .Custom | .Placed | .Link(_) { continue }
         let .Script(n) = step else { break }
         p.prepare(n, true)
         if p.loader.parsing == .Blocked { break }
@@ -1539,7 +1575,6 @@ pub fn Page.react(mut p: Page, styles: [dom.NodeId]) fails { js.Throw } {
     // What runs here can cause more.
     let news = std.mem.take(mut p.dom.news)
     let again = std.mem.take(mut p.dom.again)
-    let after = p.out.len()
     for i in 0..news.len() {
         let n = news[i]
         // Nothing loads in documents without a window, nor in templates.
@@ -1572,23 +1607,13 @@ pub fn Page.react(mut p: Page, styles: [dom.NodeId]) fails { js.Throw } {
             }
             .Video | .Audio => {
                 if p.dom.is_tag(n, .Video) { p.took_picture(n, false) }
-                web.film_changed(mut p, n)?
+                web.film_changed(mut p, n, again.contains(n))?
             }
             .Other if p.dom.tag_name(n) is "image" | "use" | "feImage" => p.took_picture(n, false)
             .Other if p.dom.tag_name(n) == "script" => { if on && !by_parser && !web.is_streamed(p, n) { p.prepare(n, false) } }
             _ => {}
         }
-        // Of the pictures found together, ask first for the important ones and for what holds up the page.
-        // Never pass a different message, such as a change of policy.
-        if !by_parser || p.out.len() <= before { continue }
-        let at = p.out.len() - 1
-        if p.out[at] is .Fetch(r) && (r.purpose == .Style || r.purpose == .Image && p.dom.attr_or_empty(n, "fetchpriority").eq_ignore_ascii_case("high")) {
-            while at > after && p.out[at - 1] is .Fetch(other) && other.purpose == .Image {
-                p.out.swap(at - 1, at)
-                at -= 1
-            }
-            after = at + 1
-        }
+        if by_parser && p.out.len() > before { p.put_first() }
     }
     p.fetch_imports()
     for n in styles { p.sheet_done(n, true) }

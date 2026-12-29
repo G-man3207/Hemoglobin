@@ -1,0 +1,250 @@
+/// Where servers are. The system looks up both kinds of addresses in one go and says nothing before it has the last answer, and some networks give those for
+/// IPv6 seconds later or never. So when that takes long somebody asks for IPv4 alone, and whoever has those goes on with them (as in RFC 8305). It is
+/// always the system that is asked: it knows of files with hosts, `.local` and what a VPN calls its computers. What came is remembered for a minute.
+namespace hemo.net
+
+/// So long the system may take before somebody asks for IPv4 alone.
+priv const FIRST_TIME: u64 = SECOND / 20
+/// An answer counts for so long. That there is none counts just long enough for all who wait to hear it.
+priv const NAME_TIME: u64 = 60 * SECOND
+priv const NO_NAME_TIME: u64 = SECOND
+const MOST_NAMES: u64 = 1000
+/// No name is longer than this, and nobody needs more addresses of one: a page and its name server decide how much we keep.
+priv const LONGEST_NAME: u64 = 255
+const MOST_ADDRESSES: u64 = 32
+/// So many questions of a kind are with the system at once. Each has a thread, and may stand still for half a minute: `Tasks` has 256, and once these are taken
+/// nothing goes on.
+const MOST_ASKED: u64 = 16
+
+/// What is known of a host.
+struct Name {
+    /// On which network it was asked, and when: `State.network`. An answer that comes for an older question is none.
+    network: str
+    asked: u64
+    /// Somebody asks for IPv4 alone, and what came of it.
+    alone: bool = false
+    four: Option<Vec<str>> = .None
+    /// All addresses, or why there are none, and since when.
+    all: Option<Result<Vec<str>, Error>> = .None
+    since: u64 = 0
+}
+
+/// What comes next for somebody who wants to go to a host.
+enum Step {
+    /// These addresses, and whether they are all.
+    Go(Vec<str>, bool)
+    Stop(Error)
+    /// Nobody asked yet, for all or for IPv4 `alone`. The number is `Name.asked`.
+    Ask(u64, bool)
+    /// This question is on its way.
+    Hear(u64, bool)
+    Wait(u64)
+}
+
+priv fn Name.counts(x: Name, network: str, now: u64) -> bool {
+    let until = match x.all { .Some(.Ok(_)) => x.since + NAME_TIME, .Some(.Err(_)) => x.since + NO_NAME_TIME, .None => x.asked + NAME_TIME }
+    x.network == network && now < until
+}
+
+/// `whole`: for somebody who wants all addresses.
+fn State.next_step(mut s: State, host: str, whole: bool, now: u64) -> Step {
+    let network = s.network.clone()
+    let x = s.names.get_cloned_str(host) ?? Name { network: "none", asked: 0 }
+    if !x.counts(network, now) {
+        if s.names.len() >= MOST_NAMES { s.names.retain({ _, y => y.counts(network, now) }) }
+        if s.names.len() >= MOST_NAMES { s.names.clear() }
+        s.names.insert(host.clone(), Name { network: move network, asked: now })
+        return .Ask(now, false)
+    }
+    match x.all {
+        .Some(.Ok(all)) => return .Go(all.clone(), true)
+        .Some(.Err(e)) => return if x.four is .Some(four) && !four.is_empty() { .Go(four.clone(), true) } else { .Stop(e.clone()) }
+        .None => {}
+    }
+    if whole || x.four is .Some(four) && four.is_empty() { return .Hear(x.asked, false) }
+    if x.four is .Some(four) { return .Go(four.clone(), false) }
+    if x.alone { return .Hear(x.asked, true) }
+    if now < x.asked + FIRST_TIME { return .Wait(x.asked + FIRST_TIME) }
+    x.alone = true
+    s.names.insert(host.clone(), x.clone())
+    .Ask(x.asked, true)
+}
+
+/// Takes a question from those that still wait for a thread.
+fn State.take_question(mut s: State, host: str, asked: u64, alone: bool) -> bool {
+    for i in 0..s.jobs.len_linear() {
+        let is_it = s.jobs[i].work is .Some(.Name { host: name, asked: when, alone: kind }) && name == host && when == asked && kind == alone
+        if is_it {
+            let key = s.jobs[i].key
+            s.end(key)
+            return true
+        }
+    }
+    false
+}
+
+/// Notes an answer, and says who waits for it.
+fn State.learn(mut s: State, host: str, asked: u64, four: Vec<str>, all: Option<Result<Vec<str>, Error>>, now: u64) -> Vec<std.sys.Waker> {
+    let wakers: Vec<std.sys.Waker> = Vec.new_linear()
+    let x = s.names.get_cloned_str(host) ?? return wakers
+    if x.asked != asked { return wakers }
+    if all.is_some() { x = Name { all: all.clone(), since: now, ..x } } else { x.four = .Some(four.clone()) }
+    s.names.insert(host.clone(), move x)
+    for j in s.jobs.view_linear() { if j.naming == host && j.waker is .Some(w) { wakers.push_linear(w.share()) } }
+    wakers
+}
+
+fn Net.learn_name(n: Net, host: str, asked: u64, four: Vec<str>, all: Option<Result<Vec<str>, Error>>) needs { Outside } {
+    let now = std.sys.Clock.now()
+    call(std.sync.Shared.with_mutex(n.state, { mut s => s.learn(host, asked, four, all, now) }))
+}
+
+/// None of the addresses of a host answered. Answers whether it is worth another look: when some were still to come, or these are from before `begun`.
+fn Net.forget_host(n: Net, host: str, is_whole: bool, begun: u64) -> bool {
+    std.sync.Shared.with_mutex(n.state, { mut s =>
+        let x = s.names.get_cloned_str(host) ?? return false
+        if x.all.is_some() { let _ = s.names.remove(host) } else { s.names.insert(host.clone(), Name { alone: false, four: .None, ..x.clone() }) }
+        !is_whole || x.since < begun
+    })
+}
+
+/// The addresses of a host, and whether these are all.
+fn Net.find_host(n: Net, mut h: Hand, host: str, until: u64, whole: bool = false) -> (Vec<str>, bool) needs { Outside } fails { Error } {
+    if http.parse_ip(host).is_some() { return ([host.clone()], true) }
+    // Never ask a name server for this computer.
+    if is_here(host) { return (["::1", "127.0.0.1"], true) }
+    if host.len() > LONGEST_NAME { fail .Failed("There is no server called $host") }
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until { fail .Failed("Could not look up $host: no name server answered") }
+        let step = std.sync.Shared.with_mutex(n.state, { mut s =>
+            if s.job(h.key) is .Some(i) { s.jobs[i].naming = host.clone() }
+            s.next_step(host, whole, now)
+        })
+        match step {
+            .Go(all, is_all) => return (all.clone(), is_all)
+            .Stop(e) => fail e.clone()
+            .Ask(asked, alone) => {
+                let job = Job { key: std.sync.next_unique_id(), tab: 0, id: 0, work: .Some(.Name { host: host.clone(), asked, alone }), host: "", asks: .Some(alone), lasting: true, size: 0 }
+                if std.sync.Shared.with_mutex(n.state, { mut s => s.add(move job) }) { n.schedule() } else { n.ask_name(mut h, host, asked, alone) }
+            }
+            // Those who wait hold threads, and where the system allows few there may be none left for the question. Then this one asks.
+            .Hear(asked, alone) => {
+                let is_late = h.pause(n, std.num.min(now + SECOND / 2, until))? is .Late
+                if is_late && std.sys.Clock.now() < until && std.sync.Shared.with_mutex(n.state, { mut s => s.take_question(host, asked, alone) }) { n.ask_name(mut h, host, asked, alone) }
+            }
+            .Wait(t) => { let _ = h.pause(n, std.num.min(t, until))? }
+        }
+    }
+}
+
+/// Asks the system.
+fn Net.ask_name(n: Net, mut h: Hand, host: str, asked: u64, alone: bool) needs { Outside } {
+    if !alone { return n.learn_name(host, asked, [], .Some(try all_of(host))) }
+    match try n.four_of(mut h, host) {
+        .Ok(four) => n.learn_name(host, asked, four.clone(), .None)
+        // The page that asked is gone. Whoever comes next asks again.
+        .Err(_) => { let _ = n.forget_host(host, true, 0) }
+    }
+}
+
+priv fn all_of(host: str) -> Vec<str> needs { Outside } fails { Error } {
+    let all = take_turns(std.sys.Dns.resolve(host) catch {
+        std.sys.DnsError.TemporaryFailure { .. } => fail .Failed("Could not look up $host: no name server answered")
+        // Without a network macOS and Windows say of every name that there is none.
+        _ => fail .Failed(if !std.os.linux() && hemo.offline_now() == .Some(true) { "Could not look up $host: no name server answered" } else { "There is no server called $host" })
+    })
+    all.truncate(MOST_ADDRESSES)
+    all
+}
+
+/// The addresses for IPv4, or nothing. `ask_aside` finds them, and says them over a socket.
+priv fn Net.four_of(n: Net, mut h: Hand, host: str) -> Vec<str> needs { Outside } fails { Error } {
+    if host.contains("\n") { return [] }
+    let line = aside() ?? return []
+    defer std.os.close_quiet(move line)
+    let (said, until) = (std.bytes.Bytes.new(), std.sys.Clock.now() + CONNECT_TIME)
+    let _ = std.os.send(line, std.bytes.of_str("$host\n").view_of()) ?? 0
+    loop {
+        match h.wait(n, line.borrow(), std.sys.Interest.of(.Readable), until)? {
+            .Late => return []
+            .Called => {}
+            .Ready => {
+                let piece = Vec.zeroed_u8(1024)
+                let count = std.os.recv(line, mut piece) ?? 0
+                if count == 0 { break }
+                said.push_bytes(piece[..count])
+            }
+        }
+    }
+    [x.clone() for x in std.text.from_utf8_lossy(said.view_of()).split("\n") if x != ""]
+}
+
+/// A thread for `ask_aside`, and our end of the socket that it has. A call of C keeps its place among those of `Tasks` for as long as it stands still,
+/// and once all have one, the whole network does. Nobody waits for this one, not even the browser when it ends.
+priv fn aside() -> std.os.Fd needs { Outside } fails { std.sys.IoError, std.os.Errno } {
+    if std.os.target() is .Windows { return std.os.from_raw(hemo.new_worker(Names.asker())?) }
+    let (ours, theirs) = std.os.unix_pair_nonblocking()?
+    // Either may speak when the other is gone, and that must not end us with a signal.
+    if std.os.macos() {
+        std.os.set_option(ours, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, 1) ?? ()
+        std.os.set_option(theirs, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, 1) ?? ()
+    }
+    let end = std.os.into_raw(move theirs)
+    let _ = try std.os.fcntl_nonblocking(end, false)
+    let thread: u64 = 0
+    if Names.pthread_create(mut thread, 0, Names.asker(), end.to_u64()) == 0 { let _ = Names.pthread_detach(thread) } else { std.sys.close_raw(end) }
+    ours
+}
+
+@c_fn("hemo_ask_four")
+priv fn ask_aside(end: u64) -> u64 {
+    provide { std.os.Libc } { provide { Names } {
+        let line = std.os.from_raw(end.to_i32())
+        for x in ask_four(hemo.line_from(line)) { let _ = std.os.send(line, std.bytes.of_str("$x\n").view_of()) ?? 0 }
+        std.os.close_quiet(move line)
+    } }
+    0
+}
+
+shareable extern service Names {
+    fn getaddrinfo(host: std.ffi.CStr, service: u64, about: Listed, mut list: u64) -> i32 = "getaddrinfo"
+    fn freeaddrinfo(list: u64) = "freeaddrinfo"
+    fn place(mut to: Listed, from: u64, bytes: u64) -> u64 = "memcpy"
+    fn address(@ptr mut to: [u8], from: u64, bytes: u64) -> u64 = "memcpy"
+    fn pthread_create(mut thread: u64, about: u64, run: std.ffi.CFn<u64>, with: u64) -> i32 = "pthread_create"
+    fn pthread_detach(thread: u64) -> i32 = "pthread_detach"
+    @c_symbol("hemo_ask_four")
+    fn asker() -> std.ffi.CFn<u64>
+}
+
+/// `struct addrinfo`: `there` is where the address lies on Linux, and `or_there` where it does elsewhere.
+@repr(C)
+@derive(Copy)
+struct Listed { flags: i32, family: i32, kind: i32, protocol: i32, bytes: u64, there: u64, or_there: u64, next: u64 }
+
+priv const NOWHERE: Listed = Listed { flags: 0, family: 0, kind: 0, protocol: 0, bytes: 0, there: 0, or_there: 0, next: 0 }
+
+priv fn ask_four(host: str) -> Vec<str> needs { Names } {
+    let (ip4, stream) = (2i32, 1i32)
+    let (out, list): (Vec<str>, u64) = ([], 0)
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(host) catch { std.Malformed { .. } => return out }
+        if Names.getaddrinfo(name, 0, Listed { family: ip4, kind: stream, ..NOWHERE }, mut list) != 0 { return out }
+    }
+    let at = list
+    while at != 0 && out.len() < 16 {
+        let (x, a) = (NOWHERE, Vec.zeroed_u8(8))
+        let _ = Names.place(mut x, at, 48)
+        let from = if std.os.linux() { x.there } else { x.or_there }
+        // The port comes first.
+        if x.family == ip4 && from != 0 {
+            let _ = Names.address(mut a, from, 8)
+            let text = "${a[4]}.${a[5]}.${a[6]}.${a[7]}"
+            if !out.contains(text) { out.push(move text) }
+        }
+        at = x.next
+    }
+    Names.freeaddrinfo(list)
+    out
+}

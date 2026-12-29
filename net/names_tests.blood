@@ -1,0 +1,124 @@
+namespace hemo.net
+
+/// What the next step is, in words.
+priv fn next(net: Net, host: str, now: u64, whole: bool = false) -> str {
+    std.sync.Shared.with_mutex(net.state, { mut s => match s.next_step(host, whole, now) {
+        .Go(all, is_all) => "${std.text.join(all, " ")}${if is_all { "" } else { " and more" }}"
+        .Stop(why) => match why { .Failed(text) => text.clone(), .Aborted => "aborted" }
+        .Ask(_, alone) => if alone { "ask for IPv4" } else { "ask" }
+        .Hear(_, alone) => if alone { "wait for IPv4" } else { "wait" }
+        .Wait(t) => "wait ${(t - now) / 1_000_000} ms"
+    } })
+}
+
+priv fn learns(net: Net, host: str, asked: u64, four: [str], all: Option<Result<Vec<str>, Error>>, now: u64) {
+    call(std.sync.Shared.with_mutex(net.state, { mut s => s.learn(host, asked, four.to_vec(), all, now) }))
+}
+
+test "whoever has the addresses for IPv4 goes on when the others take long, and what came is remembered for a minute" {
+    provide { std.sys.Host, std.os.Libc, hemo.Win32, Names, std.tasks.PoolTasks } {
+        assert online { net, mut l, site, seen =>
+            let (t, ms) = (1000 * SECOND, 1_000_000u64)
+            let both = ["2001:db8::7", "192.0.2.7"]
+            assert next(net, "a.example", t) == "ask" && next(net, "a.example", t + 20 * ms) == "wait 30 ms"
+            assert next(net, "a.example", t + 50 * ms) == "ask for IPv4" && next(net, "a.example", t + 60 * ms) == "wait for IPv4"
+            // For an older question.
+            learns(net, "a.example", t - 1, ["192.0.2.99"], .None, t)
+            assert next(net, "a.example", t + 60 * ms) == "wait for IPv4"
+            learns(net, "a.example", t, ["192.0.2.7"], .None, t + 80 * ms)
+            assert next(net, "a.example", t + 80 * ms) == "192.0.2.7 and more" && next(net, "a.example", t + 80 * ms, true) == "wait"
+            // None of these answered: the others may, and the next one asks for new ones.
+            assert net.forget_host("a.example", false, t) && next(net, "a.example", t + 90 * ms, true) == "wait"
+            assert next(net, "a.example", t + 90 * ms) == "ask for IPv4"
+            learns(net, "a.example", t, [], .Some(.Ok(both.to_vec())), t + SECOND)
+            for now in [t + SECOND, t + 60 * SECOND] { assert next(net, "a.example", now) == "2001:db8::7 192.0.2.7" }
+            assert next(net, "a.example", t + 61 * SECOND) == "ask"
+
+            // On another network there may be another one.
+            learns(net, "a.example", t + 61 * SECOND, [], .Some(.Ok(both.to_vec())), t + 61 * SECOND)
+            std.sync.Shared.with_mutex(net.state, { mut s => s.network = " on 2" })
+            assert next(net, "a.example", t + 62 * SECOND) == "ask"
+            // One that is remembered and doesn't answer is looked up once more, one that came just now isn't.
+            learns(net, "a.example", t + 62 * SECOND, [], .Some(.Ok(both.to_vec())), t + 62 * SECOND)
+            assert net.forget_host("a.example", true, t + 63 * SECOND) && next(net, "a.example", t + 63 * SECOND) == "ask"
+            learns(net, "a.example", t + 63 * SECOND, [], .Some(.Ok(both.to_vec())), t + 64 * SECOND)
+            assert !net.forget_host("a.example", true, t + 63 * SECOND) && !net.forget_host("127.0.0.1", true, t)
+
+            // All who wait hear that there is none, and the next one asks again.
+            assert next(net, "b.example", t) == "ask"
+            learns(net, "b.example", t, [], .Some(.Err(.Failed("no"))), t)
+            assert next(net, "b.example", t) == "no" && next(net, "b.example", t + SECOND) == "ask"
+            // Some name servers give an error for IPv6.
+            let _ = (next(net, "c.example", t), next(net, "c.example", t + 50 * ms))
+            learns(net, "c.example", t, ["192.0.2.8"], .None, t + 60 * ms)
+            learns(net, "c.example", t, [], .Some(.Err(.Failed("no"))), t + 70 * ms)
+            assert next(net, "c.example", t + 80 * ms) == "192.0.2.8"
+            // It has none for IPv4.
+            let _ = (next(net, "d.example", t), next(net, "d.example", t + 50 * ms))
+            learns(net, "d.example", t, [], .None, t + 60 * ms)
+            assert next(net, "d.example", t + 80 * ms) == "wait"
+            for i in 0..MOST_NAMES + 100 { let _ = next(net, "h$i.example", t) }
+            assert std.sync.Shared.with_mutex(net.state, { mut s => s.names.len() }) <= MOST_NAMES
+        }
+    }
+}
+
+test "only so many questions are with the system at once, and those for IPv4 alone don't wait for the others" {
+    provide { std.sys.Host, std.os.Libc, hemo.Win32, Names, std.tasks.PoolTasks } {
+        assert online { net, mut l, site, seen =>
+            let (first, second) = std.sync.Shared.with_mutex(net.state, { mut s =>
+                for i in 0..60u64 { s.jobs.push_linear(Job { key: 1_000_000_000 + i, tab: 0, id: 0, work: .None, host: "", asks: .Some(i % 3 == 0), lasting: true, size: 0 }) }
+                (s.choose(), s.choose())
+            })
+            assert first.len() == 2 * MOST_ASKED && first.count({ k => k % 3 == 1 }) == MOST_ASKED && second.is_empty()
+            // Whoever waited for long asks on the thread that they have. The system knows this one without a name server.
+            let (key, begun) = (std.sync.next_unique_id(), std.sys.Clock.now())
+            std.sync.Shared.with_mutex(net.state, { mut s => s.jobs.push_linear(Job { key, tab: 1, id: 0, work: .None, host: "", lasting: false, started: true, size: 0 }) })
+            let h = Hand { key, tab: 1, id: 0, poll: std.sys.Poll.open() ?? std.sys.test_poller() }
+            let found = try net.find_host(mut h, "127.1", begun + 20 * SECOND)
+            assert found is .Ok(x) && x.0 == ["127.0.0.1"] && std.sys.Clock.now() - begun < 10 * SECOND
+            assert (try net.find_host(mut h, "a".repeat(256), begun + 20 * SECOND)).is_err()
+            std.sys.Poll.close(mut h.poll) ?? ()
+            std.sync.Shared.with_mutex(net.state, { mut s =>
+                s.end(key)
+                for i in 0..60u64 { s.end(1_000_000_000 + i) }
+            })
+        }
+    }
+}
+
+test "a remembered address is used, but not by a page that may not go there" {
+    provide { std.sys.Host, std.os.Libc, hemo.Win32, Names, std.tasks.PoolTasks } {
+        assert online { net, mut l, site, seen =>
+            let port = at("$site/").port ?? 0
+            let now = std.sys.Clock.now()
+            for host in ["one.home.arpa", "two.home.arpa"] {
+                assert next(net, host, now) == "ask"
+                learns(net, host, now, [], .Some(.Ok(["127.0.0.1"])), now)
+            }
+            assert open(net, mut l, 1, "http://one.home.arpa:$port/").body == "ok"
+            let before = count(seen)
+            net.set_document(net.key(1) ?? 0, Document.of(at("http://far.example/"), .Public))
+            assert ask(net, mut l, page.Request { mode: .NoCors, purpose: .Image, ..request(5, "http://two.home.arpa:$port/") }).failed == "Could not connect to two.home.arpa:$port: it is on this computer, and pages from the internet may not go there"
+            assert count(seen) == before
+        }
+    }
+}
+
+test "somebody asks for IPv4 alone, and is no trouble when nobody waits any more" {
+    provide { std.sys.Host, std.os.Libc, hemo.Win32, Names, std.tasks.PoolTasks } {
+        assert ask_four("localhost") == ["127.0.0.1"] && ask_four("a\0b").is_empty()
+        for gone in [true, false] {
+            let line = aside()?
+            let _ = std.os.send(line, std.bytes.of_str("localhost\n").view_of()) ?? 0
+            if !gone {
+                let _ = try std.os.fcntl_nonblocking(line.borrow().raw_fd(), false)
+                let said = Vec.zeroed_u8(64)
+                let count = std.os.recv(line, mut said) ?? 0
+                assert std.text.from_utf8_lossy(said[..count]) == "127.0.0.1\n"
+            }
+            std.os.close_quiet(move line)
+            std.tasks.sleep(std.time.millis(50)) ?? ()
+        }
+    }
+}

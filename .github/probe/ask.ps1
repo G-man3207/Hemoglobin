@@ -1,5 +1,5 @@
 # Issue 44: a film as YouTube sends it (old/ has those of probe-tubefilms) makes all of Windows sluggish on an older laptop. How much of the processor does it take, by process, how many pictures get lost, and how long do OTHER programs wait meanwhile?
-$env:ONLY = '0.6.6,0.6.7,next,edge@glow/vp9-60,glow/vp9-30@2,0'
+$env:ONLY = '0.6.6,0.6.7,next,edge@h264-60,vp9-60,av1-60@2'
 # On all four processors, and with one or two of them taken away. WHO (in ONLY, before @): next, 0.6.6 or any other release, next-normal (its pages have the usual rank), next-mend (only what unpacks has it), edge; then the films (glow/vp9-60: on YouTube's page as glow.html has it, dark/vp9-60: that without the glow, glow/none: without a film), and how many processors are taken away, or b8: a program with 8 busy threads and the usual rank beside it: 'next,edge@av1-60,vp9-60@0,2,b8'.
 mkdir out -Force | Out-Null
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms

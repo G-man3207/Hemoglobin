@@ -1,43 +1,40 @@
-# ONLY='folder,script old,next 10': the ways, who, and how many times.
-# Does the window come to the front when somebody starts the browser? Typed in a terminal, by `start` there, by Enter in a folder, by Win+R, and by a script in the background while a terminal is in front: ours of old/ and next/, and Edge.
-mkdir out, old1, next1 -Force | Out-Null; Add-Type -AssemblyName System.Drawing, System.Windows.Forms; Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms; [Hands]::Sharp()
-Add-Type @'
-using System; using System.Collections.Generic; using System.Runtime.InteropServices; using System.Text; using System.Threading;
-public static class Front {
-  [DllImport("user32")] static extern IntPtr GetForegroundWindow(); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr w, StringBuilder t, int n); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr w, StringBuilder t, int n);
-  delegate bool Each(IntPtr w, IntPtr m); [DllImport("user32")] static extern bool EnumWindows(Each f, IntPtr m); [DllImport("user32")] static extern bool IsWindowVisible(IntPtr w); [DllImport("user32")] static extern bool SetWindowPos(IntPtr w, IntPtr after, int x, int y, int a, int b, uint how); [DllImport("user32")] static extern bool SetCursorPos(int x, int y);
-  [DllImport("user32")] static extern void mouse_event(uint f, int x, int y, int d, IntPtr m); [DllImport("user32")] static extern void keybd_event(byte k, byte s, uint f, IntPtr m); [DllImport("user32")] static extern bool PostMessageW(IntPtr w, uint m, IntPtr a, IntPtr b); [DllImport("user32")] static extern bool GetWindowRect(IntPtr w, int[] r);
-  [StructLayout(LayoutKind.Sequential)] struct Input { public int kind, gap; public short vk, scan; public int flags, time, gap2; public IntPtr more; public long pad; } [DllImport("user32")] static extern uint SendInput(uint n, Input[] i, int size);
-  public static string Name(IntPtr w) { var k = new StringBuilder(200); GetClassNameW(w, k, 200); var t = new StringBuilder(400); GetWindowTextW(w, t, 400); return k + " '" + t + "'"; }
-  public static string Now() { var w = GetForegroundWindow(); return w == IntPtr.Zero ? "nothing" : Name(w); }
-  public static List<string> All() { var o = new List<string>(); EnumWindows((w, m) => { if (IsWindowVisible(w)) o.Add(Name(w)); return true; }, IntPtr.Zero); return o; }
-  public static IntPtr Find(string part) { IntPtr f = IntPtr.Zero; EnumWindows((w, m) => { if (f == IntPtr.Zero && IsWindowVisible(w) && Name(w).Contains(part)) f = w; return true; }, IntPtr.Zero); return f; }
-  /// A click on its bar, after it was put above all others, as somebody would.
-  public static string Click(IntPtr w) { SetWindowPos(w, (IntPtr)(-1), 150, 120, 760, 420, 0x10); Thread.Sleep(300); SetCursorPos(150 + 420, 120 + 300); mouse_event(2, 0, 0, 0, IntPtr.Zero); Thread.Sleep(60); mouse_event(4, 0, 0, 0, IntPtr.Zero); Thread.Sleep(400); SetWindowPos(w, (IntPtr)(-2), 0, 0, 0, 0, 0x13); Thread.Sleep(300); return Now(); }
-  public static void Type(string s) { foreach (var c in s) foreach (var up in new[] { 0, 2 }) { var i = new Input { kind = 1, vk = 0, scan = (short)c, flags = 4 | up }; SendInput(1, new[] { i }, Marshal.SizeOf(typeof(Input))); Thread.Sleep(4); } }
-  public static void Key(byte k, byte with) { if (with != 0) keybd_event(with, 0, 0, IntPtr.Zero); keybd_event(k, 0, 0, IntPtr.Zero); Thread.Sleep(40); keybd_event(k, 0, 2, IntPtr.Zero); if (with != 0) keybd_event(with, 0, 2, IntPtr.Zero); Thread.Sleep(150); }
-  public static void Close(IntPtr w) { PostMessageW(w, 0x10, IntPtr.Zero, IntPtr.Zero); }
-}
-'@
-"$((Get-CimInstance Win32_OperatingSystem).Caption)"; "at first in front: $([Front]::Now())"
-foreach ($x in 'old', 'next') { $zip = Get-ChildItem $x -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if ($zip) { & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C "${x}1" hemo.exe; $p = [IO.File]::ReadAllBytes("$PWD\${x}1\hemo.exe"); $p[[BitConverter]::ToInt32($p, 60) + 92] = 2; [IO.File]::WriteAllBytes("$PWD\${x}1\Hemoglobin.exe", $p) } }
-$who = [ordered]@{ old = "$PWD\old1\hemo.exe"; next = "$PWD\next1\hemo.exe"; oldmenu = "$PWD\old1\Hemoglobin.exe"; nextmenu = "$PWD\next1\Hemoglobin.exe"; asked = "$PWD\next1\hemo.exe"; edge = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe" }; $kinds = @{ old = 'Hemoglobin '''; next = 'Hemoglobin '''; oldmenu = 'Hemoglobin '''; nextmenu = 'Hemoglobin '''; asked = 'Hemoglobin '''; edge = 'Chrome_WidgetWin_1 ''' }
-$page = "data:text/html,<title>here</title>"
-function gone { Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Get-Process cmd -ErrorAction SilentlyContinue | Where-Object { $_.Id -in $script:mine } | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep 1; foreach ($t in 'CabinetWClass', 'ownterm') { $w = [Front]::Find($t); if ($w -ne [IntPtr]::Zero) { [Front]::Close($w) } }; Start-Sleep 1 }
-function terminal { $p = Start-Process cmd.exe "/k title ownterm" -PassThru; $script:mine += $p.Id; foreach ($i in 1..40) { Start-Sleep -Milliseconds 250; $w = [Front]::Find('ownterm'); if ($w -ne [IntPtr]::Zero) { break } }; Start-Sleep 1; [Front]::Click($w) }
-$script:mine = @()
-# Each folder once before, as the first look into one takes Explorer a while.
-$script:mine = @(); foreach ($exe in $who.old, $who.next, $who.edge) { Start-Process explorer.exe "/select,`"$exe`""; Start-Sleep 8; gone }
-$ways, $whos, $times = if ($env:ONLY) { $env:ONLY -split ' ' } else { 'typed,start,folder,run,script,folder', 'old,next,oldmenu,nextmenu,asked,edge', 1 }; $sum = @{}
-foreach ($time in 1..$times) { foreach ($way in $ways -split ',') { "=== $way"
-  foreach ($x in $whos -split ',') { if ($x -eq 'asked' -and $way -ne 'script') { continue }; $env:HEMO_AGAIN = if ($x -eq 'asked') { '1' } else { $null }; $exe = $who[$x]; $url = if ($x -eq 'edge') { '--no-first-run about:blank' } else { '' }; gone; $before = ''
-    switch ($way) {
-      'typed' { $before = terminal; [Front]::Type("`"$exe`" $url"); [Front]::Key(13, 0) }
-      'start' { $before = terminal; [Front]::Type("start `"`" `"$exe`" $url"); [Front]::Key(13, 0) }
-      'folder' { Start-Process explorer.exe "/select,`"$exe`""; Start-Sleep 4; $before = [Front]::Now(); [Front]::Key(13, 0) }
-      'run' { [Front]::Key(0x52, 0x5B); Start-Sleep 2; $before = [Front]::Now(); [Front]::Type("`"$exe`" $url"); Start-Sleep -Milliseconds 300; [Front]::Key(13, 0) }
-      'script' { $before = terminal; Start-Process $exe $(if ($url) { $url } else { 'about:blank' }) } }
-    $came = 0; $first = ''; $seen = @(); $clock = [Diagnostics.Stopwatch]::StartNew(); while ($clock.ElapsedMilliseconds -lt $(if ($times -gt 1) { 3500 } else { 6000 })) { Start-Sleep -Milliseconds 10; $i = [int]($clock.ElapsedMilliseconds / 10) / 10; if (-not $came -and [Front]::Find($kinds[$x]) -ne [IntPtr]::Zero) { $came = $i * 100 }; $now = [Front]::Now(); $k = ($now -split "'")[0].Trim() + $(if ($now -match 'ownterm') { ' (ours)' }); if (-not $seen -or $seen[-1] -notlike "* $k") { $seen += "$($clock.ElapsedMilliseconds) $k" }; if (-not $first -and $now.StartsWith($kinds[$x].Trim("'").Trim())) { $first = $i * 100 } }
-    "  $x`: $(if ($first) { "IN FRONT after some $first ms" } elseif ($came) { 'BEHIND' } else { 'no window' }), at the end in front: $([Front]::Now()) (before: $before) | $($seen -join ', ')"; $sum["$way $x"] += "$(if ([Front]::Now().StartsWith($kinds[$x].Trim("'").Trim())) { 'F' } else { '-' })"; [Hands]::Shot("$PWD\out\$way-$x-$time.png") } } }
-"### in front at the end (F), or not (-):"; $sum.Keys | Sort-Object | ForEach-Object { "### $_`: $($sum[$_])" }
-gone; exit 0
+# A program that came by the browser: does Windows know that it is from the web, and does it ask before that runs, wherever the downloads lie: in the usual folder, at the top of a disk,
+# in a folder of the network, and on a stick with FAT, which has no room for such a mark? A small program, and one of 6 MB, which goes another way in ours. OLD: another build beside.
+mkdir out -Force | Out-Null
+Add-Type -AssemblyName System.Drawing, System.Windows.Forms, UIAutomationClient, UIAutomationTypes
+Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
+Add-Type @"
+using System; using System.Collections.Generic; using System.Runtime.InteropServices; using System.Text;
+public static class C { delegate bool Each(IntPtr w, IntPtr m); [DllImport("user32")] static extern bool EnumWindows(Each f, IntPtr m); [DllImport("user32")] static extern bool IsWindowVisible(IntPtr w); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr w, StringBuilder t, int n); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr w, StringBuilder t, int n);
+  public static string All() { var o = new List<string>(); EnumWindows((w, m) => { if (IsWindowVisible(w)) { var k = new StringBuilder(200); GetClassNameW(w, k, 200); var t = new StringBuilder(200); GetWindowTextW(w, t, 200); if (t.Length > 0) o.Add(k + " '" + t + "'"); } return true; }, IntPtr.Zero); return string.Join(" | ", o); }
+  [DllImport("user32")] static extern uint GetWindowThreadProcessId(IntPtr w, out int id);
+  /// Whose window it is in which Windows asks.
+  public static string Of() { string said = ""; EnumWindows((w, m) => { var t = new StringBuilder(200); GetWindowTextW(w, t, 200); if (IsWindowVisible(w) && (t.ToString() == "Window Dialog" || t.ToString().StartsWith("Open File"))) { int id; GetWindowThreadProcessId(w, out id); said += System.Diagnostics.Process.GetProcessById(id).ProcessName + " "; } return true; }, IntPtr.Zero); return said; } }
+"@
+[Hands]::Sharp(); $site = "$PWD\.github\probe\site"; mkdir $site -Force | Out-Null; Get-Process WWAHost, CloudExperienceHost*, UserOOBEBroker -ErrorAction SilentlyContinue | Stop-Process -Force
+'public static class T { public static void Main() { System.IO.File.AppendAllText(@"C:\Users\Public\ran.txt", System.Reflection.Assembly.GetExecutingAssembly().Location + "\r\n"); } }' | Set-Content T.cs -Encoding ascii
+& C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe "/out:$site\small.exe" T.cs
+$bytes = [IO.File]::ReadAllBytes("$site\small.exe"); $more = New-Object byte[] 6000000; (New-Object Random 7).NextBytes($more); [IO.File]::WriteAllBytes("$site\large.exe", $bytes + $more)
+'<title>Programs</title><style>a{position:fixed;left:0;width:100%;height:40%;font:40px sans-serif;background:#cde}</style><a href=small.exe style=top:0>small</a><a href=large.exe style=top:50%>large</a>' | Set-Content "$site\index.html"
+$server = Start-Process python "-m http.server 8765 --bind 127.0.0.1 --directory `"$site`"" -PassThru -WindowStyle Hidden; Start-Sleep 2
+function disk($letter, $kind) { "create vdisk file=C:\$letter.vhd maximum=300 type=expandable`nselect vdisk file=C:\$letter.vhd`nattach vdisk`ncreate partition primary`nformat fs=$kind quick label=$letter`nassign letter=$letter" | Set-Content dp.txt -Encoding ascii; $null = diskpart /s dp.txt; "disk ${letter}: $((Get-Volume -DriveLetter $letter -ErrorAction SilentlyContinue).FileSystem)" }
+disk V ntfs; disk W fat32; mkdir C:\team -Force | Out-Null; $null = New-SmbShare -Name team -Path C:\team -FullAccess (New-Object Security.Principal.SecurityIdentifier 'S-1-1-0').Translate([Security.Principal.NTAccount]).Value
+$key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders'; $name = '{374DE290-123F-4565-9164-39C4925E467B}'; $usual = (Get-Item $key).GetValue($name, '', 'DoNotExpandEnvironmentNames'); "downloads lie in $usual"
+function tries($path) {
+  Remove-Item C:\Users\Public\ran.txt -ErrorAction SilentlyContinue; $before = [C]::All() -split ' \| '; Start-Process explorer "`"$path`""; foreach ($i in 1..40) { Start-Sleep -Milliseconds 200; if (Test-Path C:\Users\Public\ran.txt) { break } }
+  $new = @([C]::All() -split ' \| ' | Where-Object { $before -notcontains $_ }) -join ' | '; $ran = Test-Path C:\Users\Public\ran.txt; [Hands]::Shot("$PWD\out\$($script:n)-asks.png"); $script:n++
+  # The question goes as if somebody said no to it, or with the Explorer that shows it.
+  $of = [C]::Of(); if ($of) { $A = [System.Windows.Automation.AutomationElement]; foreach ($w in $A::RootElement.FindAll('Children', [System.Windows.Automation.Condition]::TrueCondition)) { if ($w.Current.Name -match '^(Window Dialog|Open File)') { foreach ($e in $w.FindAll('Descendants', [System.Windows.Automation.Condition]::TrueCondition)) { if ($e.Current.Name -match "^(Don.t run|Cancel)$") { $of += "'$($e.Current.Name)' "; try { $e.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() } catch { } } } } }; Start-Sleep 1; if ([C]::Of()) { $of += '(ended by force) '; Get-Process explorer | Stop-Process -Force; Start-Sleep 4 } }
+  "$(if ($ran) { 'RAN at once' } else { 'did not run' })$(if ($new) { ", Windows asks: $new, by $of" })" }
+$n = 0; Copy-Item "$site\small.exe" C:\Users\Public\plain.exe; "without a mark: $(tries 'C:\Users\Public\plain.exe')"; Copy-Item "$site\small.exe" C:\Users\Public\marked.exe; Set-Content C:\Users\Public\marked.exe -Stream Zone.Identifier "[ZoneTransfer]`r`nZoneId=3"; "with a mark by hand: $(tries 'C:\Users\Public\marked.exe')"
+foreach ($build in 'next', 'old') {
+  $zip = Get-ChildItem $build -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if (!$zip) { continue }; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; "=== $build $(.\hemo.exe --version); $((Get-CimInstance Win32_OperatingSystem).Caption)"
+  foreach ($place in $usual, 'V:\', 'V:\in a folder', "\\$env:COMPUTERNAME\team", 'W:\') {
+    $whole = [Environment]::ExpandEnvironmentVariables($place); mkdir $whole -Force -ErrorAction SilentlyContinue | Out-Null; Get-ChildItem $whole -Filter *.exe* | Remove-Item -Force; Set-ItemProperty $key $name $place -Type ExpandString
+    $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\mark-$(Get-Random)"; mkdir $env:LOCALAPPDATA | Out-Null; Start-Process .\hemo.exe 'http://127.0.0.1:8765/'; $env:LOCALAPPDATA = $was
+    foreach ($i in 1..100) { Start-Sleep -Milliseconds 200; if ((Get-Process hemo -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -match 'Programs' })) { break } }; Start-Sleep 2; [Hands]::Restore()
+    foreach ($x in @('small.exe', 300), @('large.exe', 450)) { [Hands]::Do(@('click', 500, $x[1])); foreach ($i in 1..50) { Start-Sleep -Milliseconds 200; if (Test-Path -LiteralPath "$whole\$($x[0])") { break } }; Start-Sleep 1 }; $script:m++; [Hands]::Shot("$PWD\out\place-$m.png"); "  ${whole}: $([Hands]::Title()), in front: $([Hands]::Front())"
+    foreach ($f in Get-ChildItem $whole -Filter *.exe*) { $mark = (Get-Content -LiteralPath $f.FullName -Stream Zone.Identifier -ErrorAction SilentlyContinue) -join ' '; $same = (Get-FileHash -LiteralPath $f.FullName).Hash -eq (Get-FileHash "$site\$($f.Name)").Hash; "    $($f.Name) $($f.Length) $(if ($same) { 'whole' } else { 'NOT THE SAME' }), mark: $(if ($mark) { $mark } else { 'none' })" }
+    Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1
+    foreach ($f in 'small.exe', 'large.exe') { if (Test-Path "$whole\$f") { "    ${f}: $(tries "$whole\$f")" } } } }
+Set-ItemProperty $key $name $usual -Type ExpandString; Stop-Process $server -Force; exit 0

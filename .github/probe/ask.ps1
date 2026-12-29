@@ -1,5 +1,5 @@
 # Where the milliseconds go between a key (a click, a turn of the wheel) and the changed pixels: every hop from thread to thread, by the switches of threads that xperf notes, for the build in old/ (one), in next/ (two) and Edge.
-$env:ONLY = 'x 1920x1080@280 key ?rich'
+$env:ONLY = 'x 1920x1080@280 key ?doc'
 # ONLY='x 1920x1080@280 key,wheel ?long': the screens, which pretend (Windows 2022), what is done, and the page (?long, ?rich, ?work). felt.c does it and says when it was seen; hops.py puts the hops of all times over each other.
 $s = Get-Content .github\probe\roll.ps1 -Raw; $rates = (($env:ONLY -split ' ')[1] -split ',' | ForEach-Object { "<g_refresh_rate>$(($_ -split '@')[1])</g_refresh_rate>" } | Sort-Object -Unique) -join ''
 $s = $s.Replace('Set-Content C:\Virtual', '$xml = $xml.Replace("</global>", "$rates</global>"); Set-Content C:\Virtual'); Invoke-Expression $s.Substring(0, $s.IndexOf('foreach ($size in $sizes) {'))

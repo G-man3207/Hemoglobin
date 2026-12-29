@@ -11,6 +11,7 @@ import argparse
 import lzma
 import pathlib
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -56,13 +57,17 @@ def main():
                 return ''
 
         # Most of what is learnt comes from here. On a machine with too much to do it can take longer, and half of it makes a bad profile. So it has to say itself
-        # that it is through: a page that doesn't come, or that ends on the way, is no failure for the browser.
+        # that it is through.
         said = train(SPEEDOMETER, 'then', 'wait', 'script=benchmarkClient._hasResults', '1750000', 'then', 'eval', "'It went ' + benchmarkClient._measuredValuesList.length + ' rounds'", seconds=1800)
         if 'It went 4 rounds' not in said:
             sys.exit(f'Speedometer has no result, and a profile without it is worse than the last one: {said[-600:]}')
         for site in WEBSITES:
             train(f'https://{site}', *'then wait 4000 then scroll down then scroll down then screenshot'.split(), f'{folder}/page.png', seconds=60)
         subprocess.run([merge, 'merge', '-sparse', '-o', f'{folder}/profile', *counts.glob('*.profraw')], check=True)
+        # Once the page of Speedometer ended without writing down what it had counted, and releases with that profile were 5 % slower.
+        said = subprocess.run([merge, 'show', f'{folder}/profile'], stdout=subprocess.PIPE, check=True).stdout.decode()
+        if int(re.search(r'Maximum internal block count: (\d+)', said)[1]) < 700_000_000:
+            sys.exit(f'What Speedometer did is not in the profile: {said}')
         out.write_bytes(lzma.compress(pathlib.Path(folder, 'profile').read_bytes(), preset=9))
     print(f'{out}: {out.stat().st_size / 1e6:.1f} MB')
 

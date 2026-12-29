@@ -1,5 +1,5 @@
 # Issue #46, "pages take about 6 seconds to load" on a laptop with Windows 10: how long does somebody wait at home, where Microsoft Defender watches everything live, which it does not on GitHub's machines? The public version as the website's line installs it, and Edge: a start, a page, the same again, another website, a new tab. ONLY='defender' (off, on, on with two processors), ONLY='wpad' (also where nobody answers Windows' search for a proxy), ONLY='where' (the lead's lines for the person who reported it, pasted into PowerShell).
-$env:ONLY = 'slow 2250'
+$env:ONLY = 'slow 10000'
 $ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null; $ProgressPreference = 'SilentlyContinue'; Add-Type -AssemblyName System.Drawing, System.Windows.Forms; Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms; Add-Type -Path .github\probe\eye.cs -ReferencedAssemblies System.Drawing, System.Core; [Hands]::Sharp()
 $os = Get-CimInstance Win32_OperatingSystem; "$($os.Caption) $($os.BuildNumber), $((Get-CimInstance Win32_Processor | Select-Object -First 1).Name), $env:NUMBER_OF_PROCESSORS processors; the screen: $([Eye]::Screen(1600, 900))"
 $clock = [Diagnostics.Stopwatch]::StartNew(); $what = if ($env:ONLY) { $env:ONLY } else { 'defender' }

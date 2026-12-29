@@ -1,5 +1,5 @@
 # The very first start of a version on a computer that has not read its fonts yet: when the window comes, when the list of all fonts is there, and how much everything read from the disk until then. One value a machine: ONLY=old or ONLY=next (old/ and next/ of win-probe.sh) says whose. The other one goes second, from memory.
-$env:ONLY = 'next'
+$env:ONLY = 'old'
 mkdir out -Force | Out-Null; Add-Type -AssemblyName System.Drawing, System.Windows.Forms; Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
 foreach ($x in 'old', 'next') { $zip = Get-ChildItem $x -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; mkdir "p-$x" -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C "p-$x" hemo.exe }
 function disk { $d = Get-CimInstance Win32_PerfRawData_PerfDisk_PhysicalDisk -Filter "Name='_Total'"; @($d.DiskReadBytesPersec, $d.DiskReadsPersec) }

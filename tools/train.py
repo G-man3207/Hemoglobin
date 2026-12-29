@@ -1,17 +1,14 @@
 #!/usr/bin/env python3
 """Makes the profile that tools/pack.py builds releases with: how often each part of the program runs while it goes through Speedometer and some
-websites. With that, clang keeps what runs all the time close together and in registers, which takes a tenth or more off the work. On Linux it also
-makes a list of all functions that ran, there and when a window starts.
+websites. With that, clang keeps what runs all the time close together and in registers, which takes a tenth or more off the work.
 
     tools/train.py [FOLDER]
 
-Needs blood, clang, llvm-profdata of the same version, the network, and on Linux a desktop: `xvfb-run tools/train.py` where there is none. A function that
-changed later is built as if there were no profile, so a new one is worth it only now and then, and a compiler of another version may not know what to do
-with it.
+Needs blood, clang, llvm-profdata of the same version, and the network. A function that changed later is built as if there were no profile, so a
+new one is worth it only now and then, and a compiler of another version may not know what to do with it.
 """
 import argparse
 import lzma
-import os
 import pathlib
 import platform
 import re
@@ -19,7 +16,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 
 HERE = pathlib.Path(__file__).resolve().parent.parent
 # A page that is locked in can't write down what it counted, nor one that is stopped before its end, nor a browser that leaves at once. So these
@@ -43,8 +39,6 @@ def main():
     options.add_argument('folder', nargs='?', default='.')
     out = pathlib.Path(options.parse_args().folder).resolve() / f'hemo-{platform.system()}-{platform.machine()}.profdata.xz'.lower()
     out.parent.mkdir(parents=True, exist_ok=True)
-    if platform.system() == 'Linux' and not (os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY')):
-        sys.exit('There is no desktop for a window: xvfb-run tools/train.py')
     beside = pathlib.Path(shutil.which('clang')).resolve().parent / 'llvm-profdata'
     merge = beside if beside.exists() else shutil.which('llvm-profdata') or sys.exit(f'There is no llvm-profdata, neither {beside} nor in the PATH')
     with tempfile.TemporaryDirectory() as folder:
@@ -56,7 +50,6 @@ def main():
                 sys.exit(f'{name} no longer has {old.strip()} once: change tools/train.py as well')
             (source / name).write_text(text.replace(old, new))
         subprocess.run(['blood', 'build', 'hemo.main', '--lto', 'thin', '--pgo', f'generate={counts}', '-o', hemo], check=True, cwd=source)
-        names = in_window(hemo, counts, merge) if platform.system() == 'Linux' else []
 
         def train(url, *then, seconds):
             """Answers what the browser said"""
@@ -79,38 +72,7 @@ def main():
         if int(re.search(r'Maximum internal block count: (\d+)', said)[1]) < 700_000_000:
             sys.exit(f'What Speedometer did is not in the profile: {said}')
         out.write_bytes(lzma.compress(pathlib.Path(folder, 'profile').read_bytes(), preset=9))
-        if platform.system() == 'Linux':
-            order = ''.join(f'{name}\n' for name in sorted({*names, *ran(merge, f'{folder}/profile')}))
-            out.with_name(out.name.replace('.profdata.', '.order.')).write_bytes(lzma.compress(order.encode(), preset=9))
     print(f'{out}: {out.stat().st_size / 1e6:.1f} MB')
-
-
-def ran(merge, profile):
-    """The functions that a profile has."""
-    said = subprocess.run([merge, 'show', '--all-functions', profile], stdout=subprocess.PIPE, check=True).stdout.decode()
-    return [name.split(';')[-1] for name in re.findall(r'^  (\S.*):$', said, re.M)]
-
-
-def in_window(hemo, counts, merge):
-    """The functions that a start with a window runs, which the websites go without. Their counts stay out of the profile, or clang would make them small,
-    as if they ran seldom."""
-    window = subprocess.Popen([hemo, '--session', 'window', f'https://{WEBSITES[0]}'])
-    time.sleep(20)
-    # Whoever asks a browser that isn't there gets one without a window.
-    if window.poll() is not None:
-        sys.exit('The window did not come')
-    for step in 'scroll down', 'scroll down', 'quit':
-        subprocess.run([hemo, '--session', 'window', *step.split()], check=True, timeout=90)
-    window.wait(60)
-    time.sleep(3)
-    files = list(counts.glob('*.profraw'))
-    subprocess.run([merge, 'merge', '-sparse', '-o', counts / 'window', *files], check=True)
-    names = ran(merge, counts / 'window')
-    if not any('hemo.ui.Shell' in name for name in names):
-        sys.exit('The browser ended without writing down what it ran')
-    for file in files:
-        file.unlink()
-    return names
 
 
 main()

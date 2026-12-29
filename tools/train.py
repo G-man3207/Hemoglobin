@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """Makes the profile that tools/pack.py builds releases with: how often each part of the program runs while it goes through Speedometer and some
-websites. With that, clang keeps what runs all the time close together and in registers, which takes a tenth or more off the work.
+websites. With that, clang keeps what runs all the time close together and in registers, which takes a tenth or more off the work. On Linux it also
+makes a list of all functions that ran, there and when a window starts.
 
     tools/train.py [FOLDER]
 
-Needs blood, clang, llvm-profdata of the same version, and the network. A function that changed later is built as if there were no profile, so a
-new one is worth it only now and then, and a compiler of another version may not know what to do with it.
+Needs blood, clang, llvm-profdata of the same version, the network, and on Linux a desktop: `xvfb-run tools/train.py` where there is none. A function that
+changed later is built as if there were no profile, so a new one is worth it only now and then, and a compiler of another version may not know what to do
+with it.
 """
 import argparse
 import lzma
+import os
 import pathlib
 import platform
 import re
@@ -16,16 +19,17 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 HERE = pathlib.Path(__file__).resolve().parent.parent
 # A page that is locked in can't write down what it counted, nor one that is stopped before its end, nor a browser that leaves at once. So these
 # builds, in a copy of the source that goes away again, do none of that, and a page ends because its socket is closed. Nothing in the program itself
 # can turn that off.
 CHANGES = [
-    ('child.blood', '(try lock_in(has_trays)) is .Err(e)', 'Result<(), std.os.Errno>.Ok(()) is .Err(e)'),
-    ('process.blood', '    let _ = std.sys.ProcSys.kill(c.pid, 9)\n', ''),
-    ('process.blood', '    let _ = c.end()\n    std.sys.close_raw(c.fd)\n', '    std.sys.close_raw(c.fd)\n    let _ = c.end()\n'),
-    ('browser.blood', '                if ends_all { std.sys.ProcSys._exit(0) }\n', ''),
+    ('processes/child.blood', '(try lock_in(has_trays)) is .Err(e)', 'Result<(), std.os.Errno>.Ok(()) is .Err(e)'),
+    ('processes/process.blood', '    let _ = std.sys.ProcSys.kill(c.pid, 9)\n', ''),
+    ('processes/process.blood', '    let _ = c.end()\n    std.sys.close_raw(c.fd)\n', '    std.sys.close_raw(c.fd)\n    let _ = c.end()\n'),
+    ('browser/browser.blood', '                if ends_all { std.sys.ProcSys._exit(0) }\n', ''),
 ]
 SPEEDOMETER = 'https://browserbench.org/Speedometer3.1/?iterationCount=4&startAutomatically'
 WEBSITES = '''en.wikipedia.org/wiki/Blood github.com/nodejs/node www.bbc.com www.theguardian.com www.youtube.com
@@ -33,12 +37,18 @@ developer.mozilla.org/en-US/docs/Web/HTML www.apple.com www.cnn.com www.microsof
 www.aftonbladet.se techcrunch.com www.theverge.com react.dev/learn vuejs.org tailwindcss.com stripe.com www.notion.com www.spiegel.de
 store.steampowered.com docs.python.org/3/library/functions.html'''.split()
 
+# These paint and unpack all the time beside a page, some of it more often than anything else runs. What they counted is divided by so much, or clang
+# would take what scripts, styles and layout do for something that hardly happens, and make it small instead of quick.
+LESS = {'engine_gl': 20, 'engine_media': 5, 'engine_wasm': 5}
+
 
 def main():
     options = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     options.add_argument('folder', nargs='?', default='.')
     out = pathlib.Path(options.parse_args().folder).resolve() / f'hemo-{platform.system()}-{platform.machine()}.profdata.xz'.lower()
     out.parent.mkdir(parents=True, exist_ok=True)
+    if platform.system() == 'Linux' and not (os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY')):
+        sys.exit('There is no desktop for a window: xvfb-run tools/train.py')
     beside = pathlib.Path(shutil.which('clang')).resolve().parent / 'llvm-profdata'
     merge = beside if beside.exists() else shutil.which('llvm-profdata') or sys.exit(f'There is no llvm-profdata, neither {beside} nor in the PATH')
     with tempfile.TemporaryDirectory() as folder:
@@ -50,6 +60,7 @@ def main():
                 sys.exit(f'{name} no longer has {old.strip()} once: change tools/train.py as well')
             (source / name).write_text(text.replace(old, new))
         subprocess.run(['blood', 'build', 'hemo.main', '--lto', 'thin', '--pgo', f'generate={counts}', '-o', hemo], check=True, cwd=source)
+        names = in_window(hemo, counts, merge) if platform.system() == 'Linux' else []
 
         def train(url, *then, seconds):
             """Answers what the browser said"""
@@ -67,12 +78,60 @@ def main():
         for site in WEBSITES:
             train(f'https://{site}', *'then wait 4000 then scroll down then scroll down then screenshot'.split(), f'{folder}/page.png', seconds=60)
         subprocess.run([merge, 'merge', '-sparse', '-o', f'{folder}/profile', *counts.glob('*.profraw')], check=True)
+        thin(merge, pathlib.Path(folder, 'profile'))
         # Once the page of Speedometer ended without writing down what it had counted, and releases with that profile were 5 % slower.
         said = subprocess.run([merge, 'show', f'{folder}/profile'], stdout=subprocess.PIPE, check=True).stdout.decode()
         if int(re.search(r'Maximum internal block count: (\d+)', said)[1]) < 700_000_000:
             sys.exit(f'What Speedometer did is not in the profile: {said}')
         out.write_bytes(lzma.compress(pathlib.Path(folder, 'profile').read_bytes(), preset=9))
+        if platform.system() == 'Linux':
+            order = ''.join(f'{name}\n' for name in sorted({*names, *ran(merge, f'{folder}/profile')}))
+            out.with_name(out.name.replace('.profdata.', '.order.')).write_bytes(lzma.compress(order.encode(), preset=9))
     print(f'{out}: {out.stat().st_size / 1e6:.1f} MB')
+
+
+def thin(merge, profile):
+    """Divides the counts of `LESS`. What ran once stays something that ran."""
+    text = profile.with_name('text')
+    subprocess.run([merge, 'merge', '--text', '-o', text, profile], check=True)
+    functions = text.read_text(errors='surrogateescape').split('\n\n')
+    for i, function in enumerate(functions):
+        by = next((by for part, by in LESS.items() if f'${part}.' in function.split('# Func Hash:')[0]), 1)
+        less = lambda n: str(max(int(n[0]) // by, min(int(n[0]), 1)))
+        head, line, counts = function.partition('# Counter Values:')
+        # Behind the counts comes what it was called with, and how often: NAME:COUNT.
+        counts, kinds, called = counts.partition('# Num Value Kinds:')
+        functions[i] = head + line + re.sub(r'\d+', less, counts) + kinds + re.sub(r'(?<=:)\d+$', less, called, flags=re.M)
+    text.write_text('\n\n'.join(functions), errors='surrogateescape')
+    subprocess.run([merge, 'merge', '-o', profile, text], check=True)
+
+
+def ran(merge, profile):
+    """The functions that a profile has."""
+    said = subprocess.run([merge, 'show', '--all-functions', profile], stdout=subprocess.PIPE, check=True).stdout.decode()
+    return [name.split(';')[-1] for name in re.findall(r'^  (\S.*):$', said, re.M)]
+
+
+def in_window(hemo, counts, merge):
+    """The functions that a start with a window runs, which the websites go without. Their counts stay out of the profile, or clang would make them small,
+    as if they ran seldom."""
+    window = subprocess.Popen([hemo, '--session', 'window', f'https://{WEBSITES[0]}'])
+    time.sleep(20)
+    # Whoever asks a browser that isn't there gets one without a window.
+    if window.poll() is not None:
+        sys.exit('The window did not come')
+    for step in 'scroll down', 'scroll down', 'quit':
+        subprocess.run([hemo, '--session', 'window', *step.split()], check=True, timeout=90)
+    window.wait(60)
+    time.sleep(3)
+    files = list(counts.glob('*.profraw'))
+    subprocess.run([merge, 'merge', '-sparse', '-o', counts / 'window', *files], check=True)
+    names = ran(merge, counts / 'window')
+    if not any('hemo.ui.Shell' in name for name in names):
+        sys.exit('The browser ended without writing down what it ran')
+    for file in files:
+        file.unlink()
+    return names
 
 
 main()

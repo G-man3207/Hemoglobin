@@ -326,49 +326,47 @@ priv fn widened(op: Op, v: u64) -> u64 {
 @overflow(wrap)
 priv fn place_of(op: Op, w: view js.Word, stack: [u64]) -> u64 { if op is .LoadAt | .StoreAt { w.high().to_u64() } else { stack[b(w)] + c(w) } }
 
-/// Loads or stores in a first memory that other threads may have, too: there, or as always as long as no other has it. Answers false where that takes more: numbers that lie
-/// in several words or pieces, and places that aren't there, or only since somebody else made it longer. `Store.common_access` looks at those.
+/// Loads or stores in a first memory that other threads may have, too: in its `stretch`, or as always as long as no other has it. Answers false where that takes more: numbers
+/// that lie in several words, places that aren't there or lie elsewhere, and those that somebody else has just made. `Store.common_access` looks at them.
 @inline(always)
 @overflow(wrap)
-priv fn common(op: Op, w: view js.Word, words: [std.sync.Atomic<u32>], own: js.Common, mut stack: [u64], mut mem: [u8]) -> bool {
+priv fn common(op: Op, w: view js.Word, stretch: [std.sync.Atomic<u32>], mut stack: [u64], mut mem: [u8]) -> bool {
     let (at, size) = (place_of(op, w, stack), size_at(op))
-    if !has_room(own.size, at, size) {
-        if !has_room(mem.len, at, size) { return false }
-        if is_store(op) { put_bytes(mut mem[..], at, size, stack[a(w)]) } else { stack[a(w)] = widened(op, some_bytes(mem, at, size)) }
+    let (i, shift) = (at / 4, at % 4 * 8)
+    if i < stretch.len {
+        if at % 4 + size <= 4 {
+            if is_store(op) { if size == 4 { stretch[i].store(stack[a(w)].to_u32(), .Relaxed) } else { js.put_part(stretch[i], shift.to_u32(), size, stack[a(w)]) } }
+            else { stack[a(w)] = widened(op, stretch[i].load(.Relaxed).to_u64() >> shift & std.u64.MAX >> 64 - size * 8) }
+            return true
+        }
+        if i + 1 >= stretch.len || (size == 8 || is_store(op)) && (size != 8 || shift != 0) { return false }
+        if is_store(op) { put_halves(stretch, i, stack[a(w)]) } else { stack[a(w)] = widened(op, halves_of(stretch, i) >> shift & std.u64.MAX >> 64 - size * 8) }
         return true
     }
-    if size == 8 {
-        let row = js.common_row(words, own.pieces, at, 8)
-        if row.len != 2 { return false }
-        if is_store(op) { put_halves(row, 0, stack[a(w)]) } else { stack[a(w)] = halves_of(row, 0) }
-        return true
-    }
-    if at % 4 + size > 4 { return false }
-    if !is_store(op) { stack[a(w)] = widened(op, js.load_common(words, own.pieces, at, size)) }
-    else if size == 4 { js.store_common(words, own.pieces, at, 4, stack[a(w)]) }
-    else { js.store_part(words, own.pieces, at, size, stack[a(w)]) }
+    if !has_room(mem.len, at, size) { return false }
+    if is_store(op) { put_bytes(mut mem[..], at, size, stack[a(w)]) } else { stack[a(w)] = widened(op, some_bytes(mem, at, size)) }
     true
 }
 
 /// The same for the 16 bytes of a vector.
 @inline(always)
 @overflow(wrap)
-priv fn common_vector(op: Op, w: view js.Word, words: [std.sync.Atomic<u32>], own: js.Common, mut stack: [u64], mut mem: [u8]) -> bool {
+priv fn common_vector(op: Op, w: view js.Word, stretch: [std.sync.Atomic<u32>], mut stack: [u64], mut mem: [u8]) -> bool {
     let at = stack[b(w)] + c(w)
-    if !has_room(own.size, at, 16) {
-        if !has_room(mem.len, at, 16) { return false }
-        if is_store(op) { std.simd.u32x4.store(value_at(stack, a(w)), mut mem[..], at) } else { put_value(mut stack[..], a(w), std.simd.u32x4.load(mem, at)) }
+    let i = at / 4
+    if i < stretch.len {
+        if i + 3 >= stretch.len || at % 4 != 0 { return false }
+        if is_store(op) {
+            put_halves(stretch, i, stack[a(w)])
+            put_halves(stretch, i + 2, stack[a(w) + 1])
+        } else {
+            stack[a(w)] = halves_of(stretch, i)
+            stack[a(w) + 1] = halves_of(stretch, i + 2)
+        }
         return true
     }
-    let row = js.common_row(words, own.pieces, at, 16)
-    if row.len != 4 { return false }
-    if is_store(op) {
-        put_halves(row, 0, stack[a(w)])
-        put_halves(row, 2, stack[a(w) + 1])
-    } else {
-        stack[a(w)] = halves_of(row, 0)
-        stack[a(w) + 1] = halves_of(row, 2)
-    }
+    if !has_room(mem.len, at, 16) { return false }
+    if is_store(op) { std.simd.u32x4.store(value_at(stack, a(w)), mut mem[..], at) } else { put_value(mut stack[..], a(w), std.simd.u32x4.load(mem, at)) }
     true
 }
 
@@ -577,11 +575,11 @@ priv fn run(mut s: Store, mut vm: js.Vm, commons: Option<view js.Commons>, p: Pr
     let all: [u64] = places.slice_mut(0, STACK + WINDOW)
     let calls: [Frame] = frames.slice_mut(0, MAX_FRAMES)
     let none: Vec<std.sync.Atomic<u32>> = []
-    let words = if commons is .Some(c) { c.all() } else { none.view_of() }
+    let stretch = if commons is .Some(c) { c.stretch(own) } else { none.view_of() }
     let halt: Halt = .Turn
     loop {
         let (at, instance) = (Stand { pc, base, deep: s.deep, fuel: s.fuel }, s.instance.to_u64())
-        let end = run_quick(code, (code.len() - 1).to_u32(), bodies, globals, mut s.globals[..], mut all[..], mut calls[..], mut mem[..], words, own, instance, mut at)
+        let end = run_quick(code, (code.len() - 1).to_u32(), bodies, globals, mut s.globals[..], mut all[..], mut calls[..], mut mem[..], stretch, instance, mut at)
         pc = at.pc
         base = at.base
         s.deep = at.deep
@@ -612,12 +610,12 @@ priv fn quit(mut end: QuickEnd, x: QuickEnd) -> bool {
 /// code, the stack and the memory are.
 @inline(never)
 @overflow(wrap)
-priv fn run_quick(code: [js.Word], last: u32, bodies: [Body], globals: [u32], mut values: [Global], mut all: [u64], mut calls: [Frame], mut mem: [u8], words: [std.sync.Atomic<u32>], own: js.Common, instance: u64, mut at: Stand) -> QuickEnd {
+priv fn run_quick(code: [js.Word], last: u32, bodies: [Body], globals: [u32], mut values: [Global], mut all: [u64], mut calls: [Frame], mut mem: [u8], stretch: [std.sync.Atomic<u32>], instance: u64, mut at: Stand) -> QuickEnd {
     let (pc, base, deep, fuel, end) = (at.pc, at.base, at.deep, at.fuel, QuickEnd.Others)
     loop {
         // The frame of the call at work, and what is behind it. `base` is always below STACK, and here the compiler sees it.
         let from = base & (STACK - 1)
-        if !run_call(code[0..last.to_u64() + 1], last.to_u64(), bodies, globals, mut values[..], mut all[from..from + WINDOW], mut calls[..], mut mem[..], words, own, instance, mut pc, mut base, mut deep, mut fuel, mut end) { break }
+        if !run_call(code[0..last.to_u64() + 1], last.to_u64(), bodies, globals, mut values[..], mut all[from..from + WINDOW], mut calls[..], mut mem[..], stretch, instance, mut pc, mut base, mut deep, mut fuel, mut end) { break }
     }
     at = Stand { pc, base, deep, fuel }
     end
@@ -647,7 +645,7 @@ fn Program.find_product(mut m: Program, body: u64) {
         put_bytes(mut want[..], 24, 8, std.u64.mul_hi(a, c) + a * d + b * c)
         for i in 0..mem.len() { mem[i] = 0 }
         let at = Stand { pc: start, base: 0, deep: MAX_FRAMES, fuel: 2 }
-        let end = run_quick(m.code, (m.code.len() - 1).to_u32(), m.bodies, [], mut values[..], mut all[..], mut calls[..], mut mem[..], nobodys, js.Common {}, 0, mut at)
+        let end = run_quick(m.code, (m.code.len() - 1).to_u32(), m.bodies, [], mut values[..], mut all[..], mut calls[..], mut mem[..], nobodys, 0, mut at)
         if end != .Others || kind_of(m.code[at.pc]) != .Return || mem != want { return }
     }
     m.code[start] = js.Word.of(Op.index(.WideMul))
@@ -693,7 +691,7 @@ priv struct Stand { pc: u64, base: u64, deep: u64, fuel: u64 }
 /// Runs a call until another one goes on. Otherwise the answer is false, and `end` says why.
 @inline(always)
 @overflow(wrap)
-priv fn run_call(code: [js.Word], last: u64, bodies: [Body], globals: [u32], mut values: [Global], mut stack: [u64], mut calls: [Frame], mut mem: [u8], words: [std.sync.Atomic<u32>], own: js.Common, instance: u64, mut pc: u64, mut base: u64, mut deep: u64, mut fuel: u64, mut end: QuickEnd) -> bool {
+priv fn run_call(code: [js.Word], last: u64, bodies: [Body], globals: [u32], mut values: [Global], mut stack: [u64], mut calls: [Frame], mut mem: [u8], stretch: [std.sync.Atomic<u32>], instance: u64, mut pc: u64, mut base: u64, mut deep: u64, mut fuel: u64, mut end: QuickEnd) -> bool {
     loop {
         // Kept in bounds instead of checked, for the code is as long as a power of two: so there is one way from here to the jump, and the compiler copies it behind each instruction. The processor then foresees
         // better where it goes on. In place, so that there is only one of it, and it never goes to a function that isn't inlined: that would keep it in memory.
@@ -1050,20 +1048,20 @@ priv fn run_call(code: [js.Word], last: u64, bodies: [Body], globals: [u32], mut
                 if mem.len < 8 || at > mem.len - 8 { return quit(mut end, .Trapped(.Memory)) }
                 std.bytes.store_u64_le_slice(mut mem[..], at, stack[a(w)])
             }
-            .CommonLoad8U => if !common(.Load8U, w, words, own, mut stack[..], mut mem[..]) { return quit(mut end, .Others) }
-            .CommonLoad8S32 => if !common(.Load8S32, w, words, own, mut stack[..], mut mem[..]) { return quit(mut end, .Others) }
-            .CommonLoad16U => if !common(.Load16U, w, words, own, mut stack[..], mut mem[..]) { return quit(mut end, .Others) }
-            .CommonLoad16S32 => if !common(.Load16S32, w, words, own, mut stack[..], mut mem[..]) { return quit(mut end, .Others) }
-            .CommonLoad32U => if !common(.Load32U, w, words, own, mut stack[..], mut mem[..]) { return quit(mut end, .Others) }
-            .CommonLoad64 => if !common(.Load64, w, words, own, mut stack[..], mut mem[..]) { return quit(mut end, .Others) }
-            .CommonLoadAt => if !common(.LoadAt, w, words, own, mut stack[..], mut mem[..]) { return quit(mut end, .Others) }
-            .CommonStore8 => if !common(.Store8, w, words, own, mut stack[..], mut mem[..]) { return quit(mut end, .Others) }
-            .CommonStore16 => if !common(.Store16, w, words, own, mut stack[..], mut mem[..]) { return quit(mut end, .Others) }
-            .CommonStore32 => if !common(.Store32, w, words, own, mut stack[..], mut mem[..]) { return quit(mut end, .Others) }
-            .CommonStore64 => if !common(.Store64, w, words, own, mut stack[..], mut mem[..]) { return quit(mut end, .Others) }
-            .CommonStoreAt => if !common(.StoreAt, w, words, own, mut stack[..], mut mem[..]) { return quit(mut end, .Others) }
-            .CommonV128Load => if !common_vector(.V128Load, w, words, own, mut stack[..], mut mem[..]) { return quit(mut end, .Others) }
-            .CommonV128Store => if !common_vector(.V128Store, w, words, own, mut stack[..], mut mem[..]) { return quit(mut end, .Others) }
+            .CommonLoad8U => if !common(.Load8U, w, stretch, mut stack[..], mut mem[..]) { return quit(mut end, .Others) }
+            .CommonLoad8S32 => if !common(.Load8S32, w, stretch, mut stack[..], mut mem[..]) { return quit(mut end, .Others) }
+            .CommonLoad16U => if !common(.Load16U, w, stretch, mut stack[..], mut mem[..]) { return quit(mut end, .Others) }
+            .CommonLoad16S32 => if !common(.Load16S32, w, stretch, mut stack[..], mut mem[..]) { return quit(mut end, .Others) }
+            .CommonLoad32U => if !common(.Load32U, w, stretch, mut stack[..], mut mem[..]) { return quit(mut end, .Others) }
+            .CommonLoad64 => if !common(.Load64, w, stretch, mut stack[..], mut mem[..]) { return quit(mut end, .Others) }
+            .CommonLoadAt => if !common(.LoadAt, w, stretch, mut stack[..], mut mem[..]) { return quit(mut end, .Others) }
+            .CommonStore8 => if !common(.Store8, w, stretch, mut stack[..], mut mem[..]) { return quit(mut end, .Others) }
+            .CommonStore16 => if !common(.Store16, w, stretch, mut stack[..], mut mem[..]) { return quit(mut end, .Others) }
+            .CommonStore32 => if !common(.Store32, w, stretch, mut stack[..], mut mem[..]) { return quit(mut end, .Others) }
+            .CommonStore64 => if !common(.Store64, w, stretch, mut stack[..], mut mem[..]) { return quit(mut end, .Others) }
+            .CommonStoreAt => if !common(.StoreAt, w, stretch, mut stack[..], mut mem[..]) { return quit(mut end, .Others) }
+            .CommonV128Load => if !common_vector(.V128Load, w, stretch, mut stack[..], mut mem[..]) { return quit(mut end, .Others) }
+            .CommonV128Store => if !common_vector(.V128Store, w, stretch, mut stack[..], mut mem[..]) { return quit(mut end, .Others) }
             .Offset => {
                 stack[a(w)] = stack[b(w)] + code[pc + 1].bits()
                 pc += 1

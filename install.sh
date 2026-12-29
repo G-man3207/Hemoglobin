@@ -13,13 +13,15 @@ stop() {
 # In a function, so that nothing runs of a script that arrived in part.
 main() {
     to=${PREFIX:-$HOME/.local}
-    needs='glibc 2.34 or later' app=
+    needs='glibc 2.34 or later' app= loader=
     case "$(uname -sm)" in
-        'Linux x86_64') file=hemoglobin-linux-x86_64.tar.gz; grep -qw avx2 /proc/cpuinfo || stop 'It needs a processor with AVX2, as those since 2015 have it.' ;;
-        'Linux aarch64') file=hemoglobin-linux-aarch64.tar.gz ;;
+        'Linux x86_64') file=hemoglobin-linux-x86_64.tar.gz loader=/lib64/ld-linux-x86-64.so.2
+            grep -qw avx2 /proc/cpuinfo || stop 'It needs a processor with AVX2, as those since 2015 have it.' ;;
+        'Linux aarch64') file=hemoglobin-linux-aarch64.tar.gz loader=/lib/ld-linux-aarch64.so.1 ;;
         'Darwin arm64') file=Hemoglobin-macos-arm64.zip app=Hemoglobin.app/Contents/MacOS needs='macOS 15 or later' ;;
         *) stop 'So far there are only builds for Linux on x86-64 and arm64, and for Macs with a chip of Apple.' ;;
     esac
+    [ -z "$loader" ] || [ -x "$loader" ] || stop "It needs $needs. The loader $loader is missing."
     new=$(mktemp -d)
     trap 'rm -rf "$new"' EXIT
     curl -fL --progress-bar -o "$new/file" "https://github.com/G-man3207/Hemoglobin/releases/latest/download/$file" || stop 'The download failed.'

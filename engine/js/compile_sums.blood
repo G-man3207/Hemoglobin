@@ -1,0 +1,147 @@
+/// Functions that do nothing but calculate, such as `(x, n) => x >>> n | x << 32 - n`. Hashes, noise and colours are made of them, and a call takes longer than what they do.
+/// So that is written right where they are called: if they get numbers, nobody can tell the difference. Anything else they get is still called.
+namespace js
+
+/// So many nodes stand for a call at most, with those of the functions that it calls, and so deep these can be in each other.
+priv const MOST_NODES: u32 = 48
+priv const MOST_CALLS: u64 = 6
+
+/// The function that a call is of, if that only calculates.
+fn Compiler.sum_of(mut c: Compiler, a: Ast, id: NodeId, depth: u64 = 0) -> Option<u32> {
+    let .Call { callee, args, optional: false } = a.node(id) else { return .None }
+    if !(a.node(callee) is .Ident(_)) || c.object_scope != 0 || depth > MOST_CALLS { return .None }
+    let x = c.variables[c.refs[callee.i]]
+    // An `eval` could give it another value.
+    if x.made == 0 || c.scopes[x.scope].named || a.funcs[x.made - 1].params.len != args.len { return .None }
+    if c.count_nodes(a, x.made - 1, depth) == 0 { .None } else { .Some(x.made - 1) }
+}
+
+/// How many nodes a function is, or 0 if it does something else than to calculate with numbers that it gets.
+priv fn Compiler.count_nodes(mut c: Compiler, a: Ast, f: u32, depth: u64) -> u32 {
+    if c.sums.get_cloned(f) is .Some(n) { return n }
+    // One that calls itself is none.
+    c.sums.insert(f, 0)
+    let x: view FuncNode = a.funcs[f]
+    if x.is_async || x.is_generator || x.uses_this || x.uses_arguments || x.uses_eval || !(x.kind is .Normal | .Arrow) { return 0 }
+    // The variables that have a number by now.
+    let (known, room, is_whole): (Vec<u32>, u32, bool) = ([], MOST_NODES, false)
+    for id in a.items(x.params) {
+        if !(a.node(id) is .Ident(_)) || known.contains(c.refs[id.i]) { return 0 }
+        known.push(c.refs[id.i])
+    }
+    for id in a.items(x.body) {
+        // What comes after a `return` may still declare something.
+        if is_whole { return 0 }
+        match a.node(id) {
+            .Declare { kind: .Var | .Let | .Const, list } => for d in a.items(list) {
+                let .Declarator { target, value } = a.node(d) else { return 0 }
+                if !(a.node(target) is .Ident(_)) || known.contains(c.refs[target.i]) || !c.calculates(a, value, known, mut room, depth) { return 0 }
+                known.push(c.refs[target.i])
+            }
+            .Return(value) => {
+                if !c.calculates(a, value, known, mut room, depth) { return 0 }
+                is_whole = true
+            }
+            _ => { return 0 }
+        }
+    }
+    let n = if is_whole { MOST_NODES + 1 - room } else { 0 }
+    c.sums.insert(f, n)
+    n
+}
+
+/// Whether an expression is made of numbers, those `known` and operators, in the `room` that is left.
+priv fn Compiler.calculates(mut c: Compiler, a: Ast, id: NodeId, known: Vec<u32>, mut room: u32, depth: u64) -> bool {
+    if room == 0 { return false }
+    room -= 1
+    match a.node(id) {
+        .Number(_) => true
+        .Ident(_) => known.contains(c.refs[id.i])
+        .Unary { op: .Minus | .Plus | .BitNot, value } => c.calculates(a, value, known, mut room, depth)
+        .Binary { op, left, right } => op <= .UShr && c.calculates(a, left, known, mut room, depth) && c.calculates(a, right, known, mut room, depth)
+        .Call { args, .. } => {
+            let f = c.sum_of(a, id, depth + 1) ?? return false
+            let n = c.count_nodes(a, f, depth + 1)
+            if n > room { return false }
+            room -= n
+            for x in a.items(args) { if !c.calculates(a, x, known, mut room, depth) { return false } }
+            true
+        }
+        _ => false
+    }
+}
+
+/// The number that a parameter stands for right now.
+fn Compiler.number_of(c: Compiler, v: u32) -> Option<f64> {
+    for x in c.numbers_of { if x.0 == v { return .Some(x.1) } }
+    .None
+}
+
+/// The number that an expression always is: `32 - n` where `n` stands for 7.
+fn Compiler.known(c: Compiler, a: Ast, id: NodeId) -> Option<f64> {
+    match a.node(id) {
+        .Number(x) => .Some(x)
+        .Ident(_) => c.number_of(c.refs[id.i])
+        .Binary { op, left, right } => {
+            // Not from the outside in: there may be thousands of them in a row.
+            if op > .UShr || a.node(left) is .Binary { .. } || a.node(right) is .Binary { .. } { return .None }
+            .Some(operate_numbers(operator(op), c.known(a, left)?, c.known(a, right)?))
+        }
+        _ => .None
+    }
+}
+
+/// `to` = what the function `f` answers to a call.
+fn gen_sum(mut vm: Vm, mut c: Compiler, a: Ast, id: NodeId, f: u32, to: u32) {
+    let .Call { callee, args, .. } = a.node(id) else { return }
+    let (v, first, params) = (c.refs[callee.i], c.temps(2), a.items(a.funcs[f].params))
+    // It may be too early for a constant.
+    let is_early = c.variables[v].empty || c.variables[v].checked
+    if is_early { c.read(v, first, a.start(callee)) }
+    // Everything is where a call wants it, too, in case it comes to that.
+    let from = c.spare_registers(a, args, c.refs[id.i] != 0)
+    let (numbers, places): (Vec<Option<f64>>, Vec<u32>) = ([], [])
+    for i in 0..args.len.to_u64() {
+        let (x, r) = (a.items(args)[i], c.temp())
+        let (n, there) = (c.known(a, x), if i < 4 { (from >> (16 * i)).to_u32() & 0xFFFF } else { 0 })
+        if n.is_none() && there == 0 { gen_expr(mut vm, mut c, a, x, r) }
+        numbers.push(n)
+        places.push(if there == 0 { r } else { there })
+    }
+    let (other, done, checks) = (c.label(), c.label(), false)
+    for i in 0..places.len() {
+        if c.is_sum || numbers[i].is_some() { continue }
+        c.jump_when(.JumpTypeOf, places[i], TypeName.index(.Number).to_u32(), false, other)
+        checks = true
+    }
+    // The parameters are these now, until the end of this.
+    let (before, was_sum, held): (Vec<(u32, u32)>, bool, u64) = ([], std.mem.replace(mut c.is_sum, true), c.numbers_of.len())
+    for i in 0..places.len() {
+        let x = c.refs[params[i].i]
+        if numbers[i] is .Some(n) { c.numbers_of.push((x, n)) }
+        before.push((x, std.mem.replace(mut c.variables[x].place, places[i])))
+    }
+    for s in a.items(a.funcs[f].body) {
+        match a.node(s) {
+            .Declare { list, .. } => for d in a.items(list) {
+                let .Declarator { target, value } = a.node(d) else { continue }
+                let r = c.temp()
+                gen_expr(mut vm, mut c, a, value, r)
+                before.push((c.refs[target.i], std.mem.replace(mut c.variables[c.refs[target.i]].place, r)))
+            }
+            .Return(value) => gen_expr(mut vm, mut c, a, value, to)
+            _ => {}
+        }
+    }
+    for x in before { c.variables[x.0].place = x.1 }
+    c.numbers_of.truncate(held)
+    c.is_sum = was_sum
+    if !checks { return }
+    c.jump(done)
+    c.place(other)
+    for i in 0..places.len() { if numbers[i] is .Some(n) { c.number(places[i], n) } }
+    if !is_early { c.read(v, first, a.start(callee)) }
+    c.mark_call(a.start(id), a.start(callee))
+    c.emit_call(to, first, args.len, false, from)
+    c.place(done)
+}

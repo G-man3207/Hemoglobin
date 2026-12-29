@@ -1,5 +1,5 @@
 # Issue #46: the very first request of a browser on a computer waits 1 to 4 s before it asks for a name, later ones don't. Where? One cold sample a machine. ONLY='ours': our browser first (its own list of requests says how long each took from the moment it was handed on, the page says when its name was asked for), then what Windows takes for each of the calls that come before; ONLY='calls': the calls first, each by the clock on a computer that has not made them yet, then our browser.
-$env:ONLY = 'ours'
+$env:ONLY = 'calls'
 $ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null; $ProgressPreference = 'SilentlyContinue'
 "$((Get-CimInstance Win32_OperatingSystem).Caption), up for $([int]((Get-Date) - (Get-CimInstance Win32_OperatingSystem).LastBootUpTime).TotalSeconds) s"
 & "$env:SystemRoot\System32\curl.exe" -fsSL -o hemo.zip https://github.com/G-man3207/Hemoglobin/releases/download/v0.7.1/hemoglobin-windows-x86_64.zip; mkdir new -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf hemo.zip -C new; $exe = "$PWD\new\hemo.exe"

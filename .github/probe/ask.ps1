@@ -1,4 +1,5 @@
 # What people pull into a page with a hand that moves: files out of the Explorer and of another program, a link, a picture and marked words out of an Edge beside it. Does the page get it each time, and what of it? TIMES each, let go on the way and from a hand that trembles. The builds in old/ and next/, and Edge.
+$env:ONLY = 'carry next,edge'
 # ONLY='carry next,edge': out of one page of that browser into another one, over its tab and in a second window, and what it hears.
 mkdir out -Force | Out-Null; Add-Type -AssemblyName System.Drawing, System.Windows.Forms, UIAutomationClient, UIAutomationTypes; Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
 Add-Type -ReferencedAssemblies System.Drawing, System.Windows.Forms @"

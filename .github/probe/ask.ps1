@@ -29,14 +29,14 @@ public static class O {
 [Hands]::Sharp(); "$((Get-CimInstance Win32_OperatingSystem).Caption)"; $log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding utf8; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2; $at = 'http://127.0.0.1:8765/over.html'
 'one' | Set-Content out\one.txt -NoNewline; 'two words' | Set-Content 'out\two words.txt' -NoNewline; $files = @("$PWD\out\one.txt", "$PWD\out\two words.txt")
 $zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; "ours: $(& .\hemo.exe --version)"
-foreach ($who in $(if ($env:ONLY) { $env:ONLY } else { 'ours', 'edge' })) {
+foreach ($k in 1..100) { try { $null = Invoke-WebRequest $at -UseBasicParsing -TimeoutSec 2; break } catch { Start-Sleep -Milliseconds 200 } }
+# Two tabs, some 230 wide each: A behind at the left, B in front. Each time anew, as what a page doesn't take opens in tabs.
+$ways = [ordered]@{ 'straight into the page in front' = @(400, 400, 400); 'by way of its own tab' = @(340, 20, 300, 400, 400, 400); 'quickly past the tab behind' = @(120, 20, 100, 400, 400, 400); 'held over the tab behind' = @(120, 20, 1500, 400, 400, 400); 'the same, and long over its page' = @(120, 20, 1500, 400, 400, 2000); 'a text, held over the tab behind' = @(120, 20, 1500, 400, 400, 400); 'let go on the tab behind' = @(120, 20, 1500) }
+foreach ($who in $(if ($env:ONLY) { $env:ONLY } else { 'ours', 'edge' })) { "=== $who"; $n = 0
   if ($who -eq 'ours') { $kind = 'Hemoglobin'; $exe = '.\hemo.exe'; $own = @() } else { $kind = 'Chrome_WidgetWin_1'; $exe = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"; $own = @("--user-data-dir=$env:TEMP\over", '--no-first-run', '--no-default-browser-check') }
-  Start-Process $exe ($own + "$at`?A$who"); Start-Sleep 4; Start-Process $exe ($own + "$at`?B$who"); Start-Sleep 3; $w = [O]::Find($kind); [O]::Put($w); Start-Sleep 1; [Hands]::Shot("$PWD\out\$who-0.png"); "=== $who, in front: '$([O]::Title($w))'"
-  function try_it($name, $what, $text, $way) { $n = @(Get-Content $log).Count; $said = [O]::Drag($w, $what, $text, $way); Start-Sleep -Milliseconds 1200; [Hands]::Shot("$PWD\out\$who-$name.png"); "  ${name}: $said; at the end '$([O]::Title($w))'"; Get-Content $log | Select-Object -Skip $n | Where-Object { $_ -match '^### ' } | ForEach-Object { "      $($_ -replace '^### /')" } }
-  # B is in front, A lies behind at the left. Tabs are some 230 wide in both.
-  try_it 'files held over the tab behind, dropped into its page' $files $null @(120, 20, 1500, 400, 400, 400)
-  try_it 'files that only go past the other tab' $files $null @(340, 20, 150, 400, 400, 400)
-  try_it 'a text held over the tab behind' $null 'some words' @(340, 20, 1500, 400, 400, 400)
-  try_it 'files let go on the tab behind' $files $null @(120, 20, 1500)
-  Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1 }
+  foreach ($name in $ways.Keys) { $n++; if ($who -eq 'ours') { $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$PWD\profile-$n"; mkdir $env:LOCALAPPDATA -Force | Out-Null }
+    Start-Process $exe ($own + "$at`?A$n"); Start-Sleep 3; Start-Process $exe ($own + "$at`?B$n"); Start-Sleep 2; if ($who -eq 'ours') { $env:LOCALAPPDATA = $was }; $w = [O]::Find($kind); [O]::Put($w); Start-Sleep 1; if ($n -eq 1) { [Hands]::Shot("$PWD\out\$who-0.png") }
+    $had = @(Get-Content $log).Count; $said = if ($name -match 'a text') { [O]::Drag($w, $null, 'some words', $ways[$name]) } else { [O]::Drag($w, $files, $null, $ways[$name]) }; Start-Sleep -Milliseconds 1200; [Hands]::Shot("$PWD\out\$who-$n.png")
+    "  ${name}: $said; at the end '$([O]::Title($w))': $((Get-Content $log | Select-Object -Skip $had | Where-Object { $_ -match '^### ' } | ForEach-Object { $_ -replace '^### /' }) -join ', ')"
+    Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep -Milliseconds 700 } }
 Stop-Process $server -Force; exit 0

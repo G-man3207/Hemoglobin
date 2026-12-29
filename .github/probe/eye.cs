@@ -29,6 +29,7 @@ public static class Eye {
     while (c.ElapsedMilliseconds < most) { long h = Look(out one); int t = (int)c.ElapsedMilliseconds; if (h != last) { last = h; if (h != before && h != plain) { if (full < 0 && !one) full = t; if (seen.Count < 3000) { seen.Add(Small()); when.Add(t); } } } Thread.Sleep(12); }
     int from = -1; if (seen.Count > 0) { var end = seen[seen.Count - 1]; from = when[seen.Count - 1]; for (int i = seen.Count - 1; i >= 0; i--) { int same = 0; for (int k = 0; k < end.Length; k++) if (Math.Abs(seen[i][k] - end[k]) < 20) same++; if (same * 6 < end.Length * 5) break; from = when[i]; } }
     return string.Format("words or pictures after {0,5} ms, mostly as at the end after {1,5} ms '{2}'", full, from, Title(GetForegroundWindow()).Split('\u2014')[0].Trim()); }
+  static bool spins; public static void Busy(int threads) { spins = true; for (int i = 0; i < threads; i++) { var t = new Thread(() => { double x = 1; while (spins) for (int k = 0; k < 100000; k++) x = Math.Sqrt(x + k); }); t.IsBackground = true; t.Priority = ThreadPriority.Normal; t.Start(); } } public static void Calm() { spins = false; }
   public static void Note() { bool one; before = Look(out one); }
   /// Presses these keys and watches for so many ms.
   public static string Go(int most, params int[] keys) { bool one; plain = Look(out one); var c = Stopwatch.StartNew(); Keys(keys); int first = -1, full = -1, still = -1, n = 0; long last = plain;

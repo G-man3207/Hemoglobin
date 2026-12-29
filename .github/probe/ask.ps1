@@ -1,72 +1,57 @@
-# Issue 44: a film as YouTube sends it (old/ has those of probe-tubefilms) makes all of Windows sluggish on an older laptop. How much of the processor does it take, by process, how many pictures get lost, and how long do OTHER programs wait meanwhile?
-$env:ONLY = '0.6.7,next,edge@vp9-60,vp9-30@b8,b16'
-# On all four processors, and with one or two of them taken away. WHO (in ONLY, before @): next, 0.6.6 or any other release, next-normal (its pages have the usual rank), next-mend (only what unpacks has it), edge; then the films (glow/vp9-60: on YouTube's page as glow.html has it, dark/vp9-60: that without the glow, glow/none: without a film), and how many processors are taken away, or b8: a program with 8 busy threads and the usual rank beside it: 'next,edge@av1-60,vp9-60@0,2,b8'.
+# Does a tone have holes while something else uses all of the processor? What Windows plays is recorded, in ours and in Edge.
+$env:ONLY = 'film'
 mkdir out -Force | Out-Null
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms
 Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
-Add-Type @"
-using System; using System.Runtime.InteropServices; using System.Text;
-public static class W {
-  delegate bool Each(IntPtr w, IntPtr m); [DllImport("user32")] static extern bool EnumWindows(Each f, IntPtr m); [DllImport("user32")] static extern bool IsWindowVisible(IntPtr w); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr w, StringBuilder t, int n);
-  [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr w, StringBuilder t, int n); [DllImport("user32")] public static extern bool SetForegroundWindow(IntPtr w); [DllImport("user32")] public static extern bool MoveWindow(IntPtr w, int x, int y, int a, int b, bool r); [DllImport("user32")] public static extern bool ShowWindow(IntPtr w, int how);
-  [DllImport("kernel32")] static extern bool GetSystemTimes(out long idle, out long kernel, out long user);
-  public static double Busy() { long i, k, u; GetSystemTimes(out i, out k, out u); return (k + u - i) / 10000.0; }
-  [DllImport("kernel32")] static extern IntPtr OpenProcess(uint access, bool inherits, int id); [DllImport("kernel32")] static extern bool CloseHandle(IntPtr h); [DllImport("kernel32")] static extern bool QueryProcessCycleTime(IntPtr p, out ulong c); [DllImport("kernel32")] static extern bool QueryThreadCycleTime(IntPtr t, out ulong c); [DllImport("kernel32")] static extern IntPtr GetCurrentThread();
-  static double each; public static double Took(int id) {
-    if (each == 0) { ulong a, b; var w = System.Diagnostics.Stopwatch.StartNew(); System.Threading.Thread.CurrentThread.Priority = System.Threading.ThreadPriority.Highest; QueryThreadCycleTime(GetCurrentThread(), out a); w.Restart(); while (w.ElapsedMilliseconds < 300) { } QueryThreadCycleTime(GetCurrentThread(), out b); each = (b - a) / w.Elapsed.TotalMilliseconds; System.Threading.Thread.CurrentThread.Priority = System.Threading.ThreadPriority.Normal; }
-    var h = OpenProcess(0x1000, false, id); if (h == IntPtr.Zero) return 0; ulong c; var ok = QueryProcessCycleTime(h, out c); CloseHandle(h); return ok ? c / each : 0; }
-  public static double PerMs() { Took(0); return each; }
-  [DllImport("kernel32")] static extern IntPtr OpenThread(uint a, bool i, int t); [DllImport("kernel32")] static extern bool SetThreadPriority(IntPtr h, int p); public static bool Rank(int t, int p) { var h = OpenThread(0x0460, false, t); if (h == IntPtr.Zero) return false; var ok = SetThreadPriority(h, p); CloseHandle(h); return ok; }
-  public static IntPtr Find(string kind) { IntPtr found = IntPtr.Zero; EnumWindows((w, m) => { var t = new StringBuilder(100); GetClassNameW(w, t, 100); if (IsWindowVisible(w) && t.ToString() == kind) { var n = new StringBuilder(300); GetWindowTextW(w, n, 300); if (n.Length > 0) { found = w; return false; } } return true; }, IntPtr.Zero); return found; }
-}
-public static class Glass {
-  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] public struct Mode {
-    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string name; public short version, driver, size, extra; public int fields, x, y, turned, fixedOut; public short color, duplex, yres, tt, collate;
-    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string form; public short logPixels; public int bits, width, height, flags, rate, a, b, c, d, e, f, g, h; }
-  [DllImport("user32", CharSet = CharSet.Unicode)] static extern bool EnumDisplaySettingsW(string device, int which, ref Mode m);
-  [DllImport("user32", CharSet = CharSet.Unicode)] static extern int ChangeDisplaySettingsW(ref Mode m, int how);
-  public static int Set(int w, int h) { var m = new Mode { size = (short)Marshal.SizeOf(typeof(Mode)) }; for (int i = 0; EnumDisplaySettingsW(null, i, ref m); i++) if (m.width == w && m.height == h) return ChangeDisplaySettingsW(ref m, 0); return -9; }
+Add-Type -ReferencedAssemblies System.Core @"
+using System; using System.Collections.Generic; using System.Linq; using System.Runtime.InteropServices; using System.Threading;
+[ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")] class All { }
+[ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)] interface IAll { void a(); [PreserveSig] int Usual(int flow, int role, out IOne d); }
+[ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)] interface IOne { [PreserveSig] int Activate(ref Guid id, int where, IntPtr p, [MarshalAs(UnmanagedType.IUnknown)] out object o); }
+[ComImport, Guid("1CB9AD4C-DBFA-4c32-B178-C2F568A703B2"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)] interface IClient { [PreserveSig] int Begin(int mode, uint flags, long room, long period, IntPtr format, IntPtr session); [PreserveSig] int Size(out uint n); void c(); void d(); void e(); [PreserveSig] int Format(out IntPtr f); void g(); [PreserveSig] int Start(); [PreserveSig] int Stop(); void j(); void k(); [PreserveSig] int Service(ref Guid id, [MarshalAs(UnmanagedType.IUnknown)] out object o); }
+[ComImport, Guid("C8ADBD64-E71E-48a0-A4DE-185C395CD317"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)] interface ITakes { [PreserveSig] int Get(out IntPtr data, out uint frames, out uint flags, out ulong at, out ulong when); [PreserveSig] int Done(uint n); [PreserveSig] int Next(out uint n); }
+public static class Ear {
+  [DllImport("avrt", CharSet = CharSet.Unicode)] static extern IntPtr AvSetMmThreadCharacteristicsW(string task, ref uint i); [DllImport("user32", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowW(string k, string t); [DllImport("user32")] static extern bool ShowWindow(IntPtr w, int how);
+  public static void Hide() { foreach (var k in new[] { "CASCADIA_HOSTING_WINDOW_CLASS", "ConsoleWindowClass" }) { var t = FindWindowW(k, null); if (t != IntPtr.Zero) ShowWindow(t, 6); } }
+  // Hears so many seconds, and says how many blocks of 2 ms were silent, in how many holes, and whether the wave jumps.
+  public static string Hear(double seconds) { string said = ""; var t = new Thread(() => { try { said = Record(seconds); } catch (Exception e) { said = e.Message; } }); t.SetApartmentState(ApartmentState.MTA); t.Priority = ThreadPriority.Highest; t.Start(); t.Join(); return said; }
+  static string Record(double seconds) { uint i = 0; AvSetMmThreadCharacteristicsW("Pro Audio", ref i); IOne d; int bad = ((IAll)new All()).Usual(0, 0, out d); if (bad != 0) return "no sound card " + bad.ToString("x"); object o; var id = typeof(IClient).GUID; d.Activate(ref id, 23, IntPtr.Zero, out o); var c = (IClient)o; IntPtr f; c.Format(out f); int channels = Marshal.ReadInt16(f, 2), rate = Marshal.ReadInt32(f, 4), bits = Marshal.ReadInt16(f, 14);
+    bad = c.Begin(0, 0x20000, 20000000, 0, f, IntPtr.Zero); if (bad != 0) return "can't hear " + bad.ToString("x"); id = typeof(ITakes).GUID; c.Service(ref id, out o); var takes = (ITakes)o; c.Start(); var all = new List<float>(); var watch = System.Diagnostics.Stopwatch.StartNew(); int lost = 0;
+    while (watch.Elapsed.TotalSeconds < seconds) { uint n; takes.Next(out n); if (n == 0) { Thread.Sleep(3); continue; } IntPtr data; uint frames, flags; ulong at, when; takes.Get(out data, out frames, out flags, out at, out when); if ((flags & 1) != 0) lost++; if ((flags & 2) != 0) { for (int k = 0; k < frames; k++) all.Add(0); } else { var x = new float[frames * channels]; Marshal.Copy(data, x, 0, x.Length); for (int k = 0; k < frames; k++) all.Add(x[k * channels]); } takes.Done(frames); }
+    c.Stop(); int b = rate / 500; var loud = new List<double>(); for (int k = 0; k + b <= all.Count; k += b) { double s = 0; for (int j = 0; j < b; j++) s += all[k + j] * all[k + j]; loud.Add(Math.Sqrt(s / b)); } if (loud.Count == 0) return "nothing came"; var usual = loud.OrderBy(v => v).ElementAt(loud.Count * 3 / 4); if (usual < 0.001) return "silence, " + loud.Count + " blocks";
+    int silent = 0, holes = 0, longest = 0, run = 0; foreach (var v in loud) { if (v < usual * 0.3) { silent++; run++; if (run == 1) holes++; longest = Math.Max(longest, run); } else run = 0; }
+    // A tone of 440 Hz never goes further than that from one sample to the next.
+    double most = 0; int jumps = 0, last = -1000; double limit = usual * 1.42 * 2 * Math.PI * 440 / rate * 2.5; for (int k = 1; k < all.Count; k++) { double x = Math.Abs(all[k] - all[k - 1]); most = Math.Max(most, x); if (x > limit) { if (k - last > rate / 100) jumps++; last = k; } }
+    return string.Format("{0} holes, {1} ms silent in {2:0.0} s, the longest {3} ms; {4} jumps in the wave, {5} breaks of the recorder ({6} Hz, loud {7:0.000})", holes, silent * 2, all.Count / (double)rate, longest * 2, jumps, lost, rate, usual); }
 }
 "@
-# Another program, with the usual rank and a window in front. It has three things to do, for 10 seconds: 3 ms of work every 25 ms, as whoever answers something; 3 ms every 25 ms in its window, as whoever types there; and 200 ms once a second, as whoever opens something. How late is it with each?
-Add-Type -OutputType WindowsApplication -OutputAssembly "$PWD\others.exe" -ReferencedAssemblies System.Drawing, System.Windows.Forms @"
-using System; using System.Collections.Generic; using System.Diagnostics; using System.IO; using System.Runtime.InteropServices; using System.Threading; using System.Windows.Forms;
-public static class P {
-  [DllImport("winmm")] static extern int timeBeginPeriod(int ms); [DllImport("kernel32")] static extern bool QueryThreadCycleTime(IntPtr t, out ulong c); [DllImport("kernel32")] static extern IntPtr GetCurrentThread(); [DllImport("user32")] static extern bool SetForegroundWindow(IntPtr w); [DllImport("user32")] static extern IntPtr GetForegroundWindow();
-  static double each; static double x; static Stopwatch sw = Stopwatch.StartNew(); static double Now { get { return sw.Elapsed.TotalMilliseconds; } }
-  static void Burn(double ms) { ulong a, b; QueryThreadCycleTime(GetCurrentThread(), out a); var want = (ulong)(ms * each); do { double y = 1; for (int k = 0; k < 2000; k++) y = y * 1.0000001 + 0.5; x = y; QueryThreadCycleTime(GetCurrentThread(), out b); } while (b - a < want); }
-  static string Say(List<double> l) { l.Sort(); if (l.Count == 0) return "nothing"; return string.Format("{0:0} | {1:0} | {2:0}", l[l.Count / 2], l[Math.Min(l.Count - 1, l.Count * 95 / 100)], l[l.Count - 1]); }
-  [STAThread] public static void Main(string[] a) {
-    each = double.Parse(a[0]); timeBeginPeriod(1); List<double> one = new List<double>(), two = new List<double>(), three = new List<double>(); var end = 11000.0;
-    var f = new Form { Text = "others", Width = 420, Height = 160, StartPosition = FormStartPosition.Manual, Left = 1300, Top = 780, TopMost = true }; var front = 0; var looks = 0;
-    f.Shown += (s, e) => { SetForegroundWindow(f.Handle);
-      new Thread(() => { var due = Now + 1000; while (due < end) { var w = due - Now; if (w > 0) Thread.Sleep((int)Math.Ceiling(w)); Burn(3); one.Add(Now - due - 3); due += 25; while (due < Now) due += 25; } }) { IsBackground = true }.Start();
-      new Thread(() => { var due = Now + 1010; while (due < end) { var w = due - Now; if (w > 0) Thread.Sleep((int)Math.Ceiling(w)); var d = Now; f.BeginInvoke((Action)(() => { Burn(3); two.Add(Now - d - 3); looks++; if (GetForegroundWindow() == f.Handle) front++; })); due += 25; while (due < Now) due += 25; } }) { IsBackground = true, Priority = ThreadPriority.Highest }.Start();
-      new Thread(() => { var due = Now + 1500; while (due < end - 900) { var w = due - Now; if (w > 0) Thread.Sleep((int)Math.Ceiling(w)); var d = Now; Burn(200); three.Add(Now - d); due += 1000; while (due < Now) due += 1000; } File.WriteAllText(a[1], string.Format("3 ms of work are late by {0} ms ({1} times), in a window in front {2} ms ({3} times, {4} in front), 200 ms of work take {5} ms", Say(one), one.Count, Say(two), two.Count, front, Say(three))); Environment.Exit(0); }) { IsBackground = true }.Start(); };
-    Application.Run(f); }
-}
+Add-Type -OutputType ConsoleApplication -OutputAssembly "$PWD\spin.exe" @"
+using System.Threading; public static class P { static double x; public static void Main(string[] a) { for (int i = 0; i < int.Parse(a[0]); i++) new Thread(() => { double y = 1; while (true) { for (int k = 0; k < 1000000; k++) y = y * 1.0000001 + 0.5; x = y; } }).Start(); } }
 "@
-Add-Type -OutputType ConsoleApplication -OutputAssembly "$PWD\eat.exe" 'using System.Threading; public static class P { static double x; public static void Main(string[] a) { for (int i = 0; i < int.Parse(a[0]); i++) new Thread(() => { double y = 1; while (true) { for (int k = 0; k < 1000000; k++) y = y * 1.0000001 + 0.5; x = y; } }).Start(); } }'
-[Hands]::Sharp(); mkdir .github\probe\films -Force | Out-Null; Get-ChildItem old -Recurse -File | Copy-Item -Destination .github\probe\films; $log = "$PWD\out\seen.txt"; '' | Set-Content $log -Encoding ascii; $server = Start-Process python ".github\probe\films.py `"$log`"" -PassThru -WindowStyle Hidden; $server.PriorityClass = 'High'; (Get-Process -Id $PID).PriorityClass = 'High'
-mkdir at-next -Force | Out-Null; $zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C at-next hemo.exe
-$who, $films, $loads = $env:ONLY -split '@' | ForEach-Object { , ($_ -split ',') }
-foreach ($v in $who | Where-Object { $_ -match '^\d' }) { mkdir "at-$v" -Force | Out-Null; curl.exe -sfL -m 120 -o "$v.zip" "https://github.com/G-man3207/Hemoglobin/releases/download/v$v/hemoglobin-windows-x86_64.zip"; & "$env:SystemRoot\System32\tar.exe" -xf "$v.zip" -C "at-$v" hemo.exe; "${v}: $(& ".\at-$v\hemo.exe" --version)" }
-"$((Get-CimInstance Win32_OperatingSystem).Caption), $((Get-CimInstance Win32_Processor | Select-Object -First 1).Name) x $env:NUMBER_OF_PROCESSORS; next: $(.\at-next\hemo.exe --version); the screen: $([Glass]::Set(1920, 1080)); $([int][W]::PerMs()) cycles are a millisecond; $((Get-ChildItem .github\probe\films | ForEach-Object { "$($_.Name) $([int]($_.Length / 1000)) kB" }) -join ', ')"
+[Hands]::Sharp(); function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }
+$log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding utf8; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2; [Ear]::Hide(); $cores = [Environment]::ProcessorCount
+$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if ($zip) { & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; "ours: $(.\hemo.exe --version)" }
 $edge = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
-function costs($program) { $all = @{}; foreach ($x in Get-CimInstance Win32_Process -Filter "Name='$program' OR Name='dwm.exe' OR Name='others.exe'") { $role = if ($x.Name -ne $program) { $x.Name -replace '\.exe' } elseif ($x.CommandLine -match '--type=([a-z-]+)') { $Matches[1] } elseif ($x.CommandLine -match '--(page|user32)') { $Matches[1] } else { 'browser' }; $all[$role] += [W]::Took($x.ProcessId) }; $all }
-function seen($who, $rate) { $l = @(Get-Content $log | Where-Object { $_ -match " $who&" } | Select-Object -Last 11 | ForEach-Object { , ($_ -split '[ &]') }); if ($l.Count -lt 3) { return "no word of it: $(Get-Content $log | Select-Object -Last 1)" }; $a, $b = $l[0], $l[-1]; $s = [double]$b[0] - [double]$a[0]
-  "$([Math]::Round(([int]$b[5] - [int]$a[5]) / $s, 1)) of $rate pictures a second on the screen, $([int]$b[6] - [int]$a[6]) left out, longest stand of the page $(($l | Select-Object -Skip 1 | ForEach-Object { [int]$_[7] } | Measure-Object -Maximum).Maximum) ms" }
-function other($what) { Remove-Item others.txt -ErrorAction SilentlyContinue; $p = Start-Process .\others.exe "$([W]::PerMs()) `"$PWD\others.txt`"" -PassThru; $null = $p.Handle; $p }
-foreach ($n in $loads) { $eat = $null; $rest = 4; if ($n -match '^b(\d+)') { $eat = Start-Process .\eat.exe $Matches[1] -PassThru -WindowStyle Hidden; Start-Sleep 1 } elseif ([int]$n) { $rest = 4 - [int]$n; $eat = Start-Process .\eat.exe $n -PassThru -WindowStyle Hidden; $eat.PriorityClass = 'High'; $eat.ProcessorAffinity = (1 -shl [int]$n) - 1; Start-Sleep 1 }
-  "=== $rest of 4 processors$(if ($n -match '^b') { ", beside a program with $($n.Substring(1)) busy threads" })"; $p = other; $null = $p.WaitForExit(30000); "  no film: $(Get-Content others.txt -ErrorAction SilentlyContinue)"
-  foreach ($film in $films) { $sort, $only = if ($film -match '/') { $film -split '/' } else { 'tube', $film }; $file = if ($only -eq 'none') { 'none' } else { (Get-ChildItem .github\probe\films -Filter "$only.*").Name }; $rate = if ($only -eq 'none') { 60 } else { $only -replace '.*-' }; foreach ($x in $who) { $isEdge = $x -eq 'edge'; $program = if ($isEdge) { 'msedge.exe' } else { 'hemo.exe' }; $id = "$x$(Get-Random)"; $url = "http://127.0.0.1:8767/$($sort -replace 'dark', 'glow').html?f=$file&rate=$rate&who=$id$(if ($sort -eq 'dark') { '&noglow' })"
-    if ($isEdge) { Start-Process $edge "--user-data-dir=$env:TEMP\tube-edge", '--no-first-run', '--no-default-browser-check', $url } else { $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\tube-$(Get-Random)"; mkdir $env:LOCALAPPDATA | Out-Null; Start-Process ".\at-$($x -replace '-(normal|mend)$')\hemo.exe" $url; $env:LOCALAPPDATA = $was }
-    $kind = if ($isEdge) { 'Chrome_WidgetWin_1' } else { 'Hemoglobin' }; foreach ($i in 1..40) { Start-Sleep -Milliseconds 200; $w = [W]::Find($kind); if ($w -ne [IntPtr]::Zero) { break } }; [void][W]::MoveWindow($w, 0, 0, 1920, 1040, $true); Start-Sleep 5
-    if ($x -match 'normal|mend') { foreach ($q in Get-CimInstance Win32_Process -Filter "Name='hemo.exe'" | Where-Object { $_.CommandLine -match '--page' }) { $r = Get-Process -Id $q.ProcessId; if ($x -match 'normal') { $r.PriorityClass = 'Normal' } else { $r.Threads | Sort-Object StartTime | Select-Object -Skip 2 | ForEach-Object { [void][W]::Rank($_.Id, -2) } } } }
-    $ranks = if ($n -eq $loads[0] -and $film -eq $films[0]) { "; ranks: " + ((Get-CimInstance Win32_Process -Filter "Name='$program'" | ForEach-Object { $r = Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue; if ($r -and $r.CPU -gt 1.5) { "$(if ($_.CommandLine -match '--(type=[a-z-]+|page|user32)') { $Matches[1] } else { 'browser' }) $(($r.Threads | Group-Object BasePriority | ForEach-Object { "$($_.Count) at $($_.Name)" }) -join ' ')" } }) -join ', ') } else { '' }
-    $p = other; $a = costs $program; $t = Get-Date; $busy = [W]::Busy(); $null = $p.WaitForExit(30000); $all = [int](([W]::Busy() - $busy) / ((Get-Date) - $t).TotalSeconds); $b = costs $program; $s = ((Get-Date) - $t).TotalSeconds
-    $each = $b.Keys | ForEach-Object { [pscustomobject]@{ role = $_; ms = [int](($b[$_] - $a[$_]) / $s) } } | Where-Object ms -ge 5 | Sort-Object ms -Descending
-    "  $film, $x`: $(Get-Content others.txt -ErrorAction SilentlyContinue)"; "      $(seen $id $rate); ms of the processor a second: $(($each | ForEach-Object { "$($_.role) $($_.ms)" }) -join ', '), the whole computer $all$ranks"
-    if ($n -eq $loads[0]) { [Hands]::Shot("$PWD\out\$($film -replace '/', '-')-$x.png") }; Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1 } }
-  if ($eat) { Stop-Process $eat -Force } }
-Stop-Process $server -Force; exit 0
+# ONLY=prio: which of our threads have to come first for that? Their priorities are set from outside, step by step.
+if ($env:ONLY -eq 'prio') {
+    Add-Type 'using System; using System.Runtime.InteropServices; public static class R { [DllImport("kernel32")] static extern IntPtr OpenThread(uint a, bool i, int t); [DllImport("kernel32")] static extern bool SetThreadPriority(IntPtr h, int p); [DllImport("kernel32")] static extern bool CloseHandle(IntPtr h); public static void Raise(int t, int p) { var h = OpenThread(0x0460, false, t); SetThreadPriority(h, p); CloseHandle(h); } }'
+    (Get-Process -Id $PID).PriorityClass = 'High'
+    function raise($kind, $main, $steps) { Get-CimInstance Win32_Process -Filter "Name='hemo.exe'" | ForEach-Object { $k = if ($_.CommandLine -match '--(page|user32)') { $Matches[1] } else { 'browser' }; if ($k -eq $kind) { $all = (Get-Process -Id $_.ProcessId).Threads | Sort-Object StartTime; foreach ($t in $(if ($main) { $all[0] } else { $all })) { [R]::Raise($t.Id, $steps) } } } }
+    foreach ($way in 'parts', 'file') { foreach ($plan in 'as it is', 'pages', 'pages and the main thread of the browser', 'pages and all of the browser', 'pages, and all of the browser two steps', 'only all of the browser') {
+        [Ear]::Hide(); Start-Process .\hemo.exe "http://127.0.0.1:8765/crackle.html?who=ours&way=$way"; Start-Sleep 6; [Ear]::Hide(); hands click 300 400 wait 2500
+        if ($plan -match '^pages') { raise page $false 1 }; if ($plan -match 'main thread') { raise browser $true 1 } elseif ($plan -match 'two steps') { raise browser $false 2 } elseif ($plan -match 'all of') { raise browser $false 1 }
+        foreach ($n in 2, 4) { $p = Start-Process .\spin.exe "$($n * $cores)" -PassThru -WindowStyle Hidden; Start-Sleep 1; "$way, $plan, $($n * $cores) threads: $([Ear]::Hear(9))"; Stop-Process $p -Force; Start-Sleep 1 }
+        Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 } }
+    Stop-Process $server -Force; exit 0
+}
+# ONLY=behind: the tone comes from a tab that lies behind another one, as music mostly does.
+$behind = $env:ONLY -eq 'behind'
+# ONLY=film: the page plays a film as well, one of those that lie in old/ (probe-tubefilms).
+$ways = if ($env:ONLY -eq 'film') { mkdir .github\probe\films -Force | Out-Null; Get-ChildItem old -Recurse -File | Copy-Item -Destination .github\probe\films; 'film-parts', 'film-file' } else { 'parts', 'file' }
+foreach ($way in $ways) { foreach ($who in 'edge', 'ours') {
+    [Ear]::Hide(); $url = "http://127.0.0.1:8765/crackle.html?who=$who&way=$way"; if ($who -eq 'edge') { Start-Process $edge "--user-data-dir=$env:TEMP\crackle --no-first-run --no-default-browser-check --window-position=0,0 --window-size=700,600 `"$url`"" } else { Start-Process .\hemo.exe $url }
+    Start-Sleep 7; [Ear]::Hide(); hands click 300 400 wait 2500; if ($behind) { hands key ctrl+t wait 2500; [Hands]::Shot("$PWD\out\$who-$way.png") }; "$way, $who, quiet: $([Ear]::Hear(8))"
+    foreach ($n in 1, 2, 4) { $p = Start-Process .\spin.exe "$($n * $cores)" -PassThru -WindowStyle Hidden; Start-Sleep 1; "$way, $who, $($n * $cores) threads spin: $([Ear]::Hear(12))"; Stop-Process $p -Force; Start-Sleep 1 }
+    Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2
+} }
+Get-Content $log | Where-Object { $_ -match '^### \d' } | Select-Object -First 60; Stop-Process $server -Force; exit 0

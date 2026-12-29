@@ -274,7 +274,7 @@ priv fn Net.ask(n: Net, mut h: Hand, mut q: Quest, plain: Option<Relation> = .No
     if !said.is_empty() { sent.push(("Authorization", said.clone())) }
     let plain = if word is .Change { .. } { Option<Relation>.None } else { plain }
     if plain.is_some() { h.trying_until = std.sys.Clock.now() + 3 * SECOND }
-    let (conn, a) = n.exchange(mut h, q, from.space, sent) catch {
+    let (conn, a) = n.exchange(mut h, q, from.space, sent, knows && !is_named) catch {
         Error.Aborted => fail .Aborted
         Error.Failed(why) => {
             h.trying_until = FOREVER
@@ -291,6 +291,20 @@ priv fn Net.ask(n: Net, mut h: Hand, mut q: Quest, plain: Option<Relation> = .No
         }
     }
     h.trying_until = FOREVER
+    if knows && !is_named && a.status == 401 {
+        match move try n.sign_in(mut h, q, from.space, sent, header(a.headers, "www-authenticate") ?? "", conn.space) {
+            .Ok(.Some((c, b))) => {
+                n.hang_up(move conn)
+                conn = move c
+                a = b
+            }
+            .Ok(.None) => {}
+            .Err(why) => {
+                n.hang_up(move conn)
+                fail why
+            }
+        }
+    }
     while knows && a.status == 401 && header(a.headers, "www-authenticate") is .Some(asked) {
         if move std.mem.replace(mut named, .None) is .Some((name, password)) { n.set_login(q.to.origin(), name, password) } else if is_named { break }
         let given = if is_named { Result<Word, Error>.Ok(.Go) } else { try n.show(mut h, q, HOLD_LOGIN, .Login(Told.of(q, a, protocol_of(conn)))) }
@@ -414,8 +428,8 @@ priv fn Net.get_consent(n: Net, mut h: Hand, q: Quest) needs { Outside } fails {
     result?
 }
 
-/// Sends a request and reads the start of the answer.
-priv fn Net.exchange(n: Net, mut h: Hand, q: Quest, from: Space, sent: [(str, str)]) -> (Conn, Answer) from {}
+/// Sends a request and reads the start of the answer. `knows`: whether the server may know who this is, also by the connection.
+priv fn Net.exchange(n: Net, mut h: Hand, q: Quest, from: Space, sent: [(str, str)], knows: bool = false) -> (Conn, Answer) from {}
     needs { Outside } fails { Error } {
     n.ask_script(q.to)
     let repeatable = q.may_repeat()
@@ -426,7 +440,7 @@ priv fn Net.exchange(n: Net, mut h: Hand, q: Quest, from: Space, sent: [(str, st
         // Servers close idle connections after a few seconds. What must not arrive twice only goes
         // over one that was in use just now.
         let age: u64 = if fresh { 0 } else if repeatable { 60 * SECOND } else { 2 * SECOND }
-        let c = match move n.join_trunk(n.destination(q.to), from, false) {
+        let c = match move n.best_conn(q, from, age, knows) {
             .Some(c) => c
             .None => match move n.idle_conn(q.to, from, age) {
                 .Some(c) => {
@@ -449,7 +463,7 @@ priv fn Net.exchange(n: Net, mut h: Hand, q: Quest, from: Space, sent: [(str, st
             } else {
                 let head = n.head_of(h.tab, c.forward, q.method, q.to, sent)
                 c.send(n, mut h, head.view_of())?
-                lost = c.send_load(n, mut h, q, mut early)?
+                lost = c.send_load(n, mut h, q.body, q.asks, mut early)?
             }
         }
         // A file is lost or the answer couldn't be read.
@@ -463,10 +477,15 @@ priv fn Net.exchange(n: Net, mut h: Hand, q: Quest, from: Space, sent: [(str, st
             else { try c.answer(n, mut h, if q.asks { q.body.len() } else { 0 }) }
         match answer {
             .Ok(a) => {
-                if c.forward is .Some(p) && asks_for_basic(a) {
-                    h.proxy_asking = p.gate()
-                    n.hang_up(move c)
-                    fail .Failed("The proxy ${h.proxy_asking} $WANTS_LOGIN")
+                if a.status == 407 && c.forward is .Some(p) {
+                    let (p, asked) = (p.clone(), header(a.headers, "proxy-authenticate") ?? "")
+                    let by_windows = n.hears_windows(p, asked) || n.way_at(p.gate()) != ""
+                    if by_windows || takes_names(asked) {
+                        n.hang_up(move c)
+                        if by_windows && move n.sign_in_there(mut h, p, q, from, sent)? is .Some(x) { return x }
+                        h.proxy_asking = p.gate()
+                        fail .Failed("The proxy ${h.proxy_asking} $WANTS_LOGIN")
+                    }
                 }
                 h.steps.came = wall_ms()
                 return (c, a)
@@ -492,11 +511,17 @@ priv fn Net.exchange(n: Net, mut h: Hand, q: Quest, from: Space, sent: [(str, st
     }
 }
 
+/// The connection on which this user is signed in already, if the server may know them, or else one for many requests.
+priv fn Net.best_conn(n: Net, q: Quest, from: Space, age: u64, knows: bool) -> Option<Conn> from {} needs { Outside } {
+    if knows && move n.idle_conn(q.to, from, age, signed_by(q.who.user)) is .Some(c) { return .Some(c) }
+    n.join_trunk(n.destination(q.to), from, false)
+}
+
 /// Sends the body, listening for a refusal meanwhile (RFC 9112, 9.5).
-priv fn Conn.send_load(mut c: Conn, n: Net, mut h: Hand, q: Quest, mut early: Option<Answer>) -> Option<Error> needs { Outside } fails { Error } {
-    let (at, size, seen) = (0u64, q.body.len(), 0u64)
+fn Conn.send_load(mut c: Conn, n: Net, mut h: Hand, load: Load, asks: bool, mut early: Option<Answer>) -> Option<Error> needs { Outside } fails { Error } {
+    let (at, size, seen) = (0u64, load.len(), 0u64)
     while at < size {
-        let (piece, done) = (q.body.piece(at, 1024 * 1024) catch { why => return .Some(why) }, 0u64)
+        let (piece, done) = (load.piece(at, 1024 * 1024) catch { why => return .Some(why) }, 0u64)
         let clear = true
         while done < piece.len() || !clear {
             h.check(n)?
@@ -516,7 +541,7 @@ priv fn Conn.send_load(mut c: Conn, n: Net, mut h: Hand, q: Quest, mut early: Op
                 if c.wait(n, mut h, if early.is_none() { want.with(.Readable) } else { want }, std.sys.Clock.now() + SILENCE)? is .Late {
                     fail .Failed("The server doesn't take the request")
                 }
-            } else if q.asks { n.say_sent(mut h, at + done, size)? }
+            } else if asks { n.say_sent(mut h, at + done, size)? }
         }
         at += piece.len()
     }

@@ -6,7 +6,7 @@ public static class Front {
   [DllImport("user32")] static extern IntPtr GetForegroundWindow(); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr w, StringBuilder t, int n); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr w, StringBuilder t, int n);
   delegate bool Each(IntPtr w, IntPtr m); [DllImport("user32")] static extern bool EnumWindows(Each f, IntPtr m); [DllImport("user32")] static extern bool IsWindowVisible(IntPtr w); [DllImport("user32")] static extern bool SetWindowPos(IntPtr w, IntPtr after, int x, int y, int a, int b, uint how); [DllImport("user32")] static extern bool SetCursorPos(int x, int y);
   [DllImport("user32")] static extern void mouse_event(uint f, int x, int y, int d, IntPtr m); [DllImport("user32")] static extern void keybd_event(byte k, byte s, uint f, IntPtr m); [DllImport("user32")] static extern bool PostMessageW(IntPtr w, uint m, IntPtr a, IntPtr b); [DllImport("user32")] static extern bool GetWindowRect(IntPtr w, int[] r);
-  [StructLayout(LayoutKind.Sequential)] struct Input { public int kind; public short vk, scan; public int flags, time; public IntPtr more; public long pad; } [DllImport("user32")] static extern uint SendInput(uint n, Input[] i, int size);
+  [StructLayout(LayoutKind.Sequential)] struct Input { public int kind, gap; public short vk, scan; public int flags, time, gap2; public IntPtr more; public long pad; } [DllImport("user32")] static extern uint SendInput(uint n, Input[] i, int size);
   public static string Name(IntPtr w) { var k = new StringBuilder(200); GetClassNameW(w, k, 200); var t = new StringBuilder(400); GetWindowTextW(w, t, 400); return k + " '" + t + "'"; }
   public static string Now() { var w = GetForegroundWindow(); return w == IntPtr.Zero ? "nothing" : Name(w); }
   public static List<string> All() { var o = new List<string>(); EnumWindows((w, m) => { if (IsWindowVisible(w)) o.Add(Name(w)); return true; }, IntPtr.Zero); return o; }
@@ -19,14 +19,15 @@ public static class Front {
 }
 '@
 "$((Get-CimInstance Win32_OperatingSystem).Caption)"; "at first in front: $([Front]::Now())"
-foreach ($x in 'old', 'next') { $zip = Get-ChildItem $x -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if ($zip) { & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C "${x}1" hemo.exe } }
-$who = [ordered]@{ old = "$PWD\old1\hemo.exe"; next = "$PWD\next1\hemo.exe"; edge = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe" }; $kinds = @{ old = 'Hemoglobin '''; next = 'Hemoglobin '''; edge = 'Chrome_WidgetWin_1 ''' }
+foreach ($x in 'old', 'next') { $zip = Get-ChildItem $x -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if ($zip) { & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C "${x}1" hemo.exe; $p = [IO.File]::ReadAllBytes("$PWD\${x}1\hemo.exe"); $p[[BitConverter]::ToInt32($p, 60) + 92] = 2; [IO.File]::WriteAllBytes("$PWD\${x}1\Hemoglobin.exe", $p) } }
+$who = [ordered]@{ old = "$PWD\old1\hemo.exe"; next = "$PWD\next1\hemo.exe"; oldmenu = "$PWD\old1\Hemoglobin.exe"; nextmenu = "$PWD\next1\Hemoglobin.exe"; asked = "$PWD\next1\hemo.exe"; edge = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe" }; $kinds = @{ old = 'Hemoglobin '''; next = 'Hemoglobin '''; oldmenu = 'Hemoglobin '''; nextmenu = 'Hemoglobin '''; asked = 'Hemoglobin '''; edge = 'Chrome_WidgetWin_1 ''' }
 $page = "data:text/html,<title>here</title>"
 function gone { Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Get-Process cmd -ErrorAction SilentlyContinue | Where-Object { $_.Id -in $script:mine } | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep 1; foreach ($t in 'CabinetWClass', 'ownterm') { $w = [Front]::Find($t); if ($w -ne [IntPtr]::Zero) { [Front]::Close($w) } }; Start-Sleep 1 }
 function terminal { $p = Start-Process cmd.exe "/k title ownterm" -PassThru; $script:mine += $p.Id; foreach ($i in 1..40) { Start-Sleep -Milliseconds 250; $w = [Front]::Find('ownterm'); if ($w -ne [IntPtr]::Zero) { break } }; Start-Sleep 1; [Front]::Click($w) }
 $script:mine = @()
-foreach ($way in 'typed', 'start', 'folder', 'run', 'script', 'typed', 'folder') { "=== $way"
-  foreach ($x in $who.Keys) { $exe = $who[$x]; $url = if ($x -eq 'edge') { '--no-first-run about:blank' } else { '' }; gone; $before = ''
+Start-Process explorer.exe "/select,`"$PWD\old1\hemo.exe`""; Start-Sleep 8
+foreach ($way in 'typed', 'start', 'folder', 'run', 'script', 'folder') { "=== $way"
+  foreach ($x in $who.Keys) { if ($x -eq 'asked' -and $way -ne 'script') { continue }; $env:HEMO_AGAIN = if ($x -eq 'asked') { '1' } else { $null }; $exe = $who[$x]; $url = if ($x -eq 'edge') { '--no-first-run about:blank' } else { '' }; gone; $before = ''
     switch ($way) {
       'typed' { $before = terminal; [Front]::Type("`"$exe`" $url"); [Front]::Key(13, 0) }
       'start' { $before = terminal; [Front]::Type("start `"`" `"$exe`" $url"); [Front]::Key(13, 0) }

@@ -62,6 +62,9 @@ struct State {
     news: Vec<(u64, page.In)> = []
     /// What connections made on this network have in common, without keeping any addresses in their names.
     network: str = ""
+    /// Connections in use can survive a new interface, but not losing their own address or a long sleep.
+    addresses: Option<Vec<u32>> = .None
+    awake: u64 = 0
     /// Connections that wait for another request.
     idle: Vec<Conn>
     /// Those that take many at once.
@@ -313,22 +316,46 @@ pub fn Net.new(move waker: std.sys.Waker, user_agent: str, languages: [str]) -> 
 }
 
 struct Network {
+    checked: u64 = 0
     gap: u64 = 0
     addresses: Option<Vec<u32>> = .None
 }
 
+/// A request that came too soon for another look may itself be waiting on a lost connection. Look once when the second ends.
+fn Network.sample(mut last: Network, n: Net, wall: u64) -> u64 needs { Outside } {
+    if wall >= last.checked && wall - last.checked < SECOND { return last.checked + SECOND }
+    last.checked = wall
+    // shortcut: IPv6-only and route-only changes need system notifications when those are available.
+    let all = std.sys.Net.local_addrs() ?? []
+    // What stays on this computer never loses its address, whether the system lists that or not.
+    if !all.is_empty() { all.push(std.sys.Ipv4Addr.from_bits(0x7F00_0001)) }
+    last.note(n, wall.saturating_sub(std.sys.Clock.now()), if all.is_empty() { .None } else { .Some(move all) })
+    0
+}
+
 /// A laptop can be on another network before the old connections time out. Only the wall clock goes on in sleep.
 fn Network.note(mut last: Network, n: Net, gap: u64, all: Option<Vec<std.sys.Ipv4Addr>>) {
-    let changed = last.gap != 0 && gap.saturating_sub(last.gap) > DOUBT
+    let slept = if last.gap == 0 { 0u64 } else { gap.saturating_sub(last.gap) }
+    let changed = slept > DOUBT
+    let lost = false
     last.gap = gap
     if all is .Some(found) {
         let addresses = [a.addr for a in found]
         addresses.sort()
         addresses.dedup()
-        if last.addresses is .Some(old) && old != addresses { changed = true }
+        if last.addresses is .Some(old) && old != addresses {
+            changed = true
+            lost = old.any({ a => !addresses.contains(a) })
+        }
         last.addresses = .Some(move addresses)
     }
-    if changed { std.sync.Shared.with_mutex(n.state, { mut s => s.network = " on ${std.sync.next_unique_id()}" }) }
+    if !changed { return }
+    call(std.sync.Shared.with_mutex(n.state, { mut s =>
+        s.network = " on ${std.sync.next_unique_id()}"
+        s.addresses = last.addresses.clone()
+        if slept >= 60 * SECOND { s.awake = std.sync.next_unique_id() }
+        if lost || slept >= 60 * SECOND { s.wakers(.None) } else { Vec.new_linear() }
+    }))
 }
 
 /// Gives every request a thread of its own, until `stop`.
@@ -339,16 +366,18 @@ pub fn Net.run(n: Net) needs { Outside, std.tasks.Tasks } {
         let asked = Asked {}
         // At once, or the first page would wait for what takes a moment.
         if std.os.target() is .Windows { n.ask_windows(mut asked) }
-        let (network, checked) = (Network {}, 0u64)
+        let (network, later) = (Network {}, 0u64)
         loop {
-            match n.orders.recv() ?? .Stop {
+            let order = if later != 0 && hands.len_linear() != 0 {
+                match n.orders.recv_timeout(std.num.min(SECOND, later.saturating_sub(wall_now()))) {
+                    .Ok(o) => o
+                    .Err(.Timeout) => { later = network.sample(n, wall_now()); continue }
+                    .Err(.Closed) => break
+                }
+            } else { n.orders.recv() ?? .Stop }
+            match order {
                 .Start(key) => {
-                    let wall = wall_now()
-                    if wall < checked || wall - checked >= SECOND {
-                        checked = wall
-                        // shortcut: IPv6-only and route-only changes need system notifications when those are available.
-                        network.note(n, wall.saturating_sub(std.sys.Clock.now()), (try std.sys.Net.local_addrs()).ok())
-                    }
+                    later = network.sample(n, wall_now())
                     if std.os.target() is .Windows { n.ask_windows(mut asked) }
                     if std.os.target() is .Linux { n.ask_linux(mut asked) }
                     let task: std.tasks.Task<(), std.tasks.NoError> = fork { n.work(key) }
@@ -656,7 +685,7 @@ pub fn Net.take(n: Net) -> Vec<(u32, page.In)> {
         }
         out
     })
-    for key in free { call(std.sync.Shared.with_mutex(n.state, { mut s => s.wakers(key) })) }
+    for key in free { call(std.sync.Shared.with_mutex(n.state, { mut s => s.wakers(.Some(key)) })) }
     out
 }
 
@@ -1486,13 +1515,13 @@ priv fn State.stop(mut s: State, tab: u64, id: Option<u32>) -> Vec<std.sys.Waker
 
 priv fn State.hold(mut s: State, tab: u64, on: bool) -> Vec<std.sys.Waker> {
     let i = s.tab(tab) ?? return Vec.new_linear()
-    if std.mem.replace(mut s.pages[i].held, on) && !on { s.wakers(tab) } else { Vec.new_linear() }
+    if std.mem.replace(mut s.pages[i].held, on) && !on { s.wakers(.Some(tab)) } else { Vec.new_linear() }
 }
 
-/// Those of all jobs of a page.
-priv fn State.wakers(s: State, tab: u64) -> Vec<std.sys.Waker> {
+/// Those of one page, or all connections when the network changes.
+priv fn State.wakers(s: State, tab: Option<u64>) -> Vec<std.sys.Waker> {
     let all: Vec<std.sys.Waker> = Vec.new_linear()
-    for j in s.jobs.view_linear() { if j.tab == tab && j.waker is .Some(w) { all.push_linear(w.share()) } }
+    for j in s.jobs.view_linear() { if (tab.is_none() || tab == .Some(j.tab)) && j.waker is .Some(w) { all.push_linear(w.share()) } }
     all
 }
 

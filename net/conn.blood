@@ -119,6 +119,7 @@ struct Conn {
     /// Where it leads: `https://a.example:443`.
     to: str
     space: Space
+    awake: u64 = 0
     /// The HTTP proxy that reads each request on this connection, not one that carries a tunnel.
     forward: Option<Proxy> = .None
     /// What has arrived and nobody has taken yet.
@@ -201,7 +202,7 @@ fn Net.connect(n: Net, mut h: Hand, u: url.Url, from: Space, many: bool, time: u
     let name = if u.port is .Some(_) { u.authority() } else { host.clone() }
     n.ask_script(u)
     let proxy = n.proxy_for(u)?
-    let to = std.sync.Shared.with_mutex(n.state, { mut s => s.destination(u, proxy) })
+    let (to, awake) = std.sync.Shared.with_mutex(n.state, { mut s => (s.destination(u, proxy), s.awake) })
     let (goal, gate) = if proxy is .Some(p) { (p.host.clone(), p.port) } else { (host.clone(), port) }
     h.steps.looked = wall_ms()
     let (fd, address, space) = n.reach(mut h, goal, gate, if proxy.is_some() { .Some(host.clone()) } else { .None }, name, from, until, false)?
@@ -211,7 +212,7 @@ fn Net.connect(n: Net, mut h: Hand, u: url.Url, from: Space, many: bool, time: u
     let road = Road { address, host: host.clone(), port, proxy: move proxy }
     if is_socket { bound(fd.borrow(), SOCKET_TIME) }
     let fd = n.pass(mut h, move fd, road, until)?
-    if !secure { return Conn { line: .Plain(tls.io.Wire.new(move fd)), to, space, forward: move forward } }
+    if !secure { return Conn { line: .Plain(tls.io.Wire.new(move fd)), to, space, awake, forward: move forward } }
     h.steps.locking = wall_ms()
     let shared = many && n.has_trunk_room(to)
     // By the address that it really leads to, whatever the name is.
@@ -233,7 +234,7 @@ fn Net.connect(n: Net, mut h: Hand, u: url.Url, from: Space, many: bool, time: u
             n.secure(mut h, move again, road, until, shared, .Proven)?
         }
     }
-    let c = Conn { line: move line, to: to.clone(), space }
+    let c = Conn { line: move line, to: to.clone(), space, awake }
     let trunk = match c.line {
         .Secure(s) if s.alpn() == .Some("h2") => s.borrow_fd()
         .Older(o) if o.many => o.borrow()
@@ -467,14 +468,36 @@ fn Conn.bound(c: Conn, time: i32) needs { std.os.Libc } {
     }
 }
 
-fn Conn.wait(c: Conn, n: Net, mut h: Hand, want: std.sys.Interest, until: u64) -> Wake needs { Outside } fails { Error } {
-    match c.line {
-        .Plain(w) => h.wait(n, w.borrow(), want, until)?
-        .Secure(s) => h.wait(n, s.borrow_fd(), want, until)?
-        .Older(o) => h.wait(n, o.borrow(), want, until)?
-        .Newer(o) => h.wait(n, o.borrow(), want, until)?
-        .Stream(_, _) | .Closed => h.pause(n, until)?
+/// A failed lookup or an address of another family is not evidence that the line is gone.
+priv fn local_ip(fd: std.os.BorrowedFd) -> Option<u32> needs { std.os.Libc, hemo.Win32 } {
+    let (who, bytes) = (std.os.sockaddr_in(0, 0), std.os.SockLen { len: 128 })
+    if std.os.target() is .Windows {
+        if (std.os.with_win32_socket(fd, { s => hemo.Win32.getsockname(s, mut who, mut bytes) }) ?? -1) != 0 { return .None }
+    } else {
+        let _ = std.os.Libc.getsockname(fd.raw_fd(), mut who, mut bytes) ?? return .None
     }
+    let .V4 { ip, .. } = std.os.sockaddr_decode(who, bytes.len) ?? return .None else { return .None }
+    .Some(ip.addr)
+}
+
+fn Conn.is_current(c: Conn, n: Net) -> bool { std.sync.Shared.with_mutex(n.state, { mut s => c.to.ends_with(s.network) }) }
+
+fn Conn.wait(c: Conn, n: Net, mut h: Hand, want: std.sys.Interest, until: u64) -> Wake needs { Outside } fails { Error } {
+    // Let the trunk tell its streams which requests never went out and may go again.
+    let fd = match c.line {
+        .Plain(w) => w.borrow()
+        .Secure(s) => s.borrow_fd()
+        .Older(o) => o.borrow()
+        .Newer(o) => o.borrow()
+        .Stream(_, _) | .Closed => return h.pause(n, until)?
+    }
+    if !c.is_current(n) {
+        let ip = local_ip(fd)
+        if std.sync.Shared.with_mutex(n.state, { mut s => s.awake != c.awake || ip is .Some(a) && s.addresses is .Some(all) && !all.contains(a) }) {
+            fail .Failed("The network changed")
+        }
+    }
+    h.wait(n, fd, want, until)?
 }
 
 /// Sends all of `bytes`.

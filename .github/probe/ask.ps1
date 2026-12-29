@@ -1,12 +1,19 @@
-# Who asks Windows not to go to sleep by itself: while a page is open, while a file downloads, after that, and while a film plays? Ours and Edge, by powercfg /requests.
-mkdir out -Force | Out-Null; $server = Start-Process python '.github\probe\slow.py' -PassThru -WindowStyle Hidden; Start-Sleep 3
-$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if ($zip) { & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; "ours: $(.\hemo.exe --version)" }
-$edge = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
-function say($what) { $all = (& powercfg.exe /requests | Out-String) -split "`r?`n" | Where-Object { $_.Trim() -and $_ -notmatch '^None' }; $kind = ''; $lines = foreach ($l in $all) { if ($l -match '^([A-Z]+):') { $kind = $Matches[1] } else { "$kind $($l.Trim())" } }; "  $what`: $(if ($lines | Where-Object { $_ -match 'hemo|edge|PROCESS' }) { ($lines | Where-Object { $_ -notmatch 'SrvHost|srvnet' }) -join ' | ' } else { 'nobody' })" }
-foreach ($who in 'edge', 'ours') {
-    if ($who -eq 'ours' -and !$zip) { continue }; "=== $who"
-    function go($url) { if ($who -eq 'edge') { Start-Process $edge "--user-data-dir=$env:TEMP\awake --no-first-run --no-default-browser-check $url" } else { Start-Process .\hemo.exe $url } }
-    go 'http://127.0.0.1:8765/a.html'; Start-Sleep 9; say 'a page is open'; go 'http://127.0.0.1:8765/slow.bin'; Start-Sleep 7; say 'a file comes, after 7 s'; Start-Sleep 9; say 'after 16 s'; Start-Sleep 14; say 'it is there'; go 'http://127.0.0.1:8765/film.html'; Start-Sleep 9; say 'a film plays'
-    Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 3; say 'closed'
+# How long after a key, a click or a turn of the wheel does one see what came of it? The old build (old/), the new one (next/) and Edge, on screens that pretend (Windows 2022), quiet and while another program spins on twice as many threads as there are processors. ONLY='x 1920x1080@60,1920x1080@144'.
+$env:ONLY = 'x 1920x1080@144'
+$s = Get-Content .github\probe\roll.ps1 -Raw; Invoke-Expression $s.Substring(0, $s.IndexOf('foreach ($size in $sizes) {'))
+$vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && cl /nologo /O2 .\.github\probe\felt.c /Fefelt.exe" | Select-String 'error|warning'
+Add-Type -OutputType ConsoleApplication -OutputAssembly "$PWD\spin.exe" 'using System.Threading; public static class P { static double x; public static void Main(string[] a) { for (int i = 0; i < int.Parse(a[0]); i++) new Thread(() => { double y = 1; while (true) { for (int k = 0; k < 1000000; k++) y = y * 1.0000001 + 0.5; x = y; } }).Start(); } }'
+$log = "$PWD\out\felt.txt"; '' | Set-Content $log; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2; (Get-Process -Id $PID).PriorityClass = 'High'
+foreach ($size in $sizes) {
+  $part, $rate = $size -split '@'; $wide, $high = $part -split 'x' | ForEach-Object { [int]$_ }; if ($rate -and -not $has_one) { $has_one = $true; pretended }; "=== $size`: $([Roll]::Put([Roll]::First(), 0, 0, $wide, $high, [int]$rate, $false)), now $([Roll]::Devices())"; Start-Sleep 3
+  foreach ($x in 'one', 'two', 'Edge') { $page = 'http://127.0.0.1:8765/felt.html'
+    if ($x -eq 'Edge') { Start-Process 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' "--user-data-dir=$env:TEMP\felt-edge", '--no-first-run', '--no-default-browser-check', '--start-maximized', $page; Start-Sleep 9; $w = [Roll]::Find('Chrome_WidgetWin_1') }
+    else { if (-not (Test-Path ".\$x\hemo.exe")) { continue }; $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\felt-$(Get-Random)"; mkdir $env:LOCALAPPDATA | Out-Null; Start-Process ".\$x\hemo.exe" $page; $env:LOCALAPPDATA = $was; Start-Sleep 6; [Hands]::Restore(); $w = [Roll]::Find('Hemoglobin') }
+    $null = [Roll]::ShowWindow($w, 3); Start-Sleep 2; [Hands]::Shot("$PWD\out\$x-$($size -replace '\W', '-').png")
+    foreach ($load in 0, 2) { $spin = if ($load) { Start-Process .\spin.exe "$($load * [Environment]::ProcessorCount)" -PassThru -WindowStyle Hidden }; Start-Sleep 1
+      foreach ($what in @('key', 40, 100, 160), @('click', 40, 700, 160), @('wheel', 20, 500, 600)) { "$x, $(if ($load) { 'full load' } else { 'quiet' }), $(& .\felt.exe @what)" }
+      if ($spin) { Stop-Process $spin -Force } }
+    [Hands]::Shot("$PWD\out\$x-$($size -replace '\W', '-')-end.png"); Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 }
 }
 Stop-Process $server -Force; exit 0

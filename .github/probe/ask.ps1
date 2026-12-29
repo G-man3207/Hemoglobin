@@ -1,28 +1,14 @@
-# Memory runs short on the whole computer: another program has Windows promise it nearly everything. Do tabs that nobody looked at for a while go to sleep, does the browser stay, and is a tab there again, at its line, for whoever comes back? The try needs a build whose STAYS_FRESH (room.blood) is 20 s instead of ten minutes.
-mkdir out -Force | Out-Null
-Add-Type -AssemblyName System.Drawing, System.Windows.Forms
-Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
-Add-Type @"
-using System; using System.Collections.Generic; using System.Runtime.InteropServices;
-public static class R {
-  [DllImport("kernel32")] static extern int GlobalMemoryStatusEx(ulong[] about); [DllImport("kernel32", SetLastError = true)] static extern IntPtr VirtualAlloc(IntPtr at, UIntPtr size, uint how, uint may); [DllImport("kernel32")] static extern bool VirtualFree(IntPtr at, UIntPtr size, uint how); [DllImport("kernel32")] static extern IntPtr CreateMemoryResourceNotification(int kind); [DllImport("kernel32")] static extern bool QueryMemoryResourceNotification(IntPtr h, out bool on);
-  static List<IntPtr> held = new List<IntPtr>(); static IntPtr low = CreateMemoryResourceNotification(0);
-  static ulong[] Now() { var a = new ulong[8]; a[0] = 64; GlobalMemoryStatusEx(a); return a; }
-  /// What Windows has, in MB: the memory, what is free of it, what it can promise at most, and what is left of that; and whether it calls memory short itself.
-  public static string Say() { var a = Now(); bool on; QueryMemoryResourceNotification(low, out on); return "memory " + (a[1] >> 20) + ", free " + (a[2] >> 20) + ", to promise " + (a[3] >> 20) + ", left " + (a[4] >> 20) + " MB" + (on ? ", WINDOWS CALLS IT SHORT" : ""); }
-  /// Takes promises, and uses nothing, until only so many MB are left.
-  public static int Take(ulong mb) { int n = 0; while ((Now()[4] >> 20) > mb + 64 && n < 2000) { var p = VirtualAlloc(IntPtr.Zero, (UIntPtr)(64ul << 20), 0x3000, 4); if (p == IntPtr.Zero) break; held.Add(p); n++; } return n * 64; }
-  public static void Give() { foreach (var p in held) VirtualFree(p, UIntPtr.Zero, 0x8000); held.Clear(); }
-}
-"@
-[Hands]::Sharp(); function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }
-$server = Start-Process python '-m http.server 8765 --bind 127.0.0.1 --directory .github\probe' -PassThru -WindowStyle Hidden; Start-Sleep 2; Get-Process WWAHost, CloudExperienceHost*, UserOOBEBroker -ErrorAction SilentlyContinue | Stop-Process -Force
-$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; "ours: $(.\hemo.exe --version); $((Get-CimInstance Win32_OperatingSystem).Caption); $([R]::Say())"
-function ours { $all = @(Get-Process hemo -ErrorAction SilentlyContinue); "$($all.Count) processes, $([int](($all | Measure-Object PrivateMemorySize64 -Sum).Sum / 1MB)) MB" }
-$env:LOCALAPPDATA = "$PWD\p"; mkdir p -Force | Out-Null; Start-Process .\hemo.exe 'http://127.0.0.1:8765/heavy.html?1'; Start-Sleep 6; [Hands]::Restore(); Start-Sleep 1; hands click 400 400 wait 300 key pagedown wait 600 key pagedown wait 600; [Hands]::Shot("$PWD\out\1.png")
-foreach ($n in 2..6) { hands key ctrl+t wait 1200 type "127.0.0.1:8765/heavy.html?$n" key enter wait 2500 }; "six tabs: $(ours); $([Hands]::Title())"
-Start-Sleep 40; "forty seconds later, memory enough: $(ours)"
-"another program takes $([R]::Take(700)) MB; now $([R]::Say())"; foreach ($i in 1..12) { Start-Sleep 5; if ($i % 2) { $null = [R]::Take(700) }; "  after $($i * 5) s: $(ours); $([R]::Say())" }; [Hands]::Shot("$PWD\out\2.png")
-hands key ctrl+1 wait 4000; "the first tab again: $([Hands]::Title()), $(ours)"; [Hands]::Shot("$PWD\out\3.png")
-[R]::Give(); "given back: $([R]::Say())"; Start-Sleep 15; "15 s later: $(ours)"; hands key ctrl+3 wait 4000; "the third: $([Hands]::Title()), $(ours)"; [Hands]::Shot("$PWD\out\4.png")
-Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; Stop-Process $server -Force; exit 0
+# Workers that share memory with their page have threads in its process: do their timers come in time on Windows, whose clock ticks 64 times a second unless somebody asks for more? And do they get their turn beside a busy program, also while the page plays a film?
+# next/: our build. 0.6.7: the public release, where each Worker is a process. old/: the films of probe-tubefilms.
+mkdir out, .github\probe\films, at-next, at-0.6.7 -Force | Out-Null; Get-ChildItem old -Recurse -File -Filter 'vp9-60*' | Copy-Item -Destination .github\probe\films; $log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding ascii
+$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C at-next hemo.exe; curl.exe -sfL -m 120 -o r.zip https://github.com/G-man3207/Hemoglobin/releases/download/v0.6.7/hemoglobin-windows-x86_64.zip; & "$env:SystemRoot\System32\tar.exe" -xf r.zip -C at-0.6.7 hemo.exe
+Add-Type -OutputType ConsoleApplication -OutputAssembly "$PWD\eat.exe" 'using System.Threading; public static class P { static double x; public static void Main(string[] a) { for (int i = 0; i < int.Parse(a[0]); i++) new Thread(() => { double y = 1; while (true) { for (int k = 0; k < 1000000; k++) y = y * 1.0000001 + 0.5; x = y; } }).Start(); } }'
+"$((Get-CimInstance Win32_OperatingSystem).Caption), $((Get-CimInstance Win32_Processor | Select-Object -First 1).Name) x $env:NUMBER_OF_PROCESSORS; next is $(.\at-next\hemo.exe --version)"
+$server = Start-Process python ".github\probe\iso.py `"$log`"" -PassThru -WindowStyle Hidden; $server.PriorityClass = 'High'; Start-Sleep 2; $edge = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
+function go($x, $what) { $url = "http://127.0.0.1:8768/crew.html?who=$x&$what"; if ($x -match 'edge') { Start-Process $edge "--user-data-dir=$env:TEMP\crew-edge", '--no-first-run', '--no-default-browser-check', $url } else { $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\crew-$(Get-Random)"; mkdir $env:LOCALAPPDATA | Out-Null; Start-Process ".\at-$($x -replace '_.*')\hemo.exe" $url; $env:LOCALAPPDATA = $was } }
+function gone { Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1 }
+foreach ($round in 1, 2) { foreach ($x in 'next', '0.6.7', 'edge') { $id = "${x}_t$round"; go $id 'part=timers'; foreach ($i in 1..60) { Start-Sleep 1; $l = Get-Content $log | Where-Object { $_ -match " $id " } | Select-Object -Last 1; if ($l) { break } }; "$x`: $($l -replace '^\S+ \S+ ')"; gone } }
+function did($id, $s) { $all = @(Get-Content $log | Where-Object { $_ -match " $id did (\d+)" } | Select-Object -Last $s | ForEach-Object { if ($_ -match 'did (\d+)') { [int]$Matches[1] } }); if ($all.Count) { [int](($all | Measure-Object -Average).Average) } else { 'nothing' } }
+foreach ($film in '', '&film') { foreach ($x in 'next', '0.6.7', 'edge') { $id = "$($x)_w$($film -replace '&')"; go $id "part=work$film"; Start-Sleep 14; $quiet = did $id 7; $eat = Start-Process .\eat.exe 8 -PassThru -WindowStyle Hidden; Start-Sleep 12; $busy = did $id 9; $ranks = (Get-Process hemo -ErrorAction SilentlyContinue | Where-Object { $_.CPU -gt 5 } | ForEach-Object { ($_.Threads | Group-Object BasePriority | ForEach-Object { "$($_.Count) at $($_.Name)" }) -join ' ' }) -join ' / '; Stop-Process $eat -Force
+    "work$(if ($film) { ' beside a film' }), $x`: $quiet a second alone, $busy beside a program with 8 busy threads, $(if ($quiet -is [int] -and $busy -is [int] -and $quiet) { [int](100 * $busy / $quiet) }) %; $((Get-Content $log | Where-Object { $_ -match " $id did" } | Select-Object -Last 1) -replace '^\S+ \S+ '); ranks $ranks"; gone } }
+Stop-Process $server -Force; exit 0

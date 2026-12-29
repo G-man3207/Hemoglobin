@@ -1,30 +1,19 @@
-# How much of its ink a pixel shows in Edge that a letter covers in part, for answers to the ClearType tuner (gamma, contrast): ink.html photographed at each. At gamma 1 and contrast 0 it is what the letter covers. letters.html (../letters-page.py) at a few of them, for colours.
-$env:ONLY = 'grey'
-mkdir out -Force | Out-Null
-Add-Type -AssemblyName System.Drawing, System.Windows.Forms
-Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
-Add-Type @"
-using System; using System.Runtime.InteropServices;
-public static class Glass {
-  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] public struct Mode {
-    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string name; public short version, driver, size, extra; public int fields, x, y, turned, fixedOut; public short color, duplex, yres, tt, collate;
-    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string form; public short logPixels; public int bits, width, height, flags, rate, a, b, c, d, e, f, g, h; }
-  [DllImport("user32", CharSet = CharSet.Unicode)] static extern bool EnumDisplaySettingsW(string device, int which, ref Mode m);
-  [DllImport("user32", CharSet = CharSet.Unicode)] static extern int ChangeDisplaySettingsW(ref Mode m, int how);
-  public static int Set(int w, int h) { var m = new Mode { size = (short)Marshal.SizeOf(typeof(Mode)) }; for (int i = 0; EnumDisplaySettingsW(null, i, ref m); i++) if (m.width == w && m.height == h) return ChangeDisplaySettingsW(ref m, 0); return -9; }
+# How long after a key, a click or a turn of the wheel does one see what came of it? The old build (old/), the new one (next/) and Edge, on screens that pretend (Windows 2022), quiet and while another program spins on twice as many threads as there are processors. ONLY='x 1920x1080@60,1920x1080@144'.
+$env:ONLY = 'x 1920x1080@60'
+$s = Get-Content .github\probe\roll.ps1 -Raw; Invoke-Expression $s.Substring(0, $s.IndexOf('foreach ($size in $sizes) {'))
+$vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && cl /nologo /O2 .\.github\probe\felt.c /Fefelt.exe" | Select-String 'error|warning'
+Add-Type -OutputType ConsoleApplication -OutputAssembly "$PWD\spin.exe" 'using System.Threading; public static class P { static double x; public static void Main(string[] a) { for (int i = 0; i < int.Parse(a[0]); i++) new Thread(() => { double y = 1; while (true) { for (int k = 0; k < 1000000; k++) y = y * 1.0000001 + 0.5; x = y; } }).Start(); } }'
+$log = "$PWD\out\felt.txt"; '' | Set-Content $log; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2; (Get-Process -Id $PID).PriorityClass = 'High'
+foreach ($size in $sizes) {
+  $part, $rate = $size -split '@'; $wide, $high = $part -split 'x' | ForEach-Object { [int]$_ }; if ($rate -and -not $has_one) { $has_one = $true; pretended }; "=== $size`: $([Roll]::Put([Roll]::First(), 0, 0, $wide, $high, [int]$rate, $false)), now $([Roll]::Devices())"; Start-Sleep 3
+  foreach ($x in 'one', 'two', 'Edge') { $page = 'http://127.0.0.1:8765/felt.html'
+    if ($x -eq 'Edge') { Start-Process 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' "--user-data-dir=$env:TEMP\felt-edge", '--no-first-run', '--no-default-browser-check', '--start-maximized', $page; Start-Sleep 9; $w = [Roll]::Find('Chrome_WidgetWin_1') }
+    else { if (-not (Test-Path ".\$x\hemo.exe")) { continue }; $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\felt-$(Get-Random)"; mkdir $env:LOCALAPPDATA | Out-Null; Start-Process ".\$x\hemo.exe" $page; $env:LOCALAPPDATA = $was; Start-Sleep 6; [Hands]::Restore(); $w = [Roll]::Find('Hemoglobin') }
+    $null = [Roll]::ShowWindow($w, 3); Start-Sleep 2; [Hands]::Shot("$PWD\out\$x-$($size -replace '\W', '-').png")
+    foreach ($load in 0, 2) { $spin = if ($load) { Start-Process .\spin.exe "$($load * [Environment]::ProcessorCount)" -PassThru -WindowStyle Hidden }; Start-Sleep 1
+      foreach ($what in @('key', 40, 100, 160), @('click', 40, 700, 160), @('wheel', 20, 500, 600)) { "$x, $(if ($load) { 'full load' } else { 'quiet' }), $(& .\felt.exe @what)" }
+      if ($spin) { Stop-Process $spin -Force } }
+    [Hands]::Shot("$PWD\out\$x-$($size -replace '\W', '-')-end.png"); Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 }
 }
-"@
-[Hands]::Sharp(); "screen: $([Glass]::Set(1920, 1080))"; Start-Sleep 3
-$edge = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"; "Edge $((Get-Item $edge).VersionInfo.ProductVersion)"
-$tuner = "HKCU:\Software\Microsoft\Avalon.Graphics\$(([System.Windows.Forms.Screen]::PrimaryScreen.DeviceName) -replace '^\\\\\.\\')"; "tuned by itself: $(Get-ItemProperty $tuner -ErrorAction SilentlyContinue | Out-String)"
-function photo($page, $name, $how = '') {
-    Start-Process $edge "--user-data-dir=$env:TEMP\$page-$name-$($how.Length) --no-first-run --no-default-browser-check --disable-features=msEdgeWelcomePage --kiosk file:///$("$PWD" -replace '\\', '/')/.github/probe/$page.html$how --edge-kiosk-type=fullscreen"
-    Start-Sleep 7; [Hands]::Shot("$PWD\out\$page-$name.png"); Get-Process msedge -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep 1
-}
-$grey = $env:ONLY -eq 'grey' # only grey letters
-if ($grey) { photo 'ink' 'usual' '?grey' } else { photo 'ink' 'usual'; photo 'letters' 'usual' }
-foreach ($gamma in 1000, 1400, 1800, 2200) { foreach ($contrast in 0, 50, 100) {
-    $null = New-Item $tuner -Force; Set-ItemProperty $tuner GammaLevel $gamma -Type DWord; Set-ItemProperty $tuner EnhancedContrastLevel $contrast -Type DWord; Set-ItemProperty $tuner ClearTypeLevel 100 -Type DWord; Set-ItemProperty $tuner PixelStructure 1 -Type DWord
-    if ($grey) { photo 'ink' "$gamma-$contrast" '?grey' } else { photo 'ink' "$gamma-$contrast" }; if (-not $grey -and "$gamma-$contrast" -in '1000-0', '1800-50', '2200-100') { photo 'letters' "$gamma-$contrast" }
-} }
-Remove-Item $tuner -Recurse -ErrorAction SilentlyContinue; Get-ChildItem out | ForEach-Object { "$($_.Name) $($_.Length)" }
+Stop-Process $server -Force; exit 0

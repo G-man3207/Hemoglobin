@@ -1,5 +1,4 @@
 # Somebody drags a text of another program into a page and lets go: does the page get it each time, whatever their hand does at that moment? 20 times each with a hand that trembles, one that is still, one that jerks as it lets go, and one that lets go on its way. The builds in old/ and next/, and Edge. ONLY=next,edge. ONLY='next,edge in a frame': the page that they are dropped into is in a frame of another website.
-$env:ONLY = 'next,edge in a frame'
 mkdir out -Force | Out-Null; Add-Type -AssemblyName System.Drawing, System.Windows.Forms; Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
 Add-Type -ReferencedAssemblies System.Drawing, System.Windows.Forms @"
 using System; using System.Drawing; using System.Text; using System.Threading; using System.Runtime.InteropServices; using System.Windows.Forms;

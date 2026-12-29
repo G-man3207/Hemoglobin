@@ -1,4 +1,4 @@
-/// `Atomics`. All scripts that share a buffer take turns in one thread, so each operation is the ordinary one.
+/// `Atomics`. In memory that only this thread has each operation is the ordinary one, and in the `Commons` one of its own.
 namespace js
 
 /// Somebody who waits for `Atomics.notify` at a place in shared memory.
@@ -12,6 +12,8 @@ pub struct Waiter {
     promise: Object
     /// Until when at the longest.
     until: f64
+    /// Its number on the list of all threads, if the memory is in the `Commons`.
+    number: u64
 }
 
 @derive(Copy, Builtins)
@@ -54,7 +56,7 @@ priv fn atomics_call(mut p: page.Page, f: AtomicsFn, a: Args) -> Value fails { T
     }
     let v = atomics_view(mut p, x, f is .Notify | .Wait | .WaitAsync)?
     if f is .Wait | .WaitAsync && !p.vm.buffers.cells[v.data].shared { fail type_error(mut p, "${value_text(mut p, x)} is not a shared typed array.") }
-    let before = p.vm.view_room(v) ?? 0
+    let (before, size) = (p.vm.view_room(v) ?? 0, 1u64 << v.kind.shift())
     let i = to_index(mut p, p.vm.arg(a, 1), "Invalid atomic access index")?
     if i >= before { fail range_error(mut p, "Invalid atomic access index") }
     let place = v.offset.to_u64() + (i << v.kind.shift())
@@ -65,8 +67,8 @@ priv fn atomics_call(mut p: page.Page, f: AtomicsFn, a: Args) -> Value fails { T
     if f is .Wait | .WaitAsync {
         let expected = if v.kind == .I64 { to_bigint(mut p, p.vm.arg(a, 2))? } else { Value.num(to_int32(mut p, p.vm.arg(a, 2))?.to_f64()) }
         let time = to_number(mut p, p.vm.arg(a, 3))?
-        let now = p.vm.read_element(v.data, place, v.kind)
-        let is_same = p.vm.element_bits(v.kind, now) == p.vm.element_bits(v.kind, expected)
+        let bits = p.vm.element_bits(v.kind, expected)
+        let is_same = p.vm.change_bits(v.data, place, size, .Load, 0, 0) == bits
         // NaN waits for as long as it takes, too.
         let waits = is_same && !(time <= 0.0)
         let _ = stay(mut p)
@@ -75,13 +77,14 @@ priv fn atomics_call(mut p: page.Page, f: AtomicsFn, a: Args) -> Value fails { T
             if p.opening.kind != .Worker || p.opening.worker != 0 || waits && is_held && !(time < std.f64.INFINITY) { fail type_error(mut p, "Atomics.wait cannot be called in this context") }
             // shortcut: the time is over at once when a builtin waits for this script, which can't stop in there
             if !waits || is_held { return p.vm.new_str(if is_same { "timed-out" } else { "not-equal" }).value() }
-            stand_still(mut p.vm, v.buffer, place, time)
+            if !stand_still(mut p.vm, v.buffer, place, size, bits, time) { return p.vm.new_str("not-equal").value() }
             p.vm.exec.heir = p.web.hooks[web.Hook.index(.Stands)]
             return EMPTY
         }
-        let value = if waits { wait_async(mut p, v.buffer, place, time).value() } else { p.vm.new_str(if is_same { "timed-out" } else { "not-equal" }).value() }
+        let promise = if waits { wait_async(mut p, v.buffer, place, size, bits, time) } else { Option<Object>.None }
+        let value = if promise is .Some(o) { o.value() } else { p.vm.new_str(if is_same && !waits { "timed-out" } else { "not-equal" }).value() }
         let o = p.vm.new_object()
-        p.vm.put(o, "async", Value.bool(waits))
+        p.vm.put(o, "async", Value.bool(promise.is_some()))
         p.vm.put(o, "value", value)
         return o.value()
     }
@@ -93,64 +96,103 @@ priv fn atomics_call(mut p: page.Page, f: AtomicsFn, a: Args) -> Value fails { T
     let room = p.vm.view_room(v)
     let .Some(n) = room else { fail out_of_bounds(mut p, "Atomics.${AtomicsFn.name(AtomicsFn.index(f))}") }
     if i >= n { fail range_error(mut p, "Invalid atomic access index") }
-    let result = if f is .Store { given } else { p.vm.read_element(v.data, place, v.kind) }
-    let old = p.vm.element_bits(v.kind, result)
-    let y = p.vm.element_bits(v.kind, given)
-    let bits = match f {
-        .Add => old + y
-        .Sub => old - y
-        .And => old & y
-        .Or => old | y
-        .Xor => old ^ y
-        .CompareExchange => if old == y { p.vm.element_bits(v.kind, other) } else { old }
-        .Load => old
-        _ => y
-    }
-    if p.vm.buffers.cells[v.data].shared && p.vm.looks_in_vain(v.data, place, old, f is .Store || bits != old, p.vm.exec.fuel) { p.vm.exec.fuel = 1 }
-    if f is .Load { return result }
-    for b in 0..(1u64 << v.kind.shift()) { p.vm.buffers.cells[v.data].bytes[place + b] = (bits >> (b * 8)).to_u8() }
-    result
+    let how: Change = match f { .Add => .Add, .Sub => .Sub, .And => .And, .Or => .Or, .Xor => .Xor, .CompareExchange => .Compare, .Load => .Load, _ => .Exchange }
+    let x = if f is .Load { 0 } else { p.vm.element_bits(v.kind, given) }
+    let y = if f is .CompareExchange { p.vm.element_bits(v.kind, other) } else { 0 }
+    let old = p.vm.change_bits(v.data, place, size, how, x, y)
+    if f is .Store { given } else { p.vm.element_of(v.kind, old) }
 }
 
-/// The script of the Worker at work goes on when somebody wakes it or after so many milliseconds. Whoever says so has it pause.
-pub fn stand_still(mut vm: Vm, buffer: Object, at: u64, ms: f64) {
-    vm.waiters.push(Waiter { buffer, at, realm: vm.realm, promise: NO_OBJECT, until: if ms < std.f64.INFINITY { vm.now + ms } else { std.f64.INFINITY } })
+/// The script of the Worker at work goes on when somebody wakes it or after so many milliseconds. Whoever says so has it pause. Answers false when by now the memory
+/// has something else there than these bits.
+pub fn stand_still(mut vm: Vm, buffer: Object, at: u64, size: u64, bits: u64, ms: f64) -> bool {
+    if vm.objs[buffer.id].kind is .Buffer(cell) && vm.buffers.cells[cell].common is .Some(own) && (with_commons(vm.commons, { c => c.changes_soon(own, at, size, bits) }) ?? false) { return false }
+    let number = vm.queue_up(buffer, at, size, bits) ?? return false
+    vm.waiters.push(Waiter { buffer, at, realm: vm.realm, promise: NO_OBJECT, until: if ms < std.f64.INFINITY { vm.now + ms } else { std.f64.INFINITY }, number })
+    true
+}
+
+/// Puts this thread on the list of those who wait at a place, if others have the memory, too: as `Commons.sleep`. Otherwise its number is 0.
+fn Vm.queue_up(vm: Vm, buffer: Object, at: u64, size: u64, bits: u64) -> Option<u64> {
+    if vm.objs[buffer.id].kind is .Buffer(cell) && vm.buffers.cells[cell].common is .Some(own) { return with_commons(vm.commons, { c => c.sleep(own, at, size, bits, vm.thread) }) ?? .None }
+    .Some(0)
 }
 
 /// Until when the script at work stands still at the longest, or 0.
 pub fn Vm.stands_until(vm: Vm) -> f64 {
-    if vm.waiters.find_index({ w => w.realm == vm.realm && w.promise.is_none() }) is .Some(i) { vm.waiters[i].until } else { 0.0 }
+    let i = vm.waiters.find_index({ w => w.realm == vm.realm && w.promise.is_none() }) ?? return 0.0
+    let w = vm.waiters[i]
+    if w.number != 0 && !vm.sleeps(w.number) { 0.0 } else { w.until }
 }
+
+/// Whether nobody has woken it yet, by its number on the list of all threads, and to take it off that: whether it was still there.
+priv fn Vm.sleeps(vm: Vm, number: u64) -> bool { with_commons(vm.commons, { c => c.sleeps(number) }) ?? false }
+fn Vm.rise(vm: Vm, number: u64) -> bool { with_commons(vm.commons, { c => c.rise(number) }) ?? false }
 
 /// Whether a script that stood still was woken, once that is over.
 pub fn Vm.was_woken(mut vm: Vm) -> Option<bool> {
     let i = vm.waiters.find_index({ w => w.realm == vm.realm && w.promise.is_none() }) ?? return .Some(true)
-    if vm.now < vm.waiters[i].until { return .None }
+    let w = vm.waiters[i]
+    let is_late = vm.now >= w.until
+    let is_woken = w.number != 0 && !(if is_late { vm.rise(w.number) } else { vm.sleeps(w.number) })
+    if !is_late && !is_woken { return .None }
     let _ = vm.waiters.try_remove(i)
-    .Some(false)
+    .Some(is_woken)
 }
 
-/// A promise for what comes first: a `notify` at this place, or the end of so many milliseconds.
-priv fn wait_async(mut p: page.Page, buffer: Object, at: u64, ms: f64) -> Object {
+/// The page of a realm is gone, and nobody there waits any longer.
+pub fn Vm.forget_waits(mut vm: Vm, realm: u8) {
+    for w in std.mem.take(mut vm.waiters) { if w.realm != realm { vm.waiters.push(w) } else if w.number != 0 { let _ = vm.rise(w.number) } }
+}
+
+/// A promise for what comes first: a `notify` at this place, or the end of so many milliseconds. Nothing when by now something else than these bits is there.
+priv fn wait_async(mut p: page.Page, buffer: Object, at: u64, size: u64, bits: u64, ms: f64) -> Option<Object> {
+    let number = p.vm.queue_up(buffer, at, size, bits)?
     let promise = new_promise(mut p.vm)
-    p.vm.waiters.push(Waiter { buffer, at, realm: p.vm.realm, promise, until: std.f64.INFINITY })
+    p.vm.waiters.push(Waiter { buffer, at, realm: p.vm.realm, promise, until: std.f64.INFINITY, number })
     if ms < std.f64.INFINITY {
         let over = p.vm.new_native_with("", 0, .Data(.WaitOver), promise.value())
         let _ = web.add_timer(mut p, over.value(), [], ms, false)
     }
-    promise
+    .Some(promise)
 }
 
 priv fn end_wait(mut p: page.Page, promise: Object, is_woken: bool) {
+    let woken = is_woken
     if !is_woken {
         let i = p.vm.waiters.find_index({ w => w.promise == promise }) ?? return
+        // Another thread may just have done it.
+        if p.vm.waiters[i].number != 0 { woken = !p.vm.rise(p.vm.waiters[i].number) }
         let _ = p.vm.waiters.try_remove(i)
     }
-    resolve_promise(mut p, promise, p.vm.new_str(if is_woken { "ok" } else { "timed-out" }).value())
+    resolve_promise(mut p, promise, p.vm.new_str(if woken { "ok" } else { "timed-out" }).value())
+}
+
+/// Tells who waits here with `waitAsync` that somebody woke them.
+pub fn end_waits(mut p: page.Page) {
+    for w in std.mem.take(mut p.vm.waiters) {
+        if w.number == 0 || w.promise.is_none() || p.vm.sleeps(w.number) { p.vm.waiters.push(w) } else { wake_later(mut p, w) }
+    }
+}
+
+priv fn wake_later(mut p: page.Page, w: Waiter) {
+    let over = p.vm.new_native_with("", 0, .Data(.WaitOver), w.promise.value())
+    p.vm.objs[over.id].realm = w.realm
+    page.later_in(mut p, w.realm, .Call { f: over.value(), this: UNDEFINED, args: [TRUE] })
 }
 
 /// Wakes the first ones that wait at a place of a buffer, `most` at the most. Answers how many.
 pub fn notify(mut p: page.Page, cell: u32, at: u64, most: f64) -> u64 {
+    if p.vm.buffers.cells[cell].common is .Some(own) {
+        let me = p.vm.thread
+        let threads = with_commons(p.vm.commons, { c =>
+            let all = c.wake(own, at, most)
+            for t in all { if t != me { c.tell(t, []) } }
+            all
+        }) ?? []
+        if threads.contains(me) { end_waits(mut p) }
+        return threads.len()
+    }
     let count: u64 = 0
     let _ = stay(mut p)
     for w in std.mem.take(mut p.vm.waiters) {
@@ -160,10 +202,7 @@ pub fn notify(mut p: page.Page, cell: u32, at: u64, most: f64) -> u64 {
         }
         count += 1
         page.rouse(mut p, w.realm)
-        if w.promise.is_none() { continue }
-        let over = p.vm.new_native_with("", 0, .Data(.WaitOver), w.promise.value())
-        p.vm.objs[over.id].realm = w.realm
-        page.later_in(mut p, w.realm, .Call { f: over.value(), this: UNDEFINED, args: [TRUE] })
+        if w.promise.is_some() { wake_later(mut p, w) }
     }
     count
 }
@@ -188,15 +227,4 @@ priv fn atomics_view(mut p: page.Page, v: Value, waitable: bool) -> View fails {
 /// A BigInt, or a whole number or infinity.
 priv fn atomics_operand(mut p: page.Page, kind: ViewKind, v: Value) -> Value fails { Throw } {
     if kind.is_big() { to_bigint(mut p, v)? } else { Value.num(to_integer(mut p, v)?) }
-}
-
-/// `v` as an element of this kind, in the low bits.
-priv fn Vm.element_bits(vm: Vm, kind: ViewKind, v: Value) -> u64 {
-    if kind.is_big() { return vm.bigint(v).to_u64_wrapping() }
-    let bits = wrap_int32(v.as_num()).to_u32().to_u64()
-    match kind.shift() {
-        0 => bits & 0xFF
-        1 => bits & 0xFFFF
-        _ => bits
-    }
 }

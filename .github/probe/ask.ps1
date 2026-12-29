@@ -1,37 +1,31 @@
-# How many pictures of a list that scrolls and grows are torn, how even the steps are, beat by beat, and what each picture costs, on screens with real beats that pretend (only Windows 2022 can do that): each
-$env:ONLY = 'static&still&large&spin=2 1920x1080@60'
-# picture as the compositor made it (eye.c), the old build (old/), the new one (next/) and Edge. ONLY='QUERY SCREENS': the query is for seams.html ('x' for none, 'cost=0' without scripts that compute for 25 ms
-# with each new row, 'still' rows keep their height, 'large' the windows fill the screen: 'cost=0&large', 'spin=2': another program spins on twice as many threads as there are processors), the screens as 1280x720@60,1920x1080@60*150 (at 150 %), or 144+60: two of them, the windows on the second.
-$s = Get-Content .github\probe\roll.ps1 -Raw; Invoke-Expression $s.Substring(0, $s.IndexOf('foreach ($size in $sizes) {'))
-$page = "http://127.0.0.1:8765/seams.html$(if ($url -ne 'x') { "?$url" })"; $is_large = $url -match 'large'
-$s = (Get-Content .github\probe\seams.ps1 -Raw) -replace 'Add-Type -Path .*'; Invoke-Expression $s.Substring(0, $s.IndexOf("foreach (`$x in 'one', 'two', 'two', 'one')"))
-$vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
-cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && cl /nologo /O2 .\.github\probe\eye.c /Feeye.exe" | Select-String 'error|warning'
-[Seams]::Eye = "$PWD\eye.exe"; $left = 0
-if ($sizes -match '\+') { $left = 1280; Invoke-Expression "function pretended { $(${function:pretended}.ToString() -replace 'Set-Content C:', '$xml = $xml -replace ''<count>1</count>'', ''<count>2</count>'' -replace ''</global>'', ''HZ_HERE</global>''; Set-Content C:' -replace 'HZ_HERE', (([regex]::Matches("$sizes", '\d+') | ForEach-Object Value | Sort-Object -Unique | ForEach-Object { "<g_refresh_rate>$_</g_refresh_rate>" }) -join '')) }"; pretended; $both = @([regex]::Matches([Roll]::Devices(), '\\\\\.\\DISPLAY\d+(?= Virtual)') | ForEach-Object Value) }
-[Seams]::Left = $left
-if ("$env:ONLY" -match 'spin=(\d+)') {
-  $threads = [int]$Matches[1] * [Environment]::ProcessorCount; (Get-Process -Id $PID).PriorityClass = 'High'
-  Add-Type -OutputType ConsoleApplication -OutputAssembly "$PWD\spin.exe" 'using System.Threading; public static class P { static double x; public static void Main(string[] a) { for (int i = 0; i < int.Parse(a[0]); i++) new Thread(() => { double y = 1; while (true) { for (int k = 0; k < 1000000; k++) y = y * 1.0000001 + 0.5; x = y; } }).Start(); } }'
-  $quiet = ${function:rounds}.ToString(); ${function:calm_rounds} = $quiet
-  # The program that looks and the one that turns the wheel have to be there in time.
-  function rounds($x, $y) { $spin = Start-Process .\spin.exe $threads -PassThru -WindowStyle Hidden; Start-Sleep 1; calm_rounds $x $y; Stop-Process $spin -Force }
-  "$threads threads spin meanwhile"
+# Emoji by letter (pixels): the released build (old/) and the new one (next/). Are all 3,782 emoji the same, point by point; what does a page with one smile take while it paints and at rest; and how long does an emoji take that a script puts in later.
+mkdir out, one, two -Force | Out-Null
+Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
+Add-Type -ReferencedAssemblies System.Drawing @"
+using System; using System.Collections.Generic; using System.Drawing; using System.Drawing.Imaging; using System.Runtime.InteropServices; using System.Diagnostics; using System.Linq;
+public static class E { [DllImport("user32", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowW(string k, string t); [DllImport("user32")] static extern bool ShowWindow(IntPtr w, int how); public static void Hide() { foreach (var k in new[] { "CASCADIA_HOSTING_WINDOW_CLASS", "ConsoleWindowClass" }) { var t = FindWindowW(k, null); if (t != IntPtr.Zero) ShowWindow(t, 6); } }
+  static int[] Pixels(Bitmap b) { var d = b.LockBits(new Rectangle(0, 0, b.Width, b.Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb); var p = new int[b.Width * b.Height]; Marshal.Copy(d.Scan0, p, 0, p.Length); b.UnlockBits(d); return p; }
+  /// How many points of two pictures differ, by how much at the most, and in which boxes of 32 (the page has 70 beside each other from 8 on).
+  public static string Compare(string f, string g) { using (var a = new Bitmap(f)) using (var b = new Bitmap(g)) { if (a.Size != b.Size) return "sizes " + a.Size + " and " + b.Size; var p = Pixels(a); var q = Pixels(b); int n = 0, most = 0; var boxes = new Dictionary<int, int>(); for (int i = 0; i < p.Length; i++) if (p[i] != q[i]) { n++; for (int s = 0; s < 24; s += 8) most = Math.Max(most, Math.Abs((p[i] >> s & 255) - (q[i] >> s & 255))); int box = (i / a.Width - 8) / 32 * 70 + (i % a.Width - 8) / 32; int c; boxes.TryGetValue(box, out c); boxes[box] = c + 1; }
+      return a.Width + "x" + a.Height + ": " + n + " points differ, by " + most + " at the most, in " + boxes.Count + " emoji" + (n > 0 ? ": " + string.Join(" ", boxes.OrderByDescending(x => x.Value).Take(25).Select(x => x.Key + ":" + x.Value)) : ""); } }
+  /// How many ms until there are colours in that part of the screen, or none any more.
+  public static double Until(int x, int y, int w, int h, bool colours, Action begin) { using (var b = new Bitmap(w, h, PixelFormat.Format32bppArgb)) using (var g = Graphics.FromImage(b)) { begin(); var t = Stopwatch.StartNew(); while (t.ElapsedMilliseconds < 4000) { g.CopyFromScreen(x, y, 0, 0, b.Size); int n = 0; foreach (var c in Pixels(b)) { int r = c >> 16 & 255, m = c >> 8 & 255, l = c & 255; if (Math.Max(r, Math.Max(m, l)) - Math.Min(r, Math.Min(m, l)) > 50) n++; } if (n > 200 == colours) return t.Elapsed.TotalMilliseconds; } return -1; } }
 }
-# The window as large as it is asked for, and on the right screen.
-function put_window($kind) { $w = [Roll]::Find($kind); if ($left) { $null = [Roll]::MoveWindow($w, $left + 20, 10, 980, 660, $true) }; if ($is_large) { $null = [Roll]::ShowWindow($w, 3) }; Start-Sleep 1 }
-foreach ($size in $sizes) {
-  $where, $percent = $size -split '\*'; [Hands]::Scale(0)
-  if ($left) { $first, $rate = $where -split '\+'; "=== $size`: $([Roll]::Put($both[0], 0, 0, 1280, 720, [int]$first, $true)), $([Roll]::Put($both[1], 1280, 0, 1280, 720, [int]$rate, $false)), now $([Roll]::Devices())" }
-  else {
-    $part, $rate = $where -split '@'; $wide, $high = $part -split 'x' | ForEach-Object { [int]$_ }; if ($rate -and -not $has_one) { $has_one = $true; pretended }
-    "=== $size`: $([Roll]::Put([Roll]::First(), 0, 0, $wide, $high, [int]$rate, $false)), now $([Roll]::Devices())"
-  }
-  [Seams]::Hz = if ($rate) { [int]$rate } else { 64 }; Start-Sleep 3; if ($percent) { [Hands]::Scale([array]::IndexOf(@('100', '125', '150', '175', '200', '225'), $percent)); Start-Sleep 3 }
-  foreach ($x in 'one', 'two', 'one', 'two') { if (-not (Test-Path ".\$x\hemo.exe")) { continue }
-    $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\glass-$(Get-Random)"; mkdir $env:LOCALAPPDATA | Out-Null; Start-Process ".\$x\hemo.exe" $page; $env:LOCALAPPDATA = $was; Start-Sleep 5; [Hands]::Restore(); put_window 'Hemoglobin'; rounds $x $false
-    Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 }
-  Start-Process 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' "--user-data-dir=$env:TEMP\glass-edge", '--no-first-run', '--no-default-browser-check', '--window-size=960,680', '--window-position=20,20', $page; Start-Sleep 9; put_window 'Chrome_WidgetWin_1'; rounds 'Edge' $false
-  Get-Process msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2
-}
+"@
+[Hands]::Sharp(); function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }
+$log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding utf8; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2; [E]::Hide()
+foreach ($x in @('old', 'one'), @('next', 'two')) { $zip = Get-ChildItem $x[0] -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if ($zip) { & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C $x[1] hemo.exe; "$($x[1]) ($($x[0])/): $(& ".\$($x[1])\hemo.exe" --version)" } }
+$here = 'http://127.0.0.1:8765'
+# The list of fonts is kept for a version, and both may say the same one: each has a folder of its own.
+foreach ($x in 'one', 'two') { $env:LOCALAPPDATA = "$env:TEMP\all-$x"; mkdir $env:LOCALAPPDATA -Force | Out-Null; $t = Get-Date; $said = & ".\$x\hemo.exe" --session "e$x" --once open "$here/px-emoji.html" then screenshot "$PWD\out\all-$x.png" full 2>&1 | Out-String; "$x`: all emoji after $([int]((Get-Date) - $t).TotalMilliseconds) ms, $((Get-Item "$PWD\out\all-$x.png" -ErrorAction SilentlyContinue).Length) bytes $(if ($LASTEXITCODE) { $said })" }
+if ((Test-Path out\all-one.png) -and (Test-Path out\all-two.png)) { "all emoji: $([E]::Compare("$PWD\out\all-one.png", "$PWD\out\all-two.png"))" }
+function pages { @(Get-CimInstance Win32_Process -Filter "Name='hemo.exe'" | Where-Object { $_.CommandLine -match '--page' } | Sort-Object CreationDate) }
+foreach ($x in 'one', 'two', 'one', 'two') { $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\emoji-$(Get-Random)"; mkdir $env:LOCALAPPDATA | Out-Null; Start-Process ".\$x\hemo.exe" "$here/px-smile.html"; $env:LOCALAPPDATA = $was
+  $most = @{}; $t = Get-Date; while (((Get-Date) - $t).TotalSeconds -lt 6) { $k = 0; foreach ($p in Get-Process hemo -ErrorAction SilentlyContinue | Sort-Object StartTime) { $mb = $p.PrivateMemorySize64 / 1MB; if ($mb -gt [double]$most[$p.Id]) { $most[$p.Id] = $mb } } }
+  [E]::Hide(); [Hands]::Restore(); try { hands move 400 400; foreach ($i in 1..12) { hands wheel 0 -120 wait 60; foreach ($p in Get-Process hemo -ErrorAction SilentlyContinue) { $mb = $p.PrivateMemorySize64 / 1MB; if ($mb -gt [double]$most[$p.Id]) { $most[$p.Id] = $mb } } } } catch { "hands: $_" }
+  Start-Sleep 14; "$x, one smile, private MB, the interface, the page, the one in reserve: at the most $((pages | ForEach-Object { [int]$most[[int]$_.ProcessId] }) -join ' ' ), at rest $((pages | ForEach-Object { [int]($_.PrivatePageCount / 1MB) }) -join ' ')"; if ($x -eq 'two') { [Hands]::Shot("$PWD\out\smile.png") }; Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1 }
+foreach ($x in 'one', 'two', 'one', 'two') { $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\emoji-$(Get-Random)"; mkdir $env:LOCALAPPDATA | Out-Null; Start-Process ".\$x\hemo.exe" "$here/late.html"; $env:LOCALAPPDATA = $was; Start-Sleep 5; [E]::Hide(); [Hands]::Restore(); Start-Sleep 1; $r = [Hands]::Place(); hands click 500 400 wait 300
+  $all = foreach ($i in 1..20) { $ms = [E]::Until($r.X + 60, $r.Y + 141, 200, 180, $true, [Action]{ hands key f8 }); if ($i -in 1, 6) { [Hands]::Shot("$PWD\out\late-$x-$i.png") }; Start-Sleep -Milliseconds 200; $null = [E]::Until($r.X + 60, $r.Y + 141, 200, 180, $false, [Action]{ hands key f8 }); Start-Sleep -Milliseconds 300; [int]$ms }
+  "$x, an emoji put in later, ms after the key: $($all -join ' '); median $(($all | Sort-Object)[10])"; Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1 }
 Stop-Process $server -Force; exit 0

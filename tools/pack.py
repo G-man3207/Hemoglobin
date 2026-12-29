@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Builds the browser and packs it for others: as an archive for ~/.local or /usr/local, and as an AppImage, one file that runs as it is.
 Both run on any Linux with glibc 2.34, from 2021, or later, and are for the processor that this runs on: x86-64 or arm64. On a Mac it makes
-Hemoglobin.app in a zip, for that version of macOS and later, and on Windows two zips with hemo.exe, for processors of Intel and AMD and for arm64.
+Hemoglobin.app in a zip, for that version of macOS and later, and on Windows a zip with hemo.exe, for x86-64 or with --arm for ARM.
 
-    tools/pack.py [FOLDER]
+    tools/pack.py [FOLDER] [--arm]
 
 Needs blood, clang, and on Linux mksquashfs from the package squashfs-tools. The part of the AppImage that mounts the file and starts what
 is in it is the runtime of the AppImage project; it is downloaded, and only taken with the checksum below.
@@ -284,7 +284,7 @@ def box(name, value=b'', inner=(), is_text=False):
 
 
 def dress(hemo, draws):
-    """Gives the program for Windows its icon, which `draws` can draw here, a name for lists of programs, and a start without a terminal."""
+    """Gives the program for Windows its icon, which `draws` draws, a name for lists of programs, and a start without a terminal."""
     import ctypes
     from ctypes import c_void_p, c_uint16, c_uint32
     kernel = ctypes.WinDLL('kernel32')
@@ -343,7 +343,9 @@ def fill(app, hemo):
 def main():
     options = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     options.add_argument('folder', nargs='?', default='.')
-    out = pathlib.Path(options.parse_args().folder).resolve()
+    options.add_argument('--arm', action='store_true', help='the program for Windows on ARM; that for x86-64 lies in FOLDER already')
+    asked = options.parse_args()
+    out = pathlib.Path(asked.folder).resolve()
     out.mkdir(parents=True, exist_ok=True)
     if MAC:
         archive = out / f'Hemoglobin-macos-{CPU}.zip'
@@ -353,16 +355,16 @@ def main():
         print(f'{archive}: {archive.stat().st_size / 1e6:.1f} MB')
         return
     if WINDOWS:
-        with tempfile.TemporaryDirectory() as folder:
-            for cpu in 'x86_64', 'aarch64':
-                place, archive = pathlib.Path(folder, cpu), out / f'hemoglobin-windows-{cpu}.zip'
-                place.mkdir()
-                hemo = built(place, cpu)
-                dress(hemo, pathlib.Path(folder, 'x86_64', 'hemo.exe'))
-                with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as packed:
-                    for file in hemo, HERE / 'packaging/remove.ps1', *(HERE / name for _, name in LICENCES):
-                        packed.writestr(zipfile.ZipInfo(file.name), file.read_bytes(), zipfile.ZIP_DEFLATED, 9)
-                print(f'{archive}: {archive.stat().st_size / 1e6:.1f} MB')
+        cpu = 'aarch64' if asked.arm else 'x86_64'
+        archive = out / f'hemoglobin-windows-{cpu}.zip'
+        with tempfile.TemporaryDirectory() as folder, zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as packed:
+            # What is for ARM doesn't run here, so the other one draws its icon.
+            other = zipfile.ZipFile(out / 'hemoglobin-windows-x86_64.zip').extract('hemo.exe', pathlib.Path(folder, 'x86_64')) if asked.arm else None
+            hemo = built(pathlib.Path(folder), cpu)
+            dress(hemo, other or hemo)
+            for file in hemo, HERE / 'packaging/remove.ps1', *(HERE / name for _, name in LICENCES):
+                packed.writestr(zipfile.ZipInfo(file.name), file.read_bytes(), zipfile.ZIP_DEFLATED, 9)
+        print(f'{archive}: {archive.stat().st_size / 1e6:.1f} MB')
         return
     archive, image = out / f'hemoglobin-linux-{CPU}.tar.gz', out / f'Hemoglobin-{CPU}.AppImage'
     head = runtime()

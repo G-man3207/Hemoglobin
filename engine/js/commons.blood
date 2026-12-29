@@ -7,9 +7,10 @@ namespace js
 pub const PIECE: u64 = 65536
 priv const PIECE_WORDS: u64 = PIECE / 4
 priv const LEAST: u64 = 64
-/// How long memory that no heap has any more stays: a message may be on its way with it, in milliseconds.
-// shortcut: count the messages if somebody sends so much new memory that this gets too much
+/// How long memory that no heap has any more stays, in milliseconds, if a message with it never came: that may still be on its way.
 priv const ON_ITS_WAY: f64 = 60_000.0
+/// With so many pieces that no other thread needs it is worth it to look what is left once a Worker is over: 16 MB.
+priv const WORTH_A_LOOK: u64 = 256
 /// So many threads can have it, the one of the page among them.
 pub const MOST_THREADS: u64 = 200
 /// So many memories can there be that get longer.
@@ -55,8 +56,9 @@ priv struct Plot {
     /// How long it can get, and pieces behind its last one that are kept for that: from the first number up to the second.
     most: u64
     spare: (u32, u32)
-    /// How many heaps have it, and since when none has.
+    /// How many heaps have it, how many messages are on their way with it, and since when no heap has it.
     users: u32
+    sent: u32 = 0
     left: f64 = 0.0
 }
 
@@ -68,9 +70,12 @@ priv struct Desk {
     /// By `id`, which nothing else ever has again.
     plots: Vec<Plot> = []
     next_id: u64 = 1
-    /// The first piece that nobody had yet, and those that somebody gave back. They still have what was in them.
+    /// The first piece that nobody had yet, and those that somebody gave back. They still have what was in them. `is_full`: of some the system doesn't know yet.
     fresh: u64 = 0
     free: Vec<u32> = []
+    is_full: bool = false
+    /// A Worker is over since somebody last asked.
+    has_ended: bool = false
     /// Free parts of pieces, by size: `LEAST`, twice that and so on. Each is the number of its piece, times 1024, and its place in there.
     parts: [Vec<u32>; 10] = [[], [], [], [], [], [], [], [], [], []]
     /// Places in `Commons.lengths` that somebody gave back, and the first that nobody had yet.
@@ -84,9 +89,11 @@ priv struct Desk {
 /// `bytes`: all that there ever can be. The system gives memory only for what somebody writes. `looks`: 0 where there are so few processors that whoever looks only keeps the
 /// other from it.
 pub fn Commons.new(bytes: u64, looks: u64 = 0) -> Commons {
+    // Before anything else, so that they lie where there was room for as much right before: `find_commons`.
+    let words = Vec.zeroed_atomic_u32(bytes / PIECE * PIECE_WORDS)
     let rooms: Vec<std.sync.Channel<Vec<u8>>> = Vec.new_linear()
     for _ in 0..MOST_THREADS { rooms.push_linear(std.sync.Channel.new(0)) }
-    Commons { words: Vec.zeroed_atomic_u32(bytes / PIECE * PIECE_WORDS), lengths: Vec.zeroed_atomic_u32(MOST_GROWING), desk: std.sync.Mutex.new(Desk {}), wide: std.sync.Mutex.new(0u32), rooms: move rooms, programs: std.sync.Mutex.new(Vec.new_linear()), types: std.sync.Mutex.new([]), known: std.sync.Mutex.new(Vec.new_linear()), looks }
+    Commons { words: move words, lengths: Vec.zeroed_atomic_u32(MOST_GROWING), desk: std.sync.Mutex.new(Desk {}), wide: std.sync.Mutex.new(0u32), rooms: move rooms, programs: std.sync.Mutex.new(Vec.new_linear()), types: std.sync.Mutex.new([]), known: std.sync.Mutex.new(Vec.new_linear()), looks }
 }
 
 pub fn Commons.end(move c: Commons) {
@@ -124,7 +131,7 @@ pub fn hold_too(key: u64) -> u64 {
     hold(move other)
 }
 
-/// Writes a number to the first places of new ones, by which `thin_out` finds them.
+/// Writes a number to the first places of new ones, by which `find_commons` finds them.
 pub fn Commons.mark(c: Commons, x: u32) { for i in 0..4u64 { c.words[i].store(x, .Relaxed) } }
 
 /// The last one ends it.
@@ -248,10 +255,17 @@ priv fn Desk.find(d: Desk, id: u64) -> Option<u64> {
     if i < d.plots.len() && d.plots[i].own.id == id { .Some(i) } else { .None }
 }
 
+/// A message goes out with its number.
+pub fn Commons.send(c: Commons, id: u64) { c.desk.with { mut d => if d.find(id) is .Some(i) { d.plots[i].sent += 1 } } }
+
+/// Such a message came to a heap that has it already.
+pub fn Commons.came(c: Commons, id: u64) { c.desk.with { mut d => if d.find(id) is .Some(i) { d.plots[i].sent = d.plots[i].sent.saturating_sub(1) } } }
+
 /// Another heap has it, too: a message brought its number, and says how long it is at least. Nothing when it is long gone.
 pub fn Commons.join(c: Commons, id: u64, size: u64) -> Option<Common> {
     c.desk.with { mut d =>
         let i = d.find(id)?
+        d.plots[i].sent = d.plots[i].sent.saturating_sub(1)
         if d.plots[i].own.size < size { return .None }
         d.plots[i].users += 1
         .Some(d.plots[i].own.clone())
@@ -261,29 +275,58 @@ pub fn Commons.join(c: Commons, id: u64, size: u64) -> Option<Common> {
 /// A heap has it no longer.
 pub fn Commons.leave(c: Commons, id: u64, now: f64) {
     c.desk.with { mut d =>
-        if d.find(id) is .Some(i) {
-            d.plots[i].users -= 1
-            d.plots[i].left = now
-        }
+        let .Some(i) = d.find(id) else { return }
+        d.plots[i].users -= 1
+        d.plots[i].left = now
+        if d.plots[i].users == 0 && d.plots[i].sent == 0 { d.take_back(i) }
     }
 }
 
-/// Memory that nobody has any more, and that isn't on its way to anybody either, is for others.
+/// What nobody has any more is for others, once no message can come with it.
 priv fn Desk.sweep(mut d: Desk, now: f64) {
     let i: u64 = 0
-    while i < d.plots.len() {
-        if d.plots[i].users > 0 || now < d.plots[i].left + ON_ITS_WAY {
-            i += 1
-            continue
-        }
-        let x = d.plots.try_remove(i) ?? return
-        if x.own.place != 0 { d.places.push(x.own.place) }
-        if class_of(x.most) is .Some(k) { d.parts[k].push(x.own.pieces[0] * 1024 + (x.own.from / (LEAST << k)).to_u32()) } else {
-            // The last ones first, so that the next memory gets them in their order.
-            for k in 0..(x.spare.1 - x.spare.0) { d.free.push(x.spare.1 - 1 - k) }
-            for k in 0..x.own.pieces.len() { d.free.push(x.own.pieces[x.own.pieces.len() - 1 - k]) }
-        }
+    while i < d.plots.len() { if d.plots[i].users > 0 || now < d.plots[i].left + ON_ITS_WAY { i += 1 } else { d.take_back(i) } }
+}
+
+priv fn Desk.take_back(mut d: Desk, i: u64) {
+    let x = d.plots.try_remove(i) ?? return
+    if x.own.place != 0 { d.places.push(x.own.place) }
+    if class_of(x.most) is .Some(k) { d.parts[k].push(x.own.pieces[0] * 1024 + (x.own.from / (LEAST << k)).to_u32()) } else {
+        // The last ones first, so that the next memory gets them in their order.
+        for k in 0..(x.spare.1 - x.spare.0) { d.free.push(x.spare.1 - 1 - k) }
+        for k in 0..x.own.pieces.len() { d.free.push(x.own.pieces[x.own.pieces.len() - 1 - k]) }
+        d.is_full = true
     }
+}
+
+/// A thread is over, and the first one hears of it.
+pub fn Commons.end_thread(c: Commons) {
+    c.desk.with { mut d => d.has_ended = true }
+    c.tell(0, [])
+}
+
+/// Whether one ended since somebody last asked, and there is much here that nobody has, or a single thread, which may not need it any more either.
+pub fn Commons.take_ended(c: Commons) -> bool {
+    c.desk.with { mut d => std.mem.replace(mut d.has_ended, false) && d.plots.fold(if d.is_full { d.free.len() } else { 0 }, { n, x => if x.users < 2 { n + x.own.pieces.len() } else { n } }) >= WORTH_A_LOOK }
+}
+
+/// Pieces that nobody has any more, in rows from one to another, for whoever gives the memory there back to the system. Nobody gets them before they are back: `put_free`.
+pub fn Commons.take_free(c: Commons, now: f64) -> Vec<(u32, u32)> {
+    let all: Vec<u32> = c.desk.with { mut d =>
+        d.sweep(now)
+        if std.mem.replace(mut d.is_full, false) { std.mem.take(mut d.free) } else { [] }
+    }
+    all.sort()
+    let rows: Vec<(u32, u32)> = []
+    for k in all { if !rows.is_empty() && rows[rows.len() - 1].1 == k { rows[rows.len() - 1].1 += 1 } else { rows.push((k, k + 1)) } }
+    rows
+}
+
+pub fn Commons.put_free(c: Commons, rows: Vec<(u32, u32)>) {
+    c.desk.with { mut d => for r in 0..rows.len() {
+        let (from, to) = rows[rows.len() - 1 - r]
+        for k in 0..to - from { d.free.push(to - 1 - k) }
+    } }
 }
 
 /// How long it is by now.

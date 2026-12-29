@@ -1,5 +1,5 @@
 # A page whose pictures take W beats of the screen: how many a second does it make, with the old build (old/), the new one (next/) and Edge, on screens that pretend (Windows 2022)?
-$env:ONLY = 'x 1280x720@280,1280x720@144 script'
+$env:ONLY = 'x 1280x720@60,1280x720@240 script'
 # ONLY='x 1280x720@60,1280x720@280', behind that the modes of the page if not all: 'x 1280x720@280 script'. The page is tools/smooth/beats.html, which counts its own. A new picture every max(1, W) beats is the most there is.
 $s = (Get-Content .github\probe\roll.ps1 -Raw) -replace 'Set-Content C:\\Virtual', '$xml = $xml -replace ''</global>'', "$(($sizes | ForEach-Object { ($_ -split ''@'')[1] } | Sort-Object -Unique | ForEach-Object { "<g_refresh_rate>$_</g_refresh_rate>" }) -join '''')</global>"; Set-Content C:\Virtual'
 Invoke-Expression $s.Substring(0, $s.IndexOf('foreach ($size in $sizes) {')); $modes = ($env:ONLY -split ' ')[2]; $modes = if ($modes) { $modes -split ',' } else { 'script', 'both' }

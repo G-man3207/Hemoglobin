@@ -191,7 +191,7 @@ One to use and to learn from is `plugin/examples/others`: copied there, or with 
 
 ## How it is built
 
-<img src="docs/assets/processes.svg" alt="Pages, frames and workers each run in a sealed process and only exchange messages with the browser process, which alone reaches the network, files and the window.">
+<img src="docs/assets/processes.svg" alt="Each page runs in a locked process, apart from pages of other websites. It asks the browser for the network, files and the window.">
 
 - **Page processes.** A page runs in a process that can't open files, connect to anything or start programs: after it starts, the kernel refuses all of that. It only exchanges messages with the browser process, and `engine/page/protocol.blood` is all it can say. Frames and tabs opened by a page can share its process if they have the same origin. Workers run separately unless set up to share memory.
 - **The browser process trusts no page.** Cookies, origins, CORS and storage are enforced there, by what it knows itself.

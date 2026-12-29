@@ -1,8 +1,11 @@
-# Fonts of Windows with one drawing for small letters and another for large ones (Segoe UI Variable, Sitka), and others with axes: which names do ours, Edge, Chrome and Firefox find, and does the drawing follow the size? optical.html says it.
-mkdir out -Force | Out-Null; $log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding utf8; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2; $zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe
-"$((Get-CimInstance Win32_OperatingSystem).Caption)"; Add-Type -AssemblyName System.Drawing, PresentationCore, WindowsBase
-$all = [ordered]@{ ours = @('.\hemo.exe'); edge = @("${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe", "--user-data-dir=$PWD\p-edge", '--no-first-run', '--no-default-browser-check'); chrome = @("$env:ProgramFiles\Google\Chrome\Application\chrome.exe", "--user-data-dir=$PWD\p-chrome", '--no-first-run', '--no-default-browser-check'); firefox = @("$env:ProgramFiles\Mozilla Firefox\firefox.exe", '-profile', "$PWD\p-firefox", '-no-remote'); edge2 = @("${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe", "--user-data-dir=$PWD\p-edge2", '--no-first-run', '--no-default-browser-check') }
-mkdir p-firefox -Force | Out-Null
-foreach ($who in $all.Keys) { $exe, $more = $all[$who]; if (-not (Test-Path $exe)) { "$who isn't here"; continue }; Start-Process $exe (@($more) + "http://127.0.0.1:8765/optical.html?who=$who" | Where-Object { $_ }); foreach ($i in 1..30) { Start-Sleep 1; if (Get-Content $log | Where-Object { $_ -match "^### ${who}:" }) { break } }; Get-Process hemo, msedge, chrome, firefox -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 }
-Get-Content $log | Where-Object { $_ -match '^### ' }
-Stop-Process $server -Force; exit 0
+# By which names fonts of Windows are found, in Edge and in ours (px-names.html)
+mkdir out -Force | Out-Null
+$log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding utf8
+$server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2
+$edge = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'; "Edge $((Get-Item $edge).VersionInfo.ProductVersion)"
+foreach ($k in ,1) { Start-Process $edge "--user-data-dir=$env:TEMP\px-n$k --no-first-run --no-default-browser-check --force-device-scale-factor=$k http://127.0.0.1:8765/px-names.html?$k"; Start-Sleep 25; Get-Process msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 }
+$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($zip) { & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; Start-Process "$PWD\hemo.exe" 'http://127.0.0.1:8765/px-names.html'; Start-Sleep 30; Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force }
+Get-Content $log -Encoding utf8
+Stop-Process $server -Force -ErrorAction SilentlyContinue
+exit 0

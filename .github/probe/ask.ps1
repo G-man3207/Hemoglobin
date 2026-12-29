@@ -1,19 +1,33 @@
-# How long after a key, a click or a turn of the wheel does one see what came of it? The old build (old/), the new one (next/) and Edge, on screens that pretend (Windows 2022), quiet and while another program spins on twice as many threads as there are processors. ONLY='x 1920x1080@60,1920x1080@144'.
-$env:ONLY = 'x 1920x1080@60'
-$s = Get-Content .github\probe\roll.ps1 -Raw; Invoke-Expression $s.Substring(0, $s.IndexOf('foreach ($size in $sizes) {'))
-$vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
-cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && cl /nologo /O2 .\.github\probe\felt.c /Fefelt.exe" | Select-String 'error|warning'
-Add-Type -OutputType ConsoleApplication -OutputAssembly "$PWD\spin.exe" 'using System.Threading; public static class P { static double x; public static void Main(string[] a) { for (int i = 0; i < int.Parse(a[0]); i++) new Thread(() => { double y = 1; while (true) { for (int k = 0; k < 1000000; k++) y = y * 1.0000001 + 0.5; x = y; } }).Start(); } }'
-$log = "$PWD\out\felt.txt"; '' | Set-Content $log; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2; (Get-Process -Id $PID).PriorityClass = 'High'
-foreach ($size in $sizes) {
-  $part, $rate = $size -split '@'; $wide, $high = $part -split 'x' | ForEach-Object { [int]$_ }; if ($rate -and -not $has_one) { $has_one = $true; pretended }; "=== $size`: $([Roll]::Put([Roll]::First(), 0, 0, $wide, $high, [int]$rate, $false)), now $([Roll]::Devices())"; Start-Sleep 3
-  foreach ($x in 'one', 'two', 'Edge') { $page = 'http://127.0.0.1:8765/felt.html'
-    if ($x -eq 'Edge') { Start-Process 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' "--user-data-dir=$env:TEMP\felt-edge", '--no-first-run', '--no-default-browser-check', '--start-maximized', $page; Start-Sleep 9; $w = [Roll]::Find('Chrome_WidgetWin_1') }
-    else { if (-not (Test-Path ".\$x\hemo.exe")) { continue }; $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\felt-$(Get-Random)"; mkdir $env:LOCALAPPDATA | Out-Null; Start-Process ".\$x\hemo.exe" $page; $env:LOCALAPPDATA = $was; Start-Sleep 6; [Hands]::Restore(); $w = [Roll]::Find('Hemoglobin') }
-    $null = [Roll]::ShowWindow($w, 3); Start-Sleep 2; [Hands]::Shot("$PWD\out\$x-$($size -replace '\W', '-').png")
-    foreach ($load in 0, 2) { $spin = if ($load) { Start-Process .\spin.exe "$($load * [Environment]::ProcessorCount)" -PassThru -WindowStyle Hidden }; Start-Sleep 1
-      foreach ($what in @('key', 40, 100, 160), @('click', 40, 700, 160), @('wheel', 20, 500, 600)) { "$x, $(if ($load) { 'full load' } else { 'quiet' }), $(& .\felt.exe @what)" }
-      if ($spin) { Stop-Process $spin -Force } }
-    [Hands]::Shot("$PWD\out\$x-$($size -replace '\W', '-')-end.png"); Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 }
+# Speedometer 3.1 IN A WINDOW of 1920x1080, where pages are painted (probe-pair does it without one): the build of old/ and that of next/ in turns, and Edge once. The benchmark comes from its own repository and is served from here, with one script more that says the score.
+$env:ONLY = 'rounds=4 iterations=5'
+# ONLY='rounds=4 iterations=5'
+mkdir out -Force | Out-Null
+Add-Type @"
+using System; using System.Runtime.InteropServices; using System.Text;
+public static class W { delegate bool Each(IntPtr w, IntPtr m); [DllImport("user32")] static extern bool EnumWindows(Each f, IntPtr m); [DllImport("user32")] static extern bool IsWindowVisible(IntPtr w); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr w, StringBuilder t, int n); [DllImport("user32")] static extern bool ShowWindow(IntPtr w, int how); [DllImport("user32")] static extern bool SetForegroundWindow(IntPtr w);
+  public static void Largest(string kind) { EnumWindows((w, m) => { var t = new StringBuilder(100); GetClassNameW(w, t, 100); var k = t.ToString(); if (IsWindowVisible(w)) { if (k == "CASCADIA_HOSTING_WINDOW_CLASS" || k == "ConsoleWindowClass") ShowWindow(w, 6); if (k == kind) { ShowWindow(w, 3); SetForegroundWindow(w); } } return true; }, IntPtr.Zero); } }
+public static class Glass {
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] public struct Mode {
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string name; public short version, driver, size, extra; public int fields, x, y, turned, fixedOut; public short color, duplex, yres, tt, collate;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string form; public short logPixels; public int bits, width, height, flags, rate, a, b, c, d, e, f, g, h; }
+  [DllImport("user32", CharSet = CharSet.Unicode)] static extern bool EnumDisplaySettingsW(string device, int which, ref Mode m);
+  [DllImport("user32", CharSet = CharSet.Unicode)] static extern int ChangeDisplaySettingsW(ref Mode m, int how);
+  public static int Set(int w, int h) { var m = new Mode { size = (short)Marshal.SizeOf(typeof(Mode)) }; for (int i = 0; EnumDisplaySettingsW(null, i, ref m); i++) if (m.width == w && m.height == h) return ChangeDisplaySettingsW(ref m, 0); return -9; }
 }
+"@
+$rounds = if ($env:ONLY -match 'rounds=(\d+)') { [int]$Matches[1] } else { 4 }; $times = if ($env:ONLY -match 'iterations=(\d+)') { [int]$Matches[1] } else { 5 }
+git clone -q --depth 1 -b release/3.1 https://github.com/WebKit/Speedometer .github\probe\speedo 2>&1 | Out-Null
+$f = '.github\probe\speedo\index.html'; $s = Get-Content $f -Raw
+$more = '<script>addEventListener("load", () => { const t = setInterval(() => { if (!globalThis.benchmarkClient?._hasResults) return; clearInterval(t); fetch("/score-" + new URLSearchParams(location.search).get("who") + "-" + benchmarkClient.metrics.Score.mean.toFixed(2), { method: "POST" }) }, 1000) })</script></head>'
+$s.Replace('</head>', $more) | Set-Content $f -Encoding utf8
+$log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding utf8; $server = Start-Process python ".github\probe\speed.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2
+"$((Get-CimInstance Win32_OperatingSystem).Caption), $((Get-CimInstance Win32_Processor | Select-Object -First 1).Name), the screen: $([Glass]::Set(1920, 1080))"
+foreach ($x in 'old', 'next') { $zip = Get-ChildItem $x -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if ($zip) { mkdir "is-$x" -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C "is-$x" hemo.exe; "$x is $(& ".\is-$x\hemo.exe" --version)" } }
+$edge = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"; $all = @{ old = @(); next = @(); edge = @() }; $k = 0; Get-ChildItem .github\probe\speedo | Select-Object -First 3 | ForEach-Object { "  $($_.Name)" }
+$turns = @(); foreach ($r in 1..$rounds) { $turns += if ($r % 2) { 'old', 'next' } else { 'next', 'old' } }; $turns += 'edge'
+foreach ($who in $turns) { $k++; $name = "$who$k"; $url = "http://127.0.0.1:8765/speedo/index.html?startAutomatically=true&iterationCount=$times&who=$name"
+  if ($who -eq 'edge') { Start-Process $edge "--user-data-dir=$env:TEMP\score --no-first-run --no-default-browser-check $url"; $kind = 'Chrome_WidgetWin_1' } elseif (Test-Path "is-$who") { $kind = 'Hemoglobin'; $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\score-$k"; mkdir $env:LOCALAPPDATA | Out-Null; Start-Process ".\is-$who\hemo.exe" $url; $env:LOCALAPPDATA = $was } else { continue }
+  Start-Sleep 2; [W]::Largest($kind); $n = 0; foreach ($i in 1..100) { Start-Sleep 1; if ((Get-Content $log -Raw) -match "score-$name-([0-9.]+)") { $n = [double]$Matches[1]; break } }
+  $all[$who] += $n; Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1; "  $name $n" }
+foreach ($x in 'old', 'next', 'edge') { if ($all[$x]) { $l = $all[$x] | Sort-Object; "Speedometer in a window, $x`: median $($l[[int][Math]::Floor(($l.Count - 1) / 2)]), mean $([Math]::Round(($l | Measure-Object -Average).Average, 2)) ($($all[$x] -join ' '))" } }
 Stop-Process $server -Force; exit 0

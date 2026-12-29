@@ -443,22 +443,25 @@ priv fn Net.exchange(n: Net, mut h: Hand, q: Quest, from: Space, sent: [(str, st
         }
         h.steps.sent = wall_ms()
         let lost: Option<Error> = .None
+        let early: Option<Answer> = .None
         let sending: Result<(), Error> = try {
             if c.line is .Stream(s, trunk) {
                 n.send_on(h.key, s, trunk, q, sent)
             } else {
                 let head = n.head_of(h.tab, c.forward, q.method, q.to, sent)
                 c.send(n, mut h, head.view_of())?
-                lost = c.send_load(n, mut h, q)?
+                lost = c.send_load(n, mut h, q, mut early)?
             }
         }
-        // That server waits for the rest.
+        // A file is lost or the answer couldn't be read.
         if lost is .Some(why) {
             n.hang_up(move c)
             fail why.clone()
         }
         // A server may refuse a long body before it has all of it, so listen even then.
-        let answer = if sending is .Err(.Aborted) { Result<Answer, Error>.Err(.Aborted) } else { try c.answer(n, mut h, if q.asks { q.body.len() } else { 0 }) }
+        let answer: Result<Answer, Error> = if sending is .Err(.Aborted) { .Err(.Aborted) }
+            else if move early is .Some(a) { .Ok(a) }
+            else { try c.answer(n, mut h, if q.asks { q.body.len() } else { 0 }) }
         match answer {
             .Ok(a) => {
                 if c.forward is .Some(p) && asks_for_basic(a) {
@@ -489,17 +492,31 @@ priv fn Net.exchange(n: Net, mut h: Hand, q: Quest, from: Space, sent: [(str, st
     }
 }
 
-/// Sends the body. Answers why a file in it can't be read, if that is so.
-priv fn Conn.send_load(mut c: Conn, n: Net, mut h: Hand, q: Quest) -> Option<Error> needs { Outside } fails { Error } {
-    let (at, size) = (0u64, q.body.len())
+/// Sends the body, listening for a refusal meanwhile (RFC 9112, 9.5).
+priv fn Conn.send_load(mut c: Conn, n: Net, mut h: Hand, q: Quest, mut early: Option<Answer>) -> Option<Error> needs { Outside } fails { Error } {
+    let (at, size, seen) = (0u64, q.body.len(), 0u64)
     while at < size {
         let (piece, done) = (q.body.piece(at, 1024 * 1024) catch { why => return .Some(why) }, 0u64)
-        while done < piece.len() {
+        let clear = true
+        while done < piece.len() || !clear {
+            h.check(n)?
+            if early.is_none() {
+                if c.collect(n)? is .End { return .None }
+                early = c.received(mut h, mut seen) catch { why => return .Some(why) }
+                // Even with Connection: close a server that says 200 may still want the whole body.
+                if early is .Some(a) && a.status >= 400 && !a.keeps { return .None }
+            }
             // Whoever shows on a slow line how much has left wants small steps.
             let end = std.num.min(done + 64 * 1024, piece.len())
-            c.send(n, mut h, piece[done..end])?
-            done = end
-            if q.asks { n.say_sent(mut h, at + done, size)? }
+            let (took, drained) = c.offer(piece[done..end])?
+            done += took
+            clear = drained
+            if !clear {
+                let want = std.sys.Interest.of(.Writable)
+                if c.wait(n, mut h, if early.is_none() { want.with(.Readable) } else { want }, std.sys.Clock.now() + SILENCE)? is .Late {
+                    fail .Failed("The server doesn't take the request")
+                }
+            } else if q.asks { n.say_sent(mut h, at + done, size)? }
         }
         at += piece.len()
     }
@@ -514,18 +531,22 @@ priv fn Net.say_sent(n: Net, mut h: Hand, sent: u64, size: u64) needs { Outside 
     n.tell(mut h, .Sent { id: h.id, sent })?
 }
 
+/// `1xx` only announces the answer, except for a change of protocol.
+priv fn Conn.received(mut c: Conn, mut h: Hand, mut seen: u64) -> Option<Answer> needs { Outside } fails { Error } {
+    while !c.rx.is_empty() && read_answer(mut c.rx, mut seen)? is .Some(a) {
+        if a.status >= 200 || a.status == 101 { return .Some(a) }
+        if h.steps.told == 0.0 { h.steps.told = wall_ms() }
+    }
+    .None
+}
+
 /// Reads the start of the answer. On a trunk the body still goes out meanwhile, and `size` is how large it is if the page wants to know how that gets on.
 fn Conn.answer(mut c: Conn, n: Net, mut h: Hand, size: u64 = 0) -> Answer needs { Outside } fails { Error } {
     let until = std.sys.Clock.now() + SILENCE
     let (seen, sent) = (0u64, 0u64)
     let is_stream = c.line is .Stream(_, _)
     loop {
-        if !is_stream && !c.rx.is_empty() && read_answer(mut c.rx, mut seen)? is .Some(a) {
-            // `1xx` only announces the answer.
-            if a.status >= 200 || a.status == 101 { return a }
-            if h.steps.told == 0.0 { h.steps.told = wall_ms() }
-            continue
-        }
+        if !is_stream && c.received(mut h, mut seen)? is .Some(a) { return a }
         let got = try c.receive(n, mut h, until)
         // All of the answer may be here, up to its end.
         if is_stream && c.take_answer() is .Some(a) { return a }

@@ -199,7 +199,7 @@ One to use and to learn from is `plugin/examples/others`: copied there, or with 
 
 <img src="docs/assets/processes.svg" alt="Each page runs in a locked process, apart from pages of other websites. It asks the browser for the network, files and the window.">
 
-- **Page processes.** A page runs in a process that can't open files, connect to anything or start programs: after it starts, the kernel refuses all of that. It only exchanges messages with the browser process, and `engine/page/protocol.blood` is all it can say. Frames and tabs opened by a page can share its process if they have the same origin. Workers run separately unless set up to share memory.
+- **Page processes.** A page runs in a process that can't open files, connect to anything or start programs: after it starts, the kernel refuses all of that. It only exchanges messages with the browser process, and `engine/page/protocol.blood` is all it can say. Frames and tabs opened by a page can share its process if they have the same origin. Workers run separately; those that share memory with their page are in its process, each with a thread of its own.
 - **The browser process trusts no page.** Cookies, origins, CORS and storage are enforced there, by what it knows itself.
 - **What others keep in a page stays there.** A chat or a film from another website has cookies and storage for this one website only, so nobody can follow you with them from one website to the next.
 - **On a Mac the window is locked in, too.** It is in a process of its own, with much of the system's code around it. That process can't read your files or write any, reach the network, start programs or use the camera. Each camera and microphone that a website uses has a process of its own, which can do nothing else and ends with that, so the light is out then.
@@ -217,7 +217,6 @@ One to use and to learn from is `plugin/examples/others`: copied there, or with 
 - Films with copy protection.
 - Websites that open a folder of yours or write into your files (`showDirectoryPicker`, `showSaveFilePicker`). A page could do too much with that, so Firefox and Safari leave it out, too. You can choose files and folders for a page to read, and what it makes is a download.
 - In calls: the sound of what you show, AV1, and pictures of you in anything but VP8 and H.264.
-- More than one core for programs with threads. Workers can share memory with their page, in WebAssembly as well, if the website keeps itself apart from others as Chrome wants it (`Cross-Origin-Opener-Policy` and `Cross-Origin-Embedder-Policy`), but such workers take turns with it in one process. Other workers run at the same time.
 - `hyphens: auto` divides words of English, German and Swedish only, and lines in Lao, Khmer and Burmese end between syllables, not always between words.
 - A check for revoked certificates. Hemoglobin doesn't know if the issuer has withdrawn a website's certificate before it expires.
 - An audit of its TLS by somebody outside the project: version 1.3 is Blood's own package. For servers that it can't talk to, the handshakes are `net/newer.blood`, and `net/older.blood` with version 1.2.

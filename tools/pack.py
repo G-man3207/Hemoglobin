@@ -56,26 +56,21 @@ def trained(folder):
     """The options for a build with a profile. Without one the program does the same, only slower."""
     # What runs all the time on Windows is what does so on Linux.
     name = 'hemo-linux-x86_64.profdata.xz' if WINDOWS else f'hemo-{platform.system()}-{CPU}.profdata.xz'.lower()
+    if not PROFILES.get(name):
+        return []
     here = int(re.search(r'version (\d+)', subprocess.run(['clang', '--version'], check=True, capture_output=True, text=True).stdout)[1])
     if here < CLANG:
         print(f'Building without a profile: that takes clang {CLANG}, and this is {here}')
         return []
-    return ['--pgo', f'use={folder / "profile"}'] if fetched(name, folder / 'profile') else []
-
-
-def fetched(name, to):
-    """Puts there what tools/train.py made, if it can be had."""
-    if not PROFILES.get(name):
-        return False
     try:
         data = urllib.request.urlopen(PROFILE + name).read()
     except OSError as error:
-        print(f'Building without {PROFILE}{name}: {error}')
-        return False
+        print(f'Building without a profile: {PROFILE}{name}: {error}')
+        return []
     if hashlib.sha256(data).hexdigest() != PROFILES[name]:
         sys.exit(f'{PROFILE}{name} is not the file it was')
-    to.write_bytes(lzma.decompress(data))
-    return True
+    (folder / 'profile').write_bytes(lzma.decompress(data))
+    return ['--pgo', f'use={folder / "profile"}']
 
 
 def built(folder):
@@ -107,19 +102,6 @@ def clang_for_all(folder):
     clang.write_text(f'''#!/bin/sh
 case " $* " in *" -c "*) exec clang "$@";; esac
 exec clang "$@" {more}
-''')
-    # The linker puts what runs most in front, by who calls whom. What it doesn't know that of, and what only a window needs, lies all over the other half of the
-    # program, that nobody ever runs, and each start had pieces from there in memory for it. So it links once more in the order that it chose, but all that ever
-    # ran comes before all that never did. No path that changes may stand in here, as Blood names the parts of the program after this file.
-    if not MAC and fetched(f'hemo-linux-{CPU}.order.xz', folder / 'order'):
-        clang.write_text(f'''#!/bin/sh
-case " $* " in *" -c "*) exec clang "$@";; *" -flto=thin "*) ;; *) exec clang "$@" {more};; esac
-here=${{0%/*}}
-clang "$@" {more} -Wl,--thinlto-cache-dir="$here/made" -Wl,-Map="$here/map" || exit
-sed -n 's/.*:(\\.text\\.\\(hot\\.\\|unlikely\\.\\)\\{{0,1\\}}\\(.*\\))$/\\2/p' "$here/map" > "$here/names"
-awk 'NR == FNR {{ wanted[$0]; next }} {{ name = $0; sub(/\\.llvm\\.[0-9]+$/, "", name) }} name in wanted {{ print; next }} {{ others[n++] = $0 }}
-END {{ for (i = 0; i < n; i++) print others[i] }}' "$here/order" "$here/names" > "$here/all"
-exec clang "$@" {more} -Wl,--thinlto-cache-dir="$here/made" -Wl,--symbol-ordering-file="$here/all"
 ''')
     clang.chmod(0o755)
     return clang
@@ -249,7 +231,7 @@ def mac_app(folder, hemo):
         if size > 128:
             (icons / f'icon_{size // 2}x{size // 2}@2x.png').write_bytes(picture)
     subprocess.run(['iconutil', '-c', 'icns', icons, '-o', app / 'Contents/Resources/Hemoglobin.icns'], check=True)
-    version = re.search(r'VERSION: str = "(.+)"', (HERE / 'browser/browser.blood').read_text(encoding='utf-8'))[1]
+    version = re.search(r'VERSION: str = "(.+)"', (HERE / 'browser.blood').read_text(encoding='utf-8'))[1]
     kinds = [
         ('Web page', 'Default', ['public.html', 'public.xhtml']), ('PDF document', 'Alternate', ['com.adobe.pdf']),
         ('Picture', 'Alternate', ['public.svg-image', 'public.png', 'public.jpeg', 'com.compuserve.gif', 'org.webmproject.webp', 'public.avif', 'com.microsoft.bmp', 'com.microsoft.ico']),
@@ -291,7 +273,7 @@ def dress(hemo):
     kernel.BeginUpdateResourceW.argtypes = [ctypes.c_wchar_p, c_uint32]
     kernel.UpdateResourceW.argtypes = [c_void_p, c_void_p, c_void_p, c_uint16, ctypes.c_char_p, c_uint32]
     kernel.EndUpdateResourceW.argtypes = [c_void_p, c_uint32]
-    version = re.search(r'VERSION: str = "(.+)"', (HERE / 'browser/browser.blood').read_text(encoding='utf-8'))[1]
+    version = re.search(r'VERSION: str = "(.+)"', (HERE / 'browser.blood').read_text(encoding='utf-8'))[1]
     sizes = [16, 20, 24, 32, 40, 48, 64, 256]
     pictures = [drawn(hemo, size) for size in sizes]
     icons, group, about, manifest, any_language, english = 3, 14, 16, 24, 0, 0x409

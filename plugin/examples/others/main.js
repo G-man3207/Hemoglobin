@@ -1,5 +1,5 @@
 // `hemo others` says whom pages asked besides their own website, the most often first: what your page needs from
-// elsewhere, or who follows people and isn't in `adblock/quiet_names.blood` yet.
+// elsewhere, or who follows people and isn't in `quiet_names.blood` yet.
 const asked = new Map
 
 hemo.on('request', ({ url, page }) => {

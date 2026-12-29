@@ -1,0 +1,153 @@
+/// The large parts of a module. Threads that share memory have them only once: a program with eight threads would take eight times its size otherwise, and each would
+/// compile it again.
+namespace wasm
+
+/// What a module needs to run, and nobody changes any more.
+@derive(Default)
+pub struct Program {
+    /// The bytes that it was made of. Whoever sends it to a Worker needs them.
+    pub source: Vec<u8> = []
+    /// The code of all its bodies in one row, and where each is. At the first place none is.
+    code: Vec<js.Word> = [js.Word.of(0)]
+    bodies: Vec<Body> = []
+    /// Who catches exceptions, body after body, and in each the inner ones first.
+    handlers: Vec<Handler> = []
+}
+
+/// A module that went to other threads: what is small of it, and its program. `agrees`: the types in its code have the numbers that they have for all: `Store.join`.
+pub struct Sent { module: Module, program: std.sync.Shared<Program>, agrees: bool }
+
+pub fn Sent.release(move x: Sent) {
+    let Sent { program, .. } = move x
+    program.release()
+}
+
+priv const KEY: std.hot.BoxKey<std.sync.Shared<Program>> = std.hot.box_key<std.sync.Shared<Program>>()
+
+/// Does something with the program of a module, wherever that is. Never twice inside each other.
+@inline(always)
+pub fn Module.with<R: ?Discard>(m: Module, f: |Program| -> R from { f }) -> Option<R> {
+    if m.held == 0 { .Some(f(m.own)) } else { with_held(m.held, f) }
+}
+
+@inline(always)
+fn with_held<R: ?Discard>(key: u64, f: |Program| -> R from { f }) -> Option<R> {
+    let got = std.hot.try_box_ticket(key, KEY)
+    match move got {
+        .Claimed(t) => {
+            let (lease, program) = std.hot.box_open(move t)
+            let r = program.with(f)
+            std.hot.box_restore(move lease, move program)
+            .Some(r)
+        }
+        .Busy | .Invalid => .None
+    }
+}
+
+priv fn hold(move program: std.sync.Shared<Program>) -> u64 {
+    let made = std.hot.try_box_new_shared(move program)
+    match move made {
+        .Ok(key) => key
+        .Err(x) => {
+            x.release()
+            0
+        }
+    }
+}
+
+/// The body that code belongs to: the last one that starts before it.
+fn Program.body_at(p: Program, pc: u64) -> u64 { std.num.max(p.bodies.view_of().partition_point({ x => x.at < pc }), 1) - 1 }
+
+/// How many places the frame of that has.
+fn Module.frame_at(m: Module, pc: u64) -> u32 { m.with({ p => p.bodies[p.body_at(pc)].frame }) ?? 0 }
+
+pub fn Module.bytes_of(m: Module, x: Part) -> Vec<u8> { m.with({ p => p.source[x.from..x.to].to_vec() }) ?? [] }
+
+/// `compile`, but a long module that a second thread wants is for all others that come later, too.
+pub fn Store.compile_for_all(mut s: Store, move bytes: Vec<u8>, extras: Extras, commons: u64) -> u32 fails { Bad } {
+    if commons == 0 || bytes.len() < js.WORTH_SHARING { return s.compile(move bytes, extras)? }
+    let (known, bytes) = (js.known(commons, bytes, 4), bytes)
+    let made = match move known {
+        .None => try s.compile(move bytes, extras)
+        .Some(reading) => {
+            // Who comes meanwhile waits for it.
+            let made = reading.with_mutex({ mut _ => try s.take_or_make(std.mem.take(mut bytes), extras, commons) })
+            reading.release_mutex()
+            made
+        }
+    }
+    made?
+}
+
+priv fn Store.take_or_make(mut s: Store, move bytes: Vec<u8>, extras: Extras, commons: u64) -> u32 fails { Bad } {
+    let there = js.with_commons(commons, { c => c.programs.with({ all =>
+        all.view_linear().find_index({ x => x.module.extras == extras && x.program.with({ p => p.source == bytes }) })
+    }) }) ?? .None
+    if there is .Some(k) && s.adopt(k + 1, commons) is .Some(i) { return i }
+    let i = s.compile(move bytes, extras)?
+    let _ = s.send(i, commons)
+    i
+}
+
+/// Whoever hears this number gets the module, too: `adopt`. `commons`: `Vm.commons`, or 0 as long as there is no other thread. Then `send_all` follows.
+pub fn Store.send(mut s: Store, i: u32, commons: u64) -> u64 {
+    s.modules[i].stays = true
+    if s.modules[i].sent == 0 {
+        if commons == 0 {
+            s.sends.push(i)
+            s.modules[i].sent = s.sends.len()
+        } else { s.post(i, commons) }
+    }
+    s.modules[i].sent
+}
+
+/// The first other thread is there.
+pub fn Store.send_all(mut s: Store, commons: u64) { for i in std.mem.take(mut s.sends) { s.post(i, commons) } }
+
+priv fn Store.post(mut s: Store, i: u32, commons: u64) {
+    let all = std.sync.Shared.new(std.mem.take(mut s.modules[i].own))
+    s.modules[i].held = hold(all.share())
+    if s.modules[i].held == 0 { s.modules[i].own = all.with({ p => p.clone() }) }
+    let hand: Vec<Sent> = Vec.new_linear()
+    hand.push_linear(Sent { module: Module { held: 0, ..s.modules[i].clone() }, program: move all, agrees: s.commons != 0 })
+    s.modules[i].sent = js.with_commons(commons, { c => c.programs.with({ mut all =>
+        if move (try hand.pop_linear()).ok() is .Some(x) { all.push_linear(move x) }
+        all.len_linear()
+    }) }) ?? 0
+    for x in move hand { x.release() }
+}
+
+/// This thread is over, and holds nothing any more that others have, too.
+pub fn Store.let_go(mut s: Store) {
+    for m in mut s.modules {
+        let got = std.hot.try_box_into_inner<std.sync.Shared<Program>>(std.mem.replace(mut m.held, 0))
+        if move got is .Some(x) { x.release() }
+    }
+    js.drop_commons(std.mem.replace(mut s.commons, 0))
+}
+
+/// The module that another thread sent. Its code names types by their numbers there. If they agree on those it can be taken as it is, otherwise it is compiled again.
+pub fn Store.adopt(mut s: Store, number: u64, commons: u64) -> Option<u32> {
+    if s.modules.find_index({ m => m.sent == number }) is .Some(i) { return .Some(i.to_u32()) }
+    let got: Option<Option<Sent>> = js.with_commons(commons, { c => c.programs.with({ all =>
+        if number == 0 || number > all.len_linear() { Option<Sent>.None } else {
+            let x: view Sent = all.view_linear()[number - 1]
+            .Some(Sent { module: x.module.clone(), program: x.program.share(), agrees: x.agrees })
+        }
+    }) })
+    let some: Option<Sent> = match move got { .Some(x) => move x, .None => .None }
+    match move some {
+        .Some(x) => {
+            let Sent { module, program, agrees } = move x
+            if !agrees || s.commons == 0 {
+                let source = program.with({ p => p.source.clone() })
+                program.release()
+                return (try s.compile(move source, module.extras.clone())).ok()
+            }
+            js.with_commons(s.commons, { c => c.types.with { all => s.learn(all) } }) ?? ()
+            let held = hold(move program)
+            if held == 0 { .None } else { .Some(s.add_module(Module { held, sent: number, stays: true, ..module })) }
+        }
+        .None => .None
+    }
+}

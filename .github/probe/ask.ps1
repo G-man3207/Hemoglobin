@@ -1,19 +1,25 @@
-# Smart App Control of Windows 11, switched on as on many new computers: which of our programs does it let run? The releases one after the other, hemo.exe and the copy for the start menu that install.ps1 and an update make of it (one byte is another one), the build in next/, and a small program of our own that nobody can know. ON=windows-11-arm, the only real Windows 11 there.
-$ErrorActionPreference = 'Continue'; $ProgressPreference = 'SilentlyContinue'; mkdir out, got -Force | Out-Null
-Get-Process WWAHost, CloudExperienceHost*, UserOOBEBroker -ErrorAction SilentlyContinue | Stop-Process -Force
-function for_the_menu($from, $to) { $p = [IO.File]::ReadAllBytes($from); $p[[BitConverter]::ToInt32($p, 60) + 92] = 2; [IO.File]::WriteAllBytes($to, $p) }
-foreach ($v in '0.6.5', '0.6.4', '0.6.3', '0.6.1', '0.5.0') { mkdir "got\$v" -Force | Out-Null; try { Invoke-WebRequest "https://github.com/G-man3207/Hemoglobin/releases/download/v$v/hemoglobin-windows-x86_64.zip" -OutFile "got\$v.zip" -UseBasicParsing -ErrorAction Stop; & "$env:SystemRoot\System32\tar.exe" -xf "got\$v.zip" -C "got\$v"; for_the_menu "$PWD\got\$v\hemo.exe" "$PWD\got\$v\Hemoglobin.exe" } catch { "$v`: $($_.Exception.Message)" } }
-$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if ($zip) { mkdir got\new -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C got\new; for_the_menu "$PWD\got\new\hemo.exe" "$PWD\got\new\Hemoglobin.exe" }
-$vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath; "#include <stdio.h>`nint main() { printf(`"it runs $(Get-Random)`"); return 0; }" | Set-Content own.c -Encoding ascii
-$bat = Get-ChildItem "$vs\VC\Auxiliary\Build\vcvars*64.bat" | Where-Object Name -match 'arm64.bat|vcvars64.bat' | Select-Object -First 1; cmd /c "`"$($bat.FullName)`" >nul && cl /nologo own.c /Fegot\own.exe" 2>&1 | Out-Null
-$ci = 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy'; "Smart App Control: $((Get-MpComputerStatus).SmartAppControlState), in the registry $((Get-ItemProperty $ci -ErrorAction SilentlyContinue).VerifiedAndReputablePolicyState)"
-function try_all($when) { foreach ($p in Get-ChildItem got -Recurse -Filter *.exe | Sort-Object FullName) { $o = "$PWD\out\said"; $t = Get-Date
-    # The copy for the menu has no terminal: whether Windows starts it is all that counts.
-    $said = try { $x = Start-Process $p.FullName '--version' -PassThru -Wait -WindowStyle Hidden -ErrorAction Stop; "runs, status $($x.ExitCode)" } catch { "REFUSED: $(($_.Exception.Message -replace '\s+', ' ').Substring(0, [Math]::Min(110, ($_.Exception.Message -replace '\s+', ' ').Length)))" }
-    "  $when, $($p.FullName.Substring("$PWD\got\".Length)): $said ($([int]((Get-Date) - $t).TotalMilliseconds) ms, sha256 $((Get-FileHash $p.FullName).Hash.Substring(0, 12)))" } }
-try_all 'off'
-Set-ItemProperty $ci VerifiedAndReputablePolicyState 1 -Type DWord; $null = & citool.exe -r -json 2>&1; Start-Sleep 5; "switched on: now $((Get-MpComputerStatus).SmartAppControlState)"
-try_all 'on'; Start-Sleep 60; try_all 'on, a minute later'
-"--- the line of the website, on"; try { irm https://www.hemoglobin.io/install.ps1 | iex } catch { "  it says: $($_.Exception.Message)" }
-Get-WinEvent -LogName 'Microsoft-Windows-CodeIntegrity/Operational' -MaxEvents 60 -ErrorAction SilentlyContinue | Where-Object Id -in 3077, 3033 | ForEach-Object { if ($_.Message -match 'got\\\S+|Programs\\Hemoglobin\\\S+') { "  refused by the event $($_.Id): $($Matches[0])" } } | Sort-Object -Unique
-Set-ItemProperty $ci VerifiedAndReputablePolicyState 0 -Type DWord; $null = & citool.exe -r -json 2>&1; exit 0
+# Something else uses all of the processor, as a compiler does, or the scanner for viruses: how many pictures, timers and turns of workers does a page get then, in ours and in Edge, in front and beside another window?
+mkdir out -Force | Out-Null
+Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
+Add-Type @"
+using System; using System.Runtime.InteropServices;
+public static class Z { [DllImport("user32", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowW(string k, string t); [DllImport("user32")] static extern bool ShowWindow(IntPtr w, int how);
+  public static void Hide() { foreach (var k in new[] { "CASCADIA_HOSTING_WINDOW_CLASS", "ConsoleWindowClass" }) { var t = FindWindowW(k, null); if (t != IntPtr.Zero) ShowWindow(t, 6); } } }
+"@
+# A program of its own that spins on so many threads, with the usual priority of Windows.
+Add-Type -OutputType ConsoleApplication -OutputAssembly "$PWD\spin.exe" @"
+using System.Threading; public static class P { static double x; public static void Main(string[] a) { for (int i = 0; i < int.Parse(a[0]); i++) new Thread(() => { double y = 1; while (true) { for (int k = 0; k < 1000000; k++) y = y * 1.0000001 + 0.5; x = y; } }).Start(); } }
+"@
+[Hands]::Sharp(); $log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding utf8; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; $server.PriorityClass = 'High'; Start-Sleep 2; [Z]::Hide()
+$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if ($zip) { & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; "ours: $(.\hemo.exe --version)" }
+$edge = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"; $cores = [Environment]::ProcessorCount; "$cores processors"; (Get-Process -Id $PID).PriorityClass = 'High'
+function part($who, $what, $s = 7) { Add-Content $log "### ---- $who, $what" -Encoding utf8; Start-Sleep $s }
+foreach ($who in 'edge', 'ours', 'edge', 'ours') {
+    $url = "http://127.0.0.1:8765/load.html?who=$who"; if ($who -eq 'edge') { Start-Process $edge "--user-data-dir=$env:TEMP\load --no-first-run --no-default-browser-check --window-position=0,0 --window-size=700,600 $url" } else { Start-Process .\hemo.exe $url }; Start-Sleep 7; [Z]::Hide(); Start-Sleep 1
+    part $who 'nothing else runs'
+    foreach ($n in 1, 2) { $p = Start-Process .\spin.exe "$($n * $cores)" -PassThru -WindowStyle Hidden; Start-Sleep 1; part $who "$($n * $cores) threads spin"; Stop-Process $p -Force; Start-Sleep 1 }
+    $pad = Start-Process notepad -PassThru; Start-Sleep 2; $p = Start-Process .\spin.exe "$(2 * $cores)" -PassThru -WindowStyle Hidden; Start-Sleep 1; part $who "$(2 * $cores) threads spin, and another window is in front"; Stop-Process $p, $pad -Force
+    Add-Content $log "### ---- end" -Encoding utf8; Get-Process hemo, msedge, notepad -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2
+}
+Get-Content $log | Where-Object { $_ -match '^### (edge|ours|----)' }; Stop-Process $server -Force; exit 0

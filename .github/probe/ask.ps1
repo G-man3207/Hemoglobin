@@ -1,8 +1,9 @@
 # A page whose pictures take W beats of the screen: how many a second does it make, with the old build (old/), the new one (next/) and Edge, on screens that pretend (Windows 2022)?
-$env:ONLY = 'x 1280x720@60,1280x720@240 script'
-# ONLY='x 1280x720@60,1280x720@280', behind that the modes of the page if not all: 'x 1280x720@280 script'. The page is tools/smooth/beats.html, which counts its own. A new picture every max(1, W) beats is the most there is.
-$s = (Get-Content .github\probe\roll.ps1 -Raw) -replace 'Set-Content C:\\Virtual', '$xml = $xml -replace ''</global>'', "$(($sizes | ForEach-Object { ($_ -split ''@'')[1] } | Sort-Object -Unique | ForEach-Object { "<g_refresh_rate>$_</g_refresh_rate>" }) -join '''')</global>"; Set-Content C:\Virtual'
-Invoke-Expression $s.Substring(0, $s.IndexOf('foreach ($size in $sizes) {')); $modes = ($env:ONLY -split ' ')[2]; $modes = if ($modes) { $modes -split ',' } else { 'script', 'both' }
+$env:ONLY = 'x 1280x720@280,1280x720@144'
+# ONLY='x 1280x720@60,1280x720@280', behind that the modes of the page if not all: 'x 1280x720@280 script'. The page is tools/smooth/beats.html, which counts its own, and with 'whole' all of the window changes each time. A new picture every max(1, W) beats is the most there is.
+$rates = (($env:ONLY -split ' ')[1] -split ',' | ForEach-Object { "<g_refresh_rate>$(($_ -split '@')[1])</g_refresh_rate>" } | Sort-Object -Unique) -join ''
+$s = (Get-Content .github\probe\roll.ps1 -Raw).Replace('Set-Content C:\Virtual', '$xml = $xml.Replace("</global>", "$rates</global>"); Set-Content C:\Virtual')
+Invoke-Expression $s.Substring(0, $s.IndexOf('foreach ($size in $sizes) {')); $modes = ($env:ONLY -split ' ')[2]; $modes = if ($modes) { $modes -split ',' } else { 'script', 'whole' }
 $log = "$PWD\out\late.txt"; '' | Set-Content $log; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2
 foreach ($size in $sizes) {
   $part, $rate = $size -split '@'; $wide, $high = $part -split 'x' | ForEach-Object { [int]$_ }; if ($rate -and -not $has_one) { $has_one = $true; pretended }; "=== $size`: $([Roll]::Put([Roll]::First(), 0, 0, $wide, $high, [int]$rate, $false)), now $([Roll]::Devices())"; Start-Sleep 3; "a beat of the compositor: $([Math]::Round([Roll]::Beat(), 2)) ms"

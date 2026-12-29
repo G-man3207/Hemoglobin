@@ -19,25 +19,10 @@ pub struct Commons {
     /// Whoever changes 8 bytes in one go has this meanwhile.
     // shortcut: who changes 4 of the same 8 at that moment can get lost, use words of 8 bytes for a program that does both
     wide: std.sync.Mutex<u32>
-    /// Where each thread hears what the browser says to it, and `None` when another one woke it. The first is that of the page.
-    rooms: Vec<Room>
+    /// Where each thread hears what the browser says to it, as it came, and a piece without anything when another thread woke it. The first is that of the page.
+    rooms: Vec<std.sync.Channel<Vec<u8>>>
     /// WebAssembly that went from one thread to another, for good.
     pub programs: std.sync.Mutex<Vec<wasm.Sent>>
-}
-
-/// `ear`: a channel closes when the last one goes who hears it, and the next thread with that number would hear nothing.
-priv struct Room { door: std.sync.Channel<Option<page.In>>, ear: std.sync.Receiver<Option<page.In>> }
-
-priv fn Room.new() -> Room {
-    let door: std.sync.Channel<Option<page.In>> = std.sync.Channel.new(0)
-    let ear = door.with_receiver({ r => r.share() })
-    Room { door: move door, ear: move ear }
-}
-
-priv fn Room.release(move x: Room) {
-    let Room { door, ear } = move x
-    ear.release()
-    door.release()
 }
 
 /// What a heap knows of a memory in there.
@@ -80,8 +65,8 @@ priv struct Desk {
 
 /// `bytes`: all that there ever can be. The system gives memory only for what somebody writes.
 pub fn Commons.new(bytes: u64) -> Commons {
-    let rooms: Vec<Room> = Vec.new_linear()
-    for _ in 0..MOST_THREADS { rooms.push_linear(Room.new()) }
+    let rooms: Vec<std.sync.Channel<Vec<u8>>> = Vec.new_linear()
+    for _ in 0..MOST_THREADS { rooms.push_linear(std.sync.Channel.new(0)) }
     Commons { words: Vec.zeroed_atomic_u32(bytes / PIECE * PIECE_WORDS), desk: std.sync.Mutex.new(Desk {}), wide: std.sync.Mutex.new(0u32), rooms: move rooms, programs: std.sync.Mutex.new(Vec.new_linear()) }
 }
 
@@ -140,14 +125,14 @@ pub fn with_commons<R: ?Discard>(key: u64, f: |Commons| -> R from { f }) -> Opti
     }
 }
 
-/// Where a thread waits for news.
-pub fn Commons.room(c: Commons, thread: u32) -> std.sync.Receiver<Option<page.In>> { c.rooms.view_linear()[thread].ear.share() }
+/// Does something where a thread waits for news.
+pub fn Commons.in_room<R: ?Discard>(c: Commons, thread: u32, f: |std.sync.Channel<Vec<u8>>| -> R from { f }) -> R { f(c.rooms.view_linear()[thread]) }
 
 /// Nothing is left there of what the browser said to the last thread with this number.
-pub fn Commons.clear(c: Commons, thread: u32) { while c.rooms.view_linear()[thread].ear.try_recv().is_ok() {} }
+pub fn Commons.clear(c: Commons, thread: u32) { c.in_room(thread, { door => while door.try_recv().is_ok() {} }) }
 
 /// Hands on what the browser says to a thread. Without anything it only wakes that, so that it looks whether it still has to wait.
-pub fn Commons.tell(c: Commons, thread: u32, move m: Option<page.In>) { let _ = c.rooms.view_linear()[thread].door.try_send(move m) }
+pub fn Commons.tell(c: Commons, thread: u32, move m: Vec<u8>) { let _ = c.rooms.view_linear()[thread].try_send(move m) }
 
 // --- Who has what -------------------------------------------------------------------------------
 
@@ -208,10 +193,11 @@ priv fn Desk.find(d: Desk, id: u64) -> Option<u64> {
     if i < d.plots.len() && d.plots[i].own.id == id { .Some(i) } else { .None }
 }
 
-/// Another heap has it, too: a message brought its number. Nothing when it is long gone.
-pub fn Commons.join(c: Commons, id: u64) -> Option<Common> {
+/// Another heap has it, too: a message brought its number, and says how long it is at least. Nothing when it is long gone.
+pub fn Commons.join(c: Commons, id: u64, size: u64) -> Option<Common> {
     c.desk.with { mut d =>
         let i = d.find(id)?
+        if d.plots[i].own.size < size { return .None }
         d.plots[i].users += 1
         .Some(d.plots[i].own.clone())
     }
@@ -378,9 +364,10 @@ priv fn change_word(word: std.sync.Atomic<u32>, shift: u32, size: u64, how: Chan
     }
 }
 
-/// Does that in one go, and in an order that all threads agree on. `at` is a multiple of `size`. Answers what was there.
+/// Does that in one go, and in an order that all threads agree on. `at` is a multiple of `size`, or nothing happens. Answers what was there.
 @overflow(wrap)
 pub fn Commons.change(c: Commons, own: Common, at: u64, size: u64, how: Change, a: u64, b: u64) -> u64 {
+    if at % size != 0 { return 0 }
     if at + size > own.size { return if c.up_to(own, at + size) is .Some(now) { c.change(now, at, size, how, a, b) } else { 0 } }
     let x = own.from + at
     let k = common_word(own.pieces, x)
@@ -429,6 +416,17 @@ pub fn common_row(words: [std.sync.Atomic<u32>], pieces: [u32], x: u64, n: u64) 
     if x % 4 != 0 || n < 4 { return words[0..0] }
     let k = common_word(pieces, x)
     words[k..k + std.num.min(PIECE - x % PIECE, n) / 4]
+}
+
+/// Writes these bytes at the start of a new memory. Its zeros are there already: the system gives memory only for what somebody writes, and most of a large one is empty.
+pub fn Commons.begin(c: Commons, own: Common, bytes: [u8]) {
+    let zeros = [0u8; 4096]
+    let at: u64 = 0
+    while at < bytes.len {
+        let part = bytes[at..at + std.num.min(4096, bytes.len - at)]
+        if part != zeros[..part.len] { c.put(own, at, part) }
+        at += part.len
+    }
 }
 
 /// Writes these bytes from `at` on.
@@ -485,6 +483,12 @@ pub fn Commons.sleep(c: Commons, own: Common, at: u64, size: u64, bits: u64, thr
         d.sleepers.push(Sleeper { number, id: own.id, at, thread })
         .Some(number)
     }
+}
+
+/// Whether something else than these bits comes there within a few microseconds, as long as it takes to go to sleep and to be woken. Most locks are free again by then.
+pub fn Commons.changes_soon(c: Commons, own: Common, at: u64, size: u64, bits: u64) -> bool {
+    for _ in 0..2000u64 { if c.load(own, at, size) != bits { return true } }
+    false
 }
 
 /// Whether it still waits: nobody has woken it.

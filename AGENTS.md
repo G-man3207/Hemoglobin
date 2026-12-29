@@ -4,7 +4,7 @@ A web browser written from scratch in [Blood](https://blood-lang.org), for Linux
 
 ## Rules
 
-- **Nothing from another browser.** Don't copy, translate or link code from Blink, WebKit, Gecko, Servo, V8, SpiderMonkey, JavaScriptCore, QuickJS or any other engine, or from Skia, FreeType or HarfBuzz. Write from the standards (WHATWG, W3C, ECMA-262, OpenType). Blood's own `std` and packages are fine. What you remember of such code counts, too: if you know a rule or a number from there, leave it out and measure what pages and pictures show. A measured rule says where its script or its table is.
+- **Nothing from another browser.** Don't copy, translate or link code from Blink, WebKit, Gecko, Servo, V8, SpiderMonkey, JavaScriptCore, QuickJS or any other engine, or from Skia, FreeType or HarfBuzz. Write from the standards (WHATWG, W3C, ECMA-262, OpenType). Blood's own `std` and packages are fine.
 - **`engine` stays `caps: []`.** It gets bytes in and gives messages out. If it needs something from outside, add a message to `engine/page/protocol.blood`.
 - **The browser process trusts no page.** Check every `page.Out` as if an attacker wrote it. Enforce origins, CORS and cookies there, never in the page.
 - **Whoever updates keeps everything.** What goes to the disk is packed without names, so another field in such a struct makes older files unreadable. Give it another format number, read the old form as well, and add its bytes to `kept_tests.blood`.

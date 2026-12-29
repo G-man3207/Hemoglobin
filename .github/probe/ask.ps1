@@ -18,9 +18,9 @@ function disk($letter, $kind) { "create vdisk file=C:\$letter.vhd maximum=300 ty
 disk V ntfs; disk W fat32; mkdir C:\team -Force | Out-Null; $null = New-SmbShare -Name team -Path C:\team -FullAccess (New-Object Security.Principal.SecurityIdentifier 'S-1-1-0').Translate([Security.Principal.NTAccount]).Value
 $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders'; $name = '{374DE290-123F-4565-9164-39C4925E467B}'; $usual = (Get-Item $key).GetValue($name, '', 'DoNotExpandEnvironmentNames'); "downloads lie in $usual"
 function tries($path) {
-  Remove-Item C:\Users\Public\ran.txt -ErrorAction SilentlyContinue; $before = [C]::All() -split ' \| '; $p = Start-Process powershell "-NoProfile -Command Start-Process -FilePath '$path'" -PassThru -WindowStyle Hidden; Start-Sleep 5
+  Remove-Item C:\Users\Public\ran.txt -ErrorAction SilentlyContinue; $before = [C]::All() -split ' \| '; Start-Process explorer "`"$path`""; foreach ($i in 1..40) { Start-Sleep -Milliseconds 200; if (Test-Path C:\Users\Public\ran.txt) { break } }
   $new = @([C]::All() -split ' \| ' | Where-Object { $before -notcontains $_ }) -join ' | '; $ran = Test-Path C:\Users\Public\ran.txt; [Hands]::Shot("$PWD\out\$($script:n)-asks.png"); $script:n++
-  if (!$p.HasExited) { [System.Windows.Forms.SendKeys]::SendWait('{ESC}'); Start-Sleep 1; if (!$p.HasExited) { Stop-Process $p -Force } }; Get-Process smartscreen -ErrorAction SilentlyContinue | Stop-Process -Force
+  if ($new) { [System.Windows.Forms.SendKeys]::SendWait('{ESC}'); Start-Sleep 1 }; Get-Process smartscreen -ErrorAction SilentlyContinue | Stop-Process -Force
   "$(if ($ran) { 'RAN at once' } else { 'did not run' })$(if ($new) { ", Windows asks: $new" })" }
 $n = 0; Copy-Item "$site\small.exe" C:\Users\Public\plain.exe; "without a mark: $(tries 'C:\Users\Public\plain.exe')"; Copy-Item "$site\small.exe" C:\Users\Public\marked.exe; Set-Content C:\Users\Public\marked.exe -Stream Zone.Identifier "[ZoneTransfer]`r`nZoneId=3"; "with a mark by hand: $(tries 'C:\Users\Public\marked.exe')"
 foreach ($build in 'next', 'old') {
@@ -28,7 +28,8 @@ foreach ($build in 'next', 'old') {
   foreach ($place in $usual, 'V:\', 'V:\in a folder', "\\$env:COMPUTERNAME\team", 'W:\') {
     $whole = [Environment]::ExpandEnvironmentVariables($place); mkdir $whole -Force -ErrorAction SilentlyContinue | Out-Null; Get-ChildItem $whole -Filter *.exe* | Remove-Item -Force; Set-ItemProperty $key $name $place -Type ExpandString
     $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\mark-$(Get-Random)"; mkdir $env:LOCALAPPDATA | Out-Null; Start-Process .\hemo.exe 'http://127.0.0.1:8765/'; $env:LOCALAPPDATA = $was
-    Start-Sleep 5; [Hands]::Do(@('click', 500, 300, 'wait', 2500, 'click', 500, 600, 'wait', 3500)); [Hands]::Shot("$PWD\out\$n-window.png"); "  ${whole}: $([Hands]::Title())"
+    foreach ($i in 1..100) { Start-Sleep -Milliseconds 200; if ((Get-Process hemo -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -match 'Programs' })) { break } }; Start-Sleep 2; [Hands]::Restore()
+    foreach ($x in @('small.exe', 300), @('large.exe', 450)) { [Hands]::Do(@('click', 500, $x[1])); foreach ($i in 1..50) { Start-Sleep -Milliseconds 200; if (Test-Path -LiteralPath "$whole\$($x[0])") { break } }; Start-Sleep 1 }; [Hands]::Shot("$PWD\out\$n-window.png"); "  ${whole}: $([Hands]::Title())"
     foreach ($f in Get-ChildItem $whole -Filter *.exe*) { $mark = (Get-Content -LiteralPath $f.FullName -Stream Zone.Identifier -ErrorAction SilentlyContinue) -join ' '; $same = (Get-FileHash -LiteralPath $f.FullName).Hash -eq (Get-FileHash "$site\$($f.Name)").Hash; "    $($f.Name) $($f.Length) $(if ($same) { 'whole' } else { 'NOT THE SAME' }), mark: $(if ($mark) { $mark } else { 'none' })" }
     Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1
     foreach ($f in 'small.exe', 'large.exe') { if (Test-Path "$whole\$f") { "    ${f}: $(tries "$whole\$f")" } } } }

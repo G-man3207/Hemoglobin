@@ -1,4 +1,4 @@
-// felt.exe WHAT TIMES X Y: presses a key (key), a button of the mouse (click) or turns the wheel (wheel) at X,Y so many times, at any moment between two pictures of the screen, and says how many
+// felt.exe WHAT TIMES X Y [FILE]: presses a key (key), a button of the mouse (click) or turns the wheel (wheel) at X,Y so many times, at any moment between two pictures of the screen, and says how many
 // milliseconds later the compositor of Windows showed what came of it, by the Desktop Duplication of DXGI.
 #define COBJMACROS
 #define INITGUID
@@ -29,7 +29,7 @@ static void act(char what, int step) {
 }
 static int by(const void *a, const void *b) { double d = *(double *)a - *(double *)b; return d < 0 ? -1 : d > 0; }
 int main(int n, char **all) {
-  LARGE_INTEGER q; QueryPerformanceFrequency(&q); freq = q.QuadPart / 1000.0; SetProcessDPIAware(); SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS); char what = all[1][0]; int times = atoi(all[2]), X = atoi(all[3]), Y = atoi(all[4]), lost = 0, count = 0; double *took = calloc(times * 2, 8);
+  LARGE_INTEGER q; QueryPerformanceFrequency(&q); freq = q.QuadPart / 1000.0; SetProcessDPIAware(); SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS); char what = all[1][0]; int times = atoi(all[2]), X = atoi(all[3]), Y = atoi(all[4]), lost = 0, count = 0; double *took = calloc(times * 2, 8), *each = calloc(times * 2, 8);
   IDXGIFactory1 *f; IDXGIAdapter1 *a; IDXGIOutput *o; IDXGIOutput1 *one; HRESULT r = CreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&f);
   for (UINT i = 0; !copies && IDXGIFactory1_EnumAdapters1(f, i, &a) == S_OK; i++) for (UINT j = 0; !copies && IDXGIAdapter1_EnumOutputs(a, j, &o) == S_OK; j++) { DXGI_OUTPUT_DESC d; IDXGIOutput_GetDesc(o, &d); if (!d.AttachedToDesktop || d.DesktopCoordinates.left || d.DesktopCoordinates.top) continue;
     IDXGIOutput_QueryInterface(o, &IID_IDXGIOutput1, (void **)&one); r = D3D11CreateDevice((IDXGIAdapter *)a, D3D_DRIVER_TYPE_UNKNOWN, 0, 0, 0, 0, D3D11_SDK_VERSION, &card, 0, &hand); if (!r) r = IDXGIOutput1_DuplicateOutput(one, (IUnknown *)card, &copies); }
@@ -41,8 +41,8 @@ int main(int n, char **all) {
     // At rest again, and then at any moment.
     double until = now() + (what == 'w' ? 620 : 190) + rand() % 90 + (rand() % 100) / 100.0; while (now() < until) look(4); memcpy(was, is, W * H * 4);
     double from = now(), seen = 0; act(what, k & 1); while (!seen && now() - from < 700) { double at = look(8); if (at && at > from && changed() > 60) seen = at; }
-    if (seen) took[count++] = seen - from; else lost++;
+    if (seen) took[count++] = seen - from; else lost++; each[k] = seen ? seen - from : -1;
   }
-  if (!count) { printf("nothing was to be seen\n"); return 1; } qsort(took, count, 8, by);
+  if (n > 5) { FILE *f = fopen(all[5], "w"); for (int k = 0; k < times * 2; k++) fprintf(f, "%.3f\n", each[k]); fclose(f); } if (!count) { printf("nothing was to be seen\n"); return 1; } qsort(took, count, 8, by);
   printf("%s: median %.1f ms, a tenth below %.1f, nine tenths below %.1f, the longest %.1f (%d times, %d not seen)\n", all[1], took[count / 2], took[count / 10], took[count * 9 / 10], took[count - 1], count, lost); return 0;
 }

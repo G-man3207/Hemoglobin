@@ -123,7 +123,7 @@ priv fn replay_newer(move s: NewerShake, roots: tls.TrustStore, hello: [u8], rep
         let rx = std.bytes.Bytes.new()
         rx.push_bytes(reply)
         let keys = s.older.used_keys()
-        while (record_in(rx, true) ?? .None) is .Some((_, end)) {
+        while (record_in(rx, true, MAX_CIPHER) ?? .None) is .Some((_, end)) {
             let text = std.bytes.Bytes.new()
             if s.is_older { said.push(if (try keys.read.open(DATA, rx.view_range(5, end), mut text)).is_ok() { std.text.from_utf8_lossy(text.view_of()) } else { "? " }) } else {
                 match try s.read.open(rx.view_range(0, end), mut text) {
@@ -178,7 +178,8 @@ test "the whole hello with servers that were recorded: on X25519, on P-384 and w
         assert replay_newer(newer_side("localhost", 2027, shared), roots, "HTTP/1.1 400 Bad Request\r\n", []).contains("is it http:?")
         let warned: Vec<u8> = [21, 3, 3, 0, 2, 1, 112]
         warned.append_copy(hello)
-        assert replay_newer(newer_side("localhost", 2027, shared), roots, warned, reply) == want
+        let said = replay_newer(newer_side("localhost", 2027, shared), roots, warned, reply)
+        assert said == want
     }
     let other = newer_side("localhost", 2027)
     let tx = std.bytes.Bytes.new()
@@ -381,8 +382,8 @@ test "who asks for new keys gets them with the next words" {
             // Asking twice changes nothing.
             for _ in 0..2 { a.renew(true, mut tx) }
             a.wire.queue_write(tx.view_of())
-            assert passes(mut a, mut b, "one") && b.owes_keys && a.has_asked
-            assert passes(mut b, mut a, "two") && !b.owes_keys && !a.has_asked
+            assert passes(mut a, mut b, "one") && a.has_asked
+            assert passes(mut b, mut a, "two") && !a.has_asked
             assert passes(mut a, mut b, "three")
         }
         a.close()
@@ -507,4 +508,156 @@ test "a server that takes nothing hears the short hello, the whole one, and that
             assert std.sync.Shared.with_mutex(net.state, { mut s => s.whole.len() + s.rusty.len() == 0 })
         }
     }
+}
+
+/// One record that `from` sent, opened at `to` with the connection's first traffic secret.
+priv fn next_newer_record(mut from: Newer, mut to: Newer) -> (tls.RecordKind, Vec<u8>) needs { Outside } {
+    let _ = from.wire.drain()
+    let _ = to.wire.receive()
+    let got = std.bytes.Bytes.new()
+    to.wire.take_read(mut got)
+    if got.len() < 5 { return (tls.RecordKind.Alert, []) }
+    let secret: Vec<u8> = [i.to_u8() for i in 0..32u64]
+    let dec = Way.new(.Aes128GcmSha256, secret)
+    let text = std.bytes.Bytes.new()
+    let opened: Result<tls.RecordKind, Fault> = try dec.open(got.view_of(), mut text)
+    dec.wipe()
+    match opened {
+        .Ok(kind) => (kind, text.view_of().to_vec())
+        .Err(_) => (tls.RecordKind.Alert, [])
+    }
+}
+
+/// Two non-blocking ends so a read that has no answer returns Blocked.
+priv fn newer_ends() -> Option<(Newer, Newer)> needs { Outside } {
+    let .Some((one, other)) = move two_ends() else { return .None }
+    std.sys.Net.set_nonblocking(one, true) ?? ()
+    std.sys.Net.set_nonblocking(other, true) ?? ()
+    .Some((newer_end(move one), newer_end(move other)))
+}
+
+/// The server sends 64 bytes of data, each followed by a KeyUpdate(1), and never reads our answers.
+priv fn key_storm(mut ours: Newer, mut theirs: Newer, mut out: std.bytes.Bytes) needs { Outside } {
+    let tx = std.bytes.Bytes.new()
+    for _ in 0..64 {
+        theirs.write.keys.seal(.ApplicationData, "x", mut tx)
+        theirs.write.keys.seal(.Handshake, [24, 0, 0, 1, 1], mut tx)
+        theirs.write.turn(.Aes128GcmSha256, derived(.Sha256, theirs.write.secret, "traffic upd", []))
+    }
+    ours.rx.push_bytes(tx.view_of())
+    let _ = try ours.read(mut out)
+}
+
+test "TLS 1.3 alerts, record limits, close_notify and KeyUpdate" {
+    provide { std.sys.Host, std.os.Libc, hemo.Win32, std.tasks.PoolTasks } {
+        let out = std.bytes.Bytes.new()
+        // A record whose tag changed.
+        let .Some((ours, theirs)) = newer_ends() else { assert false }
+        let tx = std.bytes.Bytes.new()
+        theirs.write.keys.seal(.ApplicationData, "hi", mut tx)
+        let bad = tx.view_of().to_vec()
+        bad[bad.len() - 1] ^= 1
+        ours.rx.push_bytes(bad)
+        let r: Result<tls.io.Flow, Error> = try ours.read(mut out)
+        assert r is .Err(.Failed { .. })
+        let (kind, text) = next_newer_record(mut ours, mut theirs)
+        assert kind is .Alert && text == [2u8, tls.Alert.BadRecordMac.code()]
+        ours.close()
+        theirs.close()
+        // More ciphertext than 2^14 + 256.
+        let .Some((ours, theirs)) = newer_ends() else { assert false }
+        ours.rx.push_bytes([DATA, 3, 3, 0x41, 0x01])
+        let r: Result<tls.io.Flow, Error> = try ours.read(mut out)
+        assert r is .Err(.Failed { .. })
+        let (kind, text) = next_newer_record(mut ours, mut theirs)
+        assert kind is .Alert && text == [2u8, tls.Alert.RecordOverflow.code()]
+        ours.close()
+        theirs.close()
+        // close_notify gets an answer.
+        let .Some((ours, theirs)) = newer_ends() else { assert false }
+        let tx = std.bytes.Bytes.new()
+        theirs.write.keys.seal(.Alert, [1, 0], mut tx)
+        ours.rx.push_bytes(tx.view_of().to_vec())
+        let r: Result<tls.io.Flow, Error> = try ours.read(mut out)
+        assert r is .Ok(.Ended) && ours.over
+        let (kind, text) = next_newer_record(mut ours, mut theirs)
+        assert kind is .Alert && text == [1u8, 0]
+        ours.close()
+        theirs.close()
+        // A fatal alert at warning level ends the connection in TLS 1.3.
+        let .Some((ours, theirs)) = newer_ends() else { assert false }
+        let tx = std.bytes.Bytes.new()
+        theirs.write.keys.seal(.Alert, [1, 112], mut tx)
+        ours.rx.push_bytes(tx.view_of().to_vec())
+        let r: Result<tls.io.Flow, Error> = try ours.read(mut out)
+        assert r is .Err(.Failed { .. })
+        assert ours.over
+        assert !ours.wire.wants_write()
+        ours.close()
+        theirs.close()
+        // KeyUpdate with request_update=1 is answered at once, before any write.
+        let .Some((ours, theirs)) = newer_ends() else { assert false }
+        let tx = std.bytes.Bytes.new()
+        theirs.write.keys.seal(.Handshake, [24, 0, 0, 1, 1], mut tx)
+        ours.rx.push_bytes(tx.view_of().to_vec())
+        let old = ours.write.secret.clone()
+        let r: Result<tls.io.Flow, Error> = try ours.read(mut out)
+        assert r is .Ok(.Blocked)
+        let (kind, text) = next_newer_record(mut ours, mut theirs)
+        assert kind is .Handshake && text == [24u8, 0, 0, 1, 0]
+        assert !std.bytes.eq(ours.write.secret[..], old[..])
+        ours.close()
+        theirs.close()
+        // A request mode that does not exist is illegal_parameter.
+        let .Some((ours, theirs)) = newer_ends() else { assert false }
+        let tx = std.bytes.Bytes.new()
+        theirs.write.keys.seal(.Handshake, [24, 0, 0, 1, 3], mut tx)
+        ours.rx.push_bytes(tx.view_of().to_vec())
+        let r: Result<tls.io.Flow, Error> = try ours.read(mut out)
+        assert r is .Err(.Failed { .. })
+        let (kind, text) = next_newer_record(mut ours, mut theirs)
+        assert kind is .Alert && text == [2u8, tls.Alert.IllegalParameter.code()]
+        ours.close()
+        theirs.close()
+    }
+}
+
+test "KeyUpdate answers wait while the wire takes nothing" {
+    provide { std.sys.Host, std.os.Libc, hemo.Win32, std.tasks.PoolTasks } {
+        let .Some((ours, theirs)) = newer_ends() else { assert false }
+        let out = std.bytes.Bytes.new()
+        // The wire fills first: a server that never reads cannot make one answer per KeyUpdate pile up.
+        let rounds: u64 = 0
+        while !ours.wire.wants_write() && rounds < 10000 {
+            key_storm(mut ours, mut theirs, mut out)
+            rounds += 1
+        }
+        assert ours.wire.wants_write()
+        let (pending, secret) = (ours.wire.pending_write(), ours.write.secret.clone())
+        key_storm(mut ours, mut theirs, mut out)
+        key_storm(mut ours, mut theirs, mut out)
+        assert ours.wire.pending_write() == pending && std.bytes.eq(ours.write.secret[..], secret[..])
+        // Each KeyUpdate still turned the read keys, those whose answer waited included.
+        let tx = std.bytes.Bytes.new()
+        theirs.write.keys.seal(.ApplicationData, "still", mut tx)
+        ours.rx.push_bytes(tx.view_of())
+        let r: Result<tls.io.Flow, Error> = try ours.read(mut out)
+        assert r is .Ok(.Moved { .. })
+        ours.close()
+        theirs.close()
+    }
+}
+
+test "TLS 1.3 handshake errors send a fatal alert, and warning alerts are fatal" {
+    let s = newer_side("localhost", 2027)
+    let tx = std.bytes.Bytes.new()
+    let bad = [HANDSHAKE, 3, 3, 0, 4, SERVER_HELLO, 0, 0, 0]
+    let r: Result<bool, Error> = try s.hear(tls.TrustStore.new(), bad, mut tx)
+    assert r is .Err(.Failed { .. })
+    assert tx.view_of() == [ALERT, 3, 3, 0, 2, 2u8, 50u8]
+    s.wipe()
+    let strict: Result<(), Fault> = try check_alert([1u8, 112], true)
+    assert strict is .Err(_)
+    let older: Result<(), Fault> = try check_alert([1u8, 112], false)
+    assert older is .Ok(())
 }

@@ -64,7 +64,7 @@ In a sandbox whose only way out is a proxy, `HTTPS_PROXY`, `ALL_PROXY` and `NO_P
 
 ## Playwright, Puppeteer, Selenium and WebdriverIO
 
-Playwright and Puppeteer start `hemo` over [WebDriver BiDi](https://w3c.github.io/webdriver-bidi/). Both need a path, not just a command on `PATH`. Use `./hemo` from its folder or give the full path:
+Playwright, from version 1.57 on, and Puppeteer start `hemo` over [WebDriver BiDi](https://w3c.github.io/webdriver-bidi/). Both need a path, not just a command on `PATH`. Use `./hemo` from its folder or give the full path:
 
     use: { browserName: 'firefox', channel: 'moz-firefox', launchOptions: { executablePath: './hemo' } }    // playwright.config.js
     puppeteer.launch({ browser: 'firefox', executablePath: './hemo' })

@@ -28,6 +28,8 @@ priv struct Block {
     big: bool
     pattern: u32
     qp: i32
+    /// What comes isn't transformed: `TransformBypassModeFlag`.
+    is_exact: bool = false
 }
 
 @derive(Copy, Eq)
@@ -66,7 +68,7 @@ fn H264.read_blocks(mut h: H264, pps: Pps, s: Slice, infers: bool) fails { Broke
         let data = std.mem.take(mut h.bits.data)
         data.truncate(h.bits.end / 8)
         h.cabac.start(move data, start)
-        h.cabac.set_contexts(s.init, s.qp)
+        h.cabac.set_contexts(s.init, s.qp, h.fuller)
         loop {
             if at >= total { fail Broken { why: "more macroblocks than there are" } }
             let m = h.locate(at, s.number)
@@ -136,9 +138,15 @@ priv fn fill<T: Copy>(mut v: Vec<T>, at: u64, across: u64, wide: u64, tall: u64,
 /// Clears what is known about coefficients.
 @overflow(wrap)
 fn H264.clear_counts(mut h: H264, m: Here, value: u8) {
-    fill(mut h.pic.counts[0], (m.y * 4 * h.wide + m.x) * 4, h.wide * 4, 4, 4, value)
-    for p in 1..3 { fill(mut h.pic.counts[p], (m.y * 2 * h.wide + m.x) * 2, h.wide * 2, 2, 2, value) }
+    for p in 0..3 {
+        if p == 0 || h.fuller { fill(mut h.pic.counts[p], (m.y * 4 * h.wide + m.x) * 4, h.wide * 4, 4, 4, value) }
+        else { fill(mut h.pic.counts[p], (m.y * 2 * h.wide + m.x) * 2, h.wide * 2, 2, 2, value) }
+    }
 }
+
+/// How many blocks of 4x4 a macroblock has in a row of a plane.
+@inline(always)
+priv fn H264.across(h: H264, p: u64) -> u64 { if p == 0 || h.fuller { 4 } else { 2 } }
 
 @overflow(wrap)
 priv fn H264.clear_changes(mut h: H264, m: Here) { for l in 0..2 { fill(mut h.pic.changes[l], (m.y * 4 * h.wide + m.x) * 4, h.wide * 4, 4, 4, (0u8, 0u8)) } }
@@ -213,6 +221,7 @@ priv fn H264.block(mut h: H264, m: Here, pps: Pps, s: Slice, infers: bool, mut r
     h.pic.direct[m.at] = 0
     h.pic.dc[m.at] = 0
     h.pic.coded[m.at] = 0
+    h.coded = [0; 3]
     h.clear_counts(m, 0)
     if intra is .Some(i) {
         if i > 25 { fail Broken { why: "a macroblock that can't be" } }
@@ -239,7 +248,7 @@ priv fn H264.block(mut h: H264, m: Here, pps: Pps, s: Slice, infers: bool, mut r
             h.pic.flags[m.at] = INTRA | WHOLE_16
             h.set_modes(m, 2)
         }
-        b.colour_mode = if cabac {
+        b.colour_mode = if h.fuller { 0 } else if cabac {
             if h.cabac.bit(64 + h.context_with(m, COLOUR_MODE)) == 0 { 0 } else if h.cabac.bit(67) == 0 { 1 } else if h.cabac.bit(67) == 0 { 2 } else { 3 }
         } else { h.bits.number() }
         if b.colour_mode > 3 { fail Broken { why: "a macroblock that can't be" } }
@@ -253,9 +262,10 @@ priv fn H264.block(mut h: H264, m: Here, pps: Pps, s: Slice, infers: bool, mut r
     if intra is .None { may_be_big = h.read_motion(m, pps, s, kind, infers)? }
     if b.kind != .Whole {
         b.pattern = if cabac { h.read_pattern(m) } else {
-            let n = h.bits.number()
-            if n > 47 { fail Broken { why: "a macroblock that can't be" } }
-            PATTERNS[(if b.kind == .Inter { 48u64 } else { 0 }) + n.to_u64()].to_u32()
+            let (n, count) = (h.bits.number().to_u64(), if h.fuller { 16u64 } else { 48 })
+            if n >= count { fail Broken { why: "a macroblock that can't be" } }
+            let at = n + if b.kind == .Inter { count } else { 0 }
+            (if h.fuller { FEWER_PATTERNS[at] } else { PATTERNS[at] }).to_u32()
         }
         if b.kind == .Inter && b.pattern & 15 != 0 && pps.big && may_be_big {
             b.big = h.read_big(m, cabac)
@@ -269,6 +279,7 @@ priv fn H264.block(mut h: H264, m: Here, pps: Pps, s: Slice, infers: bool, mut r
         run.changed = step != 0
         run.qp = (run.qp + step + 52) % 52
         b.qp = run.qp
+        b.is_exact = h.is_exact && b.qp == 0
         h.pic.qp[m.at] = run.qp.to_u8()
         h.residual(m, pps, b)?
     } else {
@@ -293,16 +304,18 @@ priv fn H264.raw(mut h: H264, m: Here, cabac: bool) fails { Broken } {
         h.bits.at / 8
     }
     let data = if cabac { std.mem.take(mut h.cabac.data) } else { std.mem.take(mut h.bits.data) }
-    if from + 384 > data.len() - TAIL { fail Broken { why: "a slice that ends too early" } }
-    h.plan.blocks.push(Made { at: m.at.to_u32(), parts: h.plan.parts.len().to_u32(), kind: .Raw, big: false, mode: 0, colour_mode: 0, around: 0, coded: 0, coloured: 0, modes: [0; 16] })
-    h.plan.levels_y.push_bytes(data.view_of()[from..from + 256])
-    h.plan.levels_uv.push_bytes(data.view_of()[from + 256..from + 384])
+    let (first, end) = (if h.fuller { 512u64 } else { 384 }, from + if h.fuller { 768 } else { 384 })
+    if end > data.len() - TAIL { fail Broken { why: "a slice that ends too early" } }
+    h.plan.blocks.push(Made { at: m.at.to_u32(), parts: h.plan.parts.len().to_u32(), kind: .Raw, big: false, mode: 0, colour_mode: 0, around: 0, coded: [0; 3], coloured: 0, modes: [0; 16] })
+    h.plan.levels[0].push_bytes(data.view_of()[from..from + 256])
+    h.plan.levels[1].push_bytes(data.view_of()[from + 256..from + first])
+    h.plan.levels[2].push_bytes(data.view_of()[from + first..end])
     if cabac {
         h.cabac.data = move data
-        h.cabac.resume(from + 384)
+        h.cabac.resume(end)
     } else {
         h.bits.data = move data
-        h.bits.at = (from + 384) * 8
+        h.bits.at = end * 8
     }
 }
 
@@ -363,6 +376,7 @@ priv fn H264.read_pattern(mut h: H264, m: Here) -> u32 {
         let up = if q & 2 != 0 { x >> (q - 2) } else { b >> (q + 2) }
         x |= h.cabac.bit(73 + (left & 1 ^ 1).to_u64() + 2 * (up & 1 ^ 1).to_u64()) << q
     }
+    if h.fuller { return x }
     let (ca, cb) = (a >> 4, b >> 4)
     if h.cabac.bit(77 + (if ca != 0 { 1u64 } else { 0 }) + (if cb != 0 { 2u64 } else { 0 })) != 0 {
         x |= 16 << h.cabac.bit(81 + (if ca == 2 { 1u64 } else { 0 }) + (if cb == 2 { 2u64 } else { 0 }))
@@ -773,47 +787,63 @@ priv struct Into {
     steps: u64
 }
 
-/// Reads the coefficients of a macroblock, clause 7.3.5.3.
-priv fn H264.residual(mut h: H264, m: Here, pps: Pps, b: Block) fails { Broken } {
+/// Reads the coefficients of brightness in a macroblock, or of a colour that has as many: clause 7.3.5.3.1.
+priv fn H264.residual_of(mut h: H264, m: Here, pps: Pps, b: Block, p: u64) fails { Broken } {
     let intra = b.kind != .Inter
     let start = m.y * 4 * h.wide * 4 + m.x * 4
     let cabac = pps.cabac
     let whole = b.kind == .Whole
-    let list: u64 = if intra { 0 } else { 3 }
-    let steps = (list * 6 + (b.qp % 6).to_u64()) * 16
+    let (qp, first) = (if p == 0 { b.qp } else { colour_qp(b.qp, pps.chroma[p - 1]) }, p * 256)
+    let steps = (((if intra { 0u64 } else { 3 }) + p) * 6 + (qp % 6).to_u64()) * 16
     if whole {
-        let n = h.levels_in(m, pps, Into { plane: 0, category: 0, base: 0, first: 0, count: 16, qp: b.qp, steps }, 0, 0, true)?
-        if n > 0 { h.pic.dc[m.at] |= 1 }
-        h.spread_dc(pps, b.qp)
+        let n = h.levels_in(m, pps, Into { plane: p, category: 0, base: first, first: 0, count: 16, qp, steps }, 0, 0, true)?
+        if n > 0 { h.pic.dc[m.at] |= 1 << p.to_u8() }
+        h.spread_dc(first, pps.small[steps], qp, b.is_exact)
     }
     for q in 0..4 {
         if b.pattern >> q.to_u32() & 1 == 0 { continue }
         if b.big {
-            let into = Into { plane: 0, category: 5, base: q * 64, first: 0, count: 64, qp: b.qp, steps: ((if intra { 0u64 } else { 6 }) + (b.qp % 6).to_u64()) * 64 }
+            let into = Into { plane: p, category: 5, base: first + q * 64, first: 0, count: 64, qp, steps: ((p * 2 + if intra { 0 } else { 1 }) * 6 + (qp % 6).to_u64()) * 64 }
             let (bx, by) = (q % 2 * 2, q / 2 * 2)
             let any = false
             if cabac {
-                any = h.levels_8x8(pps, into) > 0
                 let at = start + by * h.wide * 4 + bx
-                let n: u8 = if any { 1 } else { 0 }
-                h.pic.counts[0][at] = n
-                h.pic.counts[0][at + 1] = n
-                h.pic.counts[0][at + h.wide * 4] = n
-                h.pic.counts[0][at + h.wide * 4 + 1] = n
+                // Usually everybody knows that it has some.
+                any = (!h.fuller || h.has_large(m, p, bx, by, at)) && h.levels_after(pps, into, b.is_exact) > 0
+                fill(mut h.pic.counts[p], at, h.wide * 4, 2, 2, if any { 1 } else { 0 })
             } else {
-                for k in 0..4 { if h.levels_in(m, pps, Into { first: k, count: 16, ..into }, bx + k % 2, by + k / 2, false)? > 0 { any = true } }
+                for k in 0..4 { if h.levels_in(m, pps, Into { first: k, count: 16, ..into }, bx + k % 2, by + k / 2, b.is_exact)? > 0 { any = true } }
             }
-            if any { h.pic.coded[m.at] |= 0x33 << (by * 4 + bx).to_u16() }
+            if any { h.coded[p] |= 0x33 << (by * 4 + bx).to_u16() }
             continue
         }
         for k in q * 4..q * 4 + 4 {
             let (bx, by) = ((PLACES[k] & 3).to_u64(), (PLACES[k] >> 2).to_u64())
-            let first: u64 = if whole { 1 } else { 0 }
-            let n = h.levels_in(m, pps, Into { plane: 0, category: if whole { 1 } else { 2 }, base: k * 16, first, count: 16 - first, qp: b.qp, steps }, bx, by, false)?
-            if n > 0 { h.pic.coded[m.at] |= 1 << (by * 4 + bx).to_u16() }
+            let from: u64 = if whole { 1 } else { 0 }
+            let n = h.levels_in(m, pps, Into { plane: p, category: if whole { 1 } else { 2 }, base: first + k * 16, first: from, count: 16 - from, qp, steps }, bx, by, b.is_exact)?
+            if n > 0 { h.coded[p] |= 1 << (by * 4 + bx).to_u16() }
         }
     }
-    if b.pattern >> 4 == 0 { return }
+}
+
+/// Whether a macroblock is in blocks of 64, or in samples as they are.
+priv fn has_larges(flags: u8) -> bool { flags & BIG != 0 || flags & (INTRA | PIECES | WHOLE_16) == INTRA }
+
+/// Whether a block of 64 has any coefficients: only said when colours are made as brightness is.
+@overflow(wrap)
+priv fn H264.has_large(mut h: H264, m: Here, p: u64, bx: u64, by: u64, at: u64) -> bool {
+    let intra = h.pic.flags[m.at] & INTRA != 0
+    let a = if bx > 0 { h.pic.counts[p][at - 1] != 0 } else if m.left { has_larges(h.pic.flags[m.at - 1]) && h.pic.counts[p][at - 1] != 0 } else { intra }
+    let b = if by > 0 { h.pic.counts[p][at - h.wide * 4] != 0 } else if m.up { has_larges(h.pic.flags[m.at - h.wide]) && h.pic.counts[p][at - h.wide * 4] != 0 } else { intra }
+    h.cabac.bit(456 + p * 460 + (if a { 1u64 } else { 0 }) + (if b { 2u64 } else { 0 })) != 0
+}
+
+/// Reads the coefficients of a macroblock: clause 7.3.5.3.
+priv fn H264.residual(mut h: H264, m: Here, pps: Pps, b: Block) fails { Broken } {
+    for p in 0..if h.fuller { 3u64 } else { 1 } { h.residual_of(m, pps, b, p)? }
+    h.pic.coded[m.at] = h.coded[0]
+    if h.fuller || b.pattern >> 4 == 0 { return }
+    let list: u64 = if b.kind != .Inter { 0 } else { 3 }
     for p in 1..3 {
         let qp = colour_qp(b.qp, pps.chroma[p - 1])
         let steps = ((list + p) * 6 + (qp % 6).to_u64()) * 16
@@ -824,8 +854,8 @@ priv fn H264.residual(mut h: H264, m: Here, pps: Pps, b: Block) fails { Broken }
         let (a, c, d, e) = (h.levels[base], h.levels[base + 1], h.levels[base + 2], h.levels[base + 3])
         let by = pps.small[steps]
         for (i, x) in [(0u64, a + c + d + e), (1, a - c + d - e), (2, a + c - d - e), (3, a - c - d + e)] {
+            h.colour_dc[p - 1][i] = if b.is_exact { h.levels[base + i] } else { limited(x.to_i64() * by.to_i64() << (qp / 6).to_i64() >> 5) }
             h.levels[base + i] = 0
-            h.colour_dc[p - 1][i] = limited(x.to_i64() * by.to_i64() << (qp / 6).to_i64() >> 5)
         }
     }
     for p in 1..3 {
@@ -833,25 +863,24 @@ priv fn H264.residual(mut h: H264, m: Here, pps: Pps, b: Block) fails { Broken }
         let steps = ((list + p) * 6 + (qp % 6).to_u64()) * 16
         for k in 0..4 {
             let base = 192 + p * 64 + k * 16
-            if b.pattern >> 5 != 0 { let _ = h.levels_in(m, pps, Into { plane: p, category: 4, base, first: 1, count: 15, qp, steps }, k % 2, k / 2, false)? }
+            if b.pattern >> 5 != 0 { let _ = h.levels_in(m, pps, Into { plane: p, category: 4, base, first: 1, count: 15, qp, steps }, k % 2, k / 2, b.is_exact)? }
             h.levels[base] = h.colour_dc[p - 1][k]
         }
     }
 }
 
-/// The averages of the 16 blocks of brightness were transformed once more: clause 8.5.10.
-priv fn H264.spread_dc(mut h: H264, pps: Pps, qp: i32) {
+/// The averages of the 16 blocks of brightness were transformed once more: clause 8.5.10. They begin at `first`.
+priv fn H264.spread_dc(mut h: H264, first: u64, by: i32, qp: i32, is_exact: bool) {
     let c = [0i32; 16]
     let any = false
     for i in 0..16 {
-        c[i] = h.levels[i]
+        c[i] = h.levels[first + i]
         any = any || c[i] != 0
-        h.levels[i] = 0
+        h.levels[first + i] = 0
     }
     if !any { return }
-    c = turned_dc(c)
-    let by = pps.small[(qp % 6).to_u64() * 16]
-    for i in 0..16 { h.levels[ORDER[i].to_u64() * 16] = scaled(c[i], by, qp, 6) }
+    if !is_exact { c = turned_dc(c) }
+    for i in 0..16 { h.levels[first + ORDER[i].to_u64() * 16] = if is_exact { c[i] } else { scaled(c[i], by, qp, 6) } }
 }
 
 /// The averages of 16 squares, transformed forth or back.
@@ -890,7 +919,7 @@ priv fn scaled(level: i32, by: i32, qp: i32, base: i32) -> i32 {
 @inline
 @overflow(wrap)
 fn H264.near_count(h: H264, m: Here, p: u64, bx: u64, by: u64) -> u32 {
-    let across: u64 = if p == 0 { 4 } else { 2 }
+    let across = h.across(p)
     let w = h.wide * across
     let i = (m.y * across + by) * w + m.x * across + bx
     let (has_a, has_b) = (bx > 0 || m.left, by > 0 || m.up)
@@ -902,7 +931,7 @@ fn H264.near_count(h: H264, m: Here, p: u64, bx: u64, by: u64) -> u32 {
 @inline
 @overflow(wrap)
 fn H264.set_count(mut h: H264, m: Here, p: u64, bx: u64, by: u64, n: u8) {
-    let across: u64 = if p == 0 { 4 } else { 2 }
+    let across = h.across(p)
     h.pic.counts[p][((m.y * across + by) * h.wide + m.x) * across + bx] = n
 }
 
@@ -995,7 +1024,7 @@ priv fn H264.put_level(mut h: H264, pps: Pps, into: Into, i: u64, level: i32, ra
     if into.category == 5 {
         // Codes of different lengths take turns in filling a block of 64.
         let at = SCAN_8X8[if into.count == 64 { i } else { i * 4 + into.first }].to_u64()
-        h.levels[into.base + at] = scaled(level, pps.large[into.steps + at], into.qp, 6)
+        h.levels[into.base + at] = if raw { level } else { scaled(level, pps.large[into.steps + at], into.qp, 6) }
     } else if into.category == 3 {
         h.levels[into.base + i] = level
     } else {
@@ -1012,7 +1041,7 @@ priv const BLOCK_CONTEXTS: [[u16; 4]; 6] = [[85, 105, 166, 227], [89, 120, 181, 
 priv fn H264.levels_cabac(mut h: H264, m: Here, pps: Pps, into: Into, bx: u64, by: u64, raw: bool) -> u32 {
     let p = into.plane
     let intra = h.pic.flags[m.at] & INTRA != 0
-    let across: u64 = if p == 0 { 4 } else { 2 }
+    let across = h.across(p)
     let w = h.wide * across
     let i = (m.y * across + by) * w + m.x * across + bx
     // Whether the blocks to the left and above have any. At the edge it is likely for one that isn't predicted
@@ -1026,23 +1055,25 @@ priv fn H264.levels_cabac(mut h: H264, m: Here, pps: Pps, into: Into, bx: u64, b
         if bx > 0 || m.left { a = h.pic.counts[p][i - 1] != 0 }
         if by > 0 || m.up { b = h.pic.counts[p][i - w] != 0 }
     }
-    let context = BLOCK_CONTEXTS[into.category][0].to_u64() + (if a { 1u64 } else { 0 }) + (if b { 2u64 } else { 0 })
+    let context = BLOCK_CONTEXTS[into.category][0].to_u64() + h.contexts_of(p) + (if a { 1u64 } else { 0 }) + (if b { 2u64 } else { 0 })
     if h.cabac.bit(context) == 0 { return 0 }
     let n = h.levels_after(pps, into, raw)
     if !(into.category is 0 | 3) { h.pic.counts[p][i] = n.to_u8() }
     n
 }
 
-/// Reads a block of 64, of which everybody knows that it has some.
-@inline
-priv fn H264.levels_8x8(mut h: H264, pps: Pps, into: Into) -> u32 { h.levels_after(pps, into, false) }
+/// Where the contexts of a plane begin.
+@inline(always)
+@overflow(wrap)
+priv fn H264.contexts_of(h: H264, p: u64) -> u64 { if h.fuller { p * 460 } else { 0 } }
 
-/// Reads which places of a block have coefficients, and then those from the last to the first.
+/// Reads which places of a block have coefficients, and then those from the last to the first. Of a block of 64 everybody knows that it has some.
 @overflow(wrap)
 priv fn H264.levels_after(mut h: H264, pps: Pps, into: Into, raw: bool) -> u32 {
-    let there = BLOCK_CONTEXTS[into.category][1].to_u64()
-    let last = BLOCK_CONTEXTS[into.category][2].to_u64()
-    let size = BLOCK_CONTEXTS[into.category][3].to_u64()
+    let start = h.contexts_of(into.plane)
+    let there = start + BLOCK_CONTEXTS[into.category][1].to_u64()
+    let last = start + BLOCK_CONTEXTS[into.category][2].to_u64()
+    let size = start + BLOCK_CONTEXTS[into.category][3].to_u64()
     let places = [0u8; 64]
     let c = h.cabac.now
     let n: u64 = 0
@@ -1123,13 +1154,15 @@ priv struct Made {
     parts: u32
     kind: BlockKind
     big: bool
+    /// As in `Block`.
+    is_exact: bool = false
     /// `Intra16x16PredMode`, and `intra_chroma_pred_mode`.
     mode: u8
     colour_mode: u8
     /// Which samples around it may be used: 1 for those on the left, 2 above, 4 above to the right, and 8 for the corner.
     around: u8
-    /// Which 4x4 blocks have coefficients, in the order they come: of brightness, and of both colours.
-    coded: u16
+    /// Which 4x4 blocks have coefficients, in the order they come: of brightness, and of colours that are made as that is, and of both colours.
+    coded: [u16; 3]
     coloured: u8
     /// `Intra4x4PredMode` for each 4x4 block, row by row.
     modes: [i8; 16]
@@ -1245,7 +1278,7 @@ priv fn H264.join_two(h: H264, pps: Pps, s: Slice, indices: [u64; 2], p: u64) ->
 priv fn H264.put_block(mut h: H264, m: Here, pps: Pps, b: Block) {
     let w = h.wide
     let x = Made {
-        at: m.at.to_u32(), parts: h.plan.parts.len().to_u32(), kind: b.kind, big: b.big, mode: b.mode.to_u8(), colour_mode: b.colour_mode.to_u8(), around: 0, coded: 0, coloured: 0,
+        at: m.at.to_u32(), parts: h.plan.parts.len().to_u32(), kind: b.kind, big: b.big, is_exact: b.is_exact, mode: b.mode.to_u8(), colour_mode: b.colour_mode.to_u8(), around: 0, coded: [0; 3], coloured: 0,
         modes: [0; 16],
     }
     if b.kind != .Inter {
@@ -1254,28 +1287,28 @@ priv fn H264.put_block(mut h: H264, m: Here, pps: Pps, b: Block) {
         }
     }
     if b.kind == .Pieces { for i in 0..16 { x.modes[i] = h.pic.modes[(m.y * 4 + i / 4) * w * 4 + m.x * 4 + i % 4] } }
-    let coded = h.pic.coded[m.at]
-    if coded != 0 || b.kind == .Whole {
-        let size: u64 = if b.big { 4 } else { 1 }
-        let k: u64 = 0
+    for p in 0..if h.fuller { 3u64 } else { 1 } {
+        let coded = h.coded[p]
+        if coded == 0 && b.kind != .Whole { continue }
+        let (size, k): (u64, u64) = (if b.big { 4 } else { 1 }, 0)
         while k < 16 {
-            if coded >> PLACES[k].to_u16() & 1 != 0 || h.levels[k * 16] != 0 {
-                x.coded |= 1 << k.to_u16()
-                for i in 0..size { put_levels(mut h.plan.levels_y, mut h.levels, (k + i) * 16) }
+            if coded >> PLACES[k].to_u16() & 1 != 0 || h.levels[p * 256 + k * 16] != 0 {
+                x.coded[p] |= 1 << k.to_u16()
+                for i in 0..size { put_levels(mut h.plan.levels[p], mut h.levels, p * 256 + (k + i) * 16) }
             }
             k += size
         }
     }
-    if b.pattern >> 4 != 0 {
+    if !h.fuller && b.pattern >> 4 != 0 {
         for k in 0..8 {
             let (p, base) = (1 + k / 4, 256 + k * 16)
             if h.levels[base] != 0 || h.pic.counts[p][(m.y * 2 + k / 2 % 2) * w * 2 + m.x * 2 + k % 2] != 0 {
                 x.coloured |= 1 << k.to_u8()
-                put_levels(mut h.plan.levels_uv, mut h.levels, base)
+                put_levels(mut h.plan.levels[1], mut h.levels, base)
             }
         }
     }
-    if b.kind != .Inter || x.coded != 0 || x.coloured != 0 { h.plan.blocks.push(x) }
+    if b.kind != .Inter || x.coded != [0; 3] || x.coloured != 0 { h.plan.blocks.push(x) }
 }
 
 /// Moves 16 coefficients from `at` on. None of a valid picture has more than 16 bits.

@@ -1,19 +1,7 @@
-# How long after a key, a click or a turn of the wheel does one see what came of it? The old build (old/), the new one (next/) and Edge, on screens that pretend (Windows 2022), quiet and while another program spins on twice as many threads as there are processors. ONLY='x 1920x1080@60,1920x1080@144'.
-$env:ONLY = 'x 1920x1080@60,1920x1080@144'
-$s = Get-Content .github\probe\roll.ps1 -Raw; Invoke-Expression $s.Substring(0, $s.IndexOf('foreach ($size in $sizes) {'))
-$vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
-cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && cl /nologo /O2 .\.github\probe\felt.c /Fefelt.exe" | Select-String 'error|warning'
-Add-Type -OutputType ConsoleApplication -OutputAssembly "$PWD\spin.exe" 'using System.Threading; public static class P { static double x; public static void Main(string[] a) { for (int i = 0; i < int.Parse(a[0]); i++) new Thread(() => { double y = 1; while (true) { for (int k = 0; k < 1000000; k++) y = y * 1.0000001 + 0.5; x = y; } }).Start(); } }'
-$log = "$PWD\out\felt.txt"; '' | Set-Content $log; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2; (Get-Process -Id $PID).PriorityClass = 'High'
-foreach ($size in $sizes) {
-  $part, $rate = $size -split '@'; $wide, $high = $part -split 'x' | ForEach-Object { [int]$_ }; if ($rate -and -not $has_one) { $has_one = $true; pretended }; "=== $size`: $([Roll]::Put([Roll]::First(), 0, 0, $wide, $high, [int]$rate, $false)), now $([Roll]::Devices())"; Start-Sleep 3
-  foreach ($x in 'one', 'two', 'Edge') { $page = 'http://127.0.0.1:8765/felt.html'
-    if ($x -eq 'Edge') { Start-Process 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' "--user-data-dir=$env:TEMP\felt-edge", '--no-first-run', '--no-default-browser-check', '--start-maximized', $page; Start-Sleep 9; $w = [Roll]::Find('Chrome_WidgetWin_1') }
-    else { if (-not (Test-Path ".\$x\hemo.exe")) { continue }; $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\felt-$(Get-Random)"; mkdir $env:LOCALAPPDATA | Out-Null; Start-Process ".\$x\hemo.exe" $page; $env:LOCALAPPDATA = $was; Start-Sleep 6; [Hands]::Restore(); $w = [Roll]::Find('Hemoglobin') }
-    $null = [Roll]::ShowWindow($w, 3); Start-Sleep 2; [Hands]::Shot("$PWD\out\$x-$($size -replace '\W', '-').png")
-    foreach ($load in 0, 2) { $spin = if ($load) { Start-Process .\spin.exe "$($load * [Environment]::ProcessorCount)" -PassThru -WindowStyle Hidden }; Start-Sleep 1
-      foreach ($what in @('key', 60, 100, 160), @('click', 60, 700, 160), @('wheel', 25, 500, 600)) { "$x, $(if ($load) { 'full load' } else { 'quiet' }), $(& .\felt.exe @what)" }
-      if ($spin) { Stop-Process $spin -Force } }
-    [Hands]::Shot("$PWD\out\$x-$($size -replace '\W', '-')-end.png"); Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 }
-}
-Stop-Process $server -Force; exit 0
+# install.ps1 as it will be (install.txt beside this): installs the newest release, once as usual, and where there is Smart App Control once with that on: what does it say, and what is left behind?
+$ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null; $to = "$env:LOCALAPPDATA\Programs\Hemoglobin"
+Get-Process WWAHost, CloudExperienceHost*, UserOOBEBroker -ErrorAction SilentlyContinue | Stop-Process -Force
+function go($what) { "--- $what"; $t = Get-Date; try { iex (Get-Content .github\probe\install.txt -Raw) } catch { "  IT SAYS: $($_.Exception.Message)" }; "  after $([int]((Get-Date) - $t).TotalSeconds) s, there: $((Get-ChildItem $to -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Name) $($_.Length)" }) -join ', ')"; if (Test-Path "$to\hemo.exe") { "  $(& "$to\hemo.exe" --version)" } }
+$ErrorActionPreference = 'Stop'; go 'as usual'; go 'the same line again'; $ErrorActionPreference = 'Continue'
+if (Get-Command citool.exe -ErrorAction SilentlyContinue) { $ci = 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy'; Remove-Item $to -Recurse -Force -ErrorAction SilentlyContinue; Set-ItemProperty $ci VerifiedAndReputablePolicyState 1 -Type DWord; $null = & citool.exe -r -json 2>&1; Start-Sleep 5; go "with Smart App Control $((Get-MpComputerStatus).SmartAppControlState)"; Set-ItemProperty $ci VerifiedAndReputablePolicyState 0 -Type DWord; $null = & citool.exe -r -json 2>&1 }
+exit 0

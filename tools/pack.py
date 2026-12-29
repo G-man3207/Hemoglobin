@@ -78,7 +78,7 @@ def built(folder):
     it needs of libgcc, as that is from GCC 12. Its constants stay where they are used: the loop of the interpreter has no registers for them."""
     hemo = folder / ('hemo.exe' if WINDOWS else 'hemo')
     clang = clang_for_windows(folder) if WINDOWS else clang_for_all(folder)
-    build = subprocess.Popen(['blood', 'build', 'hemo.main', '--symbols', '--lto', 'thin', *trained(folder), '-o', hemo], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=HERE, env={**os.environ, 'BLOOD_CC': str(clang)})
+    build = subprocess.Popen(['blood', 'build', 'hemo.main', '--lto', 'thin', *trained(folder), '-o', hemo], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=HERE, env={**os.environ, 'BLOOD_CC': str(clang)})
     said = b''
     for line in build.stdout:
         sys.stdout.buffer.write(line)
@@ -90,7 +90,6 @@ def built(folder):
     lost = max(map(int, re.findall(rb'stale fn.*?up to (\d+) count', said)), default=0)
     if lost > 300_000_000:
         print(f'::warning::This build is slower than it could be: what changed since the profile was made ran {lost:,} times in it. Run tools/train.py again', flush=True)
-    for x in folder.glob('*.pdb'): shutil.copy(x, HERE / 'out')
     return hemo
 
 

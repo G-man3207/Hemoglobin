@@ -302,6 +302,8 @@ priv fn Mp4.read_track(mut m: Mp4, b: [u8], movie_scale: f64) fails { Broken } {
     }
     if letters >> 15 == 0 && letters != 0 { for i in 0..3 { t.language.push(std.text.from_scalar((letters >> (10 - i * 5) & 31).to_u32() + 0x60)) } }
     if kind is "vide" | "soun" { read_entry(inside(table, "stsd")?, mut t)? }
+    // Here, too, the entry may have had no room, but the moments of sound that isn't packed have a clock.
+    if t.codec == .Pcm && t.rate == 0 { t.rate = scale.min(1e6).to_u32() }
     // The first two rows of a matrix say how everything is turned.
     let at: u64 = if !top.is_empty() && top[0] == 1 { 52 } else { 40 }
     if t.is_video && top.len() >= at + 20 {
@@ -312,7 +314,7 @@ priv fn Mp4.read_track(mut m: Mp4, b: [u8], movie_scale: f64) fails { Broken } {
     let track = m.tracks.len().to_u32()
     m.tracks.push(move t)
     m.more.push(More { scale, shift, lasts: 0, size: 0, flags: 0, decode: 0 })
-    // Text and hints are nobody's business here, nor what nobody can unpack: cameras list each moment of their sound by itself, millions of them.
+    // Text and hints are nobody's business here, nor what nobody can unpack.
     if kind is "vide" | "soun" && m.tracks[track].codec != .Other { m.read_table(table, track)? }
 }
 
@@ -379,14 +381,20 @@ priv fn read_entry(b: [u8], mut t: Track) fails { Broken } {
     }
     t.channels = be(e, 16, 2)?.to_u32()
     t.rate = be(e, 24, 2)?.to_u32()
-    // QuickTime's own versions have more in front of the boxes.
+    // QuickTime's own versions have more in front of the boxes, and the second one says these two there.
     let version = be(e, 8, 2)?
+    if version == 2 {
+        t.channels = std.num.min(be(e, 40, 4)?, 255).to_u32()
+        t.rate = f64.from_bits(be(e, 32, 8)?).max(0.0).min(1e6).to_u32()
+    }
     let rest = e[std.num.min(if version == 1 { 44 } else if version == 2 { 64 } else { 28 }, e.len())..]
     match name {
         "mp4a" => {
             let own = inside(rest, "esds")?
             if own.is_empty() { own = inside(inside(rest, "wave")?, "esds")? }
             read_descriptors(own[std.num.min(4, own.len())..], mut t, 0)?
+            // The entry has no room for more than 65,535, and of HE-AAC it says the rate with SBR, which nobody unpacks here.
+            if t.codec == .Aac && aac_rate(t.setup) != 0 { t.rate = aac_rate(t.setup) }
         }
         "Opus" => {
             t.codec = .Opus
@@ -404,8 +412,35 @@ priv fn read_entry(b: [u8], mut t: Track) fails { Broken } {
             t.codec = .Mp3
             t.name = "mp3"
         }
-        _ => { t.name = name.clone() }
+        _ => {
+            t.name = name.clone()
+            t.setup = (try plain_setup(name, e, rest, t.channels)).ok() ?? []
+            if !t.setup.is_empty() { t.codec = .Pcm }
+        }
     }
+}
+
+/// What `Pcm` has to know about sound that isn't packed, as cameras write it: by QuickTime's names, or by the two of ISO 23003-5. Nothing for other sound.
+priv fn plain_setup(name: str, e: [u8], rest: [u8], channels: u32) -> Vec<u8> fails { Broken } {
+    let (order, own) = (inside(inside(rest, "wave")?, "enda")?, inside(rest, "pcmC")?)
+    // Whether they are fractions, how many bits they have, and whether the lowest byte comes first.
+    let (is_float, bits, is_low_first): (bool, u64, bool) = match name {
+        "sowt" | "twos" => (false, be(e, 18, 2)?, name == "sowt")
+        "in24" | "in32" | "fl32" | "fl64" => (name.starts_with("fl"), if name == "in24" { 24 } else if name == "fl64" { 64 } else { 32 }, order.len() > 1 && order[1] == 1)
+        "ipcm" | "fpcm" => (name == "fpcm", be(own, 5, 1)?, be(own, 4, 1)? & 1 == 1)
+        "lpcm" => {
+            // Only the second version says how, and all that a moment takes has to be numbers.
+            if be(e, 8, 2)? != 2 { return [] }
+            let (bits, flags) = (be(e, 48, 4)?, be(e, 52, 4)?)
+            if be(e, 56, 4)? != bits / 8 * channels.to_u64() { return [] }
+            (flags & 1 == 1, bits, flags & 2 == 0)
+        }
+        _ => return []
+    }
+    // Those of 8 bits have a sign here, unlike in WAV files, and nobody films with them any more.
+    if !(bits is 16 | 24 | 32 | 64) || channels > 32 { return [] }
+    let setup: Vec<u8> = [if is_float { 1 } else { 0 }, bits.to_u8(), channels.to_u8(), if is_low_first { 0 } else { 1 }]
+    if (try Pcm.new(setup)).is_ok() { setup } else { [] }
 }
 
 /// What `canPlayType()` calls AV1 with this setup, such as `av01.0.08M.10`: its profile, its level and how many bits it has.
@@ -473,7 +508,12 @@ priv fn Mp4.read_table(mut m: Mp4, b: [u8], track: u32) fails { Broken } {
     let same = be(sizes, 4, 4)?
     let count = be(sizes, 8, 4)?
     if count == 0 { return }
-    if same == 0 && count * 4 > sizes.len() - 12 || count > MAX_PIECES { fail Broken { why: "more samples than there is room for" } }
+    // Of sound that isn't packed each moment is a sample, so many of them go together. Old files say that each has one byte.
+    let t: view Track = m.tracks[track]
+    let moment = if t.codec == .Pcm { (t.setup[1] / 8).to_u64() * t.setup[2].to_u64() } else { 0 }
+    let most = if same != 0 && same <= moment { BLOCK } else { 1 }
+    if most > 1 { same = moment }
+    if same == 0 && count * 4 > sizes.len() - 12 || count / most > MAX_PIECES { fail Broken { why: "more samples than there is room for" } }
 
     let wide = inside(b, "co64")?
     let places = if wide.is_empty() { inside(b, "stco")? } else { wide }
@@ -485,9 +525,9 @@ priv fn Mp4.read_table(mut m: Mp4, b: [u8], track: u32) fails { Broken } {
     let offsets = inside(b, "ctts")?
     let keys = inside(b, "stss")?
     let is_sound = !m.tracks[track].is_video
-    if m.pieces.len() + count > MAX_PIECES { fail Broken { why: "too many samples" } }
+    if m.pieces.len() + count / most > MAX_PIECES { fail Broken { why: "too many samples" } }
 
-    m.pieces.reserve(count)
+    m.pieces.reserve(count / most)
     let first = m.pieces.len()
     let (run, per_chunk) = (0u64, 0u64)
     let (time_run, time_left, lasts) = (0u64, 0u64, 0u32)
@@ -505,7 +545,7 @@ priv fn Mp4.read_table(mut m: Mp4, b: [u8], track: u32) fails { Broken } {
         let n: u64 = 0
         while n < per_chunk && i < count {
             let size = if same != 0 { same } else { be(sizes, 12 + i * 4, 4)? }
-            if size > MAX_SAMPLE || at > MAX_PLACE { fail Broken { why: "a sample of $size bytes" } }
+            if size > MAX_SAMPLE || at > MAX_PLACE || m.pieces.len() >= MAX_PIECES { fail Broken { why: "a sample of $size bytes" } }
             while time_left == 0 && time_run < be(times, 4, 4)? {
                 time_left = be(times, 8 + time_run * 8, 4)?
                 lasts = be(times, 12 + time_run * 8, 4)?.to_u32()
@@ -521,14 +561,16 @@ priv fn Mp4.read_table(mut m: Mp4, b: [u8], track: u32) fails { Broken } {
                 is_key = true
                 key += 1
             }
-            m.pieces.push(Piece { at, decode, size: size.to_u32(), lasts, later: if offset_left > 0 { offset.to_i32() } else { 0 }, track: track.to_u16(), is_key, after })
-            decode += lasts.to_i64()
+            let some = std.num.min(std.num.min(most, per_chunk - n), std.num.min(count - i, std.num.max(time_left, 1)))
+            let long = std.num.min(lasts.to_u64() * some, std.u32.MAX.to_u64()).to_u32()
+            m.pieces.push(Piece { at, decode, size: (size * some).to_u32(), lasts: long, later: if offset_left > 0 { offset.to_i32() } else { 0 }, track: track.to_u16(), is_key, after })
+            decode += long.to_i64()
             after = if lasts == 0 { after.saturating_add(1) } else { 0 }
-            if time_left > 0 { time_left -= 1 }
-            if offset_left > 0 { offset_left -= 1 }
-            at += size
-            i += 1
-            n += 1
+            time_left = time_left.saturating_sub(some)
+            offset_left = offset_left.saturating_sub(some)
+            at += size * some
+            i += some
+            n += some
         }
     }
     if i > 0 { m.tracks[track].begins = (m.pieces[first].later.to_i64() - m.more[track].shift).to_f64() / m.more[track].scale }

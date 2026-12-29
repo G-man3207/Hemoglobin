@@ -1,16 +1,15 @@
-# Where do the milliseconds of a start go, two builds in turns (old/ and next/): the program alone (--version), one page process and the browser without a window (--once), and the window until its page has run a script.
-mkdir out -Force | Out-Null; "$((Get-CimInstance Win32_OperatingSystem).Caption), $((Get-CimInstance Win32_Processor).Name)"
-foreach ($x in @('old', 'one'), @('next', 'two')) { $zip = Get-ChildItem $x[0] -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; mkdir $x[1] -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C $x[1] hemo.exe }
-function middle($all) { $s = @($all | Sort-Object); '{0:0.0}' -f $s[[int]($s.Count / 2)] }
-function took($line) { $c = [System.Diagnostics.Stopwatch]::StartNew(); $null = & $line; $c.Stop(); $c.Elapsed.TotalMilliseconds }
-$all = @{}; foreach ($what in 'version', 'once') { foreach ($x in 'one', 'two') { $all["$what $x"] = @() } }
-foreach ($k in 0..60) { foreach ($x in $(if ($k % 2) { 'one', 'two' } else { 'two', 'one' })) { $p = "$PWD\$x\hemo.exe"; $a = took { & $p --version }; $b = if ($k % 2 -eq 0) { took { & $p --session "b$(Get-Random)" --once open 'data:text/html,<h1>hello</h1>' } }; if ($k -gt 1) { $all["version $x"] += $a; if ($b) { $all["once $x"] += $b } } } }
-foreach ($what in 'version', 'once') { "  ${what}: one $(middle $all["$what one"]) ms, two $(middle $all["$what two"]) ms, of $($all["$what one"].Count) each" }
-# The same with files that Windows has not looked at before: a copy of each, once.
-foreach ($k in 1..6) { foreach ($x in $(if ($k % 2) { 'one', 'two' } else { 'two', 'one' })) { Copy-Item "$x\hemo.exe" "fresh-$k-$x.exe"; $all["fresh $x"] += @(took { & "$PWD\fresh-$k-$x.exe" --version }) } }; "  a copy that nobody started before: one $(middle $all['fresh one']) ms, two $(middle $all['fresh two']) ms"
-Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms; Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes; $server = Start-Process python '-m http.server 8765 --bind 127.0.0.1 --directory .github\probe' -PassThru -WindowStyle Hidden; '<title>wait</title><script>document.title = "ran"</script>' | Set-Content .github\probe\ran.html; Start-Sleep 2
-$log = @{ one = @(); two = @() }; $cpu = @{ one = @(); two = @() }
-foreach ($k in 0..24) { foreach ($x in $(if ($k % 2) { 'one', 'two' } else { 'two', 'one' })) { $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$PWD\p-$x"; mkdir $env:LOCALAPPDATA -Force | Out-Null; $c = [System.Diagnostics.Stopwatch]::StartNew(); $p = Start-Process "$PWD\$x\hemo.exe" 'http://127.0.0.1:8765/ran.html' -PassThru; $env:LOCALAPPDATA = $was
-  while ($c.ElapsedMilliseconds -lt 8000 -and [Hands]::Title() -notmatch '^ran') { Start-Sleep -Milliseconds 1 }; if ($k -gt 2) { $log[$x] += $c.Elapsed.TotalMilliseconds }; Start-Sleep -Milliseconds 700; if ($k -gt 2) { $cpu[$x] += ((Get-Process hemo | ForEach-Object { $_.TotalProcessorTime.TotalMilliseconds } | Measure-Object -Sum).Sum) }; Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep -Milliseconds 300 } }
-"  a window until its page has run: one $(middle $log.one) ms, two $(middle $log.two) ms; ms of the processor by all: one $(middle $cpu.one), two $(middle $cpu.two), of $($log.one.Count) each"
-Stop-Process $server -Force; exit 0
+# The very first start of a version on a computer that has not read its fonts yet: when the window comes, when the list of all fonts is there, and how much everything read from the disk until then. One value a machine: ONLY=old or ONLY=next (old/ and next/ of win-probe.sh) says whose. The other one goes second, from memory.
+$env:ONLY = 'old'
+mkdir out -Force | Out-Null; Add-Type -AssemblyName System.Drawing, System.Windows.Forms; Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
+foreach ($x in 'old', 'next') { $zip = Get-ChildItem $x -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; mkdir "p-$x" -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C "p-$x" hemo.exe }
+function disk { $d = Get-CimInstance Win32_PerfRawData_PerfDisk_PhysicalDisk -Filter "Name='_Total'"; @($d.DiskReadBytesPersec, $d.DiskReadsPersec) }
+'<!DOCTYPE html><title>first</title><p>Text' | Set-Content first.html
+$null = disk; $order = if ($env:ONLY -eq 'old') { 'old', 'next' } else { 'next', 'old' }
+foreach ($x in $order) {
+  $data = "$PWD\d-$x"; mkdir $data -Force | Out-Null; $was = $env:LOCALAPPDATA; $before = disk; $c = [System.Diagnostics.Stopwatch]::StartNew()
+  $env:LOCALAPPDATA = $data; $p = Start-Process "$PWD\p-$x\hemo.exe" "$PWD\first.html" -PassThru; $env:LOCALAPPDATA = $was; $null = $p.Handle; $window = $list = 0
+  while ($c.ElapsedMilliseconds -lt 25000 -and -not $list) { if (-not $window -and [Hands]::Find('Hemoglobin')) { $window = $c.ElapsedMilliseconds }; if (Test-Path "$data\Hemoglobin\Cache\fonts") { $list = $c.ElapsedMilliseconds }; Start-Sleep -Milliseconds 5 }
+  $after = disk; $p.Refresh(); "$x, $(if ($x -eq $order[0]) { 'FIRST' } else { 'then' }): window after $window ms, list after $list ms, $([int]$p.TotalProcessorTime.TotalMilliseconds) ms of the processor, $([Math]::Round(($after[0] - $before[0]) / 1MB, 1)) MB in $($after[1] - $before[1]) reads from the disk"
+  Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2
+}
+exit 0

@@ -1,14 +1,37 @@
-# How long a page with pictures from ten other hosts takes where the name server is late, or silent, with what it says of IPv6, or of IPv4: ours (next/, and old/ beside it) and Edge. Only names under .example go to that server.
-mkdir out -Force | Out-Null; "$((Get-CimInstance Win32_OperatingSystem).Caption)"
-$adapter = (Get-NetRoute -DestinationPrefix 0.0.0.0/0 | Sort-Object RouteMetric | Select-Object -First 1).InterfaceIndex
-# Windows asks for IPv6 only where the computer has such an address itself.
-New-NetIPAddress -InterfaceIndex $adapter -IPAddress 2001:db8::9 -PrefixLength 64 -ErrorAction SilentlyContinue | Out-Null; Add-DnsClientNrptRule -Namespace '.example' -NameServers '127.0.0.1'; Start-Sleep 5
-$who = [ordered]@{}; foreach ($x in 'next', 'old') { $zip = Get-ChildItem $x -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if ($zip) { mkdir "at-$x" -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C "at-$x" hemo.exe; $who[$x] = "$PWD\at-$x\hemo.exe" } }; $who['edge'] = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
-$web = Start-Process python ".github\probe\web.py out\said.txt" -PassThru -WindowStyle Hidden; '' | Set-Content out\said.txt -Encoding ascii; $k = 0
-foreach ($late in @(5, 5), @(5, 2000), @(5, -1), @(2000, 5)) { "=== names for IPv4 after $($late[0]) ms, for IPv6 after $($late[1]) ms"
-  foreach ($x in $who.Keys) { $k++; $dns = Start-Process python ".github\probe\dns.py $($late[0]) $($late[1]) out\asked$k.txt" -PassThru -WindowStyle Hidden; Start-Sleep 1; Clear-DnsClientCache; $url = "http://www.example:8123/?$k"
-    if ($x -eq 'edge') { Start-Process $who[$x] "--headless=new --user-data-dir=$env:TEMP\slow$k --no-first-run $url" } else { $null = & $who[$x] --session "s$k" open about:blank; Start-Process $who[$x] "--session s$k open $url" -WindowStyle Hidden }
-    $line = $null; foreach ($i in 1..250) { Start-Sleep -Milliseconds 200; $line = Get-Content out\said.txt | Where-Object { $_ -match "^$k&" }; if ($line) { break } }
-    $asked = @(Get-Content "out\asked$k.txt"); "  ${x}: $(if ($line) { $line -replace '^\d+&' -replace '&', ', ' -replace '=', ' ' } else { 'nothing after 50 s' }); asked $(@($asked | Where-Object { $_ -match ' A ' }).Count) for IPv4, $(@($asked | Where-Object { $_ -match ' AAAA ' }).Count) for IPv6"
-    if ($x -eq 'edge') { Get-Process msedge -ErrorAction SilentlyContinue | Stop-Process -Force } else { $null = & $who[$x] --session "s$k" quit }; Stop-Process $dns -Force -ErrorAction SilentlyContinue; Start-Sleep 1 } }
-Get-DnsClientNrptRule | Remove-DnsClientNrptRule -Force; Stop-Process $web -Force; exit 0
+# How many pictures of a list that scrolls and grows are torn, how even the steps are, beat by beat, and what each picture costs, on screens with real beats that pretend (only Windows 2022 can do that): each
+$env:ONLY = 'x 1280x720@144,1280x720@60'
+# picture as the compositor made it (eye.c), the old build (old/), the new one (next/) and Edge. ONLY='QUERY SCREENS': the query is for seams.html ('x' for none, 'cost=0' without scripts that compute for 25 ms
+# with each new row, 'still' rows keep their height, 'large' the windows fill the screen: 'cost=0&large', 'spin=2': another program spins on twice as many threads as there are processors), the screens as 1280x720@60,1920x1080@60*150 (at 150 %), or 144+60: two of them, the windows on the second.
+$s = Get-Content .github\probe\roll.ps1 -Raw; Invoke-Expression $s.Substring(0, $s.IndexOf('foreach ($size in $sizes) {'))
+$page = "http://127.0.0.1:8765/seams.html$(if ($url -ne 'x') { "?$url" })"; $is_large = $url -match 'large'
+$s = (Get-Content .github\probe\seams.ps1 -Raw) -replace 'Add-Type -Path .*'; Invoke-Expression $s.Substring(0, $s.IndexOf("foreach (`$x in 'one', 'two', 'two', 'one')"))
+$vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && cl /nologo /O2 .\.github\probe\eye.c /Feeye.exe" | Select-String 'error|warning'
+[Seams]::Eye = "$PWD\eye.exe"; $left = 0
+if ($sizes -match '\+') { $left = 1280; Invoke-Expression "function pretended { $(${function:pretended}.ToString() -replace 'Set-Content C:', '$xml = $xml -replace ''<count>1</count>'', ''<count>2</count>'' -replace ''</global>'', ''HZ_HERE</global>''; Set-Content C:' -replace 'HZ_HERE', (([regex]::Matches("$sizes", '\d+') | ForEach-Object Value | Sort-Object -Unique | ForEach-Object { "<g_refresh_rate>$_</g_refresh_rate>" }) -join '')) }"; pretended; $both = @([regex]::Matches([Roll]::Devices(), '\\\\\.\\DISPLAY\d+(?= Virtual)') | ForEach-Object Value) }
+[Seams]::Left = $left
+if ("$env:ONLY" -match 'spin=(\d+)') {
+  $threads = [int]$Matches[1] * [Environment]::ProcessorCount; (Get-Process -Id $PID).PriorityClass = 'High'
+  Add-Type -OutputType ConsoleApplication -OutputAssembly "$PWD\spin.exe" 'using System.Threading; public static class P { static double x; public static void Main(string[] a) { for (int i = 0; i < int.Parse(a[0]); i++) new Thread(() => { double y = 1; while (true) { for (int k = 0; k < 1000000; k++) y = y * 1.0000001 + 0.5; x = y; } }).Start(); } }'
+  $quiet = ${function:rounds}.ToString(); ${function:calm_rounds} = $quiet
+  # The program that looks and the one that turns the wheel have to be there in time.
+  function rounds($x, $y) { $spin = Start-Process .\spin.exe $threads -PassThru -WindowStyle Hidden; Start-Sleep 1; calm_rounds $x $y; Stop-Process $spin -Force }
+  "$threads threads spin meanwhile"
+}
+# The window as large as it is asked for, and on the right screen.
+function put_window($kind) { $w = [Roll]::Find($kind); if ($left) { $null = [Roll]::MoveWindow($w, $left + 20, 10, 980, 660, $true) }; if ($is_large) { $null = [Roll]::ShowWindow($w, 3) }; Start-Sleep 1 }
+foreach ($size in $sizes) {
+  $where, $percent = $size -split '\*'; [Hands]::Scale(0)
+  if ($left) { $first, $rate = $where -split '\+'; "=== $size`: $([Roll]::Put($both[0], 0, 0, 1280, 720, [int]$first, $true)), $([Roll]::Put($both[1], 1280, 0, 1280, 720, [int]$rate, $false)), now $([Roll]::Devices())" }
+  else {
+    $part, $rate = $where -split '@'; $wide, $high = $part -split 'x' | ForEach-Object { [int]$_ }; if ($rate -and -not $has_one) { $has_one = $true; pretended }
+    "=== $size`: $([Roll]::Put([Roll]::First(), 0, 0, $wide, $high, [int]$rate, $false)), now $([Roll]::Devices())"
+  }
+  [Seams]::Hz = if ($rate) { [int]$rate } else { 64 }; Start-Sleep 3; if ($percent) { [Hands]::Scale([array]::IndexOf(@('100', '125', '150', '175', '200', '225'), $percent)); Start-Sleep 3 }
+  foreach ($x in 'one', 'two', 'one', 'two') { if (-not (Test-Path ".\$x\hemo.exe")) { continue }
+    $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\glass-$(Get-Random)"; mkdir $env:LOCALAPPDATA | Out-Null; Start-Process ".\$x\hemo.exe" $page; $env:LOCALAPPDATA = $was; Start-Sleep 5; [Hands]::Restore(); put_window 'Hemoglobin'; rounds $x $false
+    Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 }
+  Start-Process 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' "--user-data-dir=$env:TEMP\glass-edge", '--no-first-run', '--no-default-browser-check', '--window-size=960,680', '--window-position=20,20', $page; Start-Sleep 9; put_window 'Chrome_WidgetWin_1'; rounds 'Edge' $false
+  Get-Process msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2
+}
+Stop-Process $server -Force; exit 0

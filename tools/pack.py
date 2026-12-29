@@ -265,7 +265,7 @@ def box(name, value=b'', inner=(), is_text=False):
 
 
 def dress(hemo):
-    """Gives the program for Windows its icon, and a name for lists of programs."""
+    """Gives the program for Windows its icon, a name for lists of programs, and a start without a terminal."""
     import ctypes
     from ctypes import c_void_p, c_uint16, c_uint32
     kernel = ctypes.WinDLL('kernel32')
@@ -276,18 +276,23 @@ def dress(hemo):
     version = re.search(r'VERSION: str = "(.+)"', (HERE / 'browser.blood').read_text(encoding='utf-8'))[1]
     sizes = [16, 20, 24, 32, 40, 48, 64, 256]
     pictures = [drawn(hemo, size) for size in sizes]
-    icons, group, about, any_language, english = 3, 14, 16, 0, 0x409
+    icons, group, about, manifest, any_language, english = 3, 14, 16, 24, 0, 0x409
     entries = b''.join(struct.pack('<BBBBHHIH', size % 256, size % 256, 0, 0, 1, 32, len(png), i + 1) for i, (size, png) in enumerate(zip(sizes, pictures)))
     a, b, c = map(int, version.split('.'))
     fixed = struct.pack('<13I', 0xFEEF04BD, 0x10000, a << 16 | b, c << 16, a << 16 | b, c << 16, 0x3F, 0, 0x40004, 1, 0, 0, 0)
     words = {'FileDescription': 'Hemoglobin', 'ProductName': 'Hemoglobin', 'FileVersion': version, 'ProductVersion': version, 'OriginalFilename': 'hemo.exe'}
     said = [box(name, (text + '\0').encode('utf-16le'), is_text=True) for name, text in words.items()]
     everything = box('VS_VERSION_INFO', fixed, [box('StringFileInfo', inner=[box('040904B0', inner=said, is_text=True)], is_text=True), box('VarFileInfo', inner=[box('Translation', struct.pack('<HH', english, 1200))], is_text=True)])
-    parts = [*((icons, i + 1, png) for i, png in enumerate(pictures)), (group, 1, struct.pack('<HHH', 0, 1, len(sizes)) + entries), (about, 1, everything)]
+    # Whoever starts this file from a folder got a terminal first, which nobody needs, and on Windows 11 that took longer than all the rest of the start. Since 24H2 a program can say that it wants
+    # none, and in a terminal that is there it writes as before. https://learn.microsoft.com/windows/console/console-allocation-policy
+    wants = re.search(rb'<\?xml[^<]*<assembly.*?</assembly>', hemo.read_bytes(), re.S)[0].decode()
+    wants = wants.replace('</windowsSettings>', '<consoleAllocationPolicy xmlns="http://schemas.microsoft.com/SMI/2024/WindowsSettings">detached</consoleAllocationPolicy></windowsSettings>')
+    assert 'detached' in wants, 'the manifest of the compiler looks different now'
+    parts = [*((icons, i + 1, any_language, png) for i, png in enumerate(pictures)), (group, 1, any_language, struct.pack('<HHH', 0, 1, len(sizes)) + entries), (about, 1, any_language, everything), (manifest, 1, english, wants.encode())]
     # It has just run to draw those, and as long as that isn't quite over, or somebody looks for viruses in it, nobody can write there.
     for _ in range(100):
         update = kernel.BeginUpdateResourceW(str(hemo), 0)
-        if update and all(kernel.UpdateResourceW(update, kind, number, any_language, data, len(data)) for kind, number, data in parts) and kernel.EndUpdateResourceW(update, 0):
+        if update and all(kernel.UpdateResourceW(update, kind, number, language, data, len(data)) for kind, number, language, data in parts) and kernel.EndUpdateResourceW(update, 0):
             return
         time.sleep(0.2)
     sys.exit('Windows writes no icon into the program')

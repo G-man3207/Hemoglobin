@@ -1,0 +1,192 @@
+/// The structure tree (ISO 32000-2, 14.7). The order for Tab and the order for reading come from the same walk.
+namespace pdf
+
+/// One part whose words go together. Zero means that the file didn't say.
+pub struct Tag {
+    pub parent: u32 = 0
+    pub role: str = ""
+    pub level: u32 = 0
+    pub alt: str = ""
+    says: Option<str> = .None
+}
+
+/// The same number may mean something else on another sheet, and inside a form on that very sheet.
+@derive(Copy, Eq, Hash)
+struct Mark {
+    sheet: u32
+    stream: u32
+    number: u32
+}
+
+/// The place in the tree. Before everything are artifacts, which don't belong to the text. Untagged text comes last.
+@derive(Copy)
+struct PlaceInText {
+    part: u32 = 0
+    order: u32 = std.u32.MAX
+    hides: bool = false
+}
+
+priv fn mark_number(x: Object) -> Option<u32> {
+    let n = x.number()?
+    if n >= 0.0 && n <= 2147483647.0 && n.floor() == n { .Some(n.to_u32()) } else { .None }
+}
+
+priv const MAX_TAG_TEXT: u64 = 4 * 1024 * 1024
+
+/// An alternate text can occur in many parts by reference. Keep only a bounded amount for the whole tree.
+priv fn tag_text(mut f: File, x: Object, key: str, mut left: u64) -> Option<str> {
+    if left == 0 { return .None }
+    let .Text(bytes) = f.get(x, key) else { return .None }
+    if bytes.len() > left { left = 0; return .None }
+    left -= bytes.len()
+    .Some(words_of(bytes))
+}
+
+priv fn tag_role(mut f: File, name: str, x: Object) -> str {
+    match name {
+        "P" => "paragraph"
+        "H" | "H1" | "H2" | "H3" | "H4" | "H5" | "H6" => "heading"
+        "L" => "list"
+        "LI" => "listitem"
+        "Table" => "table"
+        "TR" => "row"
+        "TD" => "cell"
+        "TH" => {
+            let a = f.get(x, "A")
+            if a.raw("Scope").name() == "Row" || a is .List(all) && all.any({ item => item.raw("Scope").name() == "Row" }) { "rowheader" } else { "columnheader" }
+        }
+        "Figure" => "image"
+        _ => ""
+    }
+}
+
+/// Only what leads to a mark or a field is used. Don't keep the file's dictionaries around for the sake of that.
+fn Document.read_tags(mut doc: Document) {
+    if !doc.tags.is_empty() { return }
+    doc.tags.push(Tag {})
+    let root = doc.file.find(doc.file.told("Root"), "StructTreeRoot")
+    if root.is_null() { return }
+    let names: Map<str, str> = Map.new()
+    if doc.file.get(root, "RoleMap") is .Dict(all) {
+        for (key, value) in all {
+            if names.len() >= 1024 { break }
+            if key.len() <= 128 && value is .Name(name) && name.len() <= 128 { names.insert(key.clone(), name.clone()) }
+        }
+    }
+    let seen: Set<u32> = Set.new()
+    // Object, sheet, enclosing tag and depth. Limit the pending work as well as what was done.
+    let work: Vec<(Object, u32, u32, u32)> = [(doc.file.find(root, "K"), 0, 0, 0)]
+    let (count, left) = (0u64, MAX_TAG_TEXT)
+    while work.try_pop() is .Some((x, sheet, parent, depth)) {
+        count += 1
+        if count > MAX_PARTS { break }
+        if depth > 64 { continue }
+        if x is .Ref(id) {
+            if seen.insert(id) { work.push((doc.file.read_place(id), sheet, parent, depth)) }
+            continue
+        }
+        if x is .List(all) {
+            if all.len() + work.len() <= MAX_PARTS - count {
+                for i in 0..all.len() { work.push((all[all.len() - 1 - i].clone(), sheet, parent, depth)) }
+            }
+            continue
+        }
+        if x.raw("Obj") is .Ref(id) {
+            if !doc.order.contains(id) { doc.order.insert(id, count) }
+            continue
+        }
+        let page = match x.raw("Pg") { .Ref(id) => id, .Null => sheet, _ => 0u32 }
+        if mark_number(if x is .Number(_) { x.clone() } else { x.raw("MCID") }) is .Some(number) {
+            let stream = match x.raw("Stm") { .Ref(id) => id, .Null => 0u32, _ => continue }
+            let key = Mark { sheet: page, stream, number }
+            if page != 0 && !doc.marks.contains(key) { doc.marks.insert(key, PlaceInText { part: parent, order: count.to_u32() }) }
+            continue
+        }
+        if !(x is .Dict(_)) { continue }
+        let part = parent
+        if doc.tags[parent].says.is_none() {
+            let name = x.raw("S").name()
+            for _ in 0..8 { name = names.get_cloned_str(name) ?? break }
+            // A paragraph inside a cell belongs to that cell, not a row of its own.
+            let role = if name == "P" && doc.tags[parent].role is "cell" | "rowheader" | "columnheader" { "" } else { tag_role(mut doc.file, name, x) }
+            let says = tag_text(mut doc.file, x, "ActualText", mut left)
+            if role != "" || says.is_some() {
+                let alt = if role == "image" { tag_text(mut doc.file, x, "Alt", mut left) ?? "" } else { "" }
+                let level = if role == "heading" && name.len() == 2 { (name.byte(1) - '0').to_u32() } else { 0u32 }
+                part = doc.tags.len().to_u32()
+                doc.tags.push(Tag { parent, role, level, alt, says })
+            }
+        }
+        work.push((x.raw("K"), page, part, depth + 1))
+    }
+}
+
+fn Drawing.place_in_text(d: Drawing) -> PlaceInText {
+    if d.marks.is_empty() { PlaceInText {} } else { d.marks[d.marks.len() - 1] }
+}
+
+fn Drawing.open_mark(mut d: Drawing, mut doc: Document, top: u64, name: str, what: Object) {
+    if d.marks.len() >= MAX_SAVED { d.programs[top].extra += 1; return }
+    let at = d.place_in_text()
+    if !at.hides {
+        if name == "OC" && !doc.shows(what) { at.hides = true }
+        else if name == "Artifact" { at = PlaceInText { order: 0 } }
+        else if at.order != 0 && mark_number(doc.file.get(what, "MCID")) is .Some(number) {
+            doc.read_tags()
+            let stream = if d.programs[top].stream is .Some(i) { doc.file.streams[i].id } else { 0u32 }
+            at = doc.marks.get_cloned(Mark { sheet: d.sheet, stream, number }) ?? at
+        }
+    }
+    d.marks.push(at)
+    if !at.hides && d.says.is_none() && tag_text(mut doc.file, what, "ActualText", mut d.text_left) is .Some(text) { d.says = .Some((d.marks.len(), text.clone())) }
+}
+
+fn Drawing.close_marks(mut d: Drawing, depth: u64) {
+    d.marks.truncate(depth)
+    if d.says is .Some((at, _)) && at > depth { d.says = .None }
+}
+
+/// A replacement is for the whole marked sequence, not each of its signs.
+fn Drawing.instead(mut d: Drawing) -> Option<str> {
+    let .Some((depth, text)) = std.mem.replace(mut d.says, .None) else { return .None }
+    d.says = .Some((depth, ""))
+    .Some(text)
+}
+
+/// A replacement has the width of what it replaces, but not its letter positions.
+priv fn as_told(width: f32) -> Vec<Part> {
+    [Part { at: 0, from: 0.0, to: width, is_told: true }]
+}
+
+/// A picture can be made of paths as well as pixels. Note its place even on a sheet that is only being read.
+fn Drawing.note_picture(mut d: Drawing, doc: Document, area: paint.Rect) {
+    let at = d.place_in_text()
+    if at.hides || d.is_mute || at.part == 0 && d.says.is_none() || d.runs.len() >= MAX_RUNS { return }
+    let r = d.look.place.bounds(area)
+    if r.is_empty() { return }
+    let is_picture = d.says.is_none()
+    let text = d.instead() ?? ""
+    if is_picture {
+        let tag: view Tag = doc.tags[at.part]
+        if tag.alt == "" && tag.says.is_none() || !d.figures.insert(at.part) { return }
+    } else if text == "" { return }
+    let parts = if is_picture { [] } else { as_told(r.w) }
+    d.runs.push(Run { text, x: r.x, y: r.y + r.h, width: r.w, size: r.h, way: (1.0, 0.0), look: 0, part: at.part, order: at.order, is_picture, parts })
+}
+
+/// Only marks actually found on this sheet take part. Without any of them, keep the text just as it was.
+pub fn Document.reading_order(doc: Document, mut runs: Vec<Run>) {
+    if !runs.any({ r => r.order > 0 && r.order < std.u32.MAX }) { return }
+    js.sort_by(mut runs, { a, b => a.order.cmp(b.order) })
+    let said: Set<u32> = Set.new()
+    for r in mut runs {
+        if r.order == 0 || r.part == 0 { continue }
+        if doc.tags[r.part].says is .Some(words) {
+            r.text = if said.insert(r.part) { words.clone() } else { "" }
+            r.parts = as_told(r.width)
+            r.is_picture = false
+            if doc.tags[r.part].role == "" { r.part = doc.tags[r.part].parent }
+        }
+    }
+    runs.retain({ r => r.order != 0 && (r.is_picture || r.text != "") })
+}

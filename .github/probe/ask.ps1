@@ -1,9 +1,9 @@
 # Does Microsoft Defender, as people have it (watching live, newest signatures, asking the cloud), say anything about our program: the released one by the website's line, and the one of the build in next/ as a download?
-mkdir out, got -Force | Out-Null
+$ErrorActionPreference = 'Continue'; mkdir out, got -Force | Out-Null
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms
 Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
 [Hands]::Sharp()
-Start-Service WinDefend -ErrorAction SilentlyContinue; reg delete 'HKLM\SOFTWARE\Policies\Microsoft\Windows Defender' /f 2>&1 | Out-Null
+Start-Service WinDefend -ErrorAction SilentlyContinue; Remove-Item 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender' -Recurse -Force -ErrorAction SilentlyContinue
 # As after a new installation, but it sends no files anywhere, only what it asks the cloud by.
 Set-MpPreference -DisableRealtimeMonitoring $false -DisableBehaviorMonitoring $false -DisableIOAVProtection $false -DisableScriptScanning $false -DisableArchiveScanning $false -MAPSReporting Advanced -SubmitSamplesConsent NeverSend -DisableBlockAtFirstSeen $false -PUAProtection Enabled -ErrorAction Continue
 foreach ($x in (Get-MpPreference).ExclusionPath) { if ($x) { Remove-MpPreference -ExclusionPath $x -ErrorAction SilentlyContinue } }; foreach ($x in (Get-MpPreference).ExclusionProcess) { if ($x) { Remove-MpPreference -ExclusionProcess $x -ErrorAction SilentlyContinue } }
@@ -26,4 +26,15 @@ $mp = Get-ChildItem "$env:ProgramData\Microsoft\Windows Defender\Platform\*\MpCm
 "--- does the cloud answer: $((& $mp.FullName -ValidateMapsConnection 2>&1 | Out-String).Trim() -replace '\s+', ' ')"
 said; "detections besides the test file: $(@(Get-MpThreatDetection -ErrorAction SilentlyContinue).Count - $before)"
 Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-Windows Defender/Operational'; Id = 1116, 1117, 1121, 1123, 1127, 1160 } -MaxEvents 12 -ErrorAction SilentlyContinue | ForEach-Object { "  event $($_.Id): $(($_.Message -split "`n" | Select-Object -First 9 | ForEach-Object { $_.Trim() }) -join ' ')".Substring(0, 260) }
+# Smart App Control: on new computers with Windows 11 it lets only programs run that are signed or that the cloud knows. 0: off, 1: on, 2: it still looks whether it would be in the way.
+$ci = 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy'; "--- Smart App Control: $((Get-MpComputerStatus).SmartAppControlState), in the registry $((Get-ItemProperty $ci -ErrorAction SilentlyContinue).VerifiedAndReputablePolicyState)"
+if (Get-Command citool.exe -ErrorAction SilentlyContinue) {
+    Set-ItemProperty $ci VerifiedAndReputablePolicyState 1 -Type DWord; "  switched on: $((& citool.exe -r -json 2>&1 | Out-String).Trim() -replace '\s+', ' ')"; Start-Sleep 5; "  now $((Get-MpComputerStatus).SmartAppControlState)"
+    foreach ($p in $exe, "$PWD\got\new\hemo.exe", "$PWD\got\old\hemo.exe") { if (Test-Path $p) { $out = try { (& $p --version 2>&1 | Out-String).Trim() } catch { "REFUSED: $($_.Exception.Message)" }; "  $p`: $out" } }
+    # One of our own that nobody can know, for comparison.
+    Add-Type -OutputType ConsoleApplication -OutputAssembly "$PWD\got\own.exe" 'public static class P { public static void Main() { System.Console.WriteLine("own program runs"); } }' -ErrorAction Continue; $out = try { (& "$PWD\got\own.exe" 2>&1 | Out-String).Trim() } catch { "REFUSED: $($_.Exception.Message)" }; "  a new program without a signature: $out"
+    Start-Process $exe 'https://example.com/' -ErrorAction Continue; Start-Sleep 6; [Hands]::Shot("$PWD\out\sac.png")
+    Get-WinEvent -LogName 'Microsoft-Windows-CodeIntegrity/Operational' -MaxEvents 8 -ErrorAction SilentlyContinue | ForEach-Object { "  event $($_.Id): $(($_.Message -replace '\s+', ' '))" }
+    Set-ItemProperty $ci VerifiedAndReputablePolicyState 0 -Type DWord; & citool.exe -r -json 2>&1 | Out-Null
+}
 exit 0

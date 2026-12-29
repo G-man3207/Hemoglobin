@@ -24,7 +24,7 @@ On Windows 10 and 11 it is one line in PowerShell, and again for an update:
 
     irm https://raw.githubusercontent.com/G-man3207/Hemoglobin/main/install.ps1 | iex
 
-This puts Hemoglobin into the start menu and into `%LOCALAPPDATA%\Programs\Hemoglobin`, and `hemo` into your `Path`, without administrator rights. It is for x86-64 with AVX2. The window is new there, too. Narrator and NVDA read it. "Installed apps" in the settings removes it again, but for what it kept for you: `%LOCALAPPDATA%\Hemoglobin`.
+This puts Hemoglobin into the start menu and into `%LOCALAPPDATA%\Programs\Hemoglobin`, and `hemo` into your `Path`, without administrator rights. It is for x86-64 with AVX2. Smart App Control, which some new computers with Windows 11 have on, refuses programs without a signature, and this one has none yet. The window is new there, too. Narrator and NVDA read it. "Installed apps" in the settings removes it again, but for what it kept for you: `%LOCALAPPDATA%\Hemoglobin`.
 
 Then it opens like any other program, or in a terminal:
 

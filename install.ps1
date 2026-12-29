@@ -20,12 +20,14 @@
         if ((Get-FileHash "$new\file.zip" -Algorithm SHA256).Hash -ne $want) { throw 'The file is not the one that its sum says.' }
         & "$env:SystemRoot\System32\tar.exe" -xf "$new\file.zip" -C $new
         Remove-Item "$new\file.zip", "$new\SHA256SUMS"
-        # A page needs more of the system than the program itself.
-        if (-not (& "$new\hemo.exe" --once open 'data:text/html,hello' | Select-String hello -Quiet)) { throw 'Hemoglobin does not run here. It needs Windows 10 or 11, and a processor of Intel or AMD with AVX2.' }
         # The same for the start menu and for links, where nobody wants a terminal. One byte tells Windows which of the two a program is.
         $program = [IO.File]::ReadAllBytes("$new\hemo.exe")
         $program[[BitConverter]::ToInt32($program, 60) + 92] = 2
         [IO.File]::WriteAllBytes("$new\Hemoglobin.exe", $program)
+        # A page needs more of the system than the program itself. And Windows takes these for two programs, and can refuse one of them alone.
+        $why = ''
+        $said = try { & "$new\hemo.exe" --once open 'data:text/html,hello'; Start-Process "$new\Hemoglobin.exe" '--version' -Wait } catch { $why = " ($($_.Exception.GetBaseException().Message.Trim()))" }
+        if ($why -or -not ($said | Select-String hello -Quiet)) { throw "Hemoglobin does not run here$why. It needs Windows 10 or 11, and a processor of Intel or AMD with AVX2. And Smart App Control, which is on in some new computers, refuses programs without a signature, and this one has none yet: Windows Security, App & browser control." }
         # Nothing can take the place of a program that runs, but it can get another name, and goes on by that until it ends. The next time it goes.
         Get-Item "$to\*.exe" | ForEach-Object { Move-Item $_ "$to\$(New-Guid).old" }
         Move-Item "$new\*" $to -Force

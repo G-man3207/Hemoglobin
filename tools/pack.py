@@ -240,7 +240,6 @@ def mac_app(folder, hemo):
         'CFBundleInfoDictionaryVersion': '6.0', 'CFBundleName': 'Hemoglobin', 'CFBundlePackageType': 'APPL', 'CFBundleShortVersionString': version, 'CFBundleVersion': version,
         'LSMinimumSystemVersion': platform.mac_ver()[0].split('.')[0] + '.0', 'NSHighResolutionCapable': True, 'NSRequiresAquaSystemAppearance': False,
         'NSLocalNetworkUsageDescription': 'Without it no website on your own network opens, such as that of your router.',
-        'NSDownloadsFolderUsageDescription': 'Files that you download are kept there.',
         # macOS shows these when it asks. Without them it ends whoever wants to see or hear something.
         'NSCameraUsageDescription': 'It goes to websites that you let use your camera, and to no others.',
         'NSMicrophoneUsageDescription': 'It goes to websites that you let use your microphone, and to no others.',

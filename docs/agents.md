@@ -13,7 +13,7 @@ The same at a terminal, and with the tools of `hemo mcp`:
 
 - A step is a list of words, numbers too: `["wait", "Saved", "5000"]`. `hemo help wait`, or `["help", "wait"]`, explains a command. `look {"what": "snapshot", "target": "main"}` shows a part of the page, and `eval {"script": "document.title"}` runs JavaScript.
 - `then` and `do` stop at the first step that fails, with the exit status 1, or `isError` over MCP. 2 means that the line itself was wrong. `--json` gives a line with `ok` for each step. A line with `!` is no failure: a click has worked even if the page threw an error over it, so look for what should be there now.
-- Read the answer first. Commands wait until the page is at rest, so none needs a `wait` or `snapshot` behind it. If something is still to come, the answer says so: wait for what you expect then, as with `wait '[role=alert]' 2000`, which gives up after 2 s. Only a timer of more than 3 s isn't told.
+- Read the answer first. Commands wait until the page is at rest, so there is no need for a `wait` or a `snapshot` behind each. If something is still to come, the answer says so: wait for what you expect then, as with `wait '[role=alert]' 2000`, which gives up after 2 s. Timers more than 3 s away aren't reported.
 - `fill` replaces what a field holds, `type` adds to it, key by key. Many pages check a field only when it is left: `press Tab`. A dialog of the page is dismissed, unless `dialog accept` comes before the command that leads to it. `downloads` says where files were saved.
 - The first command starts a browser in the background, and the next ones use it, until `hemo quit` or 30 minutes without one. `--session NAME` keeps several apart, and belongs into each command, `quit` too. `--once` leaves nothing running, for scripts and CI. Over MCP the browser lives as long as `hemo mcp`.
 
@@ -23,7 +23,7 @@ The same at a terminal, and with the tools of `hemo mcp`:
 - `= sent:` and `= copied:` say what went to the server and to the clipboard, `= meanwhile: Loading…` what showed only until the page had an answer. An address is told unless it is the one that you opened, and the focus when it isn't where the command was.
 - `!` stands before errors in the console, failed requests with what the server said, those that got no answer yet, a lost focus, a page that scrolls sideways, dialogs and crashes.
 - What looks like the row of a table is told as one: `row: Tea | 2 € | button "Pay" e7`. So are short items of lists, and boxes of one kind: `item: Tea | 4.5 of 5`.
-- Of a page that you saw before only what is different is told, with `= As before in tab 2 at /list?page=1` if it was like that elsewhere: `snapshot` shows what is there now. Of long lists some lines are left out, and of a log all but the last 20. The answer says how many, and `snapshot '[role=log]'` has them all.
+- Of a page that you saw before only what is different is told, with `= As before in tab 2 at /list?page=1` if it was like that elsewhere. `snapshot` shows the page again. Long lists are shortened, and logs to the last 20 entries. `snapshot '[role=log]'` asks for the whole log. Very long answers still have a limit.
 - An empty page gets up to 5 s more if something is still on its way. Where scripts only draw, as in a game, it says `canvas`: take a `screenshot`.
 
 ## What commands act on
@@ -44,9 +44,7 @@ The same at a terminal, and with the tools of `hemo mcp`:
       120 x 36 at 40,300: content 88 x 20, padding 8 16, margin 0 8 0 0; display inline-flex
 
       .primary { background: var(--accent) } (/app.css:12:1)
-      .btn (/app.css:3:1, @layer base)
-        padding: 8px 16px
-        background: silver (lost)
+      .btn { padding: 8px 16px; background: silver (lost) } (/app.css:3:1, @layer base)
 
 - `hemo network /api` shows what was sent there and what came back, also over a WebSocket. `network slow 8000 /api` has answers from there come 8 s later, to look at the page while it waits, and `network fail /api` none, until `network ok`.
 - `hemo location America/New_York then reload` shows the page in the time zone there.
@@ -54,11 +52,11 @@ The same at a terminal, and with the tools of `hemo mcp`:
 
 ## In the browser of a user
 
-Commands work in a browser of their own, unless you say otherwise. `--window`, over MCP `window: "front"`, is the tab in front of the user, once they allowed that. `--behind`, over MCP `window: "behind"`, are tabs of your own behind their window, which nobody sees: `hemo --behind open localhost:3000`.
+Commands work in a browser of their own unless you say otherwise. `--window`, over MCP `window: "front"`, asks for the tab in front of the user and stays with it if they switch tabs. `--behind`, over MCP `window: "behind"`, gives you tabs behind their window: `hemo --behind open localhost:3000`.
 
-- Those have cookies and storage of their own, which end with them and are never written down, and no command reaches another tab. Each `--session NAME` has its own, until `hemo --behind --session NAME quit`, 30 minutes without a command, or the end of `hemo mcp`.
-- While the user has such a tab in front of them, commands wait until they did nothing there for a second, and `close`, `move`, `zoom` and `resize` are theirs. What they typed into fields is told as `(filled in by the user)`, and `network` leaves out what the page sent meanwhile; a script of yours could still read it in the page.
-- `show "Please sign in here"` asks them to do something in such a tab, and waits until they give it back, for 45 s, or as many milliseconds as stand behind the text. The same words again wait on without telling them twice. A browser of your own gets a window for that, and goes on without afterwards. `show` alone lets them watch, until they close it or you run `hide`.
+- Each `--session NAME` has its own tabs, cookies and storage until `hemo --behind --session NAME quit`, 30 minutes without a command, or the end of `hemo mcp`. Tabs still in a window then belong to the user.
+- While the user has such a tab in front of them, actions wait for a second of quiet, and `close`, `move`, `zoom` and `resize` are theirs. What they typed into fields is told as `(filled in by the user)`, and `network` leaves out what the page sent meanwhile; a script of yours could still read it in the page.
+- `show "Please sign in here"` asks them to do something and waits up to 45 s for the tab back. A number after the text sets the wait in milliseconds (under 1,000 means seconds), at most 10 minutes. Repeat the same words to wait on without telling them twice. In a browser of your own, `show` alone opens a window until they close it or you run `hide`.
 - `hemo --behind --session NAME open https://mail.example --as-user` asks for a tab there with their own sign-in, and nothing loads before they agree. The question stands for 45 s, and longer if you try again. The yes counts for that tab, that website and you, until the tab closes. If it goes elsewhere, whoever led it there, you hear only which website that is, and `open` asks before it does so. `cookies`, `login` and `network slow` don't work there, links open no tabs, and files of other websites aren't kept. Over MCP it needs no NAME.
 - Commands see ads and trackers, but not in the tab of a user who wants none, nor where you work as them. `hemo --window network` says what was blocked there.
 
@@ -66,7 +64,7 @@ In a sandbox whose only way out is a proxy, `HTTPS_PROXY`, `ALL_PROXY` and `NO_P
 
 ## Playwright, Puppeteer, Selenium and WebdriverIO
 
-For suites that speak WebDriver or BiDi only the launch settings change. What is missing stands at the end. Playwright and Puppeteer start `hemo` themselves, the way they start browsers that speak [WebDriver BiDi](https://w3c.github.io/webdriver-bidi/):
+Playwright and Puppeteer start `hemo` over [WebDriver BiDi](https://w3c.github.io/webdriver-bidi/). Both need a path, not just a command on `PATH`. Use `./hemo` from its folder or give the full path:
 
     use: { browserName: 'firefox', channel: 'moz-firefox', launchOptions: { executablePath: './hemo' } }    // playwright.config.js
     puppeteer.launch({ browser: 'firefox', executablePath: './hemo' })

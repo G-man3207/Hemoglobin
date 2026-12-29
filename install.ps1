@@ -25,9 +25,11 @@
         $program[[BitConverter]::ToInt32($program, 60) + 92] = 2
         [IO.File]::WriteAllBytes("$new\Hemoglobin.exe", $program)
         # A page needs more of the system than the program itself. And Windows takes these for two programs, and can refuse one of them alone.
-        $why = ''
-        $said = try { & "$new\hemo.exe" --once open 'data:text/html,hello'; Start-Process "$new\Hemoglobin.exe" '--version' -Wait } catch { $why = " ($($_.Exception.GetBaseException().Message.Trim()))" }
-        if ($why -or -not ($said | Select-String hello -Quiet)) { throw "Hemoglobin does not run here$why. It needs Windows 10 or 11, and a processor of Intel or AMD with AVX2. And Smart App Control, which is on in some new computers, refuses programs without a signature, and this one has none yet: Windows Security, App & browser control." }
+        $refused = $null
+        $said = try { & "$new\hemo.exe" --once open 'data:text/html,hello'; Start-Process "$new\Hemoglobin.exe" '--version' -Wait } catch { $refused = $_.Exception.GetBaseException() }
+        # 193 and 216 say that it is for other computers.
+        if ($refused -and $refused.NativeErrorCode -notin 193, 216) { throw "Windows does not let Hemoglobin start: $($refused.Message.Trim().TrimEnd('.')). Nothing is wrong with the file. Smart App Control, which is on in some new computers, refuses every program without a bought signature, and this one has none yet. It is in Windows Security, App & browser control." }
+        if (-not ($said | Select-String hello -Quiet)) { throw 'Hemoglobin does not run here. It needs Windows 10 or 11, and a processor of Intel or AMD with AVX2.' }
         # Nothing can take the place of a program that runs, but it can get another name, and goes on by that until it ends. The next time it goes.
         Get-Item "$to\*.exe" | ForEach-Object { Move-Item $_ "$to\$(New-Guid).old" }
         Move-Item "$new\*" $to -Force

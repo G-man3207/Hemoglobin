@@ -220,7 +220,7 @@ One to use and to learn from is `plugin/examples/others`: copied there, or with 
 
 ## Build
 
-Needs [Blood](https://blood-lang.org) 0.0.25; `workspace.blood` picks the version. The build takes 14 GB of memory. A Mac also needs `xcode-select --install` once, and Windows Clang and the C++ workload of the Visual Studio Build Tools.
+Needs [Blood](https://blood-lang.org) 0.0.26; `workspace.blood` picks the version. The build takes 14 GB of memory. A Mac also needs `xcode-select --install` once, and Windows Clang and the C++ workload of the Visual Studio Build Tools.
 
     blood pkg fetch
     blood build hemo.main --lto thin -o ./hemo

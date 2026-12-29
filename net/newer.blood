@@ -17,8 +17,8 @@ struct Newer {
     many: bool = false
     /// A group the package lacks. Offer it first next time to save a round trip.
     whole_group: Option<u16> = .None
-    /// Our answer to a KeyUpdate is still on its way to the server.
-    answered: bool = false
+    /// The server wants new keys of ours before the next data, and it knows that we want some of its own.
+    owes_keys: bool = false
     has_asked: bool = false
 }
 
@@ -45,8 +45,6 @@ priv const GROUPS: [u16; 4] = [HYBRID, X25519, P256, P384]
 
 /// So many records without any data in a row, and it is over.
 priv const MAX_IDLE: u32 = 1000
-/// A handshake message split at one byte per record needs one record per byte of `MAX_HANDSHAKE`.
-priv const MAX_SHAKE_RECORDS: u32 = 262144
 
 // --- The handshake ------------------------------------------------------------------------------
 
@@ -161,10 +159,10 @@ priv fn NewerShake.proof(s: NewerShake, secret: [u8], digest: [u8]) -> Vec<u8> {
 priv fn NewerShake.scalar(s: NewerShake, group: u16) -> [u8] from { s } { if group is HYBRID | X25519 { s.random[112..144] } else { s.random[64..112] } }
 
 /// What both halves of a key make, with that of the server.
-priv fn NewerShake.agree(s: NewerShake, group: u16, share: [u8]) -> Vec<u8> fails { Fault } {
-    if group != s.half { fail fault(A_ILLEGAL, "a curve that nobody offered") }
+priv fn NewerShake.agree(s: NewerShake, group: u16, share: [u8]) -> Vec<u8> fails { Error } {
+    if group != s.half { fail wrong("a curve that nobody offered") }
     if group != HYBRID { return agreed(group, s.scalar(group), share)? }
-    if share.len != KEM_SEALED + 32 { fail fault(A_ILLEGAL, "a wrong half of the key") }
+    if share.len != KEM_SEALED + 32 { fail wrong("a wrong half of the key") }
     let short = agreed(X25519, s.scalar(X25519), share[KEM_SEALED..])?
     let (_, secret) = kem_key(s.random[144..])
     let out = kem_open(secret, share[..KEM_SEALED])
@@ -176,18 +174,15 @@ priv fn NewerShake.agree(s: NewerShake, group: u16, share: [u8]) -> Vec<u8> fail
 
 /// Says hello, with our halves of a key.
 fn NewerShake.begin(mut s: NewerShake, mut tx: std.bytes.Bytes) fails { Error } {
-    let made: Result<std.bytes.Bytes, Fault> = try s.greeting([])
-    let message = match made {
-        .Ok(m) => m
-        .Err(f) => fail f.why
-    }
+    let message = s.greeting([])?
     s.said.push_bytes(message.view_of())
     // The first record says that it is of TLS 1.0: there are machines on the way that want that.
     tx.push_bytes([HANDSHAKE, 3, 1])
     put_block(mut tx, 2, message.view_of())
 }
+
 /// Our hello. The second one also has the `cookie` that the server wants to hear again.
-priv fn NewerShake.greeting(s: NewerShake, cookie: [u8]) -> std.bytes.Bytes fails { Fault } {
+priv fn NewerShake.greeting(s: NewerShake, cookie: [u8]) -> std.bytes.Bytes fails { Error } {
     let m = std.bytes.Bytes.new()
     m.push_u16_be(0x0303)
     m.push_bytes(s.random[..32])
@@ -229,86 +224,35 @@ priv fn NewerShake.greeting(s: NewerShake, cookie: [u8]) -> std.bytes.Bytes fail
     message
 }
 
-/// Sends one alert through `tx`, in the clear before the keys and with them after.
-fn NewerShake.alarm(mut s: NewerShake, level: u8, desc: u8, mut tx: std.bytes.Bytes) {
-    if s.next == SERVER_HELLO {
-        put_record(mut tx, ALERT, [level, desc])
-    } else {
-        s.write.keys.seal(.Alert, [level, desc], mut tx)
-    }
-}
-
 /// Goes on with what has arrived. Answers true once both sides are ready.
 fn NewerShake.hear(mut s: NewerShake, roots: tls.TrustStore, bytes: [u8], mut tx: std.bytes.Bytes) -> bool fails { Error } {
     if s.is_older { return s.older.hear(roots, bytes, mut tx)? }
     if s.next == SERVER_HELLO { s.heard.push_bytes(bytes) }
     s.rx.push_bytes(bytes)
-    while s.next != DATA {
-        let sealed = s.next != SERVER_HELLO
-        let max = if sealed { tls.RECORD_MAX_CIPHER } else { MAX_TEXT }
-        let head: Result<Option<(u8, u64)>, Fault> = try record_in(s.rx, sealed, max)
-        let item = match head {
-            .Ok(x) => x,
-            .Err(f) => {
-                if f.desc != NO_ALERT { s.alarm(2, f.desc, mut tx) }
-                fail f.why
-            }
-        }
-        let .Some((kind, end)) = item else { break }
+    while s.next != DATA && record_in(s.rx, false)? is .Some((kind, end)) {
         let record = s.rx.view_range(0, end).to_vec()
         s.rx.consume(end)
         s.records += 1
-        if s.records > MAX_SHAKE_RECORDS {
-            s.alarm(2, A_UNEXPECTED, mut tx)
-            fail wrong("too many records")
-        }
+        if s.records > MAX_IDLE { fail wrong("too many records") }
         // It only helps old machines on the way, which take this for TLS 1.2.
         if kind == CHANGE && record[5..] == [1u8] { continue }
         let text = std.bytes.Bytes.new()
-        let body: Result<(), Fault> = try {
-            if s.next == SERVER_HELLO {
-                if kind == ALERT {
-                    if record.len() == 7 && record[5] == 1 && record[6] == 0 {
-                        s.alarm(1, 0, mut tx)
-                        fail Fault { desc: NO_ALERT, why: .Failed("it closed the connection") }
-                    }
-                    check_alert(record[5..], false)?
-                } else {
-                    if kind != HANDSHAKE { fail fault(A_UNEXPECTED, "a record of kind $kind") }
-                    text.push_bytes(record[5..])
-                }
-            } else {
-                match s.read.open(record, mut text)? {
-                    .Handshake => {}
-                    .Alert => {
-                        if text.len() == 2 && text.view_of()[1] == 0 {
-                            s.alarm(1, 0, mut tx)
-                            fail Fault { desc: NO_ALERT, why: .Failed("it closed the connection") }
-                        }
-                        check_alert(text.view_of(), true)?
-                    }
-                    _ => fail fault(A_UNEXPECTED, "data before the end of the handshake")
-                }
+        if s.next == SERVER_HELLO {
+            if kind == ALERT {
+                check_alert(record[5..])?
+                continue
             }
-        }
-        match body {
-            .Ok(_) => {}
-            .Err(f) => {
-                if f.desc != NO_ALERT { s.alarm(2, f.desc, mut tx) }
-                fail f.why
+            if kind != HANDSHAKE { fail wrong("a record of kind $kind") }
+            text.push_bytes(record[5..])
+        } else {
+            match s.read.open(record, mut text)? {
+                .Handshake => {}
+                .Alert => check_alert(text.view_of())?
+                _ => fail wrong("data before the end of the handshake")
             }
         }
         s.inbox.push_bytes(text.view_of())
-        loop {
-            let next: Result<Option<Vec<u8>>, Fault> = try next_message(mut s.inbox, s.said.len())
-            let message = match next {
-                .Ok(.None) => break,
-                .Ok(.Some(m)) => m,
-                .Err(f) => {
-                    s.alarm(2, f.desc, mut tx)
-                    fail f.why
-                }
-            }
+        while next_message(mut s.inbox, s.said.len())? is .Some(message) {
             let was = s.next
             // Who asked for another hello has TLS 1.3.
             if was == SERVER_HELLO && message[0] == SERVER_HELLO && !s.is_second && !names_newer(message) {
@@ -318,17 +262,8 @@ fn NewerShake.hear(mut s: NewerShake, roots: tls.TrustStore, bytes: [u8], mut tx
                 s.older.said.push_bytes(s.said.view_of())
                 return s.older.hear(roots, s.heard.view_of(), mut tx)?
             }
-            let handled: Result<(), Fault> = try {
-                s.message(roots, message, mut tx)?
-                if was is SERVER_HELLO | FINISHED && !s.inbox.is_empty() { fail fault(A_ILLEGAL, "it changes keys in the middle of a record") }
-            }
-            match handled {
-                .Ok(_) => {}
-                .Err(f) => {
-                    if f.desc != NO_ALERT { s.alarm(2, f.desc, mut tx) }
-                    fail f.why
-                }
-            }
+            s.message(roots, message, mut tx)?
+            if was is SERVER_HELLO | FINISHED && !s.inbox.is_empty() { fail wrong("it changes keys in the middle of a record") }
         }
     }
     s.next == DATA
@@ -337,7 +272,7 @@ fn NewerShake.hear(mut s: NewerShake, roots: tls.TrustStore, bytes: [u8], mut tx
 /// Whether a server's hello is one of TLS 1.3: only there an extension names the version.
 priv fn names_newer(message: [u8]) -> bool {
     let c = Cut { bytes: message.to_vec() }
-    let found: Result<bool, Fault> = try {
+    let found: Result<bool, Error> = try {
         let _ = c.take(4 + 2 + 32)?
         let _ = c.block(1)?
         let _ = c.take(3)?
@@ -353,18 +288,15 @@ priv fn names_newer(message: [u8]) -> bool {
 }
 
 /// Opens a record, which has to have the same head as every other one with data.
-fn Way.open(mut w: Way, record: [u8], mut text: std.bytes.Bytes) -> tls.RecordKind fails { Fault } {
-    w.keys.open(record, mut text) catch { tls.RuleBroken { rule } => {
-        let why = if rule is .RecordOverflow { wrong("a record is too long") } else { wrong("a record was changed on its way") }
-        fail Fault { desc: rule.alert().code(), why }
-    } }
+fn Way.open(mut w: Way, record: [u8], mut text: std.bytes.Bytes) -> tls.RecordKind fails { Error } {
+    w.keys.open(record, mut text) catch { tls.RuleBroken { .. } => fail wrong("a record was changed on its way") }
 }
 
 /// One message of the server, with its head.
-priv fn NewerShake.message(mut s: NewerShake, roots: tls.TrustStore, message: Vec<u8>, mut tx: std.bytes.Bytes) fails { Fault } {
+priv fn NewerShake.message(mut s: NewerShake, roots: tls.TrustStore, message: Vec<u8>, mut tx: std.bytes.Bytes) fails { Error } {
     let kind = message[0]
     let may_ask = kind == CERTIFICATE_REQUEST && s.next == CERTIFICATE && !s.asked
-    if kind != s.next && !may_ask { fail fault(A_UNEXPECTED, "message $kind instead of ${s.next}") }
+    if kind != s.next && !may_ask { fail wrong("message $kind instead of ${s.next}") }
     if kind == SERVER_HELLO { return s.hello(message, mut tx)? }
     // What it vouches for is all that came before.
     let before = if kind is VERIFY | FINISHED { s.digest() } else { [] }
@@ -379,23 +311,22 @@ priv fn NewerShake.message(mut s: NewerShake, roots: tls.TrustStore, message: Ve
                 match id {
                     16 => {
                         s.many = s.shared && body == std.bytes.of_str("\0\u{3}\u{2}h2")
-                        if !s.many && body != std.bytes.of_str("\0\u{9}\u{8}http/1.1") { fail fault(A_ILLEGAL, "a protocol that nobody offered") }
+                        if !s.many && body != std.bytes.of_str("\0\u{9}\u{8}http/1.1") { fail wrong("a protocol that nobody offered") }
                     }
-                    0 => if !(s.host is .Dns { .. }) { fail fault(A_UNSUPPORTED, "an extension that nobody asked for") }
-                    10 => {}
-                    43 => fail fault(A_ILLEGAL, "an extension that nobody asked for")
-                    _ => fail fault(A_UNSUPPORTED, "an extension that nobody asked for")
+                    // The name, and the curves it likes.
+                    0 | 10 => {}
+                    _ => fail wrong("an extension that nobody asked for")
                 }
             }
             s.next = CERTIFICATE
         }
         CERTIFICATE_REQUEST => {
-            if !c.block(1)?.is_empty() { fail fault(A_ILLEGAL, "a question without an end") }
+            if !c.block(1)?.is_empty() { fail wrong("a question without an end") }
             let _ = c.block(2)?
             s.asked = true
         }
         CERTIFICATE => {
-            if !c.block(1)?.is_empty() { fail fault(A_ILLEGAL, "a certificate that nobody asked for") }
+            if !c.block(1)?.is_empty() { fail wrong("a certificate that nobody asked for") }
             let (all, key) = read_certificates(mut c, true, roots, s.host, s.now, s.trust)?
             s.certificates = move all
             s.key = .Some(key)
@@ -406,7 +337,7 @@ priv fn NewerShake.message(mut s: NewerShake, roots: tls.TrustStore, message: Ve
             s.next = FINISHED
         }
         _ => {
-            if !std.crypto.ct_eq(c.take(c.bytes.len())?, s.proof(s.read.secret, before)) { fail fault(A_DECRYPT, "the handshake was changed on its way") }
+            if !std.crypto.ct_eq(c.take(c.bytes.len())?, s.proof(s.read.secret, before)) { fail wrong("the handshake was changed on its way") }
             s.finish(mut tx)
             s.next = DATA
         }
@@ -416,16 +347,15 @@ priv fn NewerShake.message(mut s: NewerShake, roots: tls.TrustStore, message: Ve
 
 /// The server's hello: with its half of the key both sides can encrypt. Or it wants another hello of ours, once: with our half of a
 /// key on a curve that it takes, or with some words of its own in it (RFC 8446 §4.1.4).
-priv fn NewerShake.hello(mut s: NewerShake, message: Vec<u8>, mut tx: std.bytes.Bytes) fails { Fault } {
+priv fn NewerShake.hello(mut s: NewerShake, message: Vec<u8>, mut tx: std.bytes.Bytes) fails { Error } {
     let c = Cut { bytes: message[4..].to_vec() }
-    let _ = c.number(2)?
+    if c.number(2)? != 0x0303 { fail wrong("another version") }
     let wants_other = c.take(32)? == AGAIN
-    if c.block(1)? != s.random[32..64] { fail fault(A_ILLEGAL, "an answer to somebody else") }
-    let suite = tls.CipherSuite.from_code(c.number(2)?.to_u16()) ?? fail fault(A_ILLEGAL, "a cipher that nobody offered")
-    if s.is_second && wants_other { fail fault(A_UNEXPECTED, "it changes its mind again") }
-    if s.is_second && suite != s.suite { fail fault(A_ILLEGAL, "it changes its mind again") }
+    if c.block(1)? != s.random[32..64] { fail wrong("an answer to somebody else") }
+    let suite = tls.CipherSuite.from_code(c.number(2)?.to_u16()) ?? fail wrong("a cipher that nobody offered")
+    if s.is_second && (wants_other || suite != s.suite) { fail wrong("it changes its mind again") }
     s.suite = suite
-    if c.number(1)? != 0 { fail fault(A_ILLEGAL, "compression") }
+    if c.number(1)? != 0 { fail wrong("compression") }
     let all = Cut { bytes: c.block(2)? }
     c.end()?
     let (version, share, cookie): (Vec<u8>, Vec<u8>, Vec<u8>) = ([], [], [])
@@ -440,17 +370,17 @@ priv fn NewerShake.hello(mut s: NewerShake, message: Vec<u8>, mut tx: std.bytes.
                 if !wants_other { share = body.block(2)? }
             }
             44 if wants_other && cookie.is_empty() => cookie = body.block(2)?
-            _ => fail fault(A_UNSUPPORTED, "an extension that nobody asked for")
+            _ => fail wrong("an extension that nobody asked for")
         }
         body.end()?
     }
-    if version != [3u8, 4] { fail fault(A_ILLEGAL, "another version") }
+    if version != [3u8, 4] { fail wrong("another version") }
     if wants_other {
         // With the curve on which it has our half already, or without anything, the hello would be the same.
         let is_same = if group == 0 { cookie.is_empty() } else { group == s.half || !GROUPS.any({ x => x == group }) }
-        if is_same { fail fault(A_ILLEGAL, "it wants another hello for nothing") }
+        if is_same { fail wrong("it wants another hello for nothing") }
         // With all of it the hello has to fit into one record.
-        if cookie.len() > 8192 { fail fault(A_ILLEGAL, "so many words to say again") }
+        if cookie.len() > 8192 { fail wrong("so many words to say again") }
         if group != 0 { s.half = group }
         s.is_second = true
         // From now on only a hash stands for our first hello (§4.4.1).
@@ -480,15 +410,15 @@ priv fn NewerShake.hello(mut s: NewerShake, message: Vec<u8>, mut tx: std.bytes.
 }
 
 /// The server signs what was said, so nobody else can have its certificate.
-priv fn NewerShake.verify(s: NewerShake, mut c: Cut, before: [u8]) fails { Fault } {
-    let how = tls.SigScheme.from_code(c.number(2)?.to_u16()) ?? fail fault(A_ILLEGAL, "a signature of a kind that nobody offered")
+priv fn NewerShake.verify(s: NewerShake, mut c: Cut, before: [u8]) fails { Error } {
+    let how = tls.SigScheme.from_code(c.number(2)?.to_u16()) ?? fail wrong("a signature of a kind that nobody offered")
     let signature = c.block(2)?
-    let key = s.key ?? fail fault(A_ILLEGAL, "no certificate")
-    if !how.takes(key) { fail fault(A_ILLEGAL, "a signature of another kind of key") }
+    let key = s.key ?? fail wrong("no certificate")
+    if !how.takes(key) { fail wrong("a signature of another kind of key") }
     let signed: Vec<u8> = Vec.filled(64, 0x20)
     signed.append_copy(std.bytes.of_str("TLS 1.3, server CertificateVerify\0"))
     signed.push_bytes(before)
-    tls.verify_signature(how.alg(), key, s.certificates, signed, signature) catch { tls.BadSignature { .. } => fail fault(A_DECRYPT, "a wrong signature") }
+    tls.verify_signature(how.alg(), key, s.certificates, signed, signature) catch { tls.BadSignature { .. } => fail wrong("a wrong signature") }
 }
 
 /// Our last word, and the keys for everything after it.
@@ -572,12 +502,11 @@ fn Newer.borrow(o: Newer) -> std.os.BorrowedFd from { o } { o.wire.borrow() }
 /// Sends some of `bytes`, and answers how many it took.
 fn Newer.write(mut o: Newer, bytes: [u8]) -> u64 {
     if o.over || o.wire.wants_write() { return 0 }
-    o.answered = false
     let tx = std.bytes.Bytes.new()
     let at: u64 = 0
     while at < bytes.len {
         let end = std.num.min(bytes.len, at + MAX_TEXT)
-        if o.write.keys.is_spent() { o.renew(false, mut tx) }
+        if o.owes_keys || o.write.keys.is_spent() { o.renew(false, mut tx) }
         o.write.keys.seal(.ApplicationData, bytes[at..end], mut tx)
         at = end
     }
@@ -585,59 +514,30 @@ fn Newer.write(mut o: Newer, bytes: [u8]) -> u64 {
     at
 }
 
-/// Sends a fatal alert (or a warning close_notify) with the current write keys and stops writing.
-fn Newer.alarm(mut o: Newer, level: u8, desc: u8) needs { std.sys.Net } {
-    if o.over { return }
-    let tx = std.bytes.Bytes.new()
-    o.write.keys.seal(.Alert, [level, desc], mut tx)
-    o.wire.queue_write(tx.view_of())
-    let _ = o.wire.drain()
-    o.over = true
-}
-
 /// Adds what the server sent to `out`.
 fn Newer.read(mut o: Newer, mut out: std.bytes.Bytes) -> tls.io.Flow needs { Outside } fails { Error } {
     let before = out.len()
     let idle: u32 = 0
     while !o.over {
-        loop {
-            let head: Result<Option<(u8, u64)>, Fault> = try record_in(o.rx, true, tls.RECORD_MAX_CIPHER)
-            let item = match head {
-                .Ok(x) => x,
-                .Err(f) => {
-                    if f.desc != NO_ALERT { o.alarm(2, f.desc) }
-                    fail f.why
-                }
-            }
-            let .Some((_, end)) = item else { break }
+        while record_in(o.rx, true)? is .Some((_, end)) {
             let at = out.len()
-            let step: Result<(), Fault> = try {
-                let kind = o.read.open(o.rx.view_range(0, end), mut out)?
-                o.rx.consume(end)
-                idle = if kind is .ApplicationData && out.len() > at { 0 } else { idle + 1 }
-                if idle > MAX_IDLE { fail fault(A_UNEXPECTED, "too many records") }
-                let text = std.bytes.Bytes.new()
-                if !(kind is .ApplicationData) {
-                    text.push_bytes(out.view_range(at, out.len()))
-                    out.truncate(at)
-                }
-                match kind {
-                    .ApplicationData => {}
-                    .Handshake => o.hear(text.view_of())?
-                    // `close_notify`: that was all. Say the same before going. `user_canceled` comes before it.
-                    .Alert if text.len() == 2 && text.view_of()[1] == 0 => o.alarm(1, 0)
-                    .Alert if text.len() == 2 && text.view_of()[1] == 90 => {}
-                    _ => check_alert(text.view_of(), true)?
-                }
+            let kind = o.read.open(o.rx.view_range(0, end), mut out)?
+            o.rx.consume(end)
+            idle = if kind is .ApplicationData && out.len() > at { 0 } else { idle + 1 }
+            if idle > MAX_IDLE { fail wrong("too many records") }
+            let text = std.bytes.Bytes.new()
+            if !(kind is .ApplicationData) {
+                text.push_bytes(out.view_range(at, out.len()))
+                out.truncate(at)
             }
-            match step {
-                .Ok(_) => {}
-                .Err(f) => {
-                    if f.desc != NO_ALERT { o.alarm(2, f.desc) } else { o.over = true }
-                    fail f.why
-                }
+            match kind {
+                .ApplicationData => {}
+                .Handshake => o.hear(text.view_of())?
+                // `close_notify`: that was all. `user_canceled` comes before it.
+                .Alert if text.len() == 2 && text.view_of()[1] == 0 => { o.over = true; break }
+                .Alert if text.len() == 2 && text.view_of()[1] == 90 => {}
+                _ => check_alert(text.view_of())?
             }
-            if o.over { break }
             // After twice as many records the package reads no more.
             if o.read.keys.is_spent() && !o.has_asked {
                 o.has_asked = true
@@ -662,22 +562,14 @@ fn Newer.read(mut o: Newer, mut out: std.bytes.Bytes) -> tls.io.Flow needs { Out
 /// A server can send new keys or a ticket that lets it recognize us next time. We discard tickets.
 /// Without early data this costs no round trip on TLS 1.3 and one on 1.2. At 80 ms, six parallel requests
 /// on fresh connections took 249 vs 251 ms on 1.3 and 335 vs 256 ms on 1.2 (ours vs Chrome 159).
-priv fn Newer.hear(mut o: Newer, text: [u8]) needs { std.sys.Net } fails { Fault } {
+priv fn Newer.hear(mut o: Newer, text: [u8]) fails { Error } {
     o.inbox.push_bytes(text)
     while next_message(mut o.inbox, 0)? is .Some(message) {
         if message[0] == TICKET { continue }
-        if message[0] != KEY_UPDATE { fail fault(A_UNEXPECTED, "message ${message[0]} after the handshake") }
-        if message.len() != 5 { fail fault(A_DECODE, "a KeyUpdate of ${message.len()} bytes") }
-        if message[4] > 1 { fail fault(A_ILLEGAL, "a KeyUpdate request mode that does not exist") }
-        if !o.inbox.is_empty() { fail fault(A_UNEXPECTED, "message ${message[0]} after the handshake") }
+        if message[0] != KEY_UPDATE || message.len() != 5 || message[4] > 1 || !o.inbox.is_empty() { fail wrong("message ${message[0]} after the handshake") }
         o.read.turn(o.suite, derived(o.suite.hash(), o.read.secret, "traffic upd", []))
         o.has_asked = false
-        if message[4] == 1 && !(o.answered && o.wire.wants_write()) {
-            let tx = std.bytes.Bytes.new()
-            o.renew(false, mut tx)
-            o.wire.queue_write(tx.view_of())
-            let _ = o.wire.drain()
-        }
+        if message[4] == 1 { o.owes_keys = true }
     }
 }
 
@@ -685,17 +577,11 @@ priv fn Newer.hear(mut o: Newer, text: [u8]) needs { std.sys.Net } fails { Fault
 fn Newer.renew(mut o: Newer, ask: bool, mut tx: std.bytes.Bytes) {
     o.write.keys.seal(.Handshake, [KEY_UPDATE, 0, 0, 1, if ask { 1 } else { 0 }], mut tx)
     o.write.turn(o.suite, derived(o.suite.hash(), o.write.secret, "traffic upd", []))
-    o.answered = true
+    o.owes_keys = false
 }
 
 fn Newer.close(move o: Newer) needs { Outside } {
-    let Newer { wire, read, write, over, .. } = move o
-    if !over {
-        let tx = std.bytes.Bytes.new()
-        write.keys.seal(.Alert, [1, 0], mut tx)
-        wire.queue_write(tx.view_of())
-        let _ = wire.drain()
-    }
+    let Newer { wire, read, write, .. } = move o
     read.wipe()
     write.wipe()
     wire.close()

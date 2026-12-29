@@ -16,6 +16,13 @@ const MUCH: u64 = MAX_MEMORY / 4
 priv const BROWSER: std.sys.Token = std.sys.Token { raw: 0 }
 priv const HANDS: std.sys.Token = std.sys.Token { raw: 1 }
 
+/// If memory runs short, the kernel ends a page, and not the browser with all of them. Later this process may open nothing any more.
+fn be_first_to_go() needs { std.sys.Fs } {
+    let path = "/proc/self/oom_score_adj"
+    let score = std.num.parse_i64((std.sys.Fs.read_text(path) ?? "").trim()) ?? return
+    let _ = try write_file(path, 0, .Some(std.bytes.of_str("${std.num.min(score + 100, 1000)}")))
+}
+
 /// Runs a page until the browser closes the socket. Answers the exit status. `sheet` and `trays`: on Windows the handles of those.
 fn page_main(sheet: str, trays: str) -> u8 needs { Jail, Seatbelt, Win32, Com, Paper, std.Unsafe, std.os.Libc, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
     if std.os.target() is .Windows {
@@ -94,7 +101,7 @@ priv fn live(mut poll: std.sys.Poller, move bell: Option<std.sys.Waker>, sheet: 
     // Recordings have one, too: what pages tell them, and what they hand out.
     let (tape, handed): (std.sync.Channel<(u32, page.Taped)>, std.sync.Channel<page.Handed>) = (std.sync.Channel.new(0), std.sync.Channel.new(0))
     let events: Vec<std.sys.PollEvent> = []
-    let (ticks, goes_first) = (Ticks {}, (false, false))
+    let (ticks, goes_first) = (Ticks {}, false)
     scope {
         let (hands, painters, others, wakers, readers): (Vec<Hand>, Vec<Hand>, Vec<Hand>, Vec<Hand>, Vec<Hand>) = (Vec.new_linear(), Vec.new_linear(), Vec.new_linear(), Vec.new_linear(), Vec.new_linear())
         if has_reader {
@@ -104,10 +111,9 @@ priv fn live(mut poll: std.sys.Poller, move bell: Option<std.sys.Waker>, sheet: 
         let (has_calls, has_tapes) = (false, false)
         let is_heard = true
         while is_heard {
-            let (wanted, has_film) = (p.is_wanted(), hands.len_linear() > 0)
-            if (wanted, has_film) != goes_first {
-                goes_first = (wanted, has_film)
-                go_first(wanted, has_film)
+            if p.is_wanted() != goes_first {
+                goes_first = !goes_first
+                go_first(goes_first)
             }
             let timeout: Option<u64> = match status {
                 .Busy => .Some(0)
@@ -162,8 +168,13 @@ priv fn live(mut poll: std.sys.Poller, move bell: Option<std.sys.Waker>, sheet: 
                 }
                 is_heard = is_heard && tell_browser(mut p, mut sheet, ahead, pen)
                 if p.near.take_tidied() {
-                    give_back(p.vm.exec)
+                    sheet.settle()
+                    give_back(p.vm)
                     rest_heap(heap, true, hands.len_linear() + painters.len_linear() + others.len_linear() + wakers.len_linear() + readers.len_linear() == 0)
+                    rests = true
+                } else if p.near.take_aired() {
+                    give_back(p.vm)
+                    rest_heap(heap, true, false)
                     rests = true
                 } else if rests && p.near.will_tidy() {
                     rest_heap(heap, false, false)
@@ -263,8 +274,9 @@ priv fn due_in(ms: f64) -> Option<u64> {
     if ms == std.f64.INFINITY { .None } else { .Some((ms.max(0.0).min(3_600_000.0) * 1.0e6).to_u64()) }
 }
 
-/// Waits on Windows end with a tick of its clock, 64 times a second. Whoever waits for less than this has it tick 1,000 times, as others do.
-priv const SHORT_WAIT: u64 = 32_000_000
+/// Waits on Windows end with a tick of its clock, 64 times a second. Whoever waits for less than two of them could wait half as long again and more, so for them it ticks 1,000 times. Edge
+/// changes at the same length.
+priv const SHORT_WAIT: u64 = 2 * 1_000_000_000 / 64
 
 /// Whether a thread has it so. Each tick wakes the processor, also when nobody waits for one.
 priv struct Ticks { are_fine: bool = false }
@@ -278,13 +290,10 @@ priv fn Ticks.suit(mut t: Ticks, timeout: Option<u64>) needs { Win32, Com, std.U
 }
 
 /// While other programs use all of the processor, Windows has threads take turns of 30 to 180 ms. Those of this process go before them then, as in other browsers, as long as somebody sees or
-/// hears the page. While it plays a film only this thread does: the others can take all of the processor for that, and nobody else on the computer would get a turn.
-priv fn go_first(on: bool, has_film: bool) needs { Win32, Com, std.Unsafe } {
-    if !(std.os.target() is .Windows) { return }
+/// hears the page.
+priv fn go_first(on: bool) needs { Win32, Com, std.Unsafe } {
     let (this_process, as_usual, before_others) = (std.u64.MAX, 0x20u64, 0x8000u64)
-    let _ = call_in("kernel32.dll", c"SetPriorityClass", [this_process, if on && !has_film { before_others } else { as_usual }])
-    let (this_thread, two_steps) = (std.u64.MAX - 1, 2i32)
-    let _ = Win32.SetThreadPriority(this_thread, if on && has_film { two_steps } else { 0 })
+    if std.os.target() is .Windows { let _ = call_in("kernel32.dll", c"SetPriorityClass", [this_process, if on { before_others } else { as_usual }]) }
 }
 
 /// With no deadline, even a long timed wait would wake the thread repeatedly on Linux.
@@ -320,10 +329,7 @@ priv fn wait(mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, mut t
 }
 
 /// Reads what the browser says until it is gone, in a thread of its own. What is for connections with other browsers goes to their thread.
-priv fn read_browser(door: std.sync.Channel<Vec<u8>>, deeds: std.sync.Channel<page.CallIn>, glimpses: std.sync.Channel<web.Glimpse>, bell: Option<std.sys.Waker>, hearing: u32) needs { std.os.Libc, std.sys.Stdio, Win32 } {
-    // The page waits for what this one brings, also while it plays a film: `go_first`.
-    let (this_thread, two_steps) = (std.u64.MAX - 1, 2i32)
-    if std.os.target() is .Windows { let _ = Win32.SetThreadPriority(this_thread, two_steps) }
+priv fn read_browser(door: std.sync.Channel<Vec<u8>>, deeds: std.sync.Channel<page.CallIn>, glimpses: std.sync.Channel<web.Glimpse>, bell: Option<std.sys.Waker>, hearing: u32) needs { std.os.Libc, std.sys.Stdio } {
     // How messages of these kinds begin. The first two are for the pages, too.
     let kinds = [page.In.For(0).packed(), page.In.Heard { id: 0, samples: [] }.packed(), page.In.Call { id: 0, news: .Sockets([]) }.packed(), page.In.Seen { id: 0, kind: 0, width: 0, height: 0, data: [] }.packed()]
     let (kind, number) = (page.In.Drop.packed().len(), hearing)
@@ -570,7 +576,7 @@ priv fn give_trays(t: Trays) needs { Paper } {
     let (s, step) = (Sheet { address: t.at, room: t.room }, if std.os.target() is .Windows { 1u64 << 18 } else { t.room })
     let from = page.TRAYS_AT
     while from < t.room {
-        s.give_back(Lies { across: std.num.min(step, t.room - from).to_u32(), high: 1, from })
+        s.give_back(from, from + std.num.min(step, t.room - from))
         from += step
     }
 }
@@ -802,6 +808,7 @@ priv fn hear_browser(mut p: page.Page, mut sheet: Sheet, mut trays: Sheet, door:
             .Trays { room, .. } => if !trays.map(room, page.TRAYS_AT) { m = .Trays { room: 0, planes: false, sized: false } }
             .Taken(beat) => {
                 if p.near.hearing == 0 { sheet.forget_old() }
+                p.near.beside = sheet.can_step_aside()
                 if beat > 0.0 { m = .Taken(beat + ahead.to_f64() / 1.0e6) }
             }
             .Wheel { x, y, dx, dy, mods, at } if at > 0.0 => { m = .Wheel { x, y, dx, dy, mods, at: at + ahead.to_f64() / 1.0e6 } }
@@ -861,6 +868,8 @@ priv fn pack_out(mut p: page.Page, mut sheet: Sheet, ahead: i64) -> std.bytes.By
     let bytes = std.bytes.Bytes.new()
     let body: buf<u8> = std.buf.new<u8>()
     let by: u32 = 0
+    // The browser still reads the last picture. One of another size goes elsewhere anyway.
+    if std.mem.replace(mut p.near.aside, false) && p.of_number(0).picture_size() == (sheet.lies.across, sheet.lies.high) { let _ = sheet.step_aside(is_whole(p.out, sheet.lies)) }
     for said in move std.mem.take(mut p.out) {
         let m = by_our_clock(move said, ahead)
         // The browser may ask for a picture of a page and let it go right after that, and then another document has its number.
@@ -894,7 +903,20 @@ priv fn pack_out(mut p: page.Page, mut sheet: Sheet, ahead: i64) -> std.bytes.By
     }
     p.near.spare = sheet.lies.spare
     p.near.under = sheet.lies.below().1
+    p.near.beside = sheet.can_step_aside()
     bytes
+}
+
+/// Whether the parts of the picture of the first page there are all of it.
+priv fn is_whole(all: Vec<page.Out>, l: Lies) -> bool {
+    let (by, n) = (0u32, 0u64)
+    for m in all { match m {
+        .From(number) => { by = number }
+        .Shift { .. } => if by == 0 { return false }
+        .Frame { width, height, .. } => if by == 0 { n += width.to_u64() * height.to_u64() }
+        _ => {}
+    } }
+    n == l.across.to_u64() * l.high.to_u64()
 }
 
 /// Adds a message as the browser reads it, with its length before it.

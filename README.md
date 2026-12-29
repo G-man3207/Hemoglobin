@@ -42,8 +42,8 @@ Tell your agent about it once. From then on it starts `hemo mcp` by itself:
 
 Then open a page in Hemoglobin, and tell your agent something like "Use hemo. I'm on this page, and the total is wrong. Could you look?" Your window asks whether the agent may come in. Once you allow it, both of you are on the same page, signed in as you are:
 
-    The user has selected "NaN" in e6 <span id="total">
-    The user has the mouse on button "Pay now" e5
+    = The user has selected "NaN" in e6 <span id="total">
+    = The user has the mouse on button "Pay now" e5
     ! error: cart: the total is no number ['49.00', '129.00', '1,20'] (http://shop.localhost/cart:10:99)
 
 - What you allow is this one tab, at this one website. If it goes elsewhere, whoever led it there, the agent only hears where that is, and you are asked again. Your other tabs, your cookies for other websites and the settings of your browser are out of its reach.
@@ -81,13 +81,16 @@ Twelve news sites in tabs of a window, each with a yes to its question about coo
 
 | For agents | `hemo mcp` | Playwright MCP |
 |---|---:|---:|
-| A first look at 17 well-known pages, version 0.1.0 | 77,000 tokens | 191,000 tokens |
-| How many of their words that has | 94% | 100% |
-| The description of the tools | 700 tokens | 4,700 tokens |
+| A first look at 17 well-known pages | 75,000 tokens | 187,000 tokens |
+| Share of the page's words in the answer, on average | 95% | 100% |
+| The description of the tools, once | 1,100 tokens | 4,700 tokens |
+| Sign in, edit tasks and download a ZIP in Vikunja | 8,200 tokens | 24,900 tokens |
+
+We counted what the agent reads, not what it writes. Playwright MCP gives more of a long page. We left three of the 20 pages out of this table because `hemo` stopped at its limit. In Vikunja we took the middle of three runs with a fresh agent each time.
 
 Agents that looked for 90 bugs hidden in three web apps found 88 with `hemo mcp` and 89 with Playwright MCP. With `hemo mcp` they took two thirds of the time, and read half as much again.
 
-[`bench/`](bench) has the scripts, the pages one by one, how we chose them, and the hunt for bugs.
+[`bench/`](bench) has the scripts, the pages one by one, how we chose them, the job in Vikunja and the hunt for bugs.
 
 ## Browse
 
@@ -164,9 +167,9 @@ Every command prints what an agent, or a person at a terminal, wants to know nex
     ~ textbox "What needs doing?" e1 (focused)
     + checkbox "Buy bread" e3
     ~ 3 left (was 2)
-    sent: POST /api/todos 201
+    = sent: POST /api/todos 201
 
-- Commands wait until the page is at rest, and answers tell what is new since the last one: `+` came, `-` went, `~` is different now.
+- Commands wait until the page is at rest, and answers tell what is new since the last one: `+` came, `-` went, `~` is different now, `=` is a word of the browser.
 - `e1` is a reference, which never means another thing later. Commands also take a name, a text, a CSS selector or a point of a screenshot.
 - Actions go the way of a real mouse and keyboard. What a person couldn't click, because it is hidden, disabled or covered, is refused with the reason.
 - Lines with `!` say what went wrong meanwhile: errors in the console, failed requests, a page that scrolls sideways, crashes. `hemo audit` finds what the text can't show: things that are covered, cut off, hard to read, too small, broken or without a name. `hemo styles e5` says why something looks as it does: its box, and the CSS rules that apply to it with their files and lines.

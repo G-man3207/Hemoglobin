@@ -1,74 +1,32 @@
-# Whether servers and proxies of a company hear from Windows who somebody is: Negotiate and NTLM, by itself and by a typed name, over TLS with the binding to the certificate, and who must not hear it. curl of Windows and Edge beside it.
+# The mouse pointers that a website brings itself: which picture has Windows for each of six, and which of its pixels points, in ours and in Edge? At 100 % and at 150 %. Each is drawn on white and on black, and compared.
 mkdir out -Force | Out-Null
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms
 Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
-Add-Type 'using System; using System.Runtime.InteropServices; public static class Net { [DllImport("wininet")] public static extern bool InternetSetOptionW(IntPtr h, int what, IntPtr with, int bytes); public static void Changed() { InternetSetOptionW(IntPtr.Zero, 39, IntPtr.Zero, 0); InternetSetOptionW(IntPtr.Zero, 37, IntPtr.Zero, 0); } }'
-[Hands]::Sharp(); $n = 0
-function shot($name) { $script:n++; [Hands]::Shot("$PWD\out\$('{0:00}' -f $script:n)-$name.png") }
-function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }
-$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; "ours: $(& .\hemo.exe --version), $((Get-CimInstance Win32_OperatingSystem).Caption)"
-$P = "$PWD\.github\probe"; $seen = "$PWD\out\site.txt"; $gates = "$PWD\out\gate.txt"; '' | Set-Content $seen; '' | Set-Content $gates
-# The names of the company lead to this computer, which otherwise believes nobody who comes from itself by another name.
-"`r`n127.0.0.1 wiki.corp.test`r`n127.0.0.1 rule.corp.test`r`n127.0.0.1 wiki`r`n127.0.0.1 far.test`r`n" | Add-Content "$env:SystemRoot\System32\drivers\etc\hosts"
-$L = 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa'; Set-ItemProperty $L DisableLoopbackCheck 1 -Type DWord; Set-ItemProperty "$L\MSV1_0" BackConnectionHostNames ([string[]]('wiki.corp.test', 'rule.corp.test', 'wiki', 'far.test')) -Type MultiString
-net user anna 'Secret-12345' /add 2>&1 | Out-Null
-# A root of the company and a certificate by it.
-$ca = New-SelfSignedCertificate -Type Custom -Subject 'CN=Root of the company' -KeyUsage CertSign, CRLSign, DigitalSignature -KeyExportPolicy Exportable -CertStoreLocation Cert:\LocalMachine\My -TextExtension '2.5.29.19={critical}{text}ca=1'
-$store = New-Object System.Security.Cryptography.X509Certificates.X509Store 'Root', 'LocalMachine'; $store.Open('ReadWrite'); $store.Add($ca); $store.Close()
-$leaf = New-SelfSignedCertificate -DnsName wiki.corp.test, wiki -Signer $ca -HashAlgorithm SHA384 -CertStoreLocation Cert:\LocalMachine\My
-netsh http add sslcert ipport=0.0.0.0:8443 certhash=$($leaf.Thumbprint) "appid={5b0c4f43-4b36-4d1f-9d54-7f6f1d5f0a11}" certstorename=MY 2>&1 | Out-Null
-foreach ($x in @('http://+:8181/', '', ''), @('http://+:8182/', '', '1'), @('https://+:8443/', '1', '')) { Start-Process powershell "-NoProfile -File `"$P\site.ps1`" `"$seen`" $($x[0]) `"$($x[1])`" `"$($x[2])`"" -WindowStyle Hidden -RedirectStandardError "out\site-$($x[0] -replace '\W', '').txt" }
-foreach ($x in @(3128, 'Negotiate,NTLM', ''), @(3129, 'NTLM', '1'), @(3130, 'Negotiate,NTLM,Basic', '1')) { Start-Process pwsh "-NoProfile -File `"$P\gate.ps1`" `"$gates`" $($x[0]) $($x[1]) $($x[2])" -WindowStyle Hidden -RedirectStandardError "out\gate-$($x[0]).txt" }
-$ok = 0; foreach ($i in 1..100) { $ok = @(Select-String -Path $seen, $gates -Pattern 'listens').Count; if ($ok -eq 6) { break }; Start-Sleep 1 }; "$ok of 6 listen after $i s"; if ($ok -lt 6) { Get-Content $seen, $gates; Get-ChildItem out\site-*.txt, out\gate-*.txt | Where-Object Length | ForEach-Object { "$($_.Name): $((Get-Content $_ -Raw) -replace '(?s)^(.{0,600}).*', '$1')" } }
-function mark { $script:a = @(Get-Content $seen).Count; $script:b = @(Get-Content $gates).Count }
-function heard { Start-Sleep -Milliseconds 400; $x = @(Get-Content $seen | Select-Object -Skip $script:a) + @(Get-Content $gates | Select-Object -Skip $script:b); $x = $x | Where-Object { $_ -notmatch 'gvt1|google|microsoft|windowsupdate|msn|bing|edge' }; if ($x.Count -gt 14) { ($x | Select-Object -First 8) + "... $($x.Count) lines" + ($x | Select-Object -Last 4) } else { $x } }
-function tell { heard | ForEach-Object { "      $_" } }
-'=== curl of Windows, as whom it runs'
-foreach ($u in 'http://localhost:8181/', 'http://wiki.corp.test:8181/', 'http://wiki.corp.test:8181/ntlm', 'https://wiki.corp.test:8443/') { foreach ($how in '--negotiate') { mark; "  $how $u`: $(curl.exe -s -m 20 --ssl-no-revoke $how -u : -o NUL -w '%{http_code}' $u)"; tell } }
-$I = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'; $M = "$I\ZoneMap"
-function ours($url, $more) { $null = Start-Process .\hemo.exe (@($more) + $url | Where-Object { $_ }) ; foreach ($i in 1..60) { if ([Hands]::Title()) { break }; Start-Sleep -Milliseconds 200 }; Start-Sleep 3; [Hands]::Restore(); hands wait 700 }
-function gone { Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1; [Hands].GetField('last', 'NonPublic,Static').SetValue($null, [IntPtr]::Zero) }
-function go($url) { hands key ctrl+l wait 300 text $url key enter wait 2500 }
-function title { [Hands]::Title() }
-New-Item "$M\Domains\corp.test\wiki" -Force | Out-Null; Set-ItemProperty "$M\Domains\corp.test\wiki" http 1 -Type DWord; Set-ItemProperty "$M\Domains\corp.test\wiki" https 1 -Type DWord
-'=== the window: a server that the lists of Windows put into the intranet'
-mark; ours 'http://wiki.corp.test:8181/'; "  Negotiate: $(title)"; tell; shot 'negotiate'
-mark; go 'http://wiki.corp.test:8181/ntlm'; "  NTLM: $(title)"; tell
-mark; go 'http://wiki.corp.test:8181/both'; "  with Basic: $(title)"; tell
-mark; go 'https://wiki.corp.test:8443/'; "  TLS, tied to the certificate: $(title)"; tell; shot 'tls'
-mark; go 'http://wiki.corp.test:8181/page'; hands wait 3000; "  a page with many requests: $(title)"; tell
-mark; go 'https://wiki.corp.test:8443/page'; hands wait 3000; "  the same over TLS: $(title)"; tell
-mark; go 'http://wiki.corp.test:8182/page'; hands wait 5000; "  a server that wants to hear it each time: $(title)"; tell
-'=== who must not hear it by itself'
-mark; go 'http://far.test:8181/'; "  not in the intranet: $(title)"; tell; shot 'asks'
-hands type anna key tab type 'Secret-12345' key enter wait 3000; "  after a name was typed: $(title)"; tell; shot 'typed'
-mark; go 'http://far.test:8181/ntlm'; "  the same server, another page: $(title)"; tell
-Set-Content out\frame.html '<!doctype html><title>frames</title><iframe src="http://wiki.corp.test:8181/framed" width=500 height=300></iframe><img src="http://wiki.corp.test:8181/pic"><script>fetch("http://wiki.corp.test:8181/other", { mode: "no-cors", credentials: "include" })</script>'
-$web = Start-Process python '-m http.server 8765 --bind 127.0.0.1 --directory out' -PassThru -WindowStyle Hidden; Start-Sleep 2
-mark; go 'http://127.0.0.1:8765/frame.html'; hands wait 1500; "  in the page of another website: $(title)"; tell; shot 'framed'
-gone; mark; ours 'http://wiki.corp.test:8181/' '--private'; "  a private window: $(title)"; tell; shot 'private'; gone
-mark; "  an agent: $((& .\hemo.exe --session firm open http://wiki.corp.test:8181/ 2>&1 | Out-String).Trim() -replace '\s+', ' ')"; tell
-mark; "  with a name: $((& .\hemo.exe --session firm login anna Secret-12345 2>&1 | Out-String).Trim() -replace '\s+', ' ')"; "  $((& .\hemo.exe --session firm open http://wiki.corp.test:8181/ntlm 2>&1 | Out-String).Trim() -replace '\s+', ' ')"; tell; & .\hemo.exe --session firm quit | Out-Null
-'=== a script that sends everything directly, by which Windows counts the internet as intranet'
-Set-Content out\all.pac 'function FindProxyForURL(url, host) { return "DIRECT" }' -Encoding ascii
-Set-ItemProperty $I AutoConfigURL 'http://127.0.0.1:8765/all.pac'; [Net]::Changed(); Start-Sleep 2
-$edge = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
-function by_edge($url) { $o = "$PWD\out\edge.txt"; $null = Start-Process $edge "--headless=new --disable-gpu --user-data-dir=$env:TEMP\e$(Get-Random) --no-first-run --dump-dom $url" -RedirectStandardOutput $o -PassThru -Wait; $t = Get-Content $o -Raw; if ($t -match '<title>([^<]*)') { $Matches[1] } else { "$t".Substring(0, [Math]::Min(80, "$t".Length)) } }
-mark; ours 'http://far.test:8181/'; "  ours: $(title)"; tell; mark; "  Edge: $(by_edge 'http://far.test:8181/')"; tell
-if ($env:OLDER -or (Get-CimInstance Win32_OperatingSystem).Caption -match '2022') {
-  $nets = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\NetworkList\Profiles'; Get-ChildItem $nets | ForEach-Object { Set-ItemProperty $_.PSPath Category 2 -Type DWord }; "  the network is that of the company now: $((Get-NetConnectionProfile).NetworkCategory)"
-  mark; go 'http://far.test:8181/again'; "  ours: $(title)"; tell; mark; go 'http://wiki:8181/'; "  a name without a dot: $(title)"; tell; Get-ChildItem $nets | ForEach-Object { Set-ItemProperty $_.PSPath Category 0 -Type DWord }
+Add-Type -ReferencedAssemblies System.Drawing @"
+using System; using System.Drawing; using System.Runtime.InteropServices; using System.Text;
+public static class P {
+  [StructLayout(LayoutKind.Sequential)] struct Info { public int size, flags; public IntPtr cursor; public int x, y; } [StructLayout(LayoutKind.Sequential)] struct Icon { public int isIcon, x, y; public IntPtr mask, colour; } [StructLayout(LayoutKind.Sequential)] struct Map { public int type, width, height, row; public short planes, bits; public IntPtr at; }
+  [DllImport("user32")] static extern bool GetCursorInfo(ref Info i); [DllImport("user32")] static extern bool GetIconInfo(IntPtr h, out Icon i); [DllImport("user32")] static extern bool DrawIconEx(IntPtr dc, int x, int y, IntPtr h, int w, int t, uint step, IntPtr brush, uint how); [DllImport("gdi32")] static extern int GetObjectW(IntPtr h, int n, out Map m); [DllImport("gdi32")] static extern bool DeleteObject(IntPtr h); [DllImport("user32")] static extern IntPtr CopyIcon(IntPtr h);
+  /// Draws the pointer that shows now twice into this file, and says what it is.
+  public static string Now(string file) { var i = new Info { size = Marshal.SizeOf(typeof(Info)) }; if (!GetCursorInfo(ref i) || i.cursor == IntPtr.Zero) return "none"; var h = CopyIcon(i.cursor); Icon c; if (!GetIconInfo(h, out c)) return "unknown"; Map m; GetObjectW(c.colour != IntPtr.Zero ? c.colour : c.mask, Marshal.SizeOf(typeof(Map)), out m);
+    using (var b = new Bitmap(260, 130)) { using (var g = Graphics.FromImage(b)) { g.Clear(Color.White); g.FillRectangle(Brushes.Black, 130, 0, 130, 130); var dc = g.GetHdc(); DrawIconEx(dc, 1, 1, h, 0, 0, 0, IntPtr.Zero, 3); DrawIconEx(dc, 131, 1, h, 0, 0, 0, IntPtr.Zero, 3); g.ReleaseHdc(dc); } b.Save(file); }
+    if (c.colour != IntPtr.Zero) DeleteObject(c.colour); DeleteObject(c.mask); return m.width + "x" + (c.colour != IntPtr.Zero ? m.height : m.height / 2) + ", points at " + c.x + "," + c.y; }
+  public static string Differ(string a, string b) { using (var x = new Bitmap(a)) using (var y = new Bitmap(b)) { int n = 0, most = 0; for (int j = 0; j < x.Height; j++) for (int i = 0; i < x.Width; i++) { var p = x.GetPixel(i, j); var q = y.GetPixel(i, j); int d = Math.Max(Math.Abs(p.R - q.R), Math.Max(Math.Abs(p.G - q.G), Math.Abs(p.B - q.B))); if (d > 0) n++; most = Math.Max(most, d); } return n + " pixels differ, by " + most + " at the most"; } }
 }
-gone; Remove-ItemProperty $I AutoConfigURL
-'=== proxies'
-function proxy($port) { Set-ItemProperty $I ProxyEnable 1; Set-ItemProperty $I ProxyServer "127.0.0.1:$port"; Set-ItemProperty $I ProxyOverride '*.corp.test'; [Net]::Changed(); Start-Sleep 1 }
-foreach ($p in 3128, 3129, 3130) { proxy $p; mark; ours 'https://example.com/'; "  $p, https: $(title)"; tell; mark; go 'http://neverssl.com/'; "  $p, http: $(title)"; tell; shot "proxy-$p"; gone }
-proxy 3129; mark; "  an agent: $((& .\hemo.exe --session firm open https://example.com/ 2>&1 | Out-String).Trim() -replace '\s+', ' ')"; tell; & .\hemo.exe --session firm quit | Out-Null
-mark; "  Edge: $(by_edge 'https://example.com/')"; tell
-Set-ItemProperty $I ProxyEnable 0; [Net]::Changed(); Start-Sleep 1
-$env:https_proxy = 'http://127.0.0.1:3129'; mark; "  named by the environment, an agent: $((& .\hemo.exe --session firm open https://example.com/ 2>&1 | Out-String).Trim() -replace '\s+', ' ')"; tell; & .\hemo.exe --session firm quit | Out-Null
-mark; ours 'https://example.com/'; "  and the window: $(title)"; shot 'proxy-asks'; hands type anna key tab type 'Secret-12345' key enter wait 4000; "  after a name was typed: $(title)"; tell; shot 'proxy-typed'; gone
-$env:https_proxy = 'http://anna:Secret-12345@127.0.0.1:3129'; mark; "  with a name in the environment: $((& .\hemo.exe --session firm open https://example.com/ 2>&1 | Out-String).Trim() -replace '\s+', ' ')"; tell; & .\hemo.exe --session firm quit | Out-Null
-Get-ChildItem out\site-*.txt, out\gate-*.txt | Where-Object Length | ForEach-Object { "$($_.Name): $(Get-Content $_ -Raw)" }
-Get-Process hemo, python, pwsh, powershell -ErrorAction SilentlyContinue | Where-Object Id -ne $PID | Stop-Process -Force -ErrorAction SilentlyContinue
-exit 0
+"@
+[Hands]::Sharp(); $server = Start-Process python '-m http.server 8765 --bind 127.0.0.1 --directory .github\probe' -PassThru -WindowStyle Hidden; Start-Sleep 2
+$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; "ours: $(.\hemo.exe --version); $((Get-CimInstance Win32_OperatingSystem).Caption)"
+$edge = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
+foreach ($percent in 100, 150) { [Hands]::Scale($(if ($percent -eq 100) { 0 } else { 2 })); Start-Sleep 3; "=== $percent %"
+  foreach ($who in 'ours', 'edge') { $url = 'http://127.0.0.1:8765/pointer.html'
+    if ($who -eq 'edge') { Start-Process $edge "--user-data-dir=$env:TEMP\pointer$percent --no-first-run --no-default-browser-check --window-position=0,0 --window-size=1000,700 $url" } else { $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\pointer$percent$who"; mkdir $env:LOCALAPPDATA -Force | Out-Null; Start-Process .\hemo.exe $url; $env:LOCALAPPDATA = $was }
+    Start-Sleep 7; [Hands]::Shot("$PWD\out\$who-$percent.png")
+    # Where the page begins: the first gray pixel of the first box.
+    $b = New-Object System.Drawing.Bitmap "$PWD\out\$who-$percent.png"; $x0 = $null; for ($y = 60; $y -lt 420 -and $null -eq $x0; $y += 1) { for ($x = 0; $x -lt 500; $x += 1) { $c = $b.GetPixel($x, $y); if ($c.R -eq 238 -and $c.G -eq 238 -and $c.B -eq 238 -and $b.GetPixel($x + 40, $y + 40).R -eq 238 -and $b.GetPixel($x + 40, $y - 2).R -eq 255) { $x0 = $x; $y0 = $y; break } } }
+    # A small screen may not go up to 150 %: how large the first box is says what it is.
+    $wide = 0; if ($null -ne $x0) { while ($b.GetPixel($x0 + $wide, $y0 + 40).R -eq 238) { $wide++ } }; $b.Dispose()
+    if ($null -eq $x0) { "  ${who}: no page"; continue }; $k = $wide / 100; "  ${who}: at $wide %"
+    foreach ($i in 0..5) { $n = 'abcdef'[$i]; [System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point ([int]($x0 + (120 * $i + 50) * $k)), ([int]($y0 + 50 * $k)); [Hands]::Do(@('by', 1, 1)); Start-Sleep -Milliseconds 700; "  $who, $n`: $([P]::Now("$PWD\out\$n-$percent-$who.png"))" }
+    Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 }
+  foreach ($n in 'a', 'b', 'c', 'd', 'e', 'f') { if ((Test-Path "out\$n-$percent-ours.png") -and (Test-Path "out\$n-$percent-edge.png")) { "  $n`: $([P]::Differ("$PWD\out\$n-$percent-ours.png", "$PWD\out\$n-$percent-edge.png"))" } } }
+Stop-Process $server -Force; exit 0

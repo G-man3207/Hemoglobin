@@ -1,34 +1,27 @@
-# "Ask where to save each file" (Settings, Downloads) with Windows' own window: the name that it offers, Enter, another name, another folder, one that is there, Escape, a slow file while the question stands there, and Ctrl+S. What is on the disk after each.
-mkdir out, 'C:\Hier speichern' -Force | Out-Null
-Add-Type -AssemblyName System.Drawing, System.Windows.Forms, UIAutomationClient, UIAutomationTypes
-Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
-Add-Type @"
-using System; using System.Runtime.InteropServices; using System.Text;
-public static class D { [DllImport("user32", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowW(string k, string t); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr w, StringBuilder s, int n); [DllImport("user32")] static extern bool ShowWindow(IntPtr w, int how);
-  public static string Title(string kind) { var w = FindWindowW(kind, null); if (w == IntPtr.Zero) return null; var s = new StringBuilder(600); GetWindowTextW(w, s, 600); return s.ToString(); }
-  public static void Hide() { foreach (var k in new[] { "CASCADIA_HOSTING_WINDOW_CLASS", "ConsoleWindowClass" }) { var t = FindWindowW(k, null); if (t != IntPtr.Zero) ShowWindow(t, 6); } } }
-"@
-[Hands]::Sharp(); function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }; $A = [System.Windows.Automation.AutomationElement]
-$server = Start-Process python '.github\probe\files.py' -PassThru -WindowStyle Hidden; Start-Sleep 2; Get-Process WWAHost, CloudExperienceHost*, UserOOBEBroker -ErrorAction SilentlyContinue | Stop-Process -Force; [D]::Hide()
-$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; "ours: $(.\hemo.exe --version); $((Get-CimInstance Win32_OperatingSystem).Caption)"
-$own = "$env:LOCALAPPDATA\Hemoglobin\Profiles\default"; mkdir $own -Force | Out-Null; [IO.File]::WriteAllText("$own\ask-save", "on`n"); $down = "$env:USERPROFILE\Downloads"; mkdir $down -Force | Out-Null; 'the old one' | Set-Content "$down\there.txt"; Get-ChildItem $down | ForEach-Object { "there before: $($_.Name)" }
-Start-Process .\hemo.exe 'http://127.0.0.1:8765/'; Start-Sleep 7; [Hands]::Restore(); Start-Sleep 1; [Hands]::Shot("$PWD\out\0.png")
-function look { $w = $A::RootElement.FindFirst('Children', [System.Windows.Automation.PropertyCondition]::new($A::ClassNameProperty, '#32770')); if (-not $w) { $w = $A::RootElement.FindFirst('Descendants', [System.Windows.Automation.PropertyCondition]::new($A::ClassNameProperty, '#32770')) }; if (-not $w) { return 'no such window' }
-  $all = @("'$($w.Current.Name)'"); foreach ($e in $w.FindAll('Descendants', [System.Windows.Automation.OrCondition]::new([System.Windows.Automation.PropertyCondition]::new($A::ControlTypeProperty, [System.Windows.Automation.ControlType]::ComboBox), [System.Windows.Automation.PropertyCondition]::new($A::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)))) { $v = ''; try { $v = $e.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value } catch { }; if ($e.Current.Name -match 'name|type|Save|Cancel|Yes|No') { $all += "$($e.Current.Name)$(if ($v) { "=$v" })" } }
-  $f = @($w.FindAll('Descendants', [System.Windows.Automation.PropertyCondition]::new($A::ControlTypeProperty, [System.Windows.Automation.ControlType]::ToolBar)) | ForEach-Object { $_.Current.Name } | Where-Object { $_ -match '^Address' }); ($all + $f) -join ' | ' }
-$n = 0; $top = 90; function shot($what) { $script:n++; [Hands]::Shot("$PWD\out\$($script:n)-$what.png") }
-function comes($what) { foreach ($i in 1..25) { Start-Sleep -Milliseconds 300; if ([D]::Title('#32770') -ne $null) { break } }; Start-Sleep 1; shot $what; "=== $what`: $(look)" }
-function keys($k) { [System.Windows.Forms.SendKeys]::SendWait($k); Start-Sleep -Milliseconds 700 }
-function disk { foreach ($d in $down, 'C:\Hier speichern') { "    $d`: $((Get-ChildItem $d -File | ForEach-Object { "$($_.Name) ($($_.Length)$(if ($_.Length -lt 100) { ' ' + (Get-Content $_.FullName -Raw).Trim() }))" }) -join ', ')" } }
-hands click 200 ($top + 25); comes 'by a script'; keys '{ENTER}'; Start-Sleep 2; shot 'after it'; disk
-hands click 200 ($top + 25); comes 'another name'; keys '^a'; keys 'anders'; keys '{ENTER}'; Start-Sleep 2; disk
-hands click 200 ($top + 145); comes 'another folder'; keys '^a'; keys 'C:\Hier speichern\obst'; keys '{ENTER}'; Start-Sleep 2; disk
-hands click 200 ($top + 205); comes 'without a name'; keys '{ENTER}'; Start-Sleep 2; disk
-hands click 200 ($top + 265); comes 'one that is there'; keys '{ENTER}'; "  then: $(look)"; keys '%y'; Start-Sleep 2; disk
-hands click 200 ($top + 145); comes 'not wanted'; keys '{ESC}'; Start-Sleep 2; shot 'after escape'; disk
-hands click 200 ($top + 85); comes 'slow, asked while it comes'; disk; keys '{ENTER}'; Start-Sleep 1; shot 'slow goes on'; disk; Start-Sleep 9; disk
-hands click 200 ($top + 85); comes 'slow, answered when it is there'; Start-Sleep 10; disk; keys '^a'; keys 'late'; keys '{ENTER}'; Start-Sleep 2; disk
-hands click 200 ($top + 25) wait 300; comes 'first of two'; [Hands]::Do(@('click', 200, ($top + 145))); Start-Sleep 1; "  a click beside it meanwhile: $(look)"; keys '{ENTER}'; Start-Sleep 2; "  then: $(look)"; disk
-hands click 300 ($top + 420) key ctrl+s; comes 'ctrl+s'; keys '{ENTER}'; Start-Sleep 3; disk
-hands key ctrl+j wait 1500; shot 'the list'; hands key escape; "it still answers: $([Hands]::Title())"
-Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; Stop-Process $server -Force; exit 0
+# Where the milliseconds go between a key (a click, a turn of the wheel) and the changed pixels: every hop from thread to thread, by the switches of threads that xperf notes, for the build in old/ (one), in next/ (two) and Edge.
+$env:ONLY = 'x 1920x1080@144 key ?doc'
+# ONLY='x 1920x1080@280 key,wheel ?long': the screens, which pretend (Windows 2022), what is done, and the page (?long, ?rich, ?work). felt.c does it and says when it was seen; hops.py puts the hops of all times over each other.
+$s = Get-Content .github\probe\roll.ps1 -Raw; $rates = (($env:ONLY -split ' ')[1] -split ',' | ForEach-Object { "<g_refresh_rate>$(($_ -split '@')[1])</g_refresh_rate>" } | Sort-Object -Unique) -join ''
+$s = $s.Replace('Set-Content C:\Virtual', '$xml = $xml.Replace("</global>", "$rates</global>"); Set-Content C:\Virtual'); Invoke-Expression $s.Substring(0, $s.IndexOf('foreach ($size in $sizes) {'))
+$whats = "$(($env:ONLY -split ' ')[2])"; $whats = if ($whats) { $whats -split ',' } else { 'key', 'wheel' }; $sizes = ($env:ONLY -split ' ')[1] -split ','
+$vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && cl /nologo /O2 .\.github\probe\felt.c /Fefelt.exe" | Select-String 'error|warning'
+$log = "$PWD\out\felt.txt"; '' | Set-Content $log; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2; (Get-Process -Id $PID).PriorityClass = 'High'
+$xperf = 'C:\Program Files (x86)\Windows Kits\10\Windows Performance Toolkit\xperf.exe'; $places = @{ key = 40, 100, 160; click = 40, 700, 160; wheel = 20, 500, 600 }
+foreach ($size in $sizes) {
+  $part, $rate = $size -split '@'; $wide, $high = $part -split 'x' | ForEach-Object { [int]$_ }; if ($rate -and -not $has_one) { $has_one = $true; pretended }; "=== $size`: $([Roll]::Put([Roll]::First(), 0, 0, $wide, $high, [int]$rate, $false)), now $([Roll]::Devices())"; Start-Sleep 3
+  foreach ($x in 'one', 'two', 'Edge') { $page = "http://127.0.0.1:8765/felt.html$(($env:ONLY -split ' ')[3])"
+    if ($x -eq 'Edge') { Start-Process 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' "--user-data-dir=$env:TEMP\felt-edge", '--no-first-run', '--no-default-browser-check', '--start-maximized', $page; Start-Sleep 9; $w = [Roll]::Find('Chrome_WidgetWin_1'); $program = 'msedge.exe' }
+    else { if (-not (Test-Path ".\$x\hemo.exe")) { continue }; $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\felt-$(Get-Random)"; mkdir $env:LOCALAPPDATA | Out-Null; Start-Process ".\$x\hemo.exe" $page; $env:LOCALAPPDATA = $was; Start-Sleep 6; [Hands]::Restore(); $w = [Roll]::Find('Hemoglobin'); $program = 'hemo.exe' }
+    $null = [Roll]::ShowWindow($w, 3); Start-Sleep 3; [Hands]::Shot("$PWD\out\$x-$rate.png")
+    foreach ($what in $whats) { $n, $px, $py = $places[$what]
+      "$x, without a trace: $(& .\felt.exe $what $n $px $py)"
+      & $xperf -on PROC_THREAD+LOADER+CSWITCH+DISPATCHER -BufferSize 1024 -MinBuffers 64 -MaxBuffers 640 -f "$env:TEMP\k.etl" 2>&1 | Out-Null
+      "$x, with one:        $(& .\felt.exe $what $n $px $py "$env:TEMP\each.txt")"
+      $roles = @{}; foreach ($p in Get-CimInstance Win32_Process -Filter "Name='$program' OR Name='dwm.exe' OR Name='csrss.exe'") { $roles["$($p.ProcessId)"] = if ($p.Name -ne $program) { $p.Name -replace '\.exe' } elseif ($p.CommandLine -match '--type=([a-z-]+)') { $Matches[1] } elseif ($p.CommandLine -match '--(page|user32)') { $Matches[1] } else { 'browser' } }
+      & $xperf -d "$env:TEMP\h.etl" 2>&1 | Out-Null; $roles.GetEnumerator() | ForEach-Object { "$($_.Key) $($_.Value)" } | Set-Content "out\$x-$what.roles" -Encoding ascii
+      & $xperf -i "$env:TEMP\h.etl" -o "$env:TEMP\h.csv" -a dumper 2>&1 | Select-Object -Last 1
+      python .github\probe\hops.py "$env:TEMP\h.csv" "out\$x-$what.roles" "$env:TEMP\each.txt" "out\$x-$what-$rate.hops"; Remove-Item "$env:TEMP\*.etl", "$env:TEMP\h.csv" -ErrorAction SilentlyContinue }
+    Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 }
+}
+Stop-Process $server -Force; exit 0

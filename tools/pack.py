@@ -166,7 +166,8 @@ int main(int count, char **all) {
 }
 ''')
     real = pathlib.Path(shutil.which('clang')).as_posix()
-    subprocess.run(['clang', '-O1', '-Wno-deprecated-declarations', f'-DCLANG="{real}"', source, '-o', clang], check=True)
+    # Without the time in it: Blood names the parts of the program after this file, and by their names the linker decides a little here and there.
+    subprocess.run(['clang', '-O1', '-Wno-deprecated-declarations', '-Wl,/Brepro', f'-DCLANG="{real}"', source, '-o', clang], check=True)
     return clang
 
 

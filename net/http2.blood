@@ -75,8 +75,10 @@ enum StreamEnd {
 const WINDOW: i64 = 1024 * 1024
 /// The same for all streams of a trunk together.
 const WHOLE_WINDOW: i64 = 16 * WINDOW
-/// The server hears after so much that there is room again. No more than this waits here to go out.
+/// The server hears after so much that there is room again.
 const ROOM: u64 = 256 * 1024
+/// A new request waits behind every byte of an upload we queue here.
+priv const BODY_QUEUE: u64 = 64 * 1024
 /// How long a trunk stays without requests if nobody needs its place.
 const TRUNK_TIME: u64 = 60 * SECOND
 /// A trunk on which nothing came for so long may be lost: routers forget connections, and nobody says so. Before a new request it is asked, and
@@ -87,7 +89,7 @@ const ECHO_TIME: u64 = 8 * SECOND
 /// Behind a long body the question itself takes as long as a slow line needs for all that our system has taken already.
 const SLOW_ECHO_TIME: u64 = 90 * SECOND
 
-/// The place to add a trunk, or that of the one idle longest. Leave a second for requests that come together.
+/// The place to add a trunk, or that of the one idle longest. Leave a moment for requests that come together. Adverts take all places within a second.
 priv fn State.trunk_place(s: State, to: str, now: u64) -> Option<u64> {
     if s.single.contains(to) { return .None }
     let trunks = s.trunks.view_linear()
@@ -96,7 +98,7 @@ priv fn State.trunk_place(s: State, to: str, now: u64) -> Option<u64> {
     let place: Option<u64> = .None
     for i in 0..trunks.len() {
         let since = trunks[i].idle_since
-        if since != 0 && since < oldest && now - since >= SECOND && trunks[i].to != to {
+        if since != 0 && since < oldest && now - since >= SECOND / 10 && trunks[i].to != to {
             oldest = since
             place = .Some(i)
         }
@@ -191,6 +193,8 @@ fn Net.send_on(n: Net, job: u64, stream: std.sync.Shared<std.sync.Mutex<Stream>>
         let name = std.text.lower(headers[i].0)
         if name != "connection" { head.push(http.H2Field.new(name, header_bytes(headers[i].0, headers[i].1))) }
     }
+    let priority = q.priority()
+    if priority != "" && !q.sets("priority") { head.push(http.H2Field.new("priority", priority)) }
     let lane = Lane { job, head: move head, body: q.body.clone(), size: q.body.len(), asks: q.asks, stream: stream.share(), may_repeat: q.may_repeat() }
     let left: Option<Lane> = std.sync.Shared.with_mutex(n.state, { mut s =>
         let i = s.trunk(trunk) ?? return .Some(lane)
@@ -262,6 +266,8 @@ struct Traffic {
     /// What still has to go out.
     tx: std.bytes.Bytes = std.bytes.Bytes.new()
     lanes: Vec<Lane> = Vec.new_linear()
+    /// Which lane gets the next turn to send a body frame.
+    turn: u64 = 0
     /// The number of the next stream.
     next: u32 = 1
     /// How many bytes of bodies may still go out and come in, on all streams together.
@@ -430,16 +436,25 @@ fn Traffic.look_around(mut t: Traffic, n: Net) needs { std.sys.Fs, std.sys.Clock
             // Others have to end first, and what must not arrive twice waits until it is sure that somebody is there.
             if t.streams() < t.most && (t.asked == 0 || t.lanes[i].may_repeat) { t.open(i) }
         }
-        if t.lanes[i].id != 0 {
-            t.make_room(i)
-            if (try t.send_body(n, i)) is .Err(why) {
+        if t.lanes[i].id != 0 { t.make_room(i) }
+        i += 1
+    }
+    // One frame each. A window update may give just enough room for one of them.
+    let idle: u64 = 0
+    while idle < t.lanes.len_linear() && t.out > 0 && t.tx.len() + 9 < BODY_QUEUE {
+        if t.turn >= t.lanes.len_linear() { t.turn = 0 }
+        i = t.turn
+        let most = std.num.min(t.may_send(i), std.num.min(t.frame, BODY_QUEUE - t.tx.len() - 9))
+        if most == 0 { idle += 1 } else {
+            idle = 0
+            if (try t.send_frame(n, i, most)) is .Err(why) {
                 // The job hears why, and the server that nothing more comes.
                 std.sync.Shared.with_mutex(t.lanes[i].stream, { mut s => if s.end is .Open { s.end = .Broken(if why is .Failed(text) { text.clone() } else { "" }) } })
                 t.end_at(n, i, .Dropped)
                 continue
             }
         }
-        i += 1
+        t.turn += 1
     }
 }
 
@@ -542,21 +557,15 @@ priv fn Traffic.can_send(t: Traffic) -> bool {
     false
 }
 
-priv fn Traffic.send_body(mut t: Traffic, n: Net, i: u64) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
-    let before = t.lanes[i].sent
-    while t.tx.len() < ROOM {
-        let from = t.lanes[i].sent
-        let most = std.num.min(t.may_send(i), std.num.min(t.frame, ROOM))
-        if most == 0 { break }
-        let data = t.lanes[i].body.piece(from, most)?
-        let size = data.len()
-        t.put(.Data, if from + size == t.lanes[i].size { END } else { 0 }, t.lanes[i].id, data)
-        t.lanes[i].sent += size
-        t.lanes[i].out -= size.to_i64()
-        t.out -= size.to_i64()
-    }
-    let (sent, now) = (t.lanes[i].sent, std.sys.Clock.now())
-    if sent == before { return }
+priv fn Traffic.send_frame(mut t: Traffic, n: Net, i: u64, most: u64) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let from = t.lanes[i].sent
+    let data = t.lanes[i].body.piece(from, most)?
+    let sent = from + data.len()
+    t.put(.Data, if sent == t.lanes[i].size { END } else { 0 }, t.lanes[i].id, data)
+    t.lanes[i].sent = sent
+    t.lanes[i].out -= data.len().to_i64()
+    t.out -= data.len().to_i64()
+    let now = std.sys.Clock.now()
     std.sync.Shared.with_mutex(t.lanes[i].stream, { mut s => s.sent = sent })
     if t.lanes[i].asks && (sent == t.lanes[i].size || now >= t.lanes[i].said + SENT_TIME) {
         t.lanes[i].said = now

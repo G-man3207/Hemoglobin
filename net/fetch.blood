@@ -26,7 +26,10 @@ fn Reply.made(kind: str, move bytes: Vec<u8>, space: Space) -> Reply {
     Reply.memory(Answer { status: 200, reason: "OK", headers: move headers, keeps: false }, move bytes, space)
 }
 
-priv fn Stored.reply(s: Stored) -> Reply { Reply { from_cache: true, ..Reply.memory(s.answer.clone(), s.body.clone(), s.space) } }
+fn Stored.reply(move s: Stored) -> Reply {
+    let Stored { answer, body, space, .. } = move s
+    Reply { from_cache: true, ..Reply.memory(move answer, move body, space) }
+}
 
 fn Reply.memory(move answer: Answer, move bytes: Vec<u8>, space: Space) -> Reply {
     Reply {
@@ -218,7 +221,7 @@ fn Net.route(n: Net, mut q: Quest) needs { std.sys.Clock } fails { Error } {
 
 /// Gets the answer from memory or from the server.
 priv fn Net.ask(n: Net, mut h: Hand, mut q: Quest, plain: Option<Relation> = .None) -> Reply from {} needs { Outside } fails { Error } {
-    if q.given is .Some(s) { return s.reply() }
+    if q.given is .Some(s) { return s.clone().reply() }
     if q.seen_as is .Cors && (q.asks || !is_simple_method(q.method) || !q.special_headers().is_empty()) { n.get_consent(mut h, q)? }
     let now = wall_seconds()
     let reach = q.cookie_reach()
@@ -244,17 +247,17 @@ priv fn Net.ask(n: Net, mut h: Hand, mut q: Quest, plain: Option<Relation> = .No
     let address = q.to.without_fragment()
     let from = if q.from is .Some(d) && !q.goes() { d.clone() } else { Document.of(q.to, .Local) }
     if q.frame is .Some(f) { from.place(f) }
-    // Websites can't find out from the cache what others loaded.
-    let owner = "${q.who.user} ${from.top} ${from.site} ${from.space}${if from.embedder == .WithoutCookies { " bare" } else { "" }}"
+    let owner = from.owner(q.who.user)
     let says = if q.headers.find({ x => std.text.eq_ignore_ascii_case(x.0, "cache-control") }) is .Some(x) { x.1.clone() } else { "" }
     let forgets = directive_in(says, "no-store").is_some()
     let bypass = q.cache is .NoStore || forgets
-    let known: Option<Stored> = if q.method == "GET" && !bypass && !(q.cache is .Reload) { n.stored(owner, address, sent) } else { .None }
-    if known is .Some(s) {
+    let known: Option<Stored> = .None
+    if q.method == "GET" && !bypass && !(q.cache is .Reload) && move n.stored(owner, address, sent) is .Some(s) {
         let good = q.is_past && s.is_recent(now) || match q.cache { .ForceCache | .OnlyIfCached => true, .Default => s.will_do(says, now, from.followed) || directive_in(says, "only-if-cached").is_some(), _ => false }
         if good { return s.reply() }
         if header(s.answer.headers, "etag") is .Some(tag) { sent.push(("If-None-Match", move tag)) }
         if header(s.answer.headers, "last-modified") is .Some(date) { sent.push(("If-Modified-Since", move date)) }
+        known = .Some(move s)
     } else if q.cache is .OnlyIfCached {
         fail .Failed("This is not in the cache")
     } else if directive_in(says, "only-if-cached").is_some() {
@@ -356,14 +359,12 @@ priv fn Net.ask(n: Net, mut h: Hand, mut q: Quest, plain: Option<Relation> = .No
     }
     let protocol = protocol_of(conn)
     let r = Reply { decoder: Decoder.new(header(a.headers, "content-encoding") ?? ""), answer: move a, conn: move conn, body, space, protocol }
-    if known is .Some(s) && r.answer.status == 304 {
-        let fresh = s.clone()
+    if r.answer.status == 304 && move known is .Some(fresh) {
         fresh.renew(r.answer, now, q.mode is .Navigate)
         n.put_away(move r)
-        let again = fresh.reply()
         // What the server said of it now counts, and what it took back goes.
-        if has_directive(fresh.answer, "no-store") { n.forget_stored(owner, address) } else { n.store(move fresh) }
-        return again
+        if has_directive(fresh.answer, "no-store") { n.forget_stored(owner, address) } else { n.store(fresh.clone()) }
+        return fresh.reply()
     }
     if q.method == "GET" {
         // A request for part of a file goes past the cache, but doesn't change the file (RFC 9111, 4.4).
@@ -441,22 +442,25 @@ priv fn Net.exchange(n: Net, mut h: Hand, q: Quest, from: Space, sent: [(str, st
         }
         h.steps.sent = wall_ms()
         let lost: Option<Error> = .None
+        let early: Option<Answer> = .None
         let sending: Result<(), Error> = try {
             if c.line is .Stream(s, trunk) {
                 n.send_on(h.key, s, trunk, q, sent)
             } else {
                 let head = n.head_of(h.tab, c.forward, q.method, q.to, sent)
                 c.send(n, mut h, head.view_of())?
-                lost = c.send_load(n, mut h, q)?
+                lost = c.send_load(n, mut h, q, mut early)?
             }
         }
-        // That server waits for the rest.
+        // A file is lost or the answer couldn't be read.
         if lost is .Some(why) {
             n.hang_up(move c)
             fail why.clone()
         }
         // A server may refuse a long body before it has all of it, so listen even then.
-        let answer = if sending is .Err(.Aborted) { Result<Answer, Error>.Err(.Aborted) } else { try c.answer(n, mut h, if q.asks { q.body.len() } else { 0 }) }
+        let answer: Result<Answer, Error> = if sending is .Err(.Aborted) { .Err(.Aborted) }
+            else if move early is .Some(a) { .Ok(a) }
+            else { try c.answer(n, mut h, if q.asks { q.body.len() } else { 0 }) }
         match answer {
             .Ok(a) => {
                 if c.forward is .Some(p) && asks_for_basic(a) {
@@ -469,7 +473,8 @@ priv fn Net.exchange(n: Net, mut h: Hand, q: Quest, from: Space, sent: [(str, st
             }
             .Err(why) => {
                 // Silence doesn't tell us whether the server acted on a POST (RFC 9110, 9.2.2).
-                let again = repeatable && c.used && c.rx.is_empty() && !(why is .Aborted)
+                // Nor should an upload start over by itself on a new network, even a PUT.
+                let again = repeatable && c.used && c.rx.is_empty() && !(why is .Aborted) && (q.body.is_empty() || c.is_current(n))
                 if c.line is .Stream(s, _) {
                     // It has gone out for sure, but for one that the server refused.
                     let refused = std.sync.Shared.with_mutex(s, { mut x => x.end is .Refused(_) })
@@ -487,17 +492,31 @@ priv fn Net.exchange(n: Net, mut h: Hand, q: Quest, from: Space, sent: [(str, st
     }
 }
 
-/// Sends the body. Answers why a file in it can't be read, if that is so.
-priv fn Conn.send_load(mut c: Conn, n: Net, mut h: Hand, q: Quest) -> Option<Error> needs { Outside } fails { Error } {
-    let (at, size) = (0u64, q.body.len())
+/// Sends the body, listening for a refusal meanwhile (RFC 9112, 9.5).
+priv fn Conn.send_load(mut c: Conn, n: Net, mut h: Hand, q: Quest, mut early: Option<Answer>) -> Option<Error> needs { Outside } fails { Error } {
+    let (at, size, seen) = (0u64, q.body.len(), 0u64)
     while at < size {
         let (piece, done) = (q.body.piece(at, 1024 * 1024) catch { why => return .Some(why) }, 0u64)
-        while done < piece.len() {
+        let clear = true
+        while done < piece.len() || !clear {
+            h.check(n)?
+            if early.is_none() {
+                if c.collect(n)? is .End { return .None }
+                early = c.received(mut h, mut seen) catch { why => return .Some(why) }
+                // Even with Connection: close a server that says 200 may still want the whole body.
+                if early is .Some(a) && a.status >= 400 && !a.keeps { return .None }
+            }
             // Whoever shows on a slow line how much has left wants small steps.
             let end = std.num.min(done + 64 * 1024, piece.len())
-            c.send(n, mut h, piece[done..end])?
-            done = end
-            if q.asks { n.say_sent(mut h, at + done, size)? }
+            let (took, drained) = c.offer(piece[done..end])?
+            done += took
+            clear = drained
+            if !clear {
+                let want = std.sys.Interest.of(.Writable)
+                if c.wait(n, mut h, if early.is_none() { want.with(.Readable) } else { want }, std.sys.Clock.now() + SILENCE)? is .Late {
+                    fail .Failed("The server doesn't take the request")
+                }
+            } else if q.asks { n.say_sent(mut h, at + done, size)? }
         }
         at += piece.len()
     }
@@ -512,18 +531,22 @@ priv fn Net.say_sent(n: Net, mut h: Hand, sent: u64, size: u64) needs { Outside 
     n.tell(mut h, .Sent { id: h.id, sent })?
 }
 
+/// `1xx` only announces the answer, except for a change of protocol.
+priv fn Conn.received(mut c: Conn, mut h: Hand, mut seen: u64) -> Option<Answer> needs { Outside } fails { Error } {
+    while !c.rx.is_empty() && read_answer(mut c.rx, mut seen)? is .Some(a) {
+        if a.status >= 200 || a.status == 101 { return .Some(a) }
+        if h.steps.told == 0.0 { h.steps.told = wall_ms() }
+    }
+    .None
+}
+
 /// Reads the start of the answer. On a trunk the body still goes out meanwhile, and `size` is how large it is if the page wants to know how that gets on.
 fn Conn.answer(mut c: Conn, n: Net, mut h: Hand, size: u64 = 0) -> Answer needs { Outside } fails { Error } {
     let until = std.sys.Clock.now() + SILENCE
     let (seen, sent) = (0u64, 0u64)
     let is_stream = c.line is .Stream(_, _)
     loop {
-        if !is_stream && !c.rx.is_empty() && read_answer(mut c.rx, mut seen)? is .Some(a) {
-            // `1xx` only announces the answer.
-            if a.status >= 200 || a.status == 101 { return a }
-            if h.steps.told == 0.0 { h.steps.told = wall_ms() }
-            continue
-        }
+        if !is_stream && c.received(mut h, mut seen)? is .Some(a) { return a }
         let got = try c.receive(n, mut h, until)
         // All of the answer may be here, up to its end.
         if is_stream && c.take_answer() is .Some(a) { return a }
@@ -550,6 +573,12 @@ fn Conn.answer(mut c: Conn, n: Net, mut h: Hand, size: u64 = 0) -> Answer needs 
 
 /// The next bytes of the body, decoded. Nothing means that this was all.
 fn Reply.next(mut r: Reply, n: Net, mut h: Hand) -> Vec<u8> needs { Outside } fails { Error } {
+    // The cache already holds the whole decoded body. Don't copy it through the decoder again.
+    if r.from_cache {
+        r.body.done = true
+        r.taken += r.conn.rx.len()
+        return std.mem.replace(mut r.conn.rx, std.bytes.Bytes.new()).into_vec()
+    }
     let out: Vec<u8> = []
     loop {
         // First what the decoder still has.
@@ -706,7 +735,7 @@ priv fn Net.deliver(n: Net, mut h: Hand, q: Quest, mut r: Reply, mut e: Entry) n
         e.size += piece.len()
         if is_told && first.len() <= MAX_KEPT { first.push_bytes(piece[..std.num.min(piece.len(), MAX_KEPT + 1)]) }
         if r.keep.is_some() {
-            if kept.len() + piece.len() <= MAX_STORED { kept.push_bytes(piece) } else {
+            if n.keeps_more(h.key, kept.len(), kept.len() + piece.len()) { kept.push_bytes(piece) } else {
                 r.keep = .None
                 kept = []
                 if q.purpose is .Script { n.not_kept(h.key) }
@@ -729,6 +758,7 @@ priv fn Net.deliver(n: Net, mut h: Hand, q: Quest, mut r: Reply, mut e: Entry) n
         s.body = move kept
         n.store(move s)
     }
+    if q.purpose is .Script && !q.is_worker && q.hops == 0 && e.size >= LEAST_FORESEEN && e.size <= MOST_FORESEEN && q.from is .Some(d) && d.above.is_empty() { n.learn(q, d, e.size) }
 }
 
 fn is_network(u: url.Url) -> bool { u.scheme == "http" || u.scheme == "https" }

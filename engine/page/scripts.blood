@@ -91,6 +91,15 @@ pub fn Page.forget_script(mut p: Page, n: dom.NodeId) {
     let _ = p.loader.sources.remove(n.i)
 }
 
+/// One that another script has put into the document. `leaves`: whoever called has to run it: `next_inserted`.
+fn Page.prepare_inserted(mut p: Page, n: dom.NodeId, leaves: bool) {
+    if web.is_streamed(p, n) { return }
+    // A policy of trusted types may put in one of its own while it looks at this one.
+    let before = std.mem.replace(mut p.loader.leaves, leaves)
+    p.prepare(n, false)
+    p.loader.leaves = before
+}
+
 /// Finds out what a script element wants, and runs it now or lets it wait for its turn.
 pub fn Page.prepare(mut p: Page, n: dom.NodeId, by_parser: bool) {
     if !p.may_start(n) { return }
@@ -124,6 +133,7 @@ pub fn Page.prepare(mut p: Page, n: dom.NodeId, by_parser: bool) {
     // The parser is right behind it.
     let line = if by_parser { std.num.max(p.loader.parser.line().saturating_sub((text.split("\n").len() - 1).to_u32()), 1) } else { 1 }
     let terms = p.terms_of(n)
+    let is_long = text.len() >= js.WORTH_A_THREAD
     let is_own = by_parser
     if has_source {
         let address = if source_of(p.dom, n) is .Some(x) { x.trim() } else { "" }
@@ -138,7 +148,7 @@ pub fn Page.prepare(mut p: Page, n: dom.NodeId, by_parser: bool) {
         }
         is_own = is_own && u.origin() == web.page_origin(p)
         if kind == .Module { p.wait_for(.Script(n), p.want_module(u.text(), "", .Some(n), "", terms), 0) }
-        else { p.load(u.text(), .Script, .Script(n, terms), p.manner_of(n), p.dom.attr_or_empty(n, "integrity")) }
+        else { p.load(u.text(), .Script, .Script(n, terms), Manner { urgency: if by_parser && !is_async && !p.dom.has_attr(n, "defer") { .Usual } else { .Later }, ..p.manner_of(n) }, p.dom.attr_or_empty(n, "integrity")) }
     } else if kind == .Module {
         match try p.new_module(js.Script { text }, base, line, terms) {
             .Ok(id) => p.wait_for(.Script(n), "", id)
@@ -151,7 +161,8 @@ pub fn Page.prepare(mut p: Page, n: dom.NodeId, by_parser: bool) {
     if by_parser && p.loader.shape == .Xml && !is_async {
         p.loader.late.push(n)
     } else if kind == .Classic && !has_source {
-        if by_parser && !p.loader.blocking.is_empty() {
+        // A long script in the document can take a while just to read.
+        if by_parser && (!p.loader.blocking.is_empty() || is_long && p.show_first() is .Some(true)) {
             p.block_on(n)
         } else if by_parser && p.vm.exec.is_idle() {
             p.run_script(n)
@@ -175,8 +186,8 @@ priv fn is_for_event(d: dom.Dom, n: dom.NodeId) -> bool {
     !(target.trim().ascii_lower_str() == "window" && event.trim().ascii_lower_str() is "onload" | "onload()")
 }
 
-/// The parser stops until this script ran.
-priv fn Page.block_on(mut p: Page, n: dom.NodeId) {
+/// The parser stops until this script ran, or this stylesheet is there.
+fn Page.block_on(mut p: Page, n: dom.NodeId) {
     p.loader.parser.pause()
     p.loader.parsing = .Blocked
     p.loader.waiting = n
@@ -226,10 +237,19 @@ fn Page.run_next_script(mut p: Page) -> bool {
     // First the one that holds up the document, if no stylesheet before it is missing, but not before the page's own whose time came earlier.
     let is_styled = p.loader.blocking.is_empty()
     let held = p.loader.waiting
+    if p.now >= p.passes_at(held) {
+        p.loader.parser.resume()
+        p.loader.waiting = dom.NONE
+        p.loader.parsing = .Ready
+        p.parse()
+        return true
+    }
     let is_ready = is_styled && p.loader.parsing == .Blocked && held.is_some() && p.loader.sources.contains(held.i)
     if is_ready { p.loader.ready = p.loader.ready.min(p.now) }
     let turn = p.loader.any_order.find_index({ x => p.now >= p.loader.due(x) && (!is_ready || x.is_own && p.loader.due(x) < p.loader.ready) })
     if is_ready && turn.is_none() {
+        // A frame that stopped to ask for its fonts still has to show what it laid out.
+        if p.screen.halted && p.show_first() is .Some(is_busy) { return is_busy }
         p.loader.parser.resume()
         p.loader.waiting = dom.NONE
         p.loader.parsing = .Ready
@@ -260,13 +280,16 @@ fn Page.run_next_script(mut p: Page) -> bool {
     false
 }
 
-/// What there is to see comes before what doesn't hold up the document: begins the first frame. Answers whether there was something to do, or `None` if nothing
-/// has to wait for that.
+/// Begins the first frame with something to see. Answers whether there was something to do, or `None` if nothing has to wait for that.
 fn Page.show_first(mut p: Page) -> Option<bool> {
-    if p.screen.seen.dom != std.u64.MAX || !p.vm.exec.is_idle() || !p.has_words() || p.hidden || p.opening.kind == .Worker || p.holds_picture().is_some() { return .None }
+    // An early frame may have shown an empty body. Try again when the document has grown.
+    if p.timings.content || p.screen.seen.dom == p.dom.version || p.loader.tried_first && !p.screen.halted { return .None }
+    if !p.vm.exec.is_idle() || p.hidden || p.opening.kind == .Worker || p.holds_picture().is_some() || !p.has_words() { return .None }
     // While it waits for its fonts, and the document for another script, there is time for all of it.
-    if p.awaits_fonts() { return if p.loader.parsing == .Blocked { .None } else { .Some(false) } }
-    if p.may_show() { .Some(p.begin_frame(p.around.is_some())) } else { .None }
+    if p.awaits_fonts() { return if p.loader.parsing == .Blocked && !p.screen.halted { .None } else { .Some(false) } }
+    if !p.may_show() { return .None }
+    p.loader.tried_first = true
+    .Some(p.begin_frame(p.around.is_some()))
 }
 
 /// Whether there are words or a picture in the body. Where a script makes all of the page there is nothing yet.
@@ -277,6 +300,19 @@ priv fn Page.has_words(p: Page) -> bool {
         let letters: [u8] = p.dom.nodes[n.i].text
         if p.dom.kind(n) == .Text && letters.any({ c => c > ' ' }) || p.dom.is_picture(n) { return true }
         n = if p.dom.is_script(n) || p.dom.is_tag(n, .Style) || p.dom.is_tag(n, .Noscript) || p.dom.is_tag(n, .Template) { p.dom.after(n, body) } else { p.dom.following(n, body) }
+    }
+    false
+}
+
+/// Whether something stands in the body above `n` that may show, besides what `n` is in.
+fn Page.has_above(p: Page, n: dom.NodeId) -> bool {
+    let body = p.dom.body()
+    let at = p.dom.following(body, body)
+    while at.is_some() && at != n {
+        let is_silent = p.dom.nodes[at.i].tag is .Script | .Style | .Noscript | .Template | .Link | .Meta
+        let letters: [u8] = p.dom.nodes[at.i].text
+        if p.dom.is_element(at) && !is_silent && !p.dom.is_inside(n, at) || p.dom.kind(at) == .Text && letters.any({ c => c > ' ' }) { return true }
+        at = if is_silent { p.dom.after(at, body) } else { p.dom.following(at, body) }
     }
     false
 }
@@ -322,8 +358,41 @@ fn Page.tell_first(mut p: Page, n: dom.NodeId, type: str) {
     p.first.push_back(.Call { f: p.web.hooks[web.Hook.index(.Dispatch)], this: js.UNDEFINED, args: [target, name] })
 }
 
+/// A script that a builtin has put into the document and left to its caller, the script at work before, and what `react` has to do after it.
+struct Inserted {
+    node: dom.NodeId
+    outer: dom.NodeId
+    news: Vec<dom.NodeId> = []
+    again: Vec<dom.NodeId> = []
+}
+
+/// The next of them, now that the one before it ran, or `undefined`.
+pub fn Page.next_inserted(mut p: Page) -> js.Value fails { js.Throw } {
+    while !p.loader.inserted.is_empty() {
+        let last = p.loader.inserted.len() - 1
+        let n = std.mem.replace(mut p.loader.inserted[last].node, dom.NONE)
+        if n.is_some() {
+            let .Some(.Classic { script, url, line, terms }) = p.loader.sources.remove(n.i) else { continue }
+            p.script = n
+            return js.take_script(mut p, move script, url, line, terms)?
+        }
+        let Inserted { outer, news, again, .. } = p.loader.inserted.pop() ?? break
+        p.script = outer
+        news.append_move(std.mem.take(mut p.dom.news))
+        p.dom.news = move news
+        p.dom.again = move again
+        web.react(mut p, true)?
+        if !std.mem.replace(mut p.web.api.hands_on, false) { break }
+    }
+    js.UNDEFINED
+}
+
 /// Runs a script that another one put or wrote into the document, before that one goes on.
 priv fn Page.run_nested(mut p: Page, n: dom.NodeId) {
+    if p.loader.leaves {
+        p.loader.inserted.push(Inserted { node: n, outer: p.script })
+        return
+    }
     let .Some(.Classic { script, url, line, terms }) = p.loader.sources.remove(n.i) else { return }
     let outer = p.script
     p.script = n
@@ -393,7 +462,7 @@ fn Page.want_module(mut p: Page, address: str, kind: str, by: Option<dom.NodeId>
     let integrity = p.loader.map.hashes.get_cloned(address) ?? ""
     if by is .Some(n) && attr_of(p.dom, n, "integrity") is .Some(x) { integrity = x }
     p.loader.modules.insert(key.clone(), .Loading)
-    p.load(address, purpose, .Module(key.clone(), from.clone(), terms), Manner { mode: .Cors, credentials: own.credentials, holds: false, policy: own.policy }, integrity)
+    p.load(address, purpose, .Module(key.clone(), from.clone(), terms), Manner { mode: .Cors, credentials: own.credentials, holds: false, urgency: .Later, policy: own.policy }, integrity)
     key
 }
 

@@ -33,50 +33,65 @@ Both find the same. With `hemo` it takes about two thirds of the time, and the a
 
 ## What answers cost
 
-Measured on 26 December 2026 with `answers.mjs`: Hemoglobin b2775df6, Playwright MCP 0.0.88 with Chrome 159.0.8154.112, Node 24.22.3, on a rented server in Helsinki (Debian 13, 16 cores).
+On 28 December 2026 we ran `answers.mjs` with Hemoglobin 4fd53b322 and Playwright MCP 0.0.88 with Chrome 159.0.8154.112, without a window, on a rented server in Helsinki (Debian 13, 16 cores, Node 24.22.3). We counted the text the agent reads, in tokens (`o200k_base`, `gpt-tokenizer` 4.1.2). We counted the list of tools and their arguments separately, once.
 
-| Tokens | hemo 0.1.0 | Playwright 1.67.0-alpha-2026-12-17 | HTML | Words of the page: hemo | Playwright |
+| Tokens | `hemo mcp` | Playwright MCP | HTML | Words of the page: hemo | Playwright |
 |---|--:|--:|--:|--:|--:|
-| https://en.wikipedia.org/wiki/Coffee (1) | 10,449 | 141,496 | 472,773 | 33% | 100% |
-| https://news.ycombinator.com/ | 4,631 | 12,232 | 10,718 | 100% | 100% |
-| https://github.com/microsoft/playwright | 9,235 | 20,774 | 184,879 | 99% | 99% |
-| https://developer.mozilla.org/en-US/docs/Web/HTML/Reference/Elements/button (1) | 14,319 | 63,595 | 37,865 | 90% | 100% |
-| https://www.bbc.com/news | 4,604 | 13,426 | 117,121 | 94% | 100% |
-| https://www.theguardian.com/international (1) | 13,971 | 42,194 | 506,733 | 83% | 99% |
-| https://www.gov.uk/ | 2,255 | 5,851 | 30,459 | 100% | 100% |
-| https://www.python.org/ | 4,203 | 8,609 | 15,298 | 92% | 100% |
-| https://react.dev/learn | 4,753 | 11,588 | 93,250 | 97% | 100% |
-| https://pypi.org/project/requests/ | 3,874 | 8,666 | 100,607 | 100% | 100% |
-| https://www.w3.org/ | 1,738 | 3,547 | 13,798 | 100% | 100% |
-| https://www.nasa.gov/ | 2,525 | 6,697 | 131,441 | 100% | 100% |
-| https://www.apple.com/ | 3,828 | 10,285 | 141,053 | 88% | 98% |
-| https://arxiv.org/abs/1706.03762 | 2,696 | 5,325 | 14,763 | 100% | 100% |
-| https://www.booking.com/ | 14,401 | 39,005 | 413,152 | 65% | 100% |
-| https://www.openstreetmap.org/ | 686 | 1,901 | 14,969 | 100% | 100% |
-| https://www.mozilla.org/en-US/ | 2,807 | 7,022 | 34,674 | 80% | 100% |
-| https://www.who.int/ | 3,930 | 6,504 | 259,882 | 100% | 100% |
-| https://docs.python.org/3/library/json.html | 9,887 | 26,009 | 34,926 | 95% | 100% |
-| https://getbootstrap.com/ | 1,283 | 3,141 | 25,464 | 90% | 100% |
-| **All 20 pages** | **116,075** | **437,867** | **2,653,825** | **90%** | **100%** |
-| **Without those with (1), 17 pages** | **77,336** | **190,582** | **1,636,454** | **94%** | **100%** |
-| Click button "Tools", https://en.wikipedia.org/wiki/Coffee (2) | 509 | 84 + 142,388 | | | |
+| https://en.wikipedia.org/wiki/Coffee (1) | 10,442 | 141,600 | 472,774 | 33% | 100% |
+| https://news.ycombinator.com/ | 4,801 | 12,535 | 10,987 | 100% | 100% |
+| https://github.com/microsoft/playwright | 9,214 | 20,773 | 185,153 | 99% | 99% |
+| https://developer.mozilla.org/en-US/docs/Web/HTML/Reference/Elements/button (1) | 14,317 | 63,580 | 37,871 | 90% | 100% |
+| https://www.bbc.com/news | 5,738 | 14,876 | 116,602 | 94% | 100% |
+| https://www.theguardian.com/international (1) | 14,008 | 41,671 | 525,162 | 83% | 99% |
+| https://www.gov.uk/ | 2,249 | 5,851 | 30,446 | 100% | 100% |
+| https://www.python.org/ | 4,165 | 8,488 | 15,179 | 100% | 100% |
+| https://react.dev/learn | 4,748 | 11,588 | 93,250 | 97% | 100% |
+| https://pypi.org/project/requests/ | 3,868 | 8,666 | 100,607 | 100% | 100% |
+| https://www.w3.org/ | 1,732 | 3,548 | 13,832 | 100% | 100% |
+| https://www.nasa.gov/ | 2,670 | 7,187 | 137,153 | 95% | 100% |
+| https://www.apple.com/ | 3,828 | 10,288 | 140,875 | 91% | 98% |
+| https://arxiv.org/abs/1706.03762 | 2,682 | 5,325 | 14,763 | 100% | 100% |
+| https://www.booking.com/ | 10,255 | 33,434 | 395,695 | 58% | 100% |
+| https://www.openstreetmap.org/ | 686 | 1,901 | 14,970 | 100% | 100% |
+| https://www.mozilla.org/en-US/ | 2,795 | 7,012 | 34,664 | 80% | 100% |
+| https://www.who.int/ | 3,959 | 6,555 | 259,897 | 100% | 100% |
+| https://docs.python.org/3/library/json.html | 9,907 | 26,009 | 34,926 | 95% | 100% |
+| https://getbootstrap.com/ | 1,258 | 3,139 | 25,463 | 100% | 100% |
+| **All 20 pages** | **113,322** | **434,026** | **2,660,269** | **91%** | **100%** |
+| **Without those with (1), 17 pages** | **74,555** | **187,175** | **1,624,462** | **95%** | **100%** |
+| Click button "Tools", https://en.wikipedia.org/wiki/Coffee (2) | 509 | 84 + 142,492 | | | |
 | Click button "Code", https://github.com/microsoft/playwright | 156 | 720 | | | |
-| Click button "Switch color theme", https://developer.mozilla.org/en-US/docs/Web/HTML/Reference/Elements/button | 418 | 397 | | | |
+| Click button "Switch color theme", https://developer.mozilla.org/en-US/docs/Web/HTML/Reference/Elements/button | 404 | 397 | | | |
 | Click button "Show navigation menu", https://www.gov.uk/ (2) | 500 | 85 + 6,877 | | | |
-| Click tab "Release history. Focus will be moved to the release history panel.", https://pypi.org/project/requests/ (2) | 2,444 | 111 + 32,123 | | | |
+| Click tab "Release history. Focus will be moved to the release history panel.", https://pypi.org/project/requests/ (2) | 2,468 | 111 + 32,123 | | | |
 | Click button "Standards & groups", https://www.w3.org/ | 228 | 747 | | | |
-| Click button "Explore", https://www.nasa.gov/ (2) | 428 | 91 + 7,875 | | | |
+| Click button "Explore", https://www.nasa.gov/ (2) | 535 | 126 + 8,281 | | | |
 | Click tab "Code, Data, Media", https://arxiv.org/abs/1706.03762 (2) | 397 | 102 + 5,499 | | | |
-| Click button "Health topics", https://www.who.int/ | 158 | 695 | | | |
-| Click button "Toggle theme (auto)", https://getbootstrap.com/ | 47 | 313 | | | |
-| **All 10 clicks** | **5,285** | **3,345 + 194,762** | | | |
-| The tools, once | 703 | 4,722 | | | |
+| Click button "Health topics", https://www.who.int/ | 178 | 695 | | | |
+| Click button "Toggle theme (auto)", https://getbootstrap.com/ | 43 | 313 | | | |
+| **All 10 clicks** | **5,418** | **3,380 + 195,272** | | | |
+| The tools, once | 1,094 | 4,722 | | | |
 
-1. hemo stopped after 600 lines or 50,000 bytes, and said so.
-2. Playwright MCP left out what changed. The second number is the snapshot that has it.
+1. `hemo` stopped after 600 lines or 50,000 bytes and said so. These are the same three pages as on 26 December. The 17 in the README are the rest.
+2. Playwright MCP did not include the changes in the answer to the click. The second number is the snapshot we asked for then.
 
-- The pages are the first 20 of a list of 36, written down before anything was measured, that let both browsers in from this server. Before the 20th, npm, IMDb and DuckDuckGo turned only Chrome away, IKEA turned both away, and Stack Overflow checked both for some seconds, which `hemo` didn't wait for.
-- Both have their default settings, but for `--headless`, and `--no-sandbox` for root. Playwright's snapshot is taken three seconds after the page opened. `hemo` answers by itself once a page is at rest, after 5 seconds at most.
-- "Words of the page" are the different words that a person can read there in Chrome, and how many of them the answer has. `hemo` leaves some out: what comes after its limit, the end of long names and texts of pictures, and of a list of choices all but the chosen one. `snapshot` with a part of the page shows more of it.
-- The numbers are for whoever wants to read the whole page. Playwright MCP also has `browser_find`, and `hemo` takes a part of the page for `snapshot`: both give less.
-- Websites change, and some show each visitor something else. Two runs in a row differed by less than one per cent.
+- We kept the 20 pages chosen on 26 December. We had written down 36 before measuring anything and taken the first 20 that let both browsers in from this server. In that first test npm, IMDb and DuckDuckGo turned only Chrome away, IKEA turned both away, and Stack Overflow checked both for some seconds, which `hemo` didn't wait for.
+- For a first look we sent `open` and `browser_navigate` together. `hemo` waits for the page to settle and answers with the page. Playwright MCP gives the name of a file. We counted that answer and a `browser_snapshot` three seconds after both answered. HTML is the page in Chrome then, not the file from the server. Websites change, so the numbers will too.
+- We counted the different words in Chrome's visible text, and how many were in each answer. A word here is two or more letters or digits together, regardless of case. Each page counts equally. We round to whole percentages, so 100% can still miss a few words.
+- Playwright MCP tells more of a long page. On Wikipedia's Coffee page, `hemo` stopped in the section on pests with 897 lines to go. It had 1,396 of Chrome's 4,293 words. On Booking.com it didn't reach the limit. The site showed different places: “Popular with travelers from Finland” here, “Explore United States” in Chrome. Only 401 of Chrome's 693 words were in both. The count measures that difference too.
+- The first replies to ten clicks together cost less with Playwright MCP. For five clicks they named a file instead of showing the changes. On MDN even the answer with the new menu was shorter. If you want just one part of a page, `browser_find` in Playwright MCP and `snapshot` with a target in `hemo` can both give much shorter answers.
+
+## A whole job in Vikunja
+
+Sign in, create three tasks with due dates and labels, rename one, move one to another project, delete the third, check both lists, request an export and download the ZIP. Each agent had a private copy of Vikunja 2.9.1 with the projects and labels already there. Only the text of the browser was allowed, no scripts or pictures.
+
+| Three runs, 28 December 2026 | `hemo mcp` | Playwright MCP |
+|---|--:|--:|
+| Jobs finished correctly | 3 of 3 | 3 of 3 |
+| Calls | 21 | 76 |
+| Commands in those calls | 43 | 76 |
+| Tokens in the answers | 8,171 | 24,893 |
+
+We ran three pairs of fresh agents, one pair at a time: Hemoglobin 0c23d4f0e and Playwright MCP 0.0.88 with Chrome for Testing 159.0.8154.112 and Node 22.24.0. For calls, commands and tokens we took the middle of three for each number. One `do` call can hold several commands. We counted the text of all replies from opening the page to the last call, not the list of tools or files the replies link to.
+
+One more pair with Hemoglobin 4fd53b322, not in the table: 21 and 73 calls, 8,135 and 22,807 tokens. All eight finished. We checked the saved tasks and every ZIP: the two tasks kept their dates and labels, in the right projects. One job and a few agents say little about other jobs.

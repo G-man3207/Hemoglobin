@@ -1,0 +1,7 @@
+# install.ps1 as it will be (install.txt beside this): installs the newest release, once as usual, and where there is Smart App Control once with that on: what does it say, and what is left behind?
+$ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null; $to = "$env:LOCALAPPDATA\Programs\Hemoglobin"
+Get-Process WWAHost, CloudExperienceHost*, UserOOBEBroker -ErrorAction SilentlyContinue | Stop-Process -Force
+function go($what) { "--- $what"; $t = Get-Date; try { iex (Get-Content .github\probe\install.txt -Raw) } catch { "  IT SAYS: $($_.Exception.Message)" }; "  after $([int]((Get-Date) - $t).TotalSeconds) s, there: $((Get-ChildItem $to -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Name) $($_.Length)" }) -join ', ')"; if (Test-Path "$to\hemo.exe") { "  $(& "$to\hemo.exe" --version)" } }
+$ErrorActionPreference = 'Stop'; go 'as usual'; go 'the same line again'; $ErrorActionPreference = 'Continue'
+if (Get-Command citool.exe -ErrorAction SilentlyContinue) { $ci = 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy'; Remove-Item $to -Recurse -Force -ErrorAction SilentlyContinue; Set-ItemProperty $ci VerifiedAndReputablePolicyState 1 -Type DWord; $null = & citool.exe -r -json 2>&1; Start-Sleep 5; go "with Smart App Control $((Get-MpComputerStatus).SmartAppControlState)"; Set-ItemProperty $ci VerifiedAndReputablePolicyState 0 -Type DWord; $null = & citool.exe -r -json 2>&1 }
+exit 0

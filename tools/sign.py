@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
-"""Signs a draft release: checks where the six files come from, writes SHA256SUMS and its Ed25519 signature, and uploads both.
+"""Signs a draft release: checks where the seven files come from, writes SHA256SUMS and its Ed25519 signature, and uploads both.
 
     tools/sign.py VERSION FOLDER KEY_FILE
 
-FOLDER holds the six files of the draft release:
+FOLDER holds the seven files of the draft release:
     hemoglobin-linux-x86_64.tar.gz, hemoglobin-linux-aarch64.tar.gz,
     Hemoglobin-x86_64.AppImage, Hemoglobin-aarch64.AppImage,
-    hemoglobin-windows-x86_64.zip, Hemoglobin-macos-arm64.zip
+    hemoglobin-windows-x86_64.zip, hemoglobin-windows-aarch64.zip, Hemoglobin-macos-arm64.zip
 
 KEY_FILE is an Ed25519 private key in PEM form, kept outside of the repository (openssl genpkey -algorithm ED25519 -out KEY_FILE).
 Its public half goes into RELEASE_KEYS in browser/newer.blood, as 64 lowercase hex digits:
     openssl pkey -in KEY_FILE -pubout -outform DER | tail -c 32 | od -An -tx1 | tr -d ' \\n'
 browser/newer.blood pins two public keys: the one in use and one in reserve, so a release signed with either is accepted.
 
-SHA256SUMS starts with `# version VERSION`, then one `<sha256>  <name>` line for each of the six files. SHA256SUMS.sig is the
+SHA256SUMS starts with `# version VERSION`, then one `<sha256>  <name>` line for each of the seven files. SHA256SUMS.sig is the
 64 raw bytes of the Ed25519 signature over the exact bytes of SHA256SUMS.
 """
 import hashlib
@@ -29,6 +29,7 @@ FILES = (
     'Hemoglobin-x86_64.AppImage',
     'Hemoglobin-aarch64.AppImage',
     'hemoglobin-windows-x86_64.zip',
+    'hemoglobin-windows-aarch64.zip',
     'Hemoglobin-macos-arm64.zip',
 )
 

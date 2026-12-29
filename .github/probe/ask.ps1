@@ -1,12 +1,27 @@
-# Where does Edge have Roboto from, which lies in no folder of fonts? Which fonts do ours, Edge, Chrome and Firefox find by name, and what do GDI and DirectWrite know?
-mkdir out -Force | Out-Null; $log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding utf8; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2; $zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe
-"$((Get-CimInstance Win32_OperatingSystem).Caption)"; Add-Type -AssemblyName System.Drawing, PresentationCore, WindowsBase
-"GDI: $(((New-Object System.Drawing.Text.InstalledFontCollection).Families | Where-Object Name -match 'Roboto|Noto|Lato|Open Sans|Inter|Aptos' | ForEach-Object Name) -join ', ')"; "WPF: $(([System.Windows.Media.Fonts]::SystemFontFamilies | Where-Object { $_.Source -match 'Roboto|Noto|Lato|Open Sans|Inter|Aptos' } | ForEach-Object Source) -join ', ')"
-"in the registry: $((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts').PSObject.Properties | Where-Object { $_.Name -match 'Roboto|Noto|Lato|Open Sans|Aptos' } | ForEach-Object { "$($_.Name)=$($_.Value)" })"
-$all = [ordered]@{ ours = @('.\hemo.exe'); edge = @("${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe", "--user-data-dir=$PWD\p-edge", '--no-first-run', '--no-default-browser-check'); chrome = @("$env:ProgramFiles\Google\Chrome\Application\chrome.exe", "--user-data-dir=$PWD\p-chrome", '--no-first-run', '--no-default-browser-check'); firefox = @("$env:ProgramFiles\Mozilla Firefox\firefox.exe", '-profile', "$PWD\p-firefox", '-no-remote'); edge2 = @("${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe", "--user-data-dir=$PWD\p-edge2", '--no-first-run', '--no-default-browser-check') }
-mkdir p-firefox -Force | Out-Null
-foreach ($who in $all.Keys) { $exe, $more = $all[$who]; if (-not (Test-Path $exe)) { "$who isn't here"; continue }; Start-Process $exe (@($more) + "http://127.0.0.1:8765/roboto.html?who=$who" | Where-Object { $_ }); foreach ($i in 1..30) { Start-Sleep 1; if (Get-Content $log | Where-Object { $_ -match "^### ${who}:" }) { break } }; Get-Process hemo, msedge, chrome, firefox -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 }
-Get-Content $log | Where-Object { $_ -match '^### ' }
-"files of fonts outside of Windows\Fonts that Edge could have: $((Get-ChildItem "${env:ProgramFiles(x86)}\Microsoft\Edge", "$PWD\p-edge", "$env:LOCALAPPDATA\Microsoft", "$env:ProgramData\Microsoft" -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in '.ttf', '.otf', '.ttc', '.woff2', '.woff' } | ForEach-Object { "$($_.FullName) $([int]($_.Length / 1000))" }) -join '; ')"
-foreach ($d in "${env:ProgramFiles(x86)}\Microsoft\Edge\Application", "$PWD\p-edge") { foreach ($f in Get-ChildItem $d -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 50000 -and $_.Length -lt 400MB }) { try { $t = [Text.Encoding]::BigEndianUnicode.GetString([IO.File]::ReadAllBytes($f.FullName)); if ($t.Contains('Roboto')) { "Roboto is in $($f.FullName) $($f.Length)" } } catch { } } }
+# Where the milliseconds go between a key (a click, a turn of the wheel) and the changed pixels: every hop from thread to thread, by the switches of threads that xperf notes, for the build in old/ (one), in next/ (two) and Edge.
+$env:ONLY = 'x 1920x1080@280 key,wheel'
+# ONLY='x 1920x1080@280 key,wheel': the screens, which pretend (Windows 2022), and what is done. felt.c does it and says when it was seen; hops.py puts the hops of all times over each other.
+$s = Get-Content .github\probe\roll.ps1 -Raw; $rates = (($env:ONLY -split ' ')[1] -split ',' | ForEach-Object { "<g_refresh_rate>$(($_ -split '@')[1])</g_refresh_rate>" } | Sort-Object -Unique) -join ''
+$s = $s.Replace('Set-Content C:\Virtual', '$xml = $xml.Replace("</global>", "$rates</global>"); Set-Content C:\Virtual'); Invoke-Expression $s.Substring(0, $s.IndexOf('foreach ($size in $sizes) {'))
+$whats = "$(($env:ONLY -split ' ')[2])"; $whats = if ($whats) { $whats -split ',' } else { 'key', 'wheel' }; $sizes = ($env:ONLY -split ' ')[1] -split ','
+$vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && cl /nologo /O2 .\.github\probe\felt.c /Fefelt.exe" | Select-String 'error|warning'
+$log = "$PWD\out\felt.txt"; '' | Set-Content $log; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2; (Get-Process -Id $PID).PriorityClass = 'High'
+$xperf = 'C:\Program Files (x86)\Windows Kits\10\Windows Performance Toolkit\xperf.exe'; $places = @{ key = 40, 100, 160; click = 40, 700, 160; wheel = 20, 500, 600 }
+foreach ($size in $sizes) {
+  $part, $rate = $size -split '@'; $wide, $high = $part -split 'x' | ForEach-Object { [int]$_ }; if ($rate -and -not $has_one) { $has_one = $true; pretended }; "=== $size`: $([Roll]::Put([Roll]::First(), 0, 0, $wide, $high, [int]$rate, $false)), now $([Roll]::Devices())"; Start-Sleep 3
+  foreach ($x in 'one', 'two', 'Edge') { $page = 'http://127.0.0.1:8765/felt.html'
+    if ($x -eq 'Edge') { Start-Process 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' "--user-data-dir=$env:TEMP\felt-edge", '--no-first-run', '--no-default-browser-check', '--start-maximized', $page; Start-Sleep 9; $w = [Roll]::Find('Chrome_WidgetWin_1'); $program = 'msedge.exe' }
+    else { if (-not (Test-Path ".\$x\hemo.exe")) { continue }; $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\felt-$(Get-Random)"; mkdir $env:LOCALAPPDATA | Out-Null; Start-Process ".\$x\hemo.exe" $page; $env:LOCALAPPDATA = $was; Start-Sleep 6; [Hands]::Restore(); $w = [Roll]::Find('Hemoglobin'); $program = 'hemo.exe' }
+    $null = [Roll]::ShowWindow($w, 3); Start-Sleep 3; [Hands]::Shot("$PWD\out\$x-$rate.png")
+    foreach ($what in $whats) { $n, $px, $py = $places[$what]
+      "$x, without a trace: $(& .\felt.exe $what $n $px $py)"
+      & $xperf -on PROC_THREAD+LOADER+CSWITCH+DISPATCHER -BufferSize 1024 -MinBuffers 64 -MaxBuffers 640 -f "$env:TEMP\k.etl" 2>&1 | Out-Null
+      "$x, with one:        $(& .\felt.exe $what $n $px $py "$env:TEMP\each.txt")"
+      $roles = @{}; foreach ($p in Get-CimInstance Win32_Process -Filter "Name='$program' OR Name='dwm.exe' OR Name='csrss.exe'") { $roles["$($p.ProcessId)"] = if ($p.Name -ne $program) { $p.Name -replace '\.exe' } elseif ($p.CommandLine -match '--type=([a-z-]+)') { $Matches[1] } elseif ($p.CommandLine -match '--(page|user32)') { $Matches[1] } else { 'browser' } }
+      & $xperf -d "$env:TEMP\h.etl" 2>&1 | Out-Null; $roles.GetEnumerator() | ForEach-Object { "$($_.Key) $($_.Value)" } | Set-Content "out\$x-$what.roles" -Encoding ascii
+      & $xperf -i "$env:TEMP\h.etl" -o "$env:TEMP\h.csv" -a dumper 2>&1 | Select-Object -Last 1
+      python .github\probe\hops.py "$env:TEMP\h.csv" "out\$x-$what.roles" "$env:TEMP\each.txt" "out\$x-$what-$rate.hops"; Remove-Item "$env:TEMP\*.etl", "$env:TEMP\h.csv" -ErrorAction SilentlyContinue }
+    Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 }
+}
 Stop-Process $server -Force; exit 0

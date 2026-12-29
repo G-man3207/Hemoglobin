@@ -31,15 +31,17 @@ priv struct History {
     ends: (dom.NodeId, dom.NodeId)
 }
 
-/// What belongs to one step of undoing with what comes right after it: letters with other letters, what is erased with more of
-/// that and with the letters that come in its place, and text that is dragged away with where it is dropped.
+/// What belongs to one step of undoing with what comes right after it: letters and what Delete takes with whatever was typed or erased, what Backspace
+/// takes only with more of that, whole words that are erased with what follows, and text that is dragged away with where it is dropped.
 @derive(Copy, Eq)
-priv enum Run { Alone, Typed, Erased, Taken, Dropped }
+priv enum Run { Alone, Typed, Erased, ErasedAhead, ErasedWord, Taken, Dropped }
 
 /// Which of these a step of editing is that brings so much text.
 priv fn run_of(type: str, len: u64) -> Run {
-    if type is "deleteContentBackward" | "deleteContentForward" { return .Erased }
+    if type == "deleteContentBackward" { return .Erased }
+    if type == "deleteContentForward" { return .ErasedAhead }
     if type == "deleteByDrag" { return .Taken }
+    if type.starts_with("delete") && type != "deleteByCut" { return .ErasedWord }
     if type is "insertFromDrop" | "dropHTML" { return .Dropped }
     if type is "insertText" | "insertLineBreak" | "insertParagraph" && len < 9 { .Typed } else { .Alone }
 }
@@ -48,7 +50,9 @@ priv struct Step {
     text: str
     from: u32
     to: u32
-    /// The same right after the change that led here. The two above are from before the next one.
+    /// The caret stands at the start of that.
+    back: bool = false
+    /// The same right after the change that led here. The ones above are from before the next one.
     end: (u32, u32)
     /// For an editing host, a fragment with copies of what is inside.
     copy: dom.NodeId
@@ -328,7 +332,7 @@ priv fn edit_help(mut p: page.Page, f: EditHelper, a: js.Args) -> js.Value fails
                 }
                 if field.is_some() || focus.is_some() && p.dom.is_text_field(focus) { return js.NULL }
             }
-            if focus.is_some() && p.dom.is_text_field(focus) { return wrap(mut p, focus) }
+            if focused_field(p).is_some() { return wrap(mut p, focus) }
             // As in Chrome, nothing can be done to what begins outside of an editor or in what can't be changed there.
             let host = if selected(p) is .Some(s) { editing_host(p, s.from.node) } else if focus.is_some() { editing_host(p, focus) } else { dom.NONE }
             if host.is_some() { wrap(mut p, host) } else { js.NULL }
@@ -358,8 +362,8 @@ priv fn edit_help(mut p: page.Page, f: EditHelper, a: js.Args) -> js.Value fails
         }
         .SelectionTarget => {
             let focus = p.dom.focus
-            if focus.is_some() && (p.dom.is_text_field(focus) || is_editable(p, focus)) { return wrap(mut p, focus) }
             let at = if selected(p) is .Some(s) { s.from.node } else { focus }
+            if focused_field(p).is_some() || focus.is_some() && is_editable(p, focus) && p.dom.is_inside(at, focus) { return wrap(mut p, focus) }
             if at.is_some() && !p.dom.is_element(at) { at = p.dom.parent_element(at) }
             if at.is_none() { at = p.dom.body() }
             wrap(mut p, if at.is_some() { at } else { p.dom.html() })
@@ -526,11 +530,20 @@ priv fn field_range(p: page.Page, n: dom.NodeId, text: str) -> (u64, u64) {
     (dom.byte_of(text, c.from), dom.byte_of(text, c.to))
 }
 
+/// What was selected on the page isn't any more, now that the caret is in a field. The page hears that from the field.
+priv fn select_into(mut p: page.Page, field: dom.NodeId) {
+    let at = dom.Point { node: p.dom.nodes[field.i].parent, at: p.dom.index_of(field) }
+    p.web.chosen.told = .Some((at, at))
+    select_span(mut p, at, at)
+    p.dom.selected_field = field
+}
+
 /// Selects text in a field, in UTF-16 units, and tells listeners.
 priv fn select_field(mut p: page.Page, n: dom.NodeId, from: u32, to: u32, backward: bool) {
     let c = p.dom.control(n)
     let was = (p.dom.controls[c].from, p.dom.controls[c].to)
     select_text(mut p.dom, n, from, to, backward)
+    if n == p.dom.focus && n != p.dom.selected_field { select_into(mut p, n) }
     p.dom.touch(n, .Own)
     let now = (p.dom.controls[c].from, p.dom.controls[c].to)
     if was == now { return }
@@ -555,9 +568,9 @@ priv fn edit_field(mut p: page.Page, n: dom.NodeId, type: str, data: str) -> boo
     } else if type == "insertLineBreak" || type == "insertParagraph" {
         if !p.dom.is_tag(n, .Textarea) { return false }
         with = "\n"
-    } else if type is "insertText" | "insertFromPaste" | "insertFromDrop" | "insertReplacementText" {
+    } else if type is "insertText" | "insertFromPaste" | "insertFromDrop" | "insertReplacementText" | "insertTranspose" {
         with = fitting(p.dom, n, data, dom.units(text) - dom.units(text[from..to]))
-        if p.dom.is_tag(n, .Input) && p.dom.input_type(n) == .Number && !signs_fit("${text[..from]}$with${text[to..]}") { return false }
+        if p.dom.is_tag(n, .Input) && p.dom.input_type(n) == .Number && !signs_fit(text[..from], with, text[to..]) { return false }
     } else { return false }
     if from == to && with == "" { return false }
     remember(mut p, n, run_of(type, with.len()))
@@ -734,7 +747,11 @@ priv fn fitting(d: dom.Dom, n: dom.NodeId, data: str, used: u32) -> str {
     if !d.is_tag(n, .Textarea) { out = out.replace("\n", " ") }
     if d.is_tag(n, .Input) && d.input_type(n) == .Number {
         let (some, all) = ("", if d.comma { "0123456789+-.,eE" } else { "0123456789+-.eE" })
-        for c in out.replace("\u{2212}", "-").chars() { if all.contains(std.text.from_scalar(c)) { some.push(std.text.from_scalar(c)) } }
+        for c in out.replace("\u{2212}", "-").chars() {
+            // Japanese keyboards write wide ones.
+            let x = std.text.from_scalar(if c >= 0xFF0B && c <= 0xFF19 { c - 0xFEE0 } else { c })
+            if all.contains(x) { some.push(x) }
+        }
         out = some
         // `1.234,50` and `1,234.50`: what stands more than once or in front of the other sign is between thousands.
         if d.comma { for (sign, other) in [(".", ","), (",", ".")] { if out.split(sign).len() > 2 || (out.rfind(sign) ?? 0) < (out.rfind(other) ?? 0) { out = out.replace(sign, "") } } }
@@ -750,13 +767,22 @@ priv fn fitting(d: dom.Dom, n: dom.NodeId, data: str, used: u32) -> str {
     some
 }
 
-/// Whether the signs in a number stand where they can: one for the decimals at most and, with an exponent, the others in front of it or of that.
-priv fn signs_fit(text: str) -> bool {
-    let b: [u8] = text
-    if text.replace(",", ".").split(".").len() > 2 { return false }
-    if !text.contains("e") && !text.contains("E") { return true }
-    for i in 0..b.len() {
-        if b[i] is '+' | '-' && (if i == 0 { b[i] == '+' } else { !(b[i - 1] is 'e' | 'E') }) { return false }
+/// Whether `with` can stand between two parts of a number, as in Chrome: nothing but an exponent comes before the sign in front, there is one sign for
+/// the decimals and one exponent behind that, and with an exponent other signs stand at the start and right behind it.
+priv fn signs_fit(left: str, with: str, right: str) -> bool {
+    let (before, after) = (left.replace(",", ".").lower(), right.replace(",", ".").lower())
+    let is_before_sign = after.starts_with("-") || after.starts_with("+")
+    for c in with.replace(",", ".").lower().chars() {
+        let x = std.text.from_scalar(c)
+        let has_exponent = before.contains("e") || after.contains("e")
+        let fits = match x {
+            "e" => !has_exponent && !after.contains(".")
+            "." => !is_before_sign && !before.contains(".") && !after.contains(".") && !before.contains("e")
+            "-" | "+" => !is_before_sign && (!has_exponent || before.ends_with("e") || before == "" && x == "-")
+            _ => !is_before_sign
+        }
+        if !fits { return false }
+        before.push(x)
     }
     true
 }
@@ -905,6 +931,8 @@ priv fn move_in_field(mut p: page.Page, n: dom.NodeId, by: str, back: bool, exte
     }
     let at = if backward { from } else { to }
     let next = step_in_text(text, at, by, back, p.view.windows) ?? field_line(mut p, n, text, at, by, back)
+    // Where no page follows, what is selected stays.
+    if by == "page" && next == at { return }
     if by != "character" || next != at { stop_typing(mut p, n) }
     let goal: Option<f32> = if by is "line" | "page" | "paragraph" { p.web.input.goal } else { .None }
     let units = dom.unit_of(text, next)
@@ -957,7 +985,7 @@ priv fn field_line(mut p: page.Page, n: dom.NodeId, text: str, at: u64, by: str,
 /// A move starts a new run even if the caret comes back to the same place.
 priv fn stop_typing(mut p: page.Page, n: dom.NodeId) {
     let h = p.web.input.undo.remove(n.i) ?? return
-    if h.typing is .Typed | .Erased { h.typing = .Alone }
+    if !(h.typing is .Taken | .Dropped) { h.typing = .Alone }
     p.web.input.undo.insert(n.i, move h)
 }
 
@@ -966,7 +994,7 @@ priv fn state_now(mut p: page.Page, n: dom.NodeId) -> Step {
     if p.dom.is_text_field(n) {
         let c = p.dom.control(n)
         let text = p.dom.typed_value(n)
-        return Step { size: text.len(), text, from: p.dom.controls[c].from, to: p.dom.controls[c].to, end: (p.dom.controls[c].from, p.dom.controls[c].to), copy: dom.NONE }
+        return Step { size: text.len(), text, from: p.dom.controls[c].from, to: p.dom.controls[c].to, back: p.dom.controls[c].backward, end: (p.dom.controls[c].from, p.dom.controls[c].to), copy: dom.NONE }
     }
     let flat = flatten(p, n)
     let (from, to) = host_range(p, n, flat)
@@ -979,7 +1007,7 @@ priv fn state_now(mut p: page.Page, n: dom.NodeId) -> Step {
     }
     // `undo_copies` keeps this tree until the step or the editor goes.
     p.vm.debt += size
-    Step { text: flat.text, from: from.to_u32(), to: to.to_u32(), end: (from.to_u32(), to.to_u32()), copy, size }
+    Step { text: flat.text, from: from.to_u32(), to: to.to_u32(), back: from != to && p.web.chosen.backward, end: (from.to_u32(), to.to_u32()), copy, size }
 }
 
 /// Called before a change: the state now is one to come back to, unless this goes on with the same typing.
@@ -990,8 +1018,12 @@ priv fn remember(mut p: page.Page, n: dom.NodeId, run: Run) {
     let is_same = h.at < h.steps.len() && h.steps[h.at].text == now.text && (now.copy.is_none() || p.dom.is_equal(h.steps[h.at].copy, now.copy))
     if is_same {
         h.steps.truncate(h.at + 1)
-        let goes_on = if run == .Dropped { h.typing == .Taken } else {
-            run is .Typed | .Erased && h.typing is .Typed | .Erased && !(run == .Erased && h.typing == .Typed) && h.steps[h.at].from == now.from && now.from == now.to
+        let is_near = h.steps[h.at].from == now.from && now.from == now.to
+        let goes_on = match run {
+            .Dropped => h.typing == .Taken
+            .Typed | .ErasedAhead => is_near && h.typing is .Typed | .Erased | .ErasedAhead | .ErasedWord
+            .Erased => is_near && h.typing is .Erased | .ErasedWord
+            _ => false
         }
         if goes_on && h.steps.len() > 1 {
             // The state after the last letter gives way to the one after this letter.
@@ -1000,6 +1032,7 @@ priv fn remember(mut p: page.Page, n: dom.NodeId, run: Run) {
         } else {
             h.steps[h.at].from = now.from
             h.steps[h.at].to = now.to
+            h.steps[h.at].back = now.back
         }
     } else {
         // Someone else changed the text in between.
@@ -1072,14 +1105,16 @@ priv fn go_back(mut p: page.Page, n: dom.NodeId, again: bool) -> bool {
         if again {
             s.from = s.end.0
             s.to = s.end.1
+            s.back = false
         }
         if s.copy.is_none() {
             p.dom.set_value(n, s.text, true)
-            select_field(mut p, n, s.from, s.to, false)
+            select_field(mut p, n, s.from, s.to, s.back)
         } else {
             p.dom.replace(n, dom.NONE, p.dom.clone_node(s.copy, true, dom.DOCUMENT))
             let flat = flatten(p, n)
-            select_span(mut p, point_in(flat, p.dom, s.from.to_u64()), point_in(flat, p.dom, s.to.to_u64()))
+            let (from, to) = (point_in(flat, p.dom, s.from.to_u64()), point_in(flat, p.dom, s.to.to_u64()))
+            if s.back { select_span(mut p, to, from) } else { select_span(mut p, from, to) }
         }
         h.ends = (p.dom.nodes[n.i].first, p.dom.nodes[n.i].last)
         done = true
@@ -1212,8 +1247,13 @@ priv fn closest_apart(p: page.Page, all: [Spot], root: dom.NodeId, x: f32, y: f3
     best.map({ move b => b.1 })
 }
 
-/// The field that has the focus and its text, if that is where the selection is.
-priv fn focused_field(p: page.Page) -> dom.NodeId { if p.dom.focus.is_some() && p.dom.is_text_field(p.dom.focus) { p.dom.focus } else { dom.NONE } }
+priv fn field_with_focus(p: page.Page) -> dom.NodeId { if p.dom.focus.is_some() && p.dom.is_text_field(p.dom.focus) { p.dom.focus } else { dom.NONE } }
+
+/// The same, if that is where the selection is: a script can have selected something on the page since.
+priv fn focused_field(p: page.Page) -> dom.NodeId {
+    let n = field_with_focus(p)
+    if n != p.dom.selected_field && selected(p) is .Some(s) && s.from != s.to { dom.NONE } else { n }
+}
 
 /// The buttons of an editor, and what can't be selected, leave alone what is.
 priv fn can_select(p: page.Page, n: dom.NodeId) -> bool { is_selectable(p, n) && !chain(p.dom, n).any({ x => p.dom.nodes[x.i].tag is .Button | .Select | .Input }) }
@@ -1242,11 +1282,15 @@ fn take_word(mut p: page.Page, n: dom.NodeId, x: f32, y: f32) {
 }
 
 priv fn pick(mut p: page.Page, x: f32, y: f32, by: Unit, extend: bool) {
-    let field = focused_field(p)
+    let field = field_with_focus(p)
     p.web.input.goal = .None
     let empty = field.is_some() && p.dom.typed_value(field) == ""
     let at = if empty { dom.Point { node: field, at: 0 } } else { place_at(mut p, field, x, y) ?? return }
     if field.is_none() && !extend && by == .Character && clicked_beside(mut p, at, x, y) is .Some(place) { at = place }
+    // At the end of a line the word in front counts, and not the space there that nobody sees.
+    if field.is_none() && by == .Word && p.dom.is_text(at.node) && line_end(mut p, block_around(p, at.node), at, false) == .Some(at) && next_in_line(p, at, true) is .Letter(n, from, _) {
+        at = dom.Point { node: n, at: dom.unit_of(p.dom.nodes[n.i].text, from.to_u64()) }
+    }
     let (from, to) = unit_around(p, at, by)
     // As in Chrome two clicks on a name in an editor take nothing of the text right beside it.
     if by == .Word && field.is_none() {

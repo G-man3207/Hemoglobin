@@ -37,6 +37,27 @@ priv fn poke_view(mut buffers: Pool<Buffer>, v: View, i: u64, x: f64) -> bool {
     true
 }
 
+/// `peek_view` for bytes that other threads have, too. It looks for the view itself: handed over that would have to be in memory, and arrays of one's own would be read half as fast.
+@inline(never)
+fn Commons.peek(c: Commons, objs: Vec<ObjCell>, buffers: Pool<Buffer>, x: u32, i: u64) -> Value {
+    let .View(v) = objs[x].kind else { return EMPTY }
+    let .Some(own) = buffers.cells[v.data].common else { return EMPTY }
+    let (at, size) = (v.offset.to_u64() + (i << v.kind.shift()), 1u64 << v.kind.shift())
+    if v.kind == .Data || v.len != REST && i >= v.len.to_u64() || at + size > own.size || v.kind.is_big() { return EMPTY }
+    Value.num(number_of(v.kind, load_common(c.words, own.pieces, own.from + at, size)))
+}
+
+/// `poke_view` for those.
+@inline(never)
+fn Commons.poke(c: Commons, objs: Vec<ObjCell>, buffers: Pool<Buffer>, o: u32, i: u64, x: f64) -> bool {
+    let .View(v) = objs[o].kind else { return false }
+    let .Some(own) = buffers.cells[v.data].common else { return false }
+    let (at, size) = (v.offset.to_u64() + (i << v.kind.shift()), 1u64 << v.kind.shift())
+    if v.kind == .Data || v.len != REST && i >= v.len.to_u64() || at + size > own.size || v.kind.is_big() { return false }
+    store_common(c.words, own.pieces, own.from + at, size, bits_of(v.kind, x))
+    true
+}
+
 /// How many elements a typed array shows now. 0 for anything else.
 pub fn Vm.view_length(vm: Vm, o: Object) -> u64 {
     if vm.objs[o.id].kind is .View(v) && v.kind != .Data { vm.view_room(v) ?? 0 } else { 0 }
@@ -59,6 +80,8 @@ pub fn view_set(mut p: page.Page, o: Object, i: u64, x: Value) fails { Throw } {
 /// Writes the numbers that `items` begins with to the elements from `at` on, all at once since no script can see that. Answers how many.
 priv fn Vm.view_fill(mut vm: Vm, v: View, at: u64, items: [Value]) -> u64 {
     if v.kind.is_big() { return 0 }
+    // What other threads have, too, is written one by one by whoever asked.
+    if vm.buffers.cells[v.data].common.is_some() { return 0 }
     let n = std.num.min(items.len, (vm.view_room(v) ?? 0).saturating_sub(at))
     write_numbers(mut vm.buffers.cells[v.data].bytes, v.offset.to_u64() + (at << v.kind.shift()), v.kind, items[..n])
 }
@@ -224,8 +247,8 @@ priv fn typed_on_buffer(mut p: page.Page, kind: ViewKind, buffer: Object, start:
     if offset % size != 0 { fail range_error(mut p, "start offset of ${kind.class().title()} should be a multiple of $size") }
     let len = to_index(mut p, length, "Invalid typed array length: ${value_text(mut p, length)}")?
     if p.vm.buffers.cells[id].detached { fail detached(mut p, "Construct") }
-    let n = p.vm.buffers.cells[id].bytes.len()
-    let is_fixed = p.vm.buffers.cells[id].max == FIXED_LENGTH
+    let n = p.vm.length_of(buffer, id)
+    let is_fixed = p.vm.buffer_fixed(buffer, id)
     if length.is_undefined() {
         if is_fixed && n % size != 0 { fail range_error(mut p, "byte length of ${kind.class().title()} should be a multiple of $size") }
         if offset > n { fail range_error(mut p, "Start offset $offset is outside the bounds of the buffer") }
@@ -261,7 +284,11 @@ priv fn Vm.copy_elements(mut vm: Vm, to: View, at: u64, from: View, start: u64, 
         return
     }
     // A copy, because the two may be one buffer.
-    let bytes = vm.buffers.cells[from.data].bytes.slice(source, source + (count << from.kind.shift()))
+    let bytes = vm.bytes_from(from.data, source, source + (count << from.kind.shift()))
+    if vm.buffers.cells[to.data].common.is_some() {
+        for i in 0..count { vm.write_element(to.data, into + (i << to.kind.shift()), to.kind, Value.num(read_number(bytes, i << from.kind.shift(), from.kind))) }
+        return
+    }
     for i in 0..count {
         write_number(mut vm.buffers.cells[to.data].bytes, into + (i << to.kind.shift()), to.kind, read_number(bytes, i << from.kind.shift(), from.kind))
     }
@@ -481,8 +508,11 @@ priv fn typed_method(mut p: page.Page, f: TypedMethod, this: Value, a: Args) -> 
 
 /// The first of the elements `from..to` that is `x`, or any NaN.
 priv fn typed_find(mut p: page.Page, o: Object, v: View, from: u64, to: u64, x: Value, any_nan: bool) -> Option<u64> {
-    if !v.kind.is_big() { return if x.is_num() { find_number(p.vm.buffers.cells[v.data].bytes, v, from, to, x.as_num(), any_nan) } else { .None } }
-    for i in from..to { if strict_eq(mut p.vm, view_get(mut p, o, i), x) { return .Some(i) } }
+    if !v.kind.is_big() && p.vm.buffers.cells[v.data].common.is_none() { return if x.is_num() { find_number(p.vm.buffers.cells[v.data].bytes, v, from, to, x.as_num(), any_nan) } else { .None } }
+    for i in from..to {
+        let y = view_get(mut p, o, i)
+        if strict_eq(mut p.vm, y, x) || any_nan && y.is_num() && y.as_num().is_nan() { return .Some(i) }
+    }
     .None
 }
 
@@ -559,7 +589,10 @@ priv fn Vm.typed_reverse(mut vm: Vm, v: View, n: u64) {
     let size: u64 = 1 << v.kind.shift()
     let start = v.offset.to_u64()
     for i in 0..(n / 2) {
-        for b in 0..size { vm.buffers.cells[v.data].bytes.swap(start + i * size + b, start + (n - 1 - i) * size + b) }
+        let (x, y) = (start + i * size, start + (n - 1 - i) * size)
+        let bits = vm.bits_at(v.data, x, size)
+        vm.put_bits(v.data, x, size, vm.bits_at(v.data, y, size))
+        vm.put_bits(v.data, y, size, bits)
     }
 }
 
@@ -570,15 +603,19 @@ pub fn Vm.typed_sort(mut vm: Vm, v: View) {
     let shift = v.kind.shift()
     let sign: u64 = 1 << 63
     let is_float = v.kind == .F16 || v.kind == .F32 || v.kind == .F64
+    // What other threads have, too, is sorted aside.
+    let is_common = vm.buffers.cells[v.data].common.is_some()
+    let bytes = if is_common { vm.bytes_from(v.data, start, start + (n << shift)) } else { std.mem.take(mut vm.buffers.cells[v.data].bytes) }
+    if is_common { start = 0 }
     // Whole numbers that are in the same order.
     let keys: Vec<u64> = Vec.with_capacity(n)
     for i in 0..n {
         let at = start + (i << shift)
         if v.kind.is_big() {
-            let bits = std.bytes.load_u64_le(vm.buffers.cells[v.data].bytes, at)
+            let bits = std.bytes.load_u64_le(bytes, at)
             keys.push(if v.kind == .I64 { bits ^ sign } else { bits })
         } else {
-            let x = read_number(vm.buffers.cells[v.data].bytes, at, v.kind)
+            let x = read_number(bytes, at, v.kind)
             let bits = Value.num(x).bits
             keys.push(if !is_float { x.to_i64().to_u64() ^ sign } else if bits & sign != 0 { ~bits } else { bits | sign })
         }
@@ -588,12 +625,13 @@ pub fn Vm.typed_sort(mut vm: Vm, v: View) {
         let at = start + (i << shift)
         let k = keys[i]
         if v.kind.is_big() {
-            std.bytes.store_u64_le_slice(mut vm.buffers.cells[v.data].bytes, at, if v.kind == .I64 { k ^ sign } else { k })
+            std.bytes.store_u64_le_slice(mut bytes, at, if v.kind == .I64 { k ^ sign } else { k })
         } else {
             let x = if !is_float { (k ^ sign).to_i64().to_f64() } else { std.f64.from_bits(if k & sign != 0 { k ^ sign } else { ~k }) }
-            write_number(mut vm.buffers.cells[v.data].bytes, at, v.kind, x)
+            write_number(mut bytes, at, v.kind, x)
         }
     }
+    if is_common { vm.put_bytes(v.data, v.offset.to_u64(), bytes) } else { vm.buffers.cells[v.data].bytes = move bytes }
 }
 
 priv fn typed_help(mut p: page.Page, f: TypedHelper, a: Args) -> Value fails { Throw } {

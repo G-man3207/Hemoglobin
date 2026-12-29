@@ -193,5 +193,134 @@ test "a server without TLS 1.3 can take HTTP/2, but only when that was offered" 
     s.hello(mut c)?
     assert s.many
     let (other, again) = (our_side("localhost", 2027), Cut { bytes: hello })
-    assert (try other.hello(mut again)) == .Err(wrong("a protocol that nobody offered"))
+    let res: Result<(), Fault> = try other.hello(mut again)
+    match res {
+        .Err(f) => assert f.why == wrong("a protocol that nobody offered")
+        .Ok(_) => assert false
+    }
+}
+
+priv fn test_half(seed: u8) -> Half {
+    let key: [u8; 16] = [seed; 16]
+    Half { key: tls.AeadKey.new(.Aes128Gcm, key), iv: [0; 12], seq: 0 }
+}
+
+priv fn test_keys(seed: u8) -> Keys { Keys { read: test_half(seed), write: test_half(seed) } }
+
+priv fn older_pair(seed: u8) -> Option<(Older, tls.io.Wire)> needs { Outside } {
+    let .Some((ours, theirs)) = move two_ends() else { return .None }
+    .Some((Older { wire: tls.io.Wire.new(move ours), keys: test_keys(seed), rx: std.bytes.Bytes.new() }, tls.io.Wire.new(move theirs)))
+}
+
+/// The alert that `client` sent, opened with the first key of its direction.
+priv fn next_alert(mut client: Older, mut peer: tls.io.Wire, seed: u8) -> Vec<u8> needs { Outside } {
+    let _ = client.wire.drain()
+    let _ = peer.receive()
+    let got = std.bytes.Bytes.new()
+    peer.take_read(mut got)
+    if got.len() < 5 { return [] }
+    let keys = test_keys(seed)
+    let text = std.bytes.Bytes.new()
+    let opened: Result<(), Fault> = try keys.read.open(ALERT, got.view_range(5, got.len()), mut text)
+    keys.wipe()
+    if opened is .Ok(_) { text.view_of().to_vec() } else { [] }
+}
+
+test "TLS 1.2 sends the alerts of a broken record and answers close_notify" {
+    provide { std.sys.Host, std.os.Libc, hemo.Win32, std.tasks.PoolTasks } {
+        let out = std.bytes.Bytes.new()
+        // A record whose tag changed.
+        let .Some((client, peer)) = older_pair(7) else { assert false }
+        let server = test_keys(7)
+        let rx = std.bytes.Bytes.new()
+        server.write.seal(DATA, [104, 105], mut rx)
+        let bad = rx.view_of().to_vec()
+        bad[bad.len() - 1] ^= 1
+        client.rx.push_bytes(bad)
+        let r: Result<tls.io.Flow, Error> = try client.read(mut out)
+        assert r is .Err(.Failed { .. })
+        assert next_alert(mut client, mut peer, 7) == [2u8, tls.Alert.BadRecordMac.code()]
+        server.wipe()
+        client.close()
+        peer.close()
+        // A plaintext longer than 2^14.
+        let .Some((client, peer)) = older_pair(8) else { assert false }
+        let server = test_keys(8)
+        let rx = std.bytes.Bytes.new()
+        let big: Vec<u8> = Vec.filled(16385, 97)
+        server.write.seal(DATA, big.view_of(), mut rx)
+        client.rx.push_bytes(rx.view_of().to_vec())
+        let r: Result<tls.io.Flow, Error> = try client.read(mut out)
+        assert r is .Err(.Failed { .. })
+        assert next_alert(mut client, mut peer, 8) == [2u8, tls.Alert.RecordOverflow.code()]
+        server.wipe()
+        client.close()
+        peer.close()
+        // More ciphertext than 2^14 + 2048.
+        let .Some((client, peer)) = older_pair(9) else { assert false }
+        client.rx.push_bytes([DATA, 3, 3, 0x48, 0x01])
+        let r: Result<tls.io.Flow, Error> = try client.read(mut out)
+        assert r is .Err(.Failed { .. })
+        assert next_alert(mut client, mut peer, 9) == [2u8, tls.Alert.RecordOverflow.code()]
+        client.close()
+        peer.close()
+        // A record whose type is not one of TLS's.
+        let .Some((client, peer)) = older_pair(10) else { assert false }
+        client.rx.push_bytes([0xFF, 3, 3, 0, 1, 0])
+        let r: Result<tls.io.Flow, Error> = try client.read(mut out)
+        assert r is .Err(.Failed { .. })
+        assert next_alert(mut client, mut peer, 10) == [2u8, tls.Alert.UnexpectedMessage.code()]
+        client.close()
+        peer.close()
+        // close_notify gets an answer.
+        let .Some((client, peer)) = older_pair(11) else { assert false }
+        let server = test_keys(11)
+        let rx = std.bytes.Bytes.new()
+        server.write.seal(ALERT, [1, 0], mut rx)
+        client.rx.push_bytes(rx.view_of().to_vec())
+        let r: Result<tls.io.Flow, Error> = try client.read(mut out)
+        assert r is .Ok(.Ended) && client.over
+        assert next_alert(mut client, mut peer, 11) == [1u8, 0]
+        server.wipe()
+        client.close()
+        peer.close()
+    }
+}
+
+test "TLS 1.2 handshake errors send a fatal alert" {
+    let s = our_side("localhost", 2027)
+    let tx = std.bytes.Bytes.new()
+    let bad = [HANDSHAKE, 3, 3, 0, 4, SERVER_HELLO, 0, 0, 0]
+    let r: Result<bool, Error> = try s.hear(our_roots(), bad, mut tx)
+    assert r is .Err(.Failed { .. })
+    assert tx.view_of() == [ALERT, 3, 3, 0, 2, 2u8, 50u8]
+}
+
+test "TLS 1.2 accepts a Finished message split across records" {
+    let roots = our_roots()
+    let s = our_side("localhost", 2027)
+    let tx = std.bytes.Bytes.new()
+    let ready = bytes_of([READY])
+    let first: Result<bool, Error> = try s.hear(roots, bytes_of(HELLO), mut tx)
+    assert first is .Ok(false)
+    let keys = s.used_keys()
+    keys.read.seq = 0
+    let got = std.bytes.Bytes.new()
+    let plain: Result<(), Fault> = try keys.read.open(HANDSHAKE, ready[11..], mut got)
+    keys.wipe()
+    assert plain is .Ok(())
+    let message = got.view_of().to_vec()
+    assert message.len() == 16
+    let srv = s.used_keys()
+    srv.read.seq = 0
+    let stream = std.bytes.Bytes.new()
+    stream.push_bytes(ready[..6])
+    srv.read.seal(HANDSHAKE, message[..8], mut stream)
+    srv.read.seal(HANDSHAKE, message[8..], mut stream)
+    srv.wipe()
+    let second: Result<bool, Error> = try s.hear(roots, stream.view_of(), mut tx)
+    assert second is .Ok(true)
+    let after = s.used_keys()
+    assert after.read.seq == 2 && after.write.seq == 1
+    after.wipe()
 }

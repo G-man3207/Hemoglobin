@@ -1,5 +1,4 @@
 # ONLY='folder,script old,next 10': the ways, who, and how many times.
-$env:ONLY = 'folder,script old,next 10'
 # Does the window come to the front when somebody starts the browser? Typed in a terminal, by `start` there, by Enter in a folder, by Win+R, and by a script in the background while a terminal is in front: ours of old/ and next/, and Edge.
 mkdir out, old1, next1 -Force | Out-Null; Add-Type -AssemblyName System.Drawing, System.Windows.Forms; Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms; [Hands]::Sharp()
 Add-Type @'

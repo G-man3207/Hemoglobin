@@ -24,7 +24,7 @@ On Windows 10 and 11 it is one line in PowerShell, and again for an update:
 
     irm https://raw.githubusercontent.com/G-man3207/Hemoglobin/main/install.ps1 | iex
 
-This puts Hemoglobin into the start menu and into `%LOCALAPPDATA%\Programs\Hemoglobin`, and `hemo` into your `Path`, without administrator rights. It is for x86-64 with AVX2. Windows 11 on ARM, as on laptops with a Snapdragon, translates it while it runs, so it is slower there. The window is new, too. Narrator and NVDA read it. "Installed apps" in the settings removes it again, but for what it kept for you: `%LOCALAPPDATA%\Hemoglobin`.
+This puts Hemoglobin into the start menu and into `%LOCALAPPDATA%\Programs\Hemoglobin`, and `hemo` into your `Path`, without administrator rights. It is for x86-64 with AVX2, and for ARM, as in laptops with a Snapdragon. The window is new, too. Narrator and NVDA read it. "Installed apps" in the settings removes it again, but for what it kept for you: `%LOCALAPPDATA%\Hemoglobin`.
 
 Then it opens like any other program, or in a terminal:
 
@@ -67,13 +67,13 @@ Say "Fill in that form behind my window, and show it to me when I have to sign."
 | | Hemoglobin | Chrome 158 |
 |---|---:|---:|
 | The program on the disk | 38 MB | 481 MB |
-| Start, read a page, end | 66 ms | 360 ms |
-| Memory with one page open | 45 MB | 333 MB |
-| Read a website of 597 pages in 4 tabs | 13.2 s | 28.3 s |
-| Most memory for that | 780 MB | 1,697 MB |
-| Speedometer 3.1, more is better | 14.7 | 22.2 |
+| Start, read a page, end | 80 ms | 415 ms |
+| Memory with one page open | 42 MB | 332 MB |
+| Read a website of 597 pages in 4 tabs | 15.8 s | 39.5 s |
+| Most memory for that | 767 MB | 1,703 MB |
+| Speedometer 3.1, more is better | 11.8 | 17.0 |
 
-Both ran without a window, driven by Puppeteer, one after the other on the same machine of GitHub: version 0.6.7, the middle of three runs for each number. Those machines differ, so compare the columns and not one version with another. `bench/browsers.mjs` does the same on yours. Chrome is ahead where scripts compute for long, since we have no JIT.
+Both ran without a window, driven by Puppeteer, one after the other on the same machine of GitHub: version 0.7.0, the middle of three runs for each number. Those machines differ, so compare the columns and not one version with another. `bench/browsers.mjs` does the same on yours. Chrome is ahead where scripts compute for long, since we have no JIT.
 
 We also visited 100 websites in turns, each with a new profile and all of its ads. The one in the middle shows its first content after 275 ms and is loaded after 1.03 seconds, and in Chrome 159 after 326 ms and 1.04 seconds.
 

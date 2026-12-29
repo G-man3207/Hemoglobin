@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Builds the browser and packs it for others: as an archive for ~/.local or /usr/local, and as an AppImage, one file that runs as it is.
 Both run on any Linux with glibc 2.34, from 2021, or later, and are for the processor that this runs on: x86-64 or arm64. On a Mac it makes
-Hemoglobin.app in a zip, for that version of macOS and later, and on Windows a zip with hemo.exe, for x86-64 or with --arm for ARM.
+Hemoglobin.app in a zip, for that version of macOS and later, and on Windows a zip with hemo.exe.
 
-    tools/pack.py [FOLDER] [--arm]
+    tools/pack.py [FOLDER]
 
 Needs blood, clang, and on Linux mksquashfs from the package squashfs-tools. The part of the AppImage that mounts the file and starts what
 is in it is the runtime of the AppImage project; it is downloaded, and only taken with the checksum below.
@@ -52,39 +52,33 @@ def runtime():
     return data
 
 
-def trained(folder, cpu):
+def trained(folder):
     """The options for a build with a profile. Without one the program does the same, only slower."""
     # What runs all the time on Windows is what does so on Linux.
-    name = f'hemo-{"linux" if WINDOWS else platform.system()}-{cpu}.profdata.xz'.lower()
+    name = 'hemo-linux-x86_64.profdata.xz' if WINDOWS else f'hemo-{platform.system()}-{CPU}.profdata.xz'.lower()
+    if not PROFILES.get(name):
+        return []
     here = int(re.search(r'version (\d+)', subprocess.run(['clang', '--version'], check=True, capture_output=True, text=True).stdout)[1])
     if here < CLANG:
         print(f'Building without a profile: that takes clang {CLANG}, and this is {here}')
         return []
-    return ['--pgo', f'use={folder / "profile"}'] if fetched(name, folder / 'profile') else []
-
-
-def fetched(name, to):
-    """Puts there what tools/train.py made, if it can be had."""
-    if not PROFILES.get(name):
-        return False
     try:
         data = urllib.request.urlopen(PROFILE + name).read()
     except OSError as error:
-        print(f'Building without {PROFILE}{name}: {error}')
-        return False
+        print(f'Building without a profile: {PROFILE}{name}: {error}')
+        return []
     if hashlib.sha256(data).hexdigest() != PROFILES[name]:
         sys.exit(f'{PROFILE}{name} is not the file it was')
-    to.write_bytes(lzma.decompress(data))
-    return True
+    (folder / 'profile').write_bytes(lzma.decompress(data))
+    return ['--pgo', f'use={folder / "profile"}']
 
 
-def built(folder, cpu=CPU):
+def built(folder):
     """A release build. That for Linux has its relocations unpacked, as only glibc 2.36 and later can read them otherwise, and has in it what
     it needs of libgcc, as that is from GCC 12. Its constants stay where they are used: the loop of the interpreter has no registers for them."""
     hemo = folder / ('hemo.exe' if WINDOWS else 'hemo')
     clang = clang_for_windows(folder) if WINDOWS else clang_for_all(folder)
-    for_arm = ['--target', 'aarch64-pc-windows-msvc'] if WINDOWS and cpu == 'aarch64' else []
-    build = subprocess.Popen(['blood', 'build', 'hemo.main', *for_arm, '--lto', 'thin', *trained(folder, cpu), '-o', hemo], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=HERE, env={**os.environ, 'BLOOD_CC': str(clang)})
+    build = subprocess.Popen(['blood', 'build', 'hemo.main', '--lto', 'thin', *trained(folder), '-o', hemo], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=HERE, env={**os.environ, 'BLOOD_CC': str(clang)})
     said = b''
     for line in build.stdout:
         sys.stdout.buffer.write(line)
@@ -108,19 +102,6 @@ def clang_for_all(folder):
     clang.write_text(f'''#!/bin/sh
 case " $* " in *" -c "*) exec clang "$@";; esac
 exec clang "$@" {more}
-''')
-    # The linker puts what runs most in front, by who calls whom. What it doesn't know that of, and what only a window needs, lies all over the other half of the
-    # program, that nobody ever runs, and each start had pieces from there in memory for it. So it links once more in the order that it chose, but all that ever
-    # ran comes before all that never did. No path that changes may stand in here, as Blood names the parts of the program after this file.
-    if not MAC and fetched(f'hemo-linux-{CPU}.order.xz', folder / 'order'):
-        clang.write_text(f'''#!/bin/sh
-case " $* " in *" -c "*) exec clang "$@";; *" -flto=thin "*) ;; *) exec clang "$@" {more};; esac
-here=${{0%/*}}
-clang "$@" {more} -Wl,--thinlto-cache-dir="$here/made" -Wl,-Map="$here/map" || exit
-sed -n 's/.*:(\\.text\\.\\(hot\\.\\|unlikely\\.\\)\\{{0,1\\}}\\(.*\\))$/\\2/p' "$here/map" > "$here/names"
-awk 'NR == FNR {{ wanted[$0]; next }} {{ name = $0; sub(/\\.llvm\\.[0-9]+$/, "", name) }} name in wanted {{ print; next }} {{ others[n++] = $0 }}
-END {{ for (i = 0; i < n; i++) print others[i] }}' "$here/order" "$here/names" > "$here/all"
-exec clang "$@" {more} -Wl,--thinlto-cache-dir="$here/made" -Wl,--symbol-ordering-file="$here/all"
 ''')
     clang.chmod(0o755)
     return clang
@@ -250,7 +231,7 @@ def mac_app(folder, hemo):
         if size > 128:
             (icons / f'icon_{size // 2}x{size // 2}@2x.png').write_bytes(picture)
     subprocess.run(['iconutil', '-c', 'icns', icons, '-o', app / 'Contents/Resources/Hemoglobin.icns'], check=True)
-    version = re.search(r'VERSION: str = "(.+)"', (HERE / 'browser/browser.blood').read_text(encoding='utf-8'))[1]
+    version = re.search(r'VERSION: str = "(.+)"', (HERE / 'browser.blood').read_text(encoding='utf-8'))[1]
     kinds = [
         ('Web page', 'Default', ['public.html', 'public.xhtml']), ('PDF document', 'Alternate', ['com.adobe.pdf']),
         ('Picture', 'Alternate', ['public.svg-image', 'public.png', 'public.jpeg', 'com.compuserve.gif', 'org.webmproject.webp', 'public.avif', 'com.microsoft.bmp', 'com.microsoft.ico']),
@@ -283,8 +264,8 @@ def box(name, value=b'', inner=(), is_text=False):
     return struct.pack('<HHH', 6 + len(out), len(value) // 2 if is_text else len(value), is_text) + out
 
 
-def dress(hemo, draws):
-    """Gives the program for Windows its icon, which `draws` draws, a name for lists of programs, and a start without a terminal."""
+def dress(hemo):
+    """Gives the program for Windows its icon, a name for lists of programs, and a start without a terminal."""
     import ctypes
     from ctypes import c_void_p, c_uint16, c_uint32
     kernel = ctypes.WinDLL('kernel32')
@@ -292,9 +273,9 @@ def dress(hemo, draws):
     kernel.BeginUpdateResourceW.argtypes = [ctypes.c_wchar_p, c_uint32]
     kernel.UpdateResourceW.argtypes = [c_void_p, c_void_p, c_void_p, c_uint16, ctypes.c_char_p, c_uint32]
     kernel.EndUpdateResourceW.argtypes = [c_void_p, c_uint32]
-    version = re.search(r'VERSION: str = "(.+)"', (HERE / 'browser/browser.blood').read_text(encoding='utf-8'))[1]
+    version = re.search(r'VERSION: str = "(.+)"', (HERE / 'browser.blood').read_text(encoding='utf-8'))[1]
     sizes = [16, 20, 24, 32, 40, 48, 64, 256]
-    pictures = [drawn(draws, size) for size in sizes]
+    pictures = [drawn(hemo, size) for size in sizes]
     icons, group, about, manifest, any_language, english = 3, 14, 16, 24, 0, 0x409
     entries = b''.join(struct.pack('<BBBBHHIH', size % 256, size % 256, 0, 0, 1, 32, len(png), i + 1) for i, (size, png) in enumerate(zip(sizes, pictures)))
     a, b, c = map(int, version.split('.'))
@@ -343,9 +324,7 @@ def fill(app, hemo):
 def main():
     options = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     options.add_argument('folder', nargs='?', default='.')
-    options.add_argument('--arm', action='store_true', help='the program for Windows on ARM; that for x86-64 lies in FOLDER already')
-    asked = options.parse_args()
-    out = pathlib.Path(asked.folder).resolve()
+    out = pathlib.Path(options.parse_args().folder).resolve()
     out.mkdir(parents=True, exist_ok=True)
     if MAC:
         archive = out / f'Hemoglobin-macos-{CPU}.zip'
@@ -355,13 +334,10 @@ def main():
         print(f'{archive}: {archive.stat().st_size / 1e6:.1f} MB')
         return
     if WINDOWS:
-        cpu = 'aarch64' if asked.arm else 'x86_64'
-        archive = out / f'hemoglobin-windows-{cpu}.zip'
+        archive = out / 'hemoglobin-windows-x86_64.zip'
         with tempfile.TemporaryDirectory() as folder, zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as packed:
-            # What is for ARM doesn't run here, so the other one draws its icon.
-            other = zipfile.ZipFile(out / 'hemoglobin-windows-x86_64.zip').extract('hemo.exe', pathlib.Path(folder, 'x86_64')) if asked.arm else None
-            hemo = built(pathlib.Path(folder), cpu)
-            dress(hemo, other or hemo)
+            hemo = built(pathlib.Path(folder))
+            dress(hemo)
             for file in hemo, HERE / 'packaging/remove.ps1', *(HERE / name for _, name in LICENCES):
                 packed.writestr(zipfile.ZipInfo(file.name), file.read_bytes(), zipfile.ZIP_DEFLATED, 9)
         print(f'{archive}: {archive.stat().st_size / 1e6:.1f} MB')

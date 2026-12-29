@@ -1,33 +1,34 @@
-# Speedometer 3.1 IN A WINDOW of 1920x1080, where pages are painted (probe-pair does it without one): the build of old/ and that of next/ in turns, and Edge once. The benchmark comes from its own repository and is served from here, with one script more that says the score.
-$env:ONLY = 'rounds=6 iterations=5'
-# ONLY='rounds=4 iterations=5'
-mkdir out -Force | Out-Null
+# "Ask where to save each file" (Settings, Downloads) with Windows' own window: the name that it offers, Enter, another name, another folder, one that is there, Escape, a slow file while the question stands there, and Ctrl+S. What is on the disk after each.
+mkdir out, 'C:\Hier speichern' -Force | Out-Null
+Add-Type -AssemblyName System.Drawing, System.Windows.Forms, UIAutomationClient, UIAutomationTypes
+Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
 Add-Type @"
 using System; using System.Runtime.InteropServices; using System.Text;
-public static class W { delegate bool Each(IntPtr w, IntPtr m); [DllImport("user32")] static extern bool EnumWindows(Each f, IntPtr m); [DllImport("user32")] static extern bool IsWindowVisible(IntPtr w); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr w, StringBuilder t, int n); [DllImport("user32")] static extern bool ShowWindow(IntPtr w, int how); [DllImport("user32")] static extern bool SetForegroundWindow(IntPtr w);
-  public static void Largest(string kind) { EnumWindows((w, m) => { var t = new StringBuilder(100); GetClassNameW(w, t, 100); var k = t.ToString(); if (IsWindowVisible(w)) { if (k == "CASCADIA_HOSTING_WINDOW_CLASS" || k == "ConsoleWindowClass") ShowWindow(w, 6); if (k == kind) { ShowWindow(w, 3); SetForegroundWindow(w); } } return true; }, IntPtr.Zero); } }
-public static class Glass {
-  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] public struct Mode {
-    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string name; public short version, driver, size, extra; public int fields, x, y, turned, fixedOut; public short color, duplex, yres, tt, collate;
-    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string form; public short logPixels; public int bits, width, height, flags, rate, a, b, c, d, e, f, g, h; }
-  [DllImport("user32", CharSet = CharSet.Unicode)] static extern bool EnumDisplaySettingsW(string device, int which, ref Mode m);
-  [DllImport("user32", CharSet = CharSet.Unicode)] static extern int ChangeDisplaySettingsW(ref Mode m, int how);
-  public static int Set(int w, int h) { var m = new Mode { size = (short)Marshal.SizeOf(typeof(Mode)) }; for (int i = 0; EnumDisplaySettingsW(null, i, ref m); i++) if (m.width == w && m.height == h) return ChangeDisplaySettingsW(ref m, 0); return -9; }
-}
+public static class D { [DllImport("user32", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowW(string k, string t); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr w, StringBuilder s, int n); [DllImport("user32")] static extern bool ShowWindow(IntPtr w, int how);
+  public static string Title(string kind) { var w = FindWindowW(kind, null); if (w == IntPtr.Zero) return null; var s = new StringBuilder(600); GetWindowTextW(w, s, 600); return s.ToString(); }
+  public static void Hide() { foreach (var k in new[] { "CASCADIA_HOSTING_WINDOW_CLASS", "ConsoleWindowClass" }) { var t = FindWindowW(k, null); if (t != IntPtr.Zero) ShowWindow(t, 6); } } }
 "@
-$rounds = if ($env:ONLY -match 'rounds=(\d+)') { [int]$Matches[1] } else { 4 }; $times = if ($env:ONLY -match 'iterations=(\d+)') { [int]$Matches[1] } else { 5 }
-git clone -q --depth 1 -b release/3.1 https://github.com/WebKit/Speedometer .github\probe\speedo 2>&1 | Out-Null
-$f = '.github\probe\speedo\index.html'; $s = Get-Content $f -Raw
-$more = '<script>addEventListener("load", () => { const t = setInterval(() => { if (!globalThis.benchmarkClient?._hasResults) return; clearInterval(t); fetch("/score-" + new URLSearchParams(location.search).get("who") + "-" + benchmarkClient.metrics.Score.mean.toFixed(2), { method: "POST" }) }, 1000) })</script></head>'
-$s.Replace('</head>', $more) | Set-Content $f -Encoding utf8
-$log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding utf8; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2
-"$((Get-CimInstance Win32_OperatingSystem).Caption), $((Get-CimInstance Win32_Processor | Select-Object -First 1).Name), the screen: $([Glass]::Set(1920, 1080))"
-foreach ($x in 'old', 'next') { $zip = Get-ChildItem $x -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if ($zip) { mkdir "is-$x" -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C "is-$x" hemo.exe; "$x is $(& ".\is-$x\hemo.exe" --version)" } }
-$edge = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"; $all = @{ old = @(); next = @(); edge = @() }; $k = 0
-$turns = @(); foreach ($r in 1..$rounds) { $turns += if ($r % 2) { 'old', 'next' } else { 'next', 'old' } }; $turns += 'edge'
-foreach ($who in $turns) { $k++; $name = "$who$k"; $url = "http://127.0.0.1:8765/speedo/index.html?startAutomatically=true&iterationCount=$times&who=$name"
-  if ($who -eq 'edge') { Start-Process $edge "--user-data-dir=$env:TEMP\score --no-first-run --no-default-browser-check $url"; $kind = 'Chrome_WidgetWin_1' } elseif (Test-Path "is-$who") { $kind = 'Hemoglobin'; $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\score-$k"; mkdir $env:LOCALAPPDATA | Out-Null; Start-Process ".\is-$who\hemo.exe" $url; $env:LOCALAPPDATA = $was } else { continue }
-  Start-Sleep 2; [W]::Largest($kind); $n = 0; foreach ($i in 1..300) { Start-Sleep 1; if ((Get-Content $log -Raw) -match "score-$name-([0-9.]+)") { $n = [double]$Matches[1]; break } }
-  $all[$who] += $n; Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1; "  $name $n" }
-foreach ($x in 'old', 'next', 'edge') { if ($all[$x]) { $l = $all[$x] | Sort-Object; "Speedometer in a window, $x`: median $($l[[int][Math]::Floor(($l.Count - 1) / 2)]), mean $([Math]::Round(($l | Measure-Object -Average).Average, 2)) ($($all[$x] -join ' '))" } }
-Stop-Process $server -Force; exit 0
+[Hands]::Sharp(); function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }; $A = [System.Windows.Automation.AutomationElement]
+$server = Start-Process python '.github\probe\files.py' -PassThru -WindowStyle Hidden; Start-Sleep 2; Get-Process WWAHost, CloudExperienceHost*, UserOOBEBroker -ErrorAction SilentlyContinue | Stop-Process -Force; [D]::Hide()
+$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; "ours: $(.\hemo.exe --version); $((Get-CimInstance Win32_OperatingSystem).Caption)"
+$own = "$env:LOCALAPPDATA\Hemoglobin\Profiles\default"; mkdir $own -Force | Out-Null; [IO.File]::WriteAllText("$own\ask-save", "on`n"); $down = "$env:USERPROFILE\Downloads"; mkdir $down -Force | Out-Null; 'the old one' | Set-Content "$down\there.txt"; Get-ChildItem $down | ForEach-Object { "there before: $($_.Name)" }
+Start-Process .\hemo.exe 'http://127.0.0.1:8765/'; Start-Sleep 7; [Hands]::Restore(); Start-Sleep 1; [Hands]::Shot("$PWD\out\0.png")
+function look { $w = $A::RootElement.FindFirst('Children', [System.Windows.Automation.PropertyCondition]::new($A::ClassNameProperty, '#32770')); if (-not $w) { $w = $A::RootElement.FindFirst('Descendants', [System.Windows.Automation.PropertyCondition]::new($A::ClassNameProperty, '#32770')) }; if (-not $w) { return 'no such window' }
+  $all = @("'$($w.Current.Name)'"); foreach ($e in $w.FindAll('Descendants', [System.Windows.Automation.OrCondition]::new([System.Windows.Automation.PropertyCondition]::new($A::ControlTypeProperty, [System.Windows.Automation.ControlType]::ComboBox), [System.Windows.Automation.PropertyCondition]::new($A::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)))) { $v = ''; try { $v = $e.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value } catch { }; if ($e.Current.Name -match 'name|type|Save|Cancel|Yes|No') { $all += "$($e.Current.Name)$(if ($v) { "=$v" })" } }
+  $f = @($w.FindAll('Descendants', [System.Windows.Automation.PropertyCondition]::new($A::ControlTypeProperty, [System.Windows.Automation.ControlType]::ToolBar)) | ForEach-Object { $_.Current.Name } | Where-Object { $_ -match '^Address' }); ($all + $f) -join ' | ' }
+$n = 0; $top = 90; function shot($what) { $script:n++; [Hands]::Shot("$PWD\out\$($script:n)-$what.png") }
+function comes($what) { foreach ($i in 1..25) { Start-Sleep -Milliseconds 300; if ([D]::Title('#32770') -ne $null) { break } }; Start-Sleep 1; shot $what; "=== $what`: $(look)" }
+function keys($k) { [System.Windows.Forms.SendKeys]::SendWait($k); Start-Sleep -Milliseconds 700 }
+function disk { foreach ($d in $down, 'C:\Hier speichern') { "    $d`: $((Get-ChildItem $d -File | ForEach-Object { "$($_.Name) ($($_.Length)$(if ($_.Length -lt 100) { ' ' + (Get-Content $_.FullName -Raw).Trim() }))" }) -join ', ')" } }
+hands click 200 ($top + 25); comes 'by a script'; keys '{ENTER}'; Start-Sleep 2; shot 'after it'; disk
+hands click 200 ($top + 25); comes 'another name'; keys '^a'; keys 'anders'; keys '{ENTER}'; Start-Sleep 2; disk
+hands click 200 ($top + 145); comes 'another folder'; keys '^a'; keys 'C:\Hier speichern\obst'; keys '{ENTER}'; Start-Sleep 2; disk
+hands click 200 ($top + 205); comes 'without a name'; keys '{ENTER}'; Start-Sleep 2; disk
+hands click 200 ($top + 265); comes 'one that is there'; keys '{ENTER}'; "  then: $(look)"; keys '%y'; Start-Sleep 2; disk
+hands click 200 ($top + 145); comes 'not wanted'; keys '{ESC}'; Start-Sleep 2; shot 'after escape'; disk
+hands click 200 ($top + 85); comes 'slow, asked while it comes'; disk; keys '{ENTER}'; Start-Sleep 1; shot 'slow goes on'; disk; Start-Sleep 9; disk
+hands click 200 ($top + 85); comes 'slow, answered when it is there'; Start-Sleep 10; disk; keys '^a'; keys 'late'; keys '{ENTER}'; Start-Sleep 2; disk
+hands click 200 ($top + 25) wait 300; comes 'first of two'; [Hands]::Do(@('click', 200, ($top + 145))); Start-Sleep 1; "  a second one meanwhile: $(look)"; keys '{ENTER}'; Start-Sleep 2; "  then: $(look)"; keys '{ENTER}'; Start-Sleep 2; disk
+hands click 300 ($top + 420) key ctrl+s; comes 'ctrl+s'; keys '{ENTER}'; Start-Sleep 3; disk
+hands key ctrl+j wait 1500; shot 'the list'; hands key escape; "it still answers: $([Hands]::Title())"
+Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; Stop-Process $server -Force; exit 0

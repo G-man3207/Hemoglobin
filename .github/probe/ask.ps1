@@ -1,5 +1,5 @@
 # Somebody hasty at random for eleven minutes: opens, scrolls, selects, zooms, changes and closes tabs and windows, pulls them about; clicks and types only in our own pages (site/). Does a window ever hang, does a process end by itself, does an address always open? ONLY='seed 7': another walk. The build in next/.
-$env:ONLY = 'seed 1'
+$env:ONLY = 'seed 2'
 mkdir out -Force | Out-Null; Add-Type -AssemblyName System.Drawing, System.Windows.Forms, System.Management; Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
 Add-Type -Path .github\probe\wild.cs -ReferencedAssemblies System.Drawing, System.Core, System.Management
 $seed = if ($env:ONLY -match 'seed (\d+)') { [int]$Matches[1] } else { 1 }; $os = (Get-CimInstance Win32_OperatingSystem); if ($os.Caption -match '2025') { $seed += 1000 }; "$($os.Caption), $($env:NUMBER_OF_PROCESSORS) processors, $([int]($os.TotalVisibleMemorySize / 1MB)) GB, seed $seed"

@@ -47,23 +47,29 @@ priv fn run_of(type: str, len: u64) -> Run {
 }
 
 priv struct Step {
-    text: str
-    from: u32
-    to: u32
+    /// What is in a field.
+    text: str = ""
+    from: CaretAt
+    to: CaretAt
     /// The caret stands at the start of that.
     back: bool = false
     /// The same right after the change that led here. The ones above are from before the next one.
-    end: (u32, u32)
-    /// For an editing host, a fragment with copies of what is inside.
-    copy: dom.NodeId
-    /// About how many bytes all of this takes.
+    end: (CaretAt, CaretAt)
+    /// For an editing host, a copy of each node right inside. A step has those that didn't change from the one before it.
+    parts: Vec<dom.NodeId> = []
+    /// About how many bytes this step took.
     size: u64
     /// How many changes there were on the page until this one.
     turn: u32 = 0
 }
 
+/// Where the caret was: in a field, or by the bytes of the text in one node right inside an editing host, or in all of that. In a long text most of it
+/// doesn't matter to a letter.
+@derive(Copy, Eq)
+priv struct CaretAt { at: u32, part: u32 = ALL_PARTS }
+priv const ALL_PARTS: u32 = std.u32.MAX
+
 /// How many states back someone can go, and how many bytes all of them may take. One step back is always there.
-// shortcut: each step of an editing host has a copy of everything, keep only the block that changed once people miss steps in long texts
 const UNDO_STEPS: u64 = 100
 const UNDO_BYTES: u64 = 64_000_000
 const NODE_BYTES: u64 = 500
@@ -189,8 +195,7 @@ priv fn edit_help(mut p: page.Page, f: EditHelper, a: js.Args) -> js.Value fails
             let out: Vec<js.Value> = []
             if n.is_some() && !p.dom.is_text_field(n) && !type.starts_with("history") {
                 p.update_styles()
-                let f = flatten(p, n)
-                let (from, to) = affected(mut p, n, f, type)
+                let (f, from, to, _) = scene(mut p, n, type)
                 let s = dom.Span { from: point_in(f, p.dom, from), to: point_in(f, p.dom, to) }
                 // An input method changes its last draft.
                 if type == "insertCompositionText" && p.web.input.draft is .Some(d) && !is_gone(p.dom, d.node) && d.to <= p.dom.length(d.node) { s = dom.Span { from: dom.Point { node: d.node, at: d.from }, to: dom.Point { node: d.node, at: d.to } } }
@@ -1184,36 +1189,69 @@ priv fn stop_typing(mut p: page.Page, n: dom.NodeId) {
     p.web.input.undo.insert(n.i, move h)
 }
 
-/// The state of a field or an editing host as it is now.
-priv fn state_now(mut p: page.Page, n: dom.NodeId) -> Step {
+/// Where the caret and the other end of the selection are.
+priv fn places_now(mut p: page.Page, n: dom.NodeId) -> (CaretAt, CaretAt) {
     if p.dom.is_text_field(n) {
         let c = p.dom.control(n)
+        return (CaretAt { at: p.dom.controls[c].from }, CaretAt { at: p.dom.controls[c].to })
+    }
+    let block = own_block(p, n)
+    let (from, to) = host_range(p, block, flatten(p, block))
+    let part = if block == n { ALL_PARTS } else { p.dom.index_of(block) }
+    (CaretAt { at: from.to_u32(), part }, CaretAt { at: to.to_u32(), part })
+}
+
+/// The point in the tree for such a place.
+priv fn point_for(p: page.Page, n: dom.NodeId, x: CaretAt) -> dom.Point { point_in(flatten(p, if x.part == ALL_PARTS { n } else { p.dom.child_at(n, x.part) }), p.dom, x.at.to_u64()) }
+
+/// How many of these nodes are as they were, from the first one on and from the last one back.
+priv fn same_ends(d: dom.Dom, was: Vec<dom.NodeId>, now: Vec<dom.NodeId>) -> (u64, u64) {
+    let (most, head, tail) = (std.num.min(was.len(), now.len()), 0u64, 0u64)
+    while head < most && d.is_equal(was[head], now[head]) { head += 1 }
+    while tail < most - head && d.is_equal(was[was.len() - 1 - tail], now[now.len() - 1 - tail]) { tail += 1 }
+    (head, tail)
+}
+
+/// Whether a field or an editing host is still, or again, as a step has it.
+priv fn is_at(p: page.Page, n: dom.NodeId, s: Step) -> bool {
+    if p.dom.is_text_field(n) { return p.dom.typed_value(n) == s.text }
+    let now = p.dom.children(n)
+    now.len() == s.parts.len() && same_ends(p.dom, s.parts, now).0 == now.len()
+}
+
+/// The state of a field or an editing host as it is now. What is still as in `old`, the copies of another step, isn't copied again.
+priv fn state_now(mut p: page.Page, n: dom.NodeId, old: Vec<dom.NodeId>) -> Step {
+    let (from, to) = places_now(mut p, n)
+    if p.dom.is_text_field(n) {
         let text = p.dom.typed_value(n)
-        return Step { size: text.len(), text, from: p.dom.controls[c].from, to: p.dom.controls[c].to, back: p.dom.controls[c].backward, end: (p.dom.controls[c].from, p.dom.controls[c].to), copy: dom.NONE }
+        return Step { size: text.len(), text, from, to, back: p.dom.controls[p.dom.control(n)].backward, end: (from, to) }
     }
-    let flat = flatten(p, n)
-    let (from, to) = host_range(p, n, flat)
-    let copy = p.dom.add(.Fragment)
-    for c in p.dom.children(n) { p.dom.append(copy, p.dom.clone_node(c, true, dom.DOCUMENT)) }
-    let (size, at) = (flat.text.len(), p.dom.following(copy, copy))
-    while at.is_some() {
-        size += NODE_BYTES
-        at = p.dom.following(at, copy)
+    let now = p.dom.children(n)
+    let (head, tail) = same_ends(p.dom, old, now)
+    let (parts, size) = (old.slice(0, head), 0u64)
+    for i in head..now.len() - tail {
+        let copy = p.dom.clone_node(now[i], true, dom.DOCUMENT)
+        let at = copy
+        while at.is_some() {
+            size += NODE_BYTES + p.dom.nodes[at.i].text.len()
+            at = p.dom.following(at, copy)
+        }
+        parts.push(copy)
     }
-    // `undo_copies` keeps this tree until the step or the editor goes.
+    for i in old.len() - tail..old.len() { parts.push(old[i]) }
+    // `undo_copies` keeps these until the step or the editor goes.
     p.vm.debt += size
-    Step { text: flat.text, from: from.to_u32(), to: to.to_u32(), back: from != to && p.web.chosen.backward, end: (from.to_u32(), to.to_u32()), copy, size }
+    Step { from, to, back: from != to && p.web.chosen.backward, end: (from, to), parts: move parts, size }
 }
 
 /// Called before a change: the state now is one to come back to, unless this goes on with the same typing.
 priv fn remember(mut p: page.Page, n: dom.NodeId, run: Run) {
     if p.web.input.is_drafting { return }
-    let now = state_now(mut p, n)
     let h = p.web.input.undo.remove(n.i) ?? History { steps: [], at: 0, typing: .Alone, ends: (dom.NONE, dom.NONE) }
-    let is_same = h.at < h.steps.len() && h.steps[h.at].text == now.text && (now.copy.is_none() || p.dom.is_equal(h.steps[h.at].copy, now.copy))
-    if is_same {
+    if h.at < h.steps.len() && is_at(p, n, h.steps[h.at]) {
+        let (from, to) = places_now(mut p, n)
         h.steps.truncate(h.at + 1)
-        let is_near = h.steps[h.at].from == now.from && now.from == now.to
+        let is_near = from == to && (h.steps[h.at].from == from || point_for(p, n, h.steps[h.at].from) == point_for(p, n, from))
         let goes_on = match run {
             .Dropped => h.typing == .Taken
             .Typed | .ErasedAhead => is_near && h.typing is .Typed | .Erased | .ErasedAhead | .ErasedWord
@@ -1225,13 +1263,14 @@ priv fn remember(mut p: page.Page, n: dom.NodeId, run: Run) {
             let _ = h.steps.try_pop()
             h.at -= 1
         } else {
-            h.steps[h.at].from = now.from
-            h.steps[h.at].to = now.to
-            h.steps[h.at].back = now.back
+            h.steps[h.at].from = from
+            h.steps[h.at].to = to
+            h.steps[h.at].back = if p.dom.is_text_field(n) { p.dom.controls[p.dom.control(n)].backward } else { from != to && p.web.chosen.backward }
         }
     } else {
         // Someone else changed the text in between.
-        h.steps = [now]
+        let old = if h.at < h.steps.len() { h.steps[h.at].parts.clone() } else { [] }
+        h.steps = [state_now(mut p, n, old)]
         h.at = 0
     }
     h.typing = run
@@ -1241,10 +1280,10 @@ priv fn remember(mut p: page.Page, n: dom.NodeId, run: Run) {
 /// Called after a change: adds the new state.
 priv fn keep(mut p: page.Page, n: dom.NodeId) {
     if p.web.input.is_drafting { return }
-    let now = state_now(mut p, n)
     p.web.input.edits = p.web.input.edits.wrapping_add(1)
-    now.turn = p.web.input.edits
     let h = p.web.input.undo.remove(n.i) ?? return
+    let now = state_now(mut p, n, if h.at < h.steps.len() { h.steps[h.at].parts.clone() } else { [] })
+    now.turn = p.web.input.edits
     // What was taken back elsewhere doesn't come again after this.
     for k in p.web.input.undo.keys() {
         let other = p.web.input.undo.remove(k) ?? continue
@@ -1267,7 +1306,7 @@ priv fn keep(mut p: page.Page, n: dom.NodeId) {
 priv fn is_replaced(p: page.Page, n: dom.NodeId, h: History) -> bool {
     if h.at >= h.steps.len() { return false }
     if p.dom.is_text_field(n) { return p.dom.typed_value(n) != h.steps[h.at].text }
-    p.dom.nodes[h.ends.0.i].parent != n && p.dom.nodes[h.ends.1.i].parent != n && flatten(p, n).text != h.steps[h.at].text
+    p.dom.nodes[h.ends.0.i].parent != n && p.dom.nodes[h.ends.1.i].parent != n && std.text.join([p.dom.text_content(x) for x in h.steps[h.at].parts], "") != p.dom.text_content(n)
 }
 
 /// The field or the editor with the last change that can be undone or, with `again`, with the last one that was. As in Chrome all of the page has one history.
@@ -1302,13 +1341,16 @@ priv fn go_back(mut p: page.Page, n: dom.NodeId, again: bool) -> bool {
             s.to = s.end.1
             s.back = false
         }
-        if s.copy.is_none() {
+        if p.dom.is_text_field(n) {
             p.dom.set_value(n, s.text, true)
-            select_field(mut p, n, s.from, s.to, s.back)
+            select_field(mut p, n, s.from.at, s.to.at, s.back)
         } else {
-            p.dom.replace(n, dom.NONE, p.dom.clone_node(s.copy, true, dom.DOCUMENT))
-            let flat = flatten(p, n)
-            let (from, to) = (point_in(flat, p.dom, s.from.to_u64()), point_in(flat, p.dom, s.to.to_u64()))
+            let now = p.dom.children(n)
+            let (head, tail) = same_ends(p.dom, s.parts, now)
+            let next = if tail > 0 { now[now.len() - tail] } else { dom.NONE }
+            for i in head..now.len() - tail { p.dom.remove(now[i]) }
+            for i in head..s.parts.len() - tail { p.dom.insert(n, p.dom.clone_node(s.parts[i], true, dom.DOCUMENT), next) }
+            let (from, to) = (point_for(p, n, s.from), point_for(p, n, s.to))
             if s.back { select_span(mut p, to, from) } else { select_span(mut p, from, to) }
         }
         h.ends = (p.dom.nodes[n.i].first, p.dom.nodes[n.i].last)

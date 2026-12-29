@@ -9,9 +9,9 @@ FOLDER holds the six files of the draft release:
     hemoglobin-windows-x86_64.zip, Hemoglobin-macos-arm64.zip
 
 KEY_FILE is an Ed25519 private key in PEM form, kept outside of the repository (openssl genpkey -algorithm ED25519 -out KEY_FILE).
-Its public half goes into RELEASE_KEYS in newer.blood, as 64 lowercase hex digits:
+Its public half goes into RELEASE_KEYS in browser/newer.blood, as 64 lowercase hex digits:
     openssl pkey -in KEY_FILE -pubout -outform DER | tail -c 32 | od -An -tx1 | tr -d ' \\n'
-newer.blood pins two public keys: the one in use and one in reserve, so a release signed with either is accepted.
+browser/newer.blood pins two public keys: the one in use and one in reserve, so a release signed with either is accepted.
 
 SHA256SUMS starts with `# version VERSION`, then one `<sha256>  <name>` line for each of the six files. SHA256SUMS.sig is the
 64 raw bytes of the Ed25519 signature over the exact bytes of SHA256SUMS.

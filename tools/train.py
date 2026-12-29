@@ -26,16 +26,20 @@ HERE = pathlib.Path(__file__).resolve().parent.parent
 # builds, in a copy of the source that goes away again, do none of that, and a page ends because its socket is closed. Nothing in the program itself
 # can turn that off.
 CHANGES = [
-    ('child.blood', '(try lock_in(has_trays)) is .Err(e)', 'Result<(), std.os.Errno>.Ok(()) is .Err(e)'),
-    ('process.blood', '    let _ = std.sys.ProcSys.kill(c.pid, 9)\n', ''),
-    ('process.blood', '    let _ = c.end()\n    std.sys.close_raw(c.fd)\n', '    std.sys.close_raw(c.fd)\n    let _ = c.end()\n'),
-    ('browser.blood', '                if ends_all { std.sys.ProcSys._exit(0) }\n', ''),
+    ('processes/child.blood', '(try lock_in(has_trays)) is .Err(e)', 'Result<(), std.os.Errno>.Ok(()) is .Err(e)'),
+    ('processes/process.blood', '    let _ = std.sys.ProcSys.kill(c.pid, 9)\n', ''),
+    ('processes/process.blood', '    let _ = c.end()\n    std.sys.close_raw(c.fd)\n', '    std.sys.close_raw(c.fd)\n    let _ = c.end()\n'),
+    ('browser/browser.blood', '                if ends_all { std.sys.ProcSys._exit(0) }\n', ''),
 ]
 SPEEDOMETER = 'https://browserbench.org/Speedometer3.1/?iterationCount=4&startAutomatically'
 WEBSITES = '''en.wikipedia.org/wiki/Blood github.com/nodejs/node www.bbc.com www.theguardian.com www.youtube.com
 developer.mozilla.org/en-US/docs/Web/HTML www.apple.com www.cnn.com www.microsoft.com www.amazon.com www.booking.com www.airbnb.com www.svt.se
 www.aftonbladet.se techcrunch.com www.theverge.com react.dev/learn vuejs.org tailwindcss.com stripe.com www.notion.com www.spiegel.de
 store.steampowered.com docs.python.org/3/library/functions.html'''.split()
+
+# These paint and unpack all the time beside a page, some of it more often than anything else runs. What they counted is divided by so much, or clang
+# would take what scripts, styles and layout do for something that hardly happens, and make it small instead of quick.
+LESS = {'engine_gl': 20, 'engine_media': 5, 'engine_wasm': 5}
 
 
 def main():
@@ -74,6 +78,7 @@ def main():
         for site in WEBSITES:
             train(f'https://{site}', *'then wait 4000 then scroll down then scroll down then screenshot'.split(), f'{folder}/page.png', seconds=60)
         subprocess.run([merge, 'merge', '-sparse', '-o', f'{folder}/profile', *counts.glob('*.profraw')], check=True)
+        thin(merge, pathlib.Path(folder, 'profile'))
         # Once the page of Speedometer ended without writing down what it had counted, and releases with that profile were 5 % slower.
         said = subprocess.run([merge, 'show', f'{folder}/profile'], stdout=subprocess.PIPE, check=True).stdout.decode()
         if int(re.search(r'Maximum internal block count: (\d+)', said)[1]) < 700_000_000:
@@ -83,6 +88,22 @@ def main():
             order = ''.join(f'{name}\n' for name in sorted({*names, *ran(merge, f'{folder}/profile')}))
             out.with_name(out.name.replace('.profdata.', '.order.')).write_bytes(lzma.compress(order.encode(), preset=9))
     print(f'{out}: {out.stat().st_size / 1e6:.1f} MB')
+
+
+def thin(merge, profile):
+    """Divides the counts of `LESS`. What ran once stays something that ran."""
+    text = profile.with_name('text')
+    subprocess.run([merge, 'merge', '--text', '-o', text, profile], check=True)
+    functions = text.read_text(errors='surrogateescape').split('\n\n')
+    for i, function in enumerate(functions):
+        by = next((by for part, by in LESS.items() if f'${part}.' in function.split('# Func Hash:')[0]), 1)
+        less = lambda n: str(max(int(n[0]) // by, min(int(n[0]), 1)))
+        head, line, counts = function.partition('# Counter Values:')
+        # Behind the counts comes what it was called with, and how often: NAME:COUNT.
+        counts, kinds, called = counts.partition('# Num Value Kinds:')
+        functions[i] = head + line + re.sub(r'\d+', less, counts) + kinds + re.sub(r'(?<=:)\d+$', less, called, flags=re.M)
+    text.write_text('\n\n'.join(functions), errors='surrogateescape')
+    subprocess.run([merge, 'merge', '-o', profile, text], check=True)
 
 
 def ran(merge, profile):

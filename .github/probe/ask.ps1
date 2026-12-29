@@ -12,7 +12,7 @@ public static class W {
 "@
 $server = Start-Process python '-m http.server 8765 --bind 127.0.0.1 --directory .github\probe' -PassThru -WindowStyle Hidden; '<title>wait</title><script>document.title = `ran ${performance.timeOrigin} ${performance.now()}`</script>' | Set-Content .github\probe\ran.html; Start-Sleep 2
 $who = [ordered]@{}; foreach ($x in 'old', 'next') { $zip = Get-ChildItem $x -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if ($zip) { mkdir "at-$x" -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C "at-$x" hemo.exe; $who[$x] = "$PWD\at-$x\hemo.exe" } }; $who['edge'] = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
-$log = @{}; $epoch = [DateTime]::new(1970, 1, 1, 0, 0, 0, 'Utc').Ticks
+$log = @{}; $epoch = 621355968000000000
 function note($x, $what, $ms) { $k = "$x|$what"; if (-not $log[$k]) { $log[$k] = [System.Collections.ArrayList]@() }; [void]$log[$k].Add([double]$ms) }
 foreach ($k in 0..25) { foreach ($x in $who.Keys) { $edge = $x -eq 'edge'; $was = $env:LOCALAPPDATA; if (-not $edge) { $env:LOCALAPPDATA = "$PWD\p-$x"; mkdir $env:LOCALAPPDATA -Force | Out-Null }; $url = 'http://127.0.0.1:8765/ran.html'
   $p = if ($edge) { Start-Process $who[$x] "--user-data-dir=$PWD\p-edge", '--no-first-run', '--no-default-browser-check', $url -PassThru } else { Start-Process $who[$x] $url -PassThru }; $env:LOCALAPPDATA = $was

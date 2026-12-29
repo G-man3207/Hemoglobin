@@ -9,12 +9,15 @@
     $ProgressPreference = 'SilentlyContinue'
     $to = "$env:LOCALAPPDATA\Programs\Hemoglobin"
     $new = "$to\new"
+    # What Windows itself runs on, also for a PowerShell that it translates.
+    $cpu = if ((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment').PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'aarch64' } else { 'x86_64' }
+    $file = "hemoglobin-windows-$cpu.zip"
     if (Test-Path $new) { Remove-Item $new -Recurse -Force }
     New-Item $new -ItemType Directory -Force | Out-Null
     try {
-        Invoke-WebRequest https://github.com/G-man3207/Hemoglobin/releases/latest/download/hemoglobin-windows-x86_64.zip -OutFile "$new\file.zip" -UseBasicParsing
+        Invoke-WebRequest "https://github.com/G-man3207/Hemoglobin/releases/latest/download/$file" -OutFile "$new\file.zip" -UseBasicParsing
         Invoke-WebRequest https://github.com/G-man3207/Hemoglobin/releases/latest/download/SHA256SUMS -OutFile "$new\SHA256SUMS" -UseBasicParsing
-        $line = Get-Content "$new\SHA256SUMS" | Where-Object { $_.Trim() -ne '' -and ($_ -split '\s+')[1] -eq 'hemoglobin-windows-x86_64.zip' } | Select-Object -First 1
+        $line = Get-Content "$new\SHA256SUMS" | Where-Object { $_.Trim() -ne '' -and ($_ -split '\s+')[1] -eq $file } | Select-Object -First 1
         $want = if ($line) { ($line -split '\s+')[0] } else { '' }
         if ($want.Length -ne 64) { throw 'The list of sums has no sum for this file.' }
         if ((Get-FileHash "$new\file.zip" -Algorithm SHA256).Hash -ne $want) { throw 'The file is not the one that its sum says.' }
@@ -29,7 +32,7 @@
         $said = try { & "$new\hemo.exe" --once open 'data:text/html,hello'; Start-Process "$new\Hemoglobin.exe" '--version' -Wait } catch { $refused = $_.Exception.GetBaseException() }
         # 193 and 216 say that it is for other computers.
         if ($refused -and $refused.NativeErrorCode -notin 193, 216) { throw "Windows does not let Hemoglobin start: $($refused.Message.Trim().TrimEnd('.')). Nothing is wrong with the file. Smart App Control, which is on in some new computers, refuses every program without a bought signature, and this one has none yet. It is in Windows Security, App & browser control." }
-        if (-not ($said | Select-String hello -Quiet)) { throw 'Hemoglobin does not run here. It needs Windows 10 or 11, and a processor of Intel or AMD with AVX2.' }
+        if (-not ($said | Select-String hello -Quiet)) { throw 'Hemoglobin does not run here. It needs Windows 10 or 11, and a processor of Intel or AMD with AVX2, or one of ARM.' }
         # Nothing can take the place of a program that runs, but it can get another name, and goes on by that until it ends. The next time it goes.
         Get-Item "$to\*.exe" | ForEach-Object { Move-Item $_ "$to\$(New-Guid).old" }
         Move-Item "$new\*" $to -Force

@@ -20,9 +20,24 @@ pub struct Commons {
     // shortcut: who changes 4 of the same 8 at that moment can get lost, use words of 8 bytes for a program that does both
     wide: std.sync.Mutex<u32>
     /// Where each thread hears what the browser says to it, and `None` when another one woke it. The first is that of the page.
-    rooms: Vec<std.sync.Channel<Option<page.In>>>
+    rooms: Vec<Room>
     /// WebAssembly that went from one thread to another, for good.
     pub programs: std.sync.Mutex<Vec<wasm.Sent>>
+}
+
+/// `ear`: a channel closes when the last one goes who hears it, and the next thread with that number would hear nothing.
+priv struct Room { door: std.sync.Channel<Option<page.In>>, ear: std.sync.Receiver<Option<page.In>> }
+
+priv fn Room.new() -> Room {
+    let door: std.sync.Channel<Option<page.In>> = std.sync.Channel.new(0)
+    let ear = door.with_receiver({ r => r.share() })
+    Room { door: move door, ear: move ear }
+}
+
+priv fn Room.release(move x: Room) {
+    let Room { door, ear } = move x
+    ear.release()
+    door.release()
 }
 
 /// What a heap knows of a memory in there.
@@ -65,8 +80,8 @@ priv struct Desk {
 
 /// `bytes`: all that there ever can be. The system gives memory only for what somebody writes.
 pub fn Commons.new(bytes: u64) -> Commons {
-    let rooms: Vec<std.sync.Channel<Option<page.In>>> = Vec.new_linear()
-    for _ in 0..MOST_THREADS { rooms.push_linear(std.sync.Channel.new(0)) }
+    let rooms: Vec<Room> = Vec.new_linear()
+    for _ in 0..MOST_THREADS { rooms.push_linear(Room.new()) }
     Commons { words: Vec.zeroed_atomic_u32(bytes / PIECE * PIECE_WORDS), desk: std.sync.Mutex.new(Desk {}), wide: std.sync.Mutex.new(0u32), rooms: move rooms, programs: std.sync.Mutex.new(Vec.new_linear()) }
 }
 
@@ -126,10 +141,13 @@ pub fn with_commons<R: ?Discard>(key: u64, f: |Commons| -> R from { f }) -> Opti
 }
 
 /// Where a thread waits for news.
-pub fn Commons.room(c: Commons, thread: u32) -> std.sync.Receiver<Option<page.In>> { c.rooms.view_linear()[thread].with_receiver({ r => r.share() }) }
+pub fn Commons.room(c: Commons, thread: u32) -> std.sync.Receiver<Option<page.In>> { c.rooms.view_linear()[thread].ear.share() }
+
+/// Nothing is left there of what the browser said to the last thread with this number.
+pub fn Commons.clear(c: Commons, thread: u32) { while c.rooms.view_linear()[thread].ear.try_recv().is_ok() {} }
 
 /// Hands on what the browser says to a thread. Without anything it only wakes that, so that it looks whether it still has to wait.
-pub fn Commons.tell(c: Commons, thread: u32, move m: Option<page.In>) { let _ = c.rooms.view_linear()[thread].try_send(move m) }
+pub fn Commons.tell(c: Commons, thread: u32, move m: Option<page.In>) { let _ = c.rooms.view_linear()[thread].door.try_send(move m) }
 
 // --- Who has what -------------------------------------------------------------------------------
 
@@ -269,17 +287,17 @@ priv fn common_word(pieces: [u32], x: u64) -> u64 { pieces[x / PIECE].to_u64() *
 @overflow(wrap)
 pub fn load_common(words: [std.sync.Atomic<u32>], pieces: [u32], x: u64, size: u64) -> u64 {
     let word = words[common_word(pieces, x)].load(.Relaxed).to_u64()
-    if x % 4 + size <= 4 { word >> x % 4 * 8 & std.u64.MAX >> 64 - size * 8 } else { load_apart(words, pieces, x, size) }
+    if x % 4 + size <= 4 { word >> x % 4 * 8 & std.u64.MAX >> 64 - size * 8 } else { load_apart(word, words, pieces, x, size) }
 }
 
-/// The same for one that lies in several words.
+/// The same for one that goes on in the next word, and maybe in the one behind that. `first`: the word that it begins in.
 @inline(never)
 @overflow(wrap)
-priv fn load_apart(words: [std.sync.Atomic<u32>], pieces: [u32], x: u64, size: u64) -> u64 {
-    if x % 4 == 0 { return load_common(words, pieces, x, 4) | load_common(words, pieces, x + 4, 4) << 32 }
-    let v: u64 = 0
-    for i in 0..size { v |= load_common(words, pieces, x + i, 1) << i * 8 }
-    v
+priv fn load_apart(first: u64, words: [std.sync.Atomic<u32>], pieces: [u32], x: u64, size: u64) -> u64 {
+    let (shift, start) = (x % 4 * 8, x - x % 4)
+    let v = first >> shift | words[common_word(pieces, start + 4)].load(.Relaxed).to_u64() << 32 - shift
+    if x % 4 + size > 8 { v |= words[common_word(pieces, start + 8)].load(.Relaxed).to_u64() << 64 - shift }
+    v & std.u64.MAX >> 64 - size * 8
 }
 
 @inline(always)
@@ -291,13 +309,16 @@ pub fn store_common(words: [std.sync.Atomic<u32>], pieces: [u32], x: u64, size: 
 @inline(never)
 @overflow(wrap)
 priv fn store_apart(words: [std.sync.Atomic<u32>], pieces: [u32], x: u64, size: u64, v: u64) {
-    if x % 4 + size <= 4 { store_part(words, pieces, x, size, v) } else if x % 4 == 0 {
-        store_common(words, pieces, x, 4, v)
-        store_common(words, pieces, x + 4, 4, v >> 32)
-    } else { for i in 0..size { store_common(words, pieces, x + i, 1, v >> i * 8) } }
+    let done: u64 = 0
+    while done < size {
+        // As far as the word goes.
+        let n = std.num.min(4 - (x + done) % 4, size - done)
+        if n == 4 { words[common_word(pieces, x + done)].store((v >> done * 8).to_u32(), .Relaxed) } else { store_part(words, pieces, x + done, n, v >> done * 8) }
+        done += n
+    }
 }
 
-/// `store_common` for 1 or 2 bytes that lie in one word.
+/// `store_common` for up to 3 bytes that lie in one word.
 @inline(always)
 @overflow(wrap)
 pub fn store_part(words: [std.sync.Atomic<u32>], pieces: [u32], x: u64, size: u64, v: u64) {
@@ -377,11 +398,21 @@ pub fn Commons.change(c: Commons, own: Common, at: u64, size: u64, how: Change, 
 
 /// A copy of the bytes from `from` to `to`.
 pub fn Commons.bytes(c: Commons, own: Common, from: u64, to: u64) -> Vec<u8> {
-    if to > own.size { return if c.up_to(own, to) is .Some(now) { c.bytes(now, from, to) } else { Vec.zeroed_u8(to - from) } }
-    let (out, i, n) = (Vec.zeroed_u8(to - from), 0u64, to - from)
+    let out = Vec.zeroed_u8(to - from)
+    c.get(own, from, mut out)
+    out
+}
+
+/// Fills `out` with the bytes from `from` on, if there are as many.
+pub fn Commons.get(c: Commons, own: Common, from: u64, mut out: [u8]) {
+    let (i, n) = (0u64, out.len)
+    if from + n > own.size {
+        if c.up_to(own, from + n) is .Some(now) { c.get(now, from, mut out) }
+        return
+    }
     while i < n {
         let x = own.from + from + i
-        let row = c.row(own, x, n - i)
+        let row = common_row(c.words, own.pieces, x, n - i)
         if row.is_empty() {
             out[i] = load_common(c.words, own.pieces, x, 1).to_u8()
             i += 1
@@ -389,15 +420,15 @@ pub fn Commons.bytes(c: Commons, own: Common, from: u64, to: u64) -> Vec<u8> {
         for j in 0..row.len { std.bytes.store_u32_le_slice(mut out, i + j * 4, row[j].load(.Relaxed)) }
         i += row.len * 4
     }
-    out
 }
 
 /// The words that lie beside each other from `x` on, as many as fit into `n` bytes. None when no word begins there.
+@inline(always)
 @overflow(wrap)
-priv fn Commons.row(c: Commons, own: Common, x: u64, n: u64) -> [std.sync.Atomic<u32>] from { c } {
-    if x % 4 != 0 || n < 4 { return c.words.view_of()[0..0] }
-    let k = common_word(own.pieces, x)
-    c.words.view_of()[k..k + std.num.min(PIECE - x % PIECE, n) / 4]
+pub fn common_row(words: [std.sync.Atomic<u32>], pieces: [u32], x: u64, n: u64) -> [std.sync.Atomic<u32>] from { words } {
+    if x % 4 != 0 || n < 4 { return words[0..0] }
+    let k = common_word(pieces, x)
+    words[k..k + std.num.min(PIECE - x % PIECE, n) / 4]
 }
 
 /// Writes these bytes from `at` on.
@@ -409,7 +440,7 @@ pub fn Commons.put(c: Commons, own: Common, at: u64, bytes: [u8]) {
     let i: u64 = 0
     while i < bytes.len {
         let x = own.from + at + i
-        let row = c.row(own, x, bytes.len - i)
+        let row = common_row(c.words, own.pieces, x, bytes.len - i)
         if row.is_empty() {
             store_common(c.words, own.pieces, x, 1, bytes[i].to_u64())
             i += 1

@@ -303,11 +303,11 @@ priv fn store_byte(stack: [u64], mut mem: [u8], w: view js.Word) -> bool {
 /// How many bytes an instruction for memory looks at.
 @inline(always)
 priv fn size_at(op: Op) -> u64 {
-    match op { .Load8U | .Load8S32 | .Load8S64 | .Store8 => 1, .Load16U | .Load16S32 | .Load16S64 | .Store16 => 2, .Load32U | .Load32S64 | .LoadAt | .Store32 | .StoreAt => 4, _ => 8 }
+    match op { .Load8U | .Load8S32 | .Load8S64 | .Store8 => 1, .Load16U | .Load16S32 | .Load16S64 | .Store16 => 2, .Load32U | .Load32S64 | .LoadAt | .Store32 | .StoreAt => 4, .V128Load | .V128Store => 16, _ => 8 }
 }
 
 @inline(always)
-priv fn is_store(op: Op) -> bool { op is .Store8 | .Store16 | .Store32 | .Store64 | .StoreAt }
+priv fn is_store(op: Op) -> bool { op is .Store8 | .Store16 | .Store32 | .Store64 | .StoreAt | .V128Store }
 
 /// What one that loads makes of what is there.
 @inline(always)
@@ -338,11 +338,9 @@ priv fn common(op: Op, w: view js.Word, words: [std.sync.Atomic<u32>], own: js.C
         return true
     }
     if size == 8 {
-        if at % 4 != 0 || at % js.PIECE > js.PIECE - 8 { return false }
-        if is_store(op) {
-            js.store_common(words, own.pieces, at, 4, stack[a(w)] & 0xFFFF_FFFF)
-            js.store_common(words, own.pieces, at + 4, 4, stack[a(w)] >> 32)
-        } else { stack[a(w)] = js.load_common(words, own.pieces, at, 4) | js.load_common(words, own.pieces, at + 4, 4) << 32 }
+        let row = js.common_row(words, own.pieces, at, 8)
+        if row.len != 2 { return false }
+        if is_store(op) { put_halves(row, 0, stack[a(w)]) } else { stack[a(w)] = halves_of(row, 0) }
         return true
     }
     if at % 4 + size > 4 { return false }
@@ -350,6 +348,38 @@ priv fn common(op: Op, w: view js.Word, words: [std.sync.Atomic<u32>], own: js.C
     else if size == 4 { js.store_common(words, own.pieces, at, 4, stack[a(w)]) }
     else { js.store_part(words, own.pieces, at, size, stack[a(w)]) }
     true
+}
+
+/// The same for the 16 bytes of a vector.
+@inline(always)
+@overflow(wrap)
+priv fn common_vector(op: Op, w: view js.Word, words: [std.sync.Atomic<u32>], own: js.Common, mut stack: [u64], mut mem: [u8]) -> bool {
+    let at = stack[b(w)] + c(w)
+    if !has_room(own.size, at, 16) {
+        if !has_room(mem.len, at, 16) { return false }
+        if is_store(op) { std.simd.u32x4.store(value_at(stack, a(w)), mut mem[..], at) } else { put_value(mut stack[..], a(w), std.simd.u32x4.load(mem, at)) }
+        return true
+    }
+    let row = js.common_row(words, own.pieces, at, 16)
+    if row.len != 4 { return false }
+    if is_store(op) {
+        put_halves(row, 0, stack[a(w)])
+        put_halves(row, 2, stack[a(w) + 1])
+    } else {
+        stack[a(w)] = halves_of(row, 0)
+        stack[a(w) + 1] = halves_of(row, 2)
+    }
+    true
+}
+
+/// The 8 bytes of two words, and the other way round.
+@inline(always)
+priv fn halves_of(row: [std.sync.Atomic<u32>], i: u64) -> u64 { row[i].load(.Relaxed).to_u64() | row[i + 1].load(.Relaxed).to_u64() << 32 }
+
+@inline(always)
+priv fn put_halves(row: [std.sync.Atomic<u32>], i: u64, v: u64) {
+    row[i].store(v.to_u32(), .Relaxed)
+    row[i + 1].store((v >> 32).to_u32(), .Relaxed)
 }
 
 // Two in one go: `both`. The second is the next word, as if it stood alone, for whoever jumps there.
@@ -993,6 +1023,8 @@ priv fn run_call(code: [js.Word], last: u64, bodies: [Body], globals: [u32], mut
             .CommonStore32 => if !common(.Store32, w, words, own, mut stack[..], mut mem[..]) { return quit(mut end, .Others) }
             .CommonStore64 => if !common(.Store64, w, words, own, mut stack[..], mut mem[..]) { return quit(mut end, .Others) }
             .CommonStoreAt => if !common(.StoreAt, w, words, own, mut stack[..], mut mem[..]) { return quit(mut end, .Others) }
+            .CommonV128Load => if !common_vector(.V128Load, w, words, own, mut stack[..], mut mem[..]) { return quit(mut end, .Others) }
+            .CommonV128Store => if !common_vector(.V128Store, w, words, own, mut stack[..], mut mem[..]) { return quit(mut end, .Others) }
             .Offset => {
                 stack[a(w)] = stack[b(w)] + code[pc + 1].bits()
                 pc += 1
@@ -1298,17 +1330,21 @@ priv fn run_rest(mut s: Store, mut vm: js.Vm, commons: Option<view js.Commons>, 
             pc += 1
         }
         .CommonLoad8U | .CommonLoad8S32 | .CommonLoad8S64 | .CommonLoad16U | .CommonLoad16S32 | .CommonLoad16S64 | .CommonLoad32U | .CommonLoad32S64 | .CommonLoad64 | .CommonLoadAt
-        | .CommonStore8 | .CommonStore16 | .CommonStore32 | .CommonStore64 | .CommonStoreAt => {
+        | .CommonStore8 | .CommonStore16 | .CommonStore32 | .CommonStore64 | .CommonStoreAt | .CommonV128Load | .CommonV128Store => {
             let op = kind_of(w).plain()
-            let at = place_of(op, w, stack)
-            if !has_room(s.size_of(commons, 0, mem.len, own), at, size_at(op)) { return stop(mut halt, .Trapped(.Memory)) }
-            if own.id != 0 && !has_room(own.size, at, size_at(op)) {
+            let (at, size) = (place_of(op, w, stack), size_at(op))
+            if !has_room(own.size, at, size) && !has_room(s.size_of(commons, 0, mem.len, own), at, size) { return stop(mut halt, .Trapped(.Memory)) }
+            if own.id != 0 && !has_room(own.size, at, size) {
                 s.pc = (pc - 1).to_u32()
                 s.base = base.to_u32()
                 halt = .Look
                 return false
             }
-            if own.id == 0 { let _ = access(mut mem[..], op, at, mut stack[a]) } else if commons is .Some(c) { common_access(c, own, op, at, mut stack[a]) }
+            // A vector as two numbers.
+            let one: Op = match op { .V128Load => .Load64, .V128Store => .Store64, _ => op }
+            for i in 0..size / size_at(one) {
+                if own.id == 0 { let _ = access(mut mem[..], one, at + i * 8, mut stack[a + i]) } else if commons is .Some(c) { common_access(c, own, one, at + i * 8, mut stack[a + i]) }
+            }
         }
         .Atomic => {
             if s.atomic(commons, b, code[pc].bits(), code[pc + 1].bits(), mut stack[..], a, mut mem[..], own) is .Some(x) {
@@ -1483,13 +1519,14 @@ fn Store.access(mut s: Store, commons: Option<view js.Commons>, k: u64, w: view 
     let (op, first) = (kind_of(w), memory == s.instances[s.instance].memories[0])
     let at = stack[b(w)] + c(w)
     if s.common_of(k, own) is .Some(x) && commons is .Some(c) {
-        let room = c.size_of(x)
+        let room = if has_room(x.size, at, 16) { x.size } else { c.size_of(x) }
         // As if the memory began there, with as much of it as any of them looks at.
-        let near = c.bytes(x, std.num.min(at, room), std.num.min(at.saturating_add(16), room))
-        let went = vector_memory(op, w, code, mut pc, mut stack[..], mut near, at)
+        let (near, n) = ([0u8; 16], std.num.min(room - std.num.min(at, room), 16))
+        c.get(x, std.num.min(at, room), mut near[..n])
+        let went = vector_memory(op, w, code, mut pc, mut stack[..], mut near[..n], at)
         if went != .Others {
             let written: u64 = match op { .V128Store => 16, .V128Store8Lane => 1, .V128Store16Lane => 2, .V128Store32Lane => 4, .V128Store64Lane => 8, _ => 0 }
-            if went == .Fine { c.put(x, at, near.view_of()[..written]) }
+            if went == .Fine { c.put(x, at, near[..written]) }
             return went == .Fine
         }
         if !has_room(room, at, size_at(op)) { return false }

@@ -1,12 +1,12 @@
 #!/usr/bin/python3
-# table.py BUILD [states=a,b] [ends=x,y] [out=DIR] [from=N] [wild=SEED,DEEDS]: STATES times ENDINGS in a real window of GNOME (a shell with --unsafe-mode, input by g.py).
+# table.py BUILD [states=a,b] [ends=x,y] [out=DIR] [from=N] [scale=1.25] [wild=SEED,DEEDS]: STATES times ENDINGS in a real window of GNOME (a shell with --unsafe-mode, input by g.py).
 # A page is brought into a state by a real hand (scrolled in a box, still gliding, a button held, a menu open, a film over the full screen ...), and then something takes it away
 # (reload, another page, Back, another tab, closing, its process killed, another size or scale ...). After each pair: does the browser live, does the page answer, and does the window
 # look the same after a change of tab and back? In the session of its user: box.sh as trixie day python3 /exp/tools/fresh-table/table.py /exp/hemo-X out=/out/table
 import http.server, json, os, queue, shutil, signal, subprocess as sp, sys, tempfile, threading, time, urllib.parse
 sys.stdout.reconfigure(encoding='utf-8'); sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import hands as g; HERE = os.path.dirname(os.path.abspath(__file__))
 BUILD = sys.argv[1]; opt = dict(a.split('=', 1) for a in sys.argv[2:]); OUT = opt.get('out', 'out'); os.makedirs(OUT, exist_ok=True)
-nap = time.sleep; answers = queue.Queue(); lines = {}; hello = queue.Queue(); slow = 0.0; count = 0
+BASE = float(opt.get('scale', 1)); nap = time.sleep; answers = queue.Queue(); lines = {}; hello = queue.Queue(); slow = 0.0; count = 0
 
 PAGE = '''<!doctype html><meta charset=utf-8><title>%(n)s</title><style>
 * { box-sizing: border-box } body { margin: 0; font: 15px/20px sans-serif } header { position: sticky; top: 0; height: 40px; background: #135; color: #fff; z-index: 3; padding: 10px }
@@ -51,7 +51,7 @@ class Web(http.server.BaseHTTPRequestHandler):
                     except queue.Empty: self.wfile.write(b': \n\n'); self.wfile.flush()
             else: self.send('', status=404)
         except OSError: pass
-web = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Web); web.daemon_threads = True; threading.Thread(target=web.serve_forever, daemon=True).start(); PORT = web.server_port; AT = f'127.0.0.1:{PORT}'
+web = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Web); web.daemon_threads = True; web.handle_error = lambda *a: None; threading.Thread(target=web.serve_forever, daemon=True).start(); PORT = web.server_port; AT = f'127.0.0.1:{PORT}'
 
 home = tempfile.mkdtemp(prefix='table-'); env = {**os.environ, 'LOCALAPPDATA': home, **{f'XDG_{k}_HOME': f'{home}/{k}' for k in ('CONFIG', 'DATA', 'CACHE', 'STATE')}}; errors = open(f'{OUT}/stderr.txt', 'ab+'); browser = None
 def begin(*args):
@@ -171,7 +171,7 @@ def e_small(): js('w.minimize()'); nap(0.45); js('w.unminimize(); w.activate(glo
 def e_large(): js('w.maximize(3)'); nap(0.5); js('w.unmaximize(3)'); nap(0.5)
 def e_tile(): g.key('Super-left'); nap(0.5); g.key('Super-down'); nap(0.4); js('w.move_resize_frame(true, 100, 100, 1200, 900)'); nap(0.2)
 def e_full(): g.key('f11'); nap(0.6); g.key('f11'); nap(0.6)
-def e_scale(): g.scales([1.25, 1]); nap(0.5); g.scales([1, 1]); nap(0.5); js('w.move_resize_frame(true, 100, 100, 1200, 900)'); nap(0.2)
+def e_scale(): g.scales([1.5 if BASE != 1.5 else 1.25, BASE]); nap(0.5); g.scales([BASE, BASE]); nap(0.5); js('w.move_resize_frame(true, 100, 100, 1200, 900)'); nap(0.2)
 def e_size(): js('w.move_resize_frame(true, 100, 100, 1031, 737)'); nap(0.3); js('w.move_resize_frame(true, 100, 100, 1200, 900)'); nap(0.4)
 def e_space(): g.ev('global.workspace_manager.get_workspace_by_index(1).activate(global.get_current_time())'); nap(0.5); g.ev('global.workspace_manager.get_workspace_by_index(0).activate(global.get_current_time())'); nap(0.5)
 def e_new_window(): g.key('C-n'); nap(0.6); g.key('C-S-w'); nap(0.4); js('w.activate(global.get_current_time())'); nap(0.1)
@@ -228,8 +228,11 @@ def wild(states, ends):
             row = []
         if i % 100 == 99: print(f'{i + 1} done, {bad} with trouble, {time.time() - t0:.0f} s', flush=True)
     print(f'DONE {n} deeds, {bad} with trouble, {time.time() - t0:.0f} s', flush=True)
+def seen(s):
+    w = window()
+    if w and not os.path.exists(f'{OUT}/state-{s}.png'): g.picture(w[0], w[1], w[2], w[3], f'{OUT}/state-{s}.png')
 def main():
-    g.ev(g.READY); states = opt['states'].split(',') if 'states' in opt else list(STATES); ends = opt['ends'].split(',') if 'ends' in opt else list(ENDS)
+    g.ev(g.READY); g.scales([BASE, BASE]); nap(0.8); states = opt['states'].split(',') if 'states' in opt else list(STATES); ends = opt['ends'].split(',') if 'ends' in opt else list(ENDS)
     begin(f'http://{AT}/short'); type_address(f'{AT}/short?second'); nap(0.3); g.key('C-t'); nap(0.3)
     if not fresh(): print('the first page never came', said(), window(), flush=True); return
     if 'wild' in opt: return wild(states, ends)
@@ -238,7 +241,7 @@ def main():
         if i < int(opt.get('from', 0)): continue
         what = f'{s} x {e}'; trouble = []
         try:
-            STATES[s](); ENDS[e](); let_go()
+            STATES[s](); seen(s); ENDS[e](); let_go()
             if alive():
                 g.key('esc'); nap(0.1)
                 for f in after: f()
@@ -262,6 +265,7 @@ def main():
     print(f'DONE {len(pairs)} pairs, {bad} with trouble, {time.time() - t0:.0f} s', flush=True)
 try: main()
 finally:
+    if BASE != 1: g.scales([1, 1])
     try: browser.kill()
     except Exception: pass
     shutil.rmtree(home, ignore_errors=True)

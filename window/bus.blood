@@ -17,6 +17,14 @@ struct Bus {
     hello: u32 = 0
     /// Descriptors may come along with what is said, for `sharing.blood`.
     passes: bool = false
+    /// What we listen to: a well-known name, its interface and its path. "" is any.
+    watches: Vec<(str, str, str)> = []
+    /// The unique name that owns each well-known name that we listen to.
+    owners: Vec<(str, str)> = []
+    /// Calls that this connection made itself: the serial and the name asked for, or "" for a rule.
+    own_calls: Vec<(u32, str)> = []
+    /// Calls of ours that wait for an answer: the serial and the name asked.
+    calls: Vec<(u32, str)> = []
 }
 
 /// What somebody said: an answer to the call `answers`, an error about it, or a signal or a call to us, with the name that it has.
@@ -63,7 +71,30 @@ priv fn path_of(address: str) -> str { if address.starts_with("unix:path=") { ad
 /// Queues a call, and answers its number. `kinds`: the types of what is in the body. `starts`: a program that isn't there is started for it.
 fn Bus.call(mut b: Bus, to: str, path: str, interface: str, name: str, kinds: str, body: [u8], starts: bool = true) -> u32 {
     let no_start: u8 = 2
-    b.write(CALLED, if starts { 0 } else { no_start }, [(1u8, "o", path.clone()), (6, "s", to.clone()), (2, "s", interface.clone()), (3, "s", name.clone()), (8, "g", kinds.clone())], 0, body)
+    let serial = b.write(CALLED, if starts { 0 } else { no_start }, [(1u8, "o", path.clone()), (6, "s", to.clone()), (2, "s", interface.clone()), (3, "s", name.clone()), (8, "g", kinds.clone())], 0, body)
+    if to == "org.freedesktop.DBus" || b.watches.any({ w => w.0 == to }) { b.calls.push((serial, to.clone())) }
+    serial
+}
+
+/// Listens for signals from `name`, with this interface and path ("" is any). The owner of `name` is asked once and kept up to date.
+fn Bus.listen(mut b: Bus, name: str, interface: str, path: str) {
+    if b.fd < 0 { return }
+    if !b.watches.any({ w => w.0 == name && w.1 == interface && w.2 == path }) { b.watches.push((name.clone(), interface.clone(), path.clone())) }
+    if b.owners.any({ o => o.0 == name }) { return }
+    b.owners.push((name.clone(), ""))
+    let rule = std.bytes.Bytes.new()
+    put_text(mut rule, "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='$name'")
+    let _ = b.ask_own("AddMatch", rule, "")
+    let v = Values.new()
+    v.text(name)
+    let _ = b.ask_own("GetNameOwner", v.bytes, name)
+}
+
+/// Calls the bus itself, with no program started for it, and keeps the answer among our own. `about`: the name whose owner it asks.
+priv fn Bus.ask_own(mut b: Bus, name: str, body: [u8], about: str) -> u32 {
+    let serial = b.write(CALLED, 0, [(1u8, "o", "/org/freedesktop/DBus"), (6, "s", "org.freedesktop.DBus"), (2, "s", "org.freedesktop.DBus"), (3, "s", name.clone()), (8, "g", "s")], 0, body)
+    b.own_calls.push((serial, about.clone()))
+    serial
 }
 
 /// Tells everybody who listens.
@@ -79,6 +110,23 @@ fn Bus.refuse(mut b: Bus, l: Letter, error: str, why: str) {
     let v = Values.new()
     v.text(why)
     if !l.is_quiet { let _ = b.write(FAILED, NO_ANSWER, [(6u8, "s", l.sender.clone()), (4, "s", "org.freedesktop.DBus.Error.$error"), (8, "g", "s")], l.serial, v.bytes) }
+}
+
+fn machine_id() -> str needs { std.sys.Fs } { (std.sys.Fs.read_text("/etc/machine-id") ?? std.sys.Fs.read_text("/var/lib/dbus/machine-id") ?? "").trim() }
+
+/// The two questions of org.freedesktop.DBus.Peer can come on any path.
+fn Bus.answer_peer(mut b: Bus, l: Letter) needs { std.sys.Fs } {
+    match l.name {
+        "Ping" => b.answer(l, "", [])
+        "GetMachineId" => {
+            let id = machine_id()
+            if id.len() != 32 || !std.bytes.of_str(id).all({ c => std.text.is_ascii_hexdigit(c) }) { return b.refuse(l, "Failed", "No machine ID") }
+            let v = Values.new()
+            v.text(id)
+            b.answer(l, "s", v.bytes)
+        }
+        _ => b.refuse(l, "UnknownMethod", "There is no ${l.interface}.${l.name} here")
+    }
 }
 
 priv const NO_ANSWER: u8 = 1
@@ -185,12 +233,51 @@ fn Bus.digest(mut b: Bus) -> Option<Vec<Letter>> {
         if at + size > inbox.len() { break }
         let l = read_letter(inbox.view_range(at, at + size))
         if l.kind == ANSWERED && l.answers == b.hello { b.name = text_at(l.body, 0) }
-        letters.push(l)
+        let keep = true
+        if l.kind == ANSWERED || l.kind == FAILED {
+            let own = b.own_calls.find_index({ c => c.0 == l.answers })
+            if own is .Some(i) {
+                if l.sender == "" || l.sender == "org.freedesktop.DBus" {
+                    if b.own_calls.try_remove(i) is .Some(entry) {
+                        let name = entry.1.clone()
+                        if name != "" { b.set_owner(name, if l.kind == ANSWERED { text_at(l.body, 0).clone() } else { "" }) }
+                    }
+                }
+                keep = false
+            } else {
+                let sent = b.calls.find_index({ c => c.0 == l.answers })
+                if sent is .Some(i) {
+                    let name = b.calls[i].1.clone()
+                    if b.reply_ok(name, l) { let _ = b.calls.try_remove(i) } else { keep = false }
+                }
+            }
+        }
+        if l.kind == SIGNAL && l.sender == "org.freedesktop.DBus" && l.interface == "org.freedesktop.DBus" && l.path == "/org/freedesktop/DBus" && l.name == "NameOwnerChanged" {
+            let g = l.given()
+            let changed = g.text().clone()
+            let _ = g.text()
+            b.set_owner(changed, g.text().clone())
+        }
+        if keep && l.kind == SIGNAL && !b.counts(l) { keep = false }
+        if keep { letters.push(l) }
         at += size
     }
     b.inbox.push_bytes(inbox.view_range(at, inbox.len()))
     .Some(letters)
 }
+
+priv fn Bus.set_owner(mut b: Bus, name: str, owner: str) { if b.owners.find_index({ o => o.0 == name }) is .Some(i) { b.owners[i] = (name.clone(), owner.clone()) } }
+
+priv fn Bus.owner_of(b: Bus, name: str) -> str { if b.owners.find({ o => o.0 == name }) is .Some(o) { o.1.clone() } else { "" } }
+
+priv fn Bus.reply_ok(b: Bus, name: str, l: Letter) -> bool {
+    // Tests write messages without a sender; the bus daemon always gives one.
+    if l.sender == "" || l.sender == "org.freedesktop.DBus" { return true }
+    let owner = if name == "org.freedesktop.DBus" { "org.freedesktop.DBus" } else { b.owner_of(name) }
+    owner != "" && owner == l.sender
+}
+
+priv fn Bus.counts(b: Bus, l: Letter) -> bool { b.watches.is_empty() || b.watches.any({ w => (w.1 == "" || l.interface == w.1) && (w.2 == "" || l.path == w.2) && b.owners.any({ o => o.0 == w.0 && o.1 != "" && o.1 == l.sender }) }) }
 
 priv fn read_letter(message: [u8]) -> Letter {
     let l = Letter { kind: message[1], answers: 0, name: "", body: [], serial: word_at(message, 8), is_quiet: message[2] & NO_ANSWER != 0 }

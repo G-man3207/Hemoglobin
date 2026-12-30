@@ -1,24 +1,20 @@
-# ISSUE 39, THE REPORTER'S OWN WAY: the window maximized on a fast screen, 12 notches of the wheel 150 ms apart, begun some 4 s after it opened, a second of rest, 34 notches 60 ms apart. How long does the picture stand still, in the first second and later? A page like a shop with a bar over its lower edge and without, and amazon.es itself.
-$env:ONLY = '0.7.4,next,Edge 2560x1440@280 3 bar=250+changes,bar=250+changes+grows,bar=250+changes+grows+busy=240'
-# ONLY='0.7.4,next,Edge 2560x1440@280 3 bar=250+wheel,plain,https://www.amazon.es/': versions as published, the build in next/ and Edge; the screen; rounds; the pages. ON=windows-11-arm: on Windows 11 itself.
-$names, $size, $rounds, $pages = $env:ONLY -split ' '; $names = $names -split ','; $pages = "$pages" -split ','; $part, $rate = $size -split '@'; $wide, $high = $part -split 'x' | ForEach-Object { [int]$_ }; $rates = "<g_refresh_rate>$rate</g_refresh_rate>"
-$s = (Get-Content .github\probe\roll.ps1 -Raw).Replace('Set-Content C:\Virtual', '$xml = $xml.Replace("</global>", "$rates</global>"); Set-Content C:\Virtual'); Invoke-Expression $s.Substring(0, $s.IndexOf('foreach ($size in $sizes) {')); $ProgressPreference = 'SilentlyContinue'
-$names, $size, $rounds, $pages = $env:ONLY -split ' '; $names = $names -split ','; $pages = "$pages" -split ','
-$log = "$PWD\out\bar39.txt"; '' | Set-Content $log; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2
-foreach ($x in $names) { if ($x -match '^\d') { mkdir "p-$x" -Force | Out-Null; Invoke-WebRequest "https://github.com/G-man3207/Hemoglobin/releases/download/v$x/hemoglobin-windows-x86_64.zip" -OutFile "p-$x.zip" -UseBasicParsing; & "$env:SystemRoot\System32\tar.exe" -xf "p-$x.zip" -C "p-$x" } elseif ($x -ne 'Edge') { $zip = Get-ChildItem $x -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; mkdir "p-$x" -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C "p-$x" } }
-pretended; "=== $size`: $(suit $wide $high $rate), now $([Roll]::Devices())"; Start-Sleep 3; $beat = [Roll]::Beat(); "a beat of the compositor: $([Math]::Round($beat, 2)) ms"
-# The longest stands between two pictures that moved, in the first second after the first of them and after that; each in ms.
-function stands($file) { $t = @(Get-Content $file | Where-Object { $_ -match '^[\d.]+ -?\d' } | ForEach-Object { [double](($_ -split ' ')[0]) }); if ($t.Count -lt 5) { return "moved only $($t.Count) times" }
-  $a = @(); $b = @(); for ($i = 1; $i -lt $t.Count; $i++) { if ($t[$i - 1] -lt $t[0] + 1000) { $a += $t[$i] - $t[$i - 1] } else { $b += $t[$i] - $t[$i - 1] } }; "first second {0:0} ms ({1} pictures), later {2:0} ms" -f ($a | Measure-Object -Maximum).Maximum, $a.Count, $(if ($b) { ($b | Measure-Object -Maximum).Maximum } else { 0 }) }
-foreach ($page in $pages) { $url = if ($page -match '^https?:') { $page } elseif ($page -eq 'plain') { 'http://127.0.0.1:8765/bar39.html' } else { "http://127.0.0.1:8765/bar39.html?$($page -replace '\+', '&')" }; "--- $page"
-  foreach ($k in 1..$rounds) { $order = if ($k % 2) { $names } else { $names[($names.Count - 1)..0] }
-    foreach ($x in $order) { $tag = "$x-$($page -replace '\W+', '-')-$k"
-      if ($x -eq 'Edge') { Start-Process 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' "--user-data-dir=$env:TEMP\b39-$(Get-Random)", '--no-first-run', '--no-default-browser-check', '--start-maximized', $url; $kind = 'Chrome_WidgetWin_1' }
-      else { $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\b39-$(Get-Random)"; mkdir $env:LOCALAPPDATA | Out-Null; Start-Process ".\p-$x\hemo.exe" $url; $env:LOCALAPPDATA = $was; $kind = 'Hemoglobin' }
-      $w = [IntPtr]::Zero; foreach ($i in 1..100) { $w = [Roll]::Find($kind); if ($w -ne [IntPtr]::Zero) { break }; Start-Sleep -Milliseconds 100 }; $since = [Diagnostics.Stopwatch]::StartNew()
-      $null = [Roll]::ShowWindow($w, 3); $null = [Roll]::SetForegroundWindow($w); Start-Sleep -Milliseconds 700; $null = [Roll]::At($w, 0.36); [Roll]::Whose = if ($x -eq 'Edge') { [IntPtr]::Zero } else { $w }
-      while ($since.ElapsedMilliseconds -lt 4000) { Start-Sleep -Milliseconds 5 }
-      $one = [Roll]::Go(12, -120, 150, $false, $beat, "$PWD\out\$tag-slow.txt"); Start-Sleep 1; $two = [Roll]::Go(34, -120, 60, $false, $beat, "$PWD\out\$tag-fast.txt")
-      "  $($x.PadRight(6)) 12 slow notches: $(stands "$PWD\out\$tag-slow.txt"); 34 quick ones: $(stands "$PWD\out\$tag-fast.txt")"
-      if ($k -eq 1) { [Hands]::Shot("$PWD\out\$tag.png") }; Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 } } }
+# How long after a key, a click or a turn of the wheel does one see what came of it? The old build (old/), the new one (next/) and Edge, on screens that pretend (Windows 2022), quiet and while another program spins on twice as many threads as there are processors. ONLY='x 1920x1080@60,1920x1080@144'. 'x 1920x1080@280 justtab': Ctrl+Tab between two plain pages.
+$env:ONLY = 'x 1920x1080@60'
+$s = Get-Content .github\probe\roll.ps1 -Raw; $rates = (($env:ONLY -split ' ')[1] -split ',' | ForEach-Object { "<g_refresh_rate>$(($_ -split '@')[1])</g_refresh_rate>" } | Sort-Object -Unique) -join ''; $s = $s.Replace('Set-Content C:\Virtual', '$xml = $xml.Replace("</global>", "$rates</global>"); Set-Content C:\Virtual'); Invoke-Expression $s.Substring(0, $s.IndexOf('foreach ($size in $sizes) {'))
+$vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+cmd /c "`"$vs\VC\Auxiliary\Build\$(if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'vcvarsarm64' } else { 'vcvars64' }).bat`" >nul && cl /nologo /O2 .\.github\probe\felt.c /Fefelt.exe" | Select-String 'error|warning'
+Add-Type -OutputType ConsoleApplication -OutputAssembly "$PWD\spin.exe" 'using System.Threading; public static class P { static double x; public static void Main(string[] a) { for (int i = 0; i < int.Parse(a[0]); i++) new Thread(() => { double y = 1; while (true) { for (int k = 0; k < 1000000; k++) y = y * 1.0000001 + 0.5; x = y; } }).Start(); } }'
+$log = "$PWD\out\felt.txt"; '' | Set-Content $log; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2; (Get-Process -Id $PID).PriorityClass = 'High'
+$whats = @(@('key', 40, 100, 160), @('click', 40, 700, 160), @('wheel', 20, 500, 600)); if ($env:ONLY -match 'justwheel') { $whats = @(, @('wheel', 60, 500, 600)) } elseif ($env:ONLY -match 'justtab') { $whats = @(, @('tab', 30, 500, 600)) }
+foreach ($size in $sizes) {
+  $part, $rate = $size -split '@'; $wide, $high = $part -split 'x' | ForEach-Object { [int]$_ }; if ($rate -and -not $has_one) { $has_one = $true; pretended }; "=== $size`: $(suit $wide $high $rate), now $([Roll]::Devices())"; Start-Sleep 3
+  foreach ($x in $(if ($env:ONLY -match 'justwheel') { 'one', 'two', 'two', 'one' } else { 'one', 'two', 'Edge' })) { $page = if ($env:ONLY -match 'justtab') { 'http://127.0.0.1:8765/felt.html?tab=a', 'http://127.0.0.1:8765/felt.html?tab=b' } else { 'http://127.0.0.1:8765/felt.html' }
+    if ($x -eq 'Edge') { Start-Process 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' (@("--user-data-dir=$env:TEMP\felt-edge", '--no-first-run', '--no-default-browser-check', '--start-maximized') + $page); Start-Sleep 9; $w = [Roll]::Find('Chrome_WidgetWin_1') }
+    else { if (-not (Test-Path ".\$x\hemo.exe")) { continue }; $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\felt-$(Get-Random)"; mkdir $env:LOCALAPPDATA | Out-Null; Start-Process ".\$x\hemo.exe" $page; $env:LOCALAPPDATA = $was; Start-Sleep 6; [Hands]::Restore(); $w = [Roll]::Find('Hemoglobin') }
+    $null = [Roll]::ShowWindow($w, 3); Start-Sleep 2; [Hands]::Shot("$PWD\out\$x-$($size -replace '\W', '-').png")
+    foreach ($load in $(if ($env:ONLY -match 'justwheel|justtab') { , 0 } else { 0, 2 })) { $spin = if ($load) { Start-Process .\spin.exe "$($load * [Environment]::ProcessorCount)" -PassThru -WindowStyle Hidden }; Start-Sleep 1
+      foreach ($what in $whats) { "$x, $(if ($load) { 'full load' } else { 'quiet' }), $(& .\felt.exe @what)" }
+      if ($spin) { Stop-Process $spin -Force } }
+    [Hands]::Shot("$PWD\out\$x-$($size -replace '\W', '-')-end.png"); Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 }
+}
 Stop-Process $server -Force; exit 0

@@ -35,6 +35,7 @@ A web browser written from scratch in [Blood](https://blood-lang.org), for Linux
 | `cocoa/` | `cocoa` | The windows on macOS: AppKit, in a process of its own that decides nothing. `window/desk.blood` does |
 | `user32/` | `user32` | The same on Windows: USER32 and its neighbours |
 | `desk/` | `desk` | What the two of them say to each other |
+| `calls/` | `calls` | What sees and hears for calls on a Mac: a small app of its own, as only that one has the right to |
 | `browser/` | `hemo` | Tabs (`tab.blood`), windows, downloads (`downloads.blood`), printing and updates |
 | `processes/` | `hemo` | A page (`child.blood`) talks to the browser (`process.blood`) by `engine/page/protocol.blood`. `hear.blood` checks what it asks for. The locks on the processes are here too |
 | `profile/` | `hemo` | Bookmarks, settings, passwords, passkeys and what websites keep on disk |
@@ -51,9 +52,15 @@ A web browser written from scratch in [Blood](https://blood-lang.org), for Linux
 
 ## Commands
 
-- `blood test engine/css`: the inner loop, for what you are working on.
-- `blood check && blood lint && blood test`: before you call work done. Lint advice counts when it is right.
-- `blood build hemo.main --lto thin -o ./hemo`: the release build. Without `--lto thin` it is ready a bit sooner and up to a quarter slower.
+[Build the browser](README.md#build). Leave out `--lto thin` for a quicker build and a slower browser.
+
+Test the folder you changed, for example `blood test engine/css`. For just the test of the `h1` rule in `engine/css/defaults.blood`, run `blood test engine/css -k "elements look the way everybody expects"`.
+
+Before you call work done, run all three. Lint can exit with 1 for warnings. Take its advice when it is right.
+
+    blood check
+    blood lint
+    blood test
 
 ## Blood, as we learned it
 

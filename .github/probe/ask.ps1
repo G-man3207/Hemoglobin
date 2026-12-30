@@ -1,20 +1,15 @@
-# How long after a key, a click or a turn of the wheel does one see what came of it? The old build (old/), the new one (next/) and Edge, on screens that pretend (Windows 2022), quiet and while another program spins on twice as many threads as there are processors. ONLY='x 1920x1080@60,1920x1080@144'.
-$env:ONLY = 'x 1920x1080@60'
-$s = Get-Content .github\probe\roll.ps1 -Raw; Invoke-Expression $s.Substring(0, $s.IndexOf('foreach ($size in $sizes) {'))
-$vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
-cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && cl /nologo /O2 .\.github\probe\felt.c /Fefelt.exe" | Select-String 'error|warning'
-Add-Type -OutputType ConsoleApplication -OutputAssembly "$PWD\spin.exe" 'using System.Threading; public static class P { static double x; public static void Main(string[] a) { for (int i = 0; i < int.Parse(a[0]); i++) new Thread(() => { double y = 1; while (true) { for (int k = 0; k < 1000000; k++) y = y * 1.0000001 + 0.5; x = y; } }).Start(); } }'
-$log = "$PWD\out\felt.txt"; '' | Set-Content $log; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2; (Get-Process -Id $PID).PriorityClass = 'High'
-$whats = @(@('key', 40, 100, 160), @('click', 40, 700, 160), @('wheel', 20, 500, 600)); if ($env:ONLY -match 'justwheel') { $whats = @(, @('wheel', 60, 500, 600)) }
-foreach ($size in $sizes) {
-  $part, $rate = $size -split '@'; $wide, $high = $part -split 'x' | ForEach-Object { [int]$_ }; if ($rate -and -not $has_one) { $has_one = $true; pretended }; "=== $size`: $([Roll]::Put([Roll]::First(), 0, 0, $wide, $high, [int]$rate, $false)), now $([Roll]::Devices())"; Start-Sleep 3
-  foreach ($x in $(if ($env:ONLY -match 'justwheel') { 'one', 'two', 'two', 'one' } else { 'one', 'two', 'Edge' })) { $page = 'http://127.0.0.1:8765/felt.html'
-    if ($x -eq 'Edge') { Start-Process 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' "--user-data-dir=$env:TEMP\felt-edge", '--no-first-run', '--no-default-browser-check', '--start-maximized', $page; Start-Sleep 9; $w = [Roll]::Find('Chrome_WidgetWin_1') }
-    else { if (-not (Test-Path ".\$x\hemo.exe")) { continue }; $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\felt-$(Get-Random)"; mkdir $env:LOCALAPPDATA | Out-Null; Start-Process ".\$x\hemo.exe" $page; $env:LOCALAPPDATA = $was; Start-Sleep 6; [Hands]::Restore(); $w = [Roll]::Find('Hemoglobin') }
-    $null = [Roll]::ShowWindow($w, 3); Start-Sleep 2; [Hands]::Shot("$PWD\out\$x-$($size -replace '\W', '-').png")
-    foreach ($load in $(if ($env:ONLY -match 'justwheel') { , 0 } else { 0, 2 })) { $spin = if ($load) { Start-Process .\spin.exe "$($load * [Environment]::ProcessorCount)" -PassThru -WindowStyle Hidden }; Start-Sleep 1
-      foreach ($what in $whats) { "$x, $(if ($load) { 'full load' } else { 'quiet' }), $(& .\felt.exe @what)" }
-      if ($spin) { Stop-Process $spin -Force } }
-    [Hands]::Shot("$PWD\out\$x-$($size -replace '\W', '-')-end.png"); Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 }
-}
-Stop-Process $server -Force; exit 0
+# Issue #46: ONE start on a computer that has never had a browser of ours, as after installing it, Microsoft Defender on, with 22.5 % of four processors on two of them (a small laptop): from the start with an address until its window, its first words, and until five sixths of the page look as at the end. $env:WHO: the folder of the build, $env:SITE: the page. win-firsts.sh has one machine for each.
+$ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null; $ProgressPreference = 'SilentlyContinue'; Add-Type -AssemblyName System.Drawing, System.Windows.Forms; Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms; Add-Type -Path .github\probe\first.cs -ReferencedAssemblies System.Drawing, System.Core; [Hands]::Sharp()
+Add-Type @"
+using System; using System.Runtime.InteropServices;
+public static class Z { [DllImport("user32", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowW(string k, string t); [DllImport("user32")] static extern bool ShowWindow(IntPtr w, int how);
+  public static void Hide() { foreach (var k in new[] { "CASCADIA_HOSTING_WINDOW_CLASS", "ConsoleWindowClass" }) { var t = FindWindowW(k, null); if (t != IntPtr.Zero) ShowWindow(t, 6); } } }
+"@
+$zip = Get-ChildItem $env:WHO -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; mkdir p -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C p
+Remove-Item 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender' -Recurse -Force -ErrorAction SilentlyContinue; Set-MpPreference -DisableRealtimeMonitoring $false -DisableBehaviorMonitoring $false -DisableIOAVProtection $false -MAPSReporting Advanced -SubmitSamplesConsent NeverSend; foreach ($x in 'C:\', 'D:\') { Remove-MpPreference -ExclusionPath $x -ErrorAction SilentlyContinue }; foreach ($k in 1..20) { Start-Sleep 1; if ((Get-MpComputerStatus).RealTimeProtectionEnabled) { break } }; Start-Sleep 3
+$server = Start-Process python ".github\probe\serve.py `"$PWD\out\said.txt`"" -PassThru -WindowStyle Hidden; Start-Sleep 2; [Z]::Hide(); [Windows.Forms.Cursor]::Position = New-Object Drawing.Point 5, 5; Start-Sleep 1
+$site = @{ here = 'http://127.0.0.1:8765/fonts.html'; wolf = 'https://en.wikipedia.org/wiki/Wolf'; bbc = 'https://www.bbc.com/news'; guardian = 'https://www.theguardian.com/international' }[$env:SITE]
+$data = "$PWD\d"; mkdir $data -Force | Out-Null; $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = $data; $began = Get-Date; $said = [First]::Run("`"$PWD\p\hemo.exe`" $site", 2250, 20000, "$PWD\out\$env:SITE-$env:WHO"); $env:LOCALAPPDATA = $was
+$f = Get-ChildItem $data -Recurse -Filter fonts -ErrorAction SilentlyContinue | Where-Object { -not $_.PSIsContainer } | Select-Object -First 1; [Hands]::Shot("$PWD\out\end.png")
+"ONE $env:SITE $env:WHO ($(& p\hemo.exe --version)), $((Get-CimInstance Win32_OperatingSystem).Caption -replace 'Microsoft Windows Server | Datacenter'), $((Get-CimInstance Win32_Processor | Select-Object -First 1).Name.Trim()), up for $([int]($began - (Get-CimInstance Win32_OperatingSystem).LastBootUpTime).TotalSeconds) s, Defender $((Get-MpComputerStatus).RealTimeProtectionEnabled): $said, all fonts known $(if ($f) { [int]($f.LastWriteTime - $began).TotalMilliseconds } else { 'never' })"
+Get-Process hemo, Hemoglobin -ErrorAction SilentlyContinue | Stop-Process -Force; Stop-Process $server -Force -ErrorAction SilentlyContinue; exit 0

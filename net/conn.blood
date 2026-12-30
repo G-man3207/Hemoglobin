@@ -12,6 +12,7 @@ struct Hand {
     tab: u64
     id: u32
     poll: std.sys.Poller
+    poll_failed: bool = false
     events: Vec<std.sys.PollEvent> = []
     /// What went out last and what came back, as those hear who watch: `watch.blood`. When it began, and the number of a
     /// question that came before the request.
@@ -59,8 +60,9 @@ const CONNECT_TIME: u64 = 30 * SECOND
 const OWN_TIME: u64 = SECOND
 /// How long an address may take to answer before the next one is tried, too.
 const HEAD_START: u64 = SECOND / 4
-/// So many are made ahead or beside others at a time, each by a thread of its own: `Net.dial_beside`.
+/// So many are made ahead or beside others at a time, each by a thread of its own, and so many of them to one server: `Net.dial_beside`.
 const MOST_BESIDE: u64 = 8
+const MOST_TO_ONE: u64 = 3
 /// Whoever was there so long ago is still there: enough for what must not arrive twice.
 const JUST_NOW: u64 = 2 * SECOND
 /// How long a server may stay silent.
@@ -107,9 +109,14 @@ priv fn tcp_option(fd: std.os.BorrowedFd, what: i32, value: i32) needs { std.os.
 /// Waits until the server is ready, but not longer than `until`. Fails once the job is stopped.
 fn Hand.wait(mut h: Hand, n: Net, server: std.os.BorrowedFd, want: std.sys.Interest, until: u64) -> Wake
     needs { Outside } fails { Error } {
-    std.sys.Poll.register_fd(mut h.poll, server, SERVER, want) catch { e => fail io_error(e) }
-    defer std.sys.Poll.deregister_fd(mut h.poll, server) ?? ()
+    std.sys.Poll.register_fd(mut h.poll, server, SERVER, want) catch { e => { h.poll_failed = true; fail io_error(e) } }
+    defer h.unwatch(server)
     h.pause(n, until)?
+}
+
+/// A poller we couldn't empty must not go to another job, which may have the same descriptor number.
+priv fn Hand.unwatch(mut h: Hand, fd: std.os.BorrowedFd) needs { std.sys.Poll } {
+    if (try std.sys.Poll.deregister_fd(mut h.poll, fd)).is_err() { h.poll_failed = true }
 }
 
 /// Fails once the job is stopped.
@@ -124,7 +131,7 @@ fn Hand.pause(mut h: Hand, n: Net, until: u64) -> Wake needs { Outside } fails {
         if now >= until { return .Late }
         let next = h.next_look(n, now, until)?
         let time: Option<u64> = if next == FOREVER { .None } else { .Some(next - now) }
-        let count = std.sys.Poll.wait(mut h.poll, mut h.events, time) catch { e => fail io_error(e) }
+        let count = std.sys.Poll.wait(mut h.poll, mut h.events, time) catch { e => { h.poll_failed = true; fail io_error(e) } }
         for i in 0..count { if h.events[i].token == SERVER { return .Ready } }
         if count > 0 {
             h.check(n)?
@@ -137,6 +144,7 @@ fn Hand.pause(mut h: Hand, n: Net, until: u64) -> Wake needs { Outside } fails {
 /// server are free. So a request that still has none after `OWN_TIME` takes one that is free by then, or gets free later: that is kept for it, and this ends the dial.
 priv fn Hand.next_look(h: Hand, n: Net, now: u64, until: u64) -> u64 needs { Outside } fails { Error } {
     let Some(d) = h.dial else { return until }
+    if !n.is_current(d.to) { fail .Aborted }
     if now < d.since + OWN_TIME { return std.num.min(until, d.since + OWN_TIME) }
     let c = n.free_conn(d.to, d.from, JUST_NOW) ?? return until
     c.saved_for = h.key
@@ -194,26 +202,32 @@ fn Net.destination(n: Net, u: url.Url, circle: str) -> str { std.sync.Shared.wit
 
 /// A request still dialing can switch connections: nothing of it has gone out yet.
 fn Net.request_line(n: Net, mut h: Hand, u: url.Url, from: Space) -> Conn needs { Outside } fails { Error } {
-    let to = n.destination(u, h.circle)
-    std.sync.Shared.with_mutex(n.state, { mut s =>
-        if s.job(h.key) is .Some(i) { s.jobs[i].dialing = .Some((to.clone(), from)) }
-    })
     let since = std.sys.Clock.now()
-    h.dial = .Some(Dial { to: to.clone(), u: u.clone(), from, since })
-    let made = try n.connect(mut h, u, from, true)
-    h.dial = .None
-    std.sync.Shared.with_mutex(n.state, { mut s => if s.job(h.key) is .Some(i) { s.jobs[i].dialing = .None } })
-    match move made {
-        .Ok(c) => c
-        .Err(.Aborted) => {
-            // A real cancellation still wins, even if a trunk has just arrived.
-            h.check(n)?
-            if move n.join_trunk(to, from, false) is .Some(c) { return c }
-            if move n.free_conn(to, from, JUST_NOW, h.key) is .Some(c) { return c }
-            // It can have gone away again before the dial came to a stop.
-            n.connect(mut h, u, from, true, (since + CONNECT_TIME).saturating_sub(std.sys.Clock.now()))?
+    loop {
+        let to = n.destination(u, h.circle)
+        std.sync.Shared.with_mutex(n.state, { mut s =>
+            if s.job(h.key) is .Some(i) { s.jobs[i].dialing = .Some((to.clone(), from)) }
+        })
+        let _ = n.orders.try_send(.Dials)
+        h.dial = .Some(Dial { to: to.clone(), u: u.clone(), from, since })
+        let made = try n.connect(mut h, u, from, true, (since + CONNECT_TIME).saturating_sub(std.sys.Clock.now()))
+        h.dial = .None
+        std.sync.Shared.with_mutex(n.state, { mut s => if s.job(h.key) is .Some(i) { s.jobs[i].dialing = .None } })
+        match move made {
+            .Ok(c) => return c
+            .Err(.Aborted) => {
+                // A real cancellation still wins, even if a trunk has just arrived.
+                h.check(n)?
+                if n.is_current(to) {
+                    // One that is free can have gone away again before the dial came to a stop.
+                    if move n.join_trunk(to, from, false) is .Some(c) { return c }
+                    if move n.free_conn(to, from, JUST_NOW, h.key) is .Some(c) { return c }
+                }
+                // The computer is on another network by now, and what was begun on the old one leads nowhere.
+                else { since = std.sys.Clock.now() }
+            }
+            .Err(e) => fail e
         }
-        .Err(e) => fail e
     }
 }
 
@@ -235,7 +249,7 @@ fn Net.connect(n: Net, mut h: Hand, u: url.Url, from: Space, many: bool, time: u
     let port: u16 = u.port ?? if secure { 443 } else { 80 }
     let host = bare_host(u.host ?? "")
     let name = if u.port is .Some(_) { u.authority() } else { host.clone() }
-    n.ask_script(u)
+    n.ask_script(mut h, u)?
     let proxy = n.proxy_for(u)?
     let (to, awake) = std.sync.Shared.with_mutex(n.state, { mut s => (s.destination(u, proxy, h.circle), s.awake) })
     let (goal, gate) = if proxy is .Some(p) { (p.host.clone(), p.port) } else { (host.clone(), port) }
@@ -333,31 +347,52 @@ fn Hand.try_route_again(mut h: Hand, why: std.sys.IoKind) -> bool {
     std.mem.replace(mut h.spare_dial, false) && why is .Other { code } && (code == std.os.EHOSTUNREACH || code == std.os.ENETUNREACH)
 }
 
+/// Starts to connect. Where nobody listens Windows knocks for two seconds before it says so. `is_quick`: one no is enough.
+priv fn knock(to: std.sys.SocketAddr, is_quick: bool) -> std.os.TcpConnectStart from {} needs { Outside } fails { std.sys.IoError } {
+    if !is_quick { return std.sys.Net.connect_start(to)? }
+    let fd = std.sys.Net.socket(to.family(), .Stream)?
+    let made = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        hemo.knock_once(fd.borrow())
+        std.sys.Net.connect_fd(fd, to)?
+    }
+    if made is .Err(e) && e.kind != .WouldBlock {
+        std.sys.Net.close(move fd) ?? ()
+        fail e.clone()
+    }
+    .InProgress { fd: move fd }
+}
+
 /// Connects to whichever of these addresses answers first, and says which one that was. Each has a head start over the
 /// next: some lead nowhere, and only their silence tells. This is what RFC 8305 asks for.
 fn Net.race(n: Net, mut h: Hand, addresses: Vec<std.sys.SocketAddr>, until: u64) -> (std.os.Fd, u64) from {}
     needs { Outside } fails { Error } {
     let open: Vec<(u64, std.os.Fd)> = []
-    let (next, start, end) = (0u64, 0u64, addresses.len())
+    // Which address, and whether it is quick. `localhost` is two of them, and most servers there listen on one alone.
+    let turns: Vec<(u64, bool)> = [(i, std.os.windows() && space_of(addresses[i].ip().text()) is .Local) for i in 0..addresses.len()]
+    let (next, start) = (0u64, 0u64)
     let trouble = std.sys.IoKind.TimedOut
     let done: Result<u64, Error> = try {
         loop {
             let now = std.sys.Clock.now()
             if now >= until { fail Error.Failed("it doesn't answer") }
-            if next < end && (open.is_empty() || now >= start) {
+            if next < turns.len() && (open.is_empty() || now >= start) {
                 let i = next
                 next += 1
                 start = now + HEAD_START
-                match try std.sys.Net.connect_start(addresses[i]) {
+                match try knock(addresses[turns[i].0], turns[i].1) {
                     .Ok(.Connected { fd }) => {
                         open.push((i, move fd))
                         break i
                     }
                     .Ok(.InProgress { fd }) => {
-                        std.sys.Poll.register_fd(mut h.poll, fd.borrow(), std.sys.Token { raw: RACERS + i }, std.sys.Interest.of(.Writable)) ?? ()
+                        if (try std.sys.Poll.register_fd(mut h.poll, fd.borrow(), std.sys.Token { raw: RACERS + i }, std.sys.Interest.of(.Writable))).is_err() { h.poll_failed = true }
                         open.push((i, move fd))
                     }
-                    .Err(e) => trouble = e.kind
+                    .Err(e) => {
+                        trouble = e.kind
+                        if turns[i].1 { turns.push((turns[i].0, false)) }
+                    }
                 }
                 continue
             }
@@ -365,21 +400,22 @@ fn Net.race(n: Net, mut h: Hand, addresses: Vec<std.sys.SocketAddr>, until: u64)
                 if !h.try_route_again(trouble) { fail Error.Failed(lower_first(trouble.message())) }
                 h.check(n)?
                 // Only the first address again, and still within the original deadline.
-                end = 1
-                next = 0
+                turns.push((0, false))
                 continue
             }
             h.check(n)?
-            let late = h.next_look(n, now, if next < end { std.num.min(until, start) } else { until })?
-            let count = std.sys.Poll.wait(mut h.poll, mut h.events, .Some(late - now)) catch { e => fail io_error(e) }
+            let late = h.next_look(n, now, if next < turns.len() { std.num.min(until, start) } else { until })?
+            let count = std.sys.Poll.wait(mut h.poll, mut h.events, .Some(late - now)) catch { e => { h.poll_failed = true; fail io_error(e) } }
             let first: Option<u64> = .None
             for k in 0..count {
                 let at = open.find_index({ o => o.0 + RACERS == h.events[k].token.raw }) ?? continue
                 if (try std.sys.Net.connect_finish(open[at].1)) is .Err(e) {
                     trouble = e.kind
                     start = 0
-                    let (_, fd) = open.swap_remove(at) ?? continue
+                    let (i, fd) = open.swap_remove(at) ?? continue
                     h.let_go(move fd)
+                    // A busy server on Windows says no as well. So it gets a patient turn behind the others.
+                    if turns[i].1 { turns.push((turns[i].0, false)) }
                 } else if first.is_none() {
                     first = .Some(open[at].0)
                 }
@@ -393,9 +429,9 @@ fn Net.race(n: Net, mut h: Hand, addresses: Vec<std.sys.SocketAddr>, until: u64)
     match move won {
         .Some((i, fd)) => {
             h.spare_dial = false
-            std.sys.Poll.deregister_fd(mut h.poll, fd.borrow()) ?? ()
+            h.unwatch(fd.borrow())
             watch_over(fd)
-            (fd, i)
+            (fd, turns[i].0)
         }
         .None => {
             let _ = done?
@@ -405,20 +441,25 @@ fn Net.race(n: Net, mut h: Hand, addresses: Vec<std.sys.SocketAddr>, until: u64)
 }
 
 priv fn Hand.let_go(mut h: Hand, move fd: std.os.Fd) needs { Outside } {
-    std.sys.Poll.deregister_fd(mut h.poll, fd.borrow()) ?? ()
+    h.unwatch(fd.borrow())
     std.sys.Net.close(move fd) ?? ()
 }
 
 /// Waits for the server whatever the loop calls. Answers false when it's too late.
 fn Hand.wait_ready(mut h: Hand, n: Net, server: std.os.BorrowedFd, want: std.sys.InterestFlag, until: u64) -> bool
     needs { Outside } fails { Error } {
-    let quiet = if want == .Readable && h.dial.is_some() { std.num.min(until, std.sys.Clock.now() + h.patience()) } else { until }
+    let (patience, beside) = (h.patience(), 0u64)
+    let quiet = if want == .Readable && h.dial.is_some() { std.num.min(until, std.sys.Clock.now() + patience) } else { until }
     loop {
         match h.wait(n, server, std.sys.Interest.of(want), quiet)? {
             .Ready => return true
             .Late => {
                 if quiet == until { return false }
-                quiet = if n.dial_beside(h) { until } else { std.num.min(until, std.sys.Clock.now() + OWN_TIME) }
+                // Where one hello of four gets no answer, one pair of sixteen gets none. So another follows after two seconds more, and a third after four.
+                beside = std.num.min(beside + 1, MOST_TO_ONE)
+                n.dial_beside(h, beside)
+                patience *= 2
+                quiet = std.num.min(until, std.sys.Clock.now() + patience)
             }
             .Called => {}
         }
@@ -429,29 +470,28 @@ fn Hand.wait_ready(mut h: Hand, n: Net, server: std.os.BorrowedFd, want: std.sys
 /// longer said anything at all. On a slow line it goes by the way there.
 priv fn Hand.patience(h: Hand) -> u64 { std.num.max(OWN_TIME, ((h.steps.locking - h.steps.linking).max(0.0) * 3.0e6).to_u64()) }
 
-/// Has one more connection made beside one on which the server says nothing. It is for whoever still waits there when it comes: `Hand.next_look`. Answers false if
-/// there is one on its way, or too many to others.
-priv fn Net.dial_beside(n: Net, h: Hand) -> bool {
-    let Some(d) = h.dial else { return false }
+/// Has one more connection made beside one on which the server says nothing, unless `most` are on their way there, or too many to others. It is for whoever still
+/// waits there when it comes: `Hand.next_look`.
+priv fn Net.dial_beside(n: Net, h: Hand, most: u64) {
+    let Some(d) = h.dial else { return }
     let job = Job {
         key: std.sync.next_unique_id(), tab: 0, id: 0, work: .Some(.Warm { to: d.u.clone(), from: d.from, circle: h.circle.clone() }), host: "", lasting: true, size: 0, warming: true,
         dialing: .Some((d.to.clone(), d.from)),
     }
     let is_new = std.sync.Shared.with_mutex(n.state, { mut s =>
-        let (all, has_one) = (0u64, false)
+        let (all, same) = (0u64, 0u64)
         for j in s.jobs.view_linear() {
             if !j.warming { continue }
             all += 1
-            if j.dialing is .Some((there, _)) && there == d.to { has_one = true }
+            if j.dialing is .Some((there, _)) && there == d.to { same += 1 }
         }
-        if has_one || all >= MOST_BESIDE {
+        if same >= most || all >= MOST_BESIDE {
             job.release()
             return false
         }
         s.add(move job)
     })
     if is_new { n.schedule() }
-    is_new
 }
 
 fn Net.hello_group(n: Net, circle: str, host: str, port: u16) -> Option<u16> {
@@ -474,6 +514,7 @@ priv fn Net.secure(n: Net, mut h: Hand, move fd: std.os.Fd, road: Road, until: u
     let line = move fd
     // The package shows its certificates to nobody.
     let known: Option<u16> = if trust is .Proven { n.hello_group(h.circle, host, road.port) } else { .None }
+    // shortcut: a rule for one name, as its servers say no only once the handshake is over; it goes as soon as the whole hello gets through everywhere
     if trust is .Proven && !host.starts_with("www.lidl") && known is .None && h.binding.is_none() {
         if n.encrypt(mut h, move line, host, until, shared)? is .Some(s) { return .Secure(s) }
         line = n.dial(mut h, road, until)?
@@ -553,19 +594,27 @@ fn Conn.bound(c: Conn, time: i32) needs { std.os.Libc } {
     }
 }
 
-/// A failed lookup or an address of another family is not evidence that the line is gone.
-priv fn local_ip(fd: std.os.BorrowedFd) -> Option<u32> needs { std.os.Libc, hemo.Win32 } {
+/// `local_addrs` lists only IPv4. Connecting a datagram socket asks the system which way it would go, without sending anything.
+priv fn source_on_six() -> Option<std.sys.Ipv6Addr> needs { Outside } {
+    let fd = std.sys.dial_udp(hemo.WAY_ON_SIX) ?? return .None
+    let ip = local_ip(fd.borrow())
+    std.sys.Net.close_quiet(move fd)
+    if ip is .Some(.V6(a)) { .Some(a) } else { .None }
+}
+
+priv fn local_ip(fd: std.os.BorrowedFd) -> Option<std.sys.IpAddr> needs { std.os.Libc, hemo.Win32 } {
     let (who, bytes) = (std.os.sockaddr_in(0, 0), std.os.SockLen { len: 128 })
     if std.os.target() is .Windows {
         if (std.os.with_win32_socket(fd, { s => hemo.Win32.getsockname(s, mut who, mut bytes) }) ?? -1) != 0 { return .None }
     } else {
         let _ = std.os.Libc.getsockname(fd.raw_fd(), mut who, mut bytes) ?? return .None
     }
-    let .V4 { ip, .. } = std.os.sockaddr_decode(who, bytes.len) ?? return .None else { return .None }
-    .Some(ip.addr)
+    .Some((std.os.sockaddr_decode(who, bytes.len) ?? return .None).ip())
 }
 
-fn Conn.is_current(c: Conn, n: Net) -> bool { std.sync.Shared.with_mutex(n.state, { mut s => c.to.contains("${s.network} for ") }) }
+/// Whether a destination is one of the network on which the computer is now.
+fn Net.is_current(n: Net, to: str) -> bool { std.sync.Shared.with_mutex(n.state, { mut s => to.contains("${s.network} for ") }) }
+fn Conn.is_current(c: Conn, n: Net) -> bool { n.is_current(c.to) }
 
 fn Conn.wait(c: Conn, n: Net, mut h: Hand, want: std.sys.Interest, until: u64) -> Wake needs { Outside } fails { Error } {
     // Let the trunk tell its streams which requests never went out and may go again.
@@ -578,7 +627,8 @@ fn Conn.wait(c: Conn, n: Net, mut h: Hand, want: std.sys.Interest, until: u64) -
     }
     if !c.is_current(n) {
         let ip = local_ip(fd)
-        if std.sync.Shared.with_mutex(n.state, { mut s => s.awake != c.awake || ip is .Some(a) && s.addresses is .Some(all) && !all.contains(a) }) {
+        // A failed lookup or an address of another family is not evidence that the line is gone.
+        if std.sync.Shared.with_mutex(n.state, { mut s => s.awake != c.awake || ip is .Some(.V4(a)) && s.addresses is .Some(all) && !all.contains(a.addr) }) {
             fail .Failed("The network changed")
         }
     }
@@ -784,6 +834,11 @@ priv fn lower_first(text: str) -> str {
     if text.is_empty() { "" } else { "${std.text.lower(text[..1])}${text[1..]}" }
 }
 
+fn tls_alert(code: u8) -> str {
+    if code == tls.Alert.CertificateRequired.code() { "the server needs a client certificate, but Hemoglobin can't send one" }
+    else { "it refuses the TLS connection (alert $code)" }
+}
+
 fn tls_error(e: tls.Error) -> str {
     match e {
         // The connection and the error page recognise these by "its certificate".
@@ -803,9 +858,9 @@ fn tls_error(e: tls.Error) -> str {
             .PathLenExceeded | .ChainTooDeep => "its certificate chain is too long"
             .ConstraintBudget | .SignatureBudget => "its certificate chain is too complex to check"
         }
-        .Protocol { rule: .BadRecord, at: .ServerHello } | .Protocol { rule: .RecordOverflow, at: .ServerHello } => "it doesn't speak TLS; is it http:?"
+        .Protocol { rule: .BadRecord, at: .ServerHello } | .Protocol { rule: .RecordOverflow, at: .ServerHello } => NO_TLS
         .Protocol { rule, .. } => "it breaks the rules of TLS ($rule)"
-        .Alert { code, .. } => "it refuses the TLS connection (alert $code)"
+        .Alert { code, .. } => tls_alert(code)
         .Truncated { .. } => "it closed the connection"
         .Io { fault } => lower_first(fault.kind.message())
     }
@@ -818,6 +873,7 @@ pub fn certificate_problem(message: str) -> Option<(str, str)> {
     let at = message.find(": ") ?? return .None
     let why = message[at + 2..]
     if why == CHANGED { return .Some((message[start.len()..at].clone(), "changed")) }
+    if why == SHORT_KEY { return .Some((message[start.len()..at].clone(), "weak")) }
     // Match the connection's own words exactly, not fragments of a name or an address.
     for (fault, word) in [
         (tls.CertError.Expired, "expired"), (.NotYetValid, "future"), (.NameMismatch, "name"), (.UnknownIssuer, "unknown"),

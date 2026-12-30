@@ -1,100 +1,46 @@
-# The proxies of Windows: what it says for each way in which somebody sets them, what Chrome, Edge and the build in next/ make of the exceptions, and whether that one
-# gets out at all where a firewall lets nobody out but by the proxy, as in a company.
+# The next address typed 0 to 25 ms behind the Enter of the one before, 15 times each, all by one thread that waits to the tenth of a millisecond: does each get there, whole? What the window says of those that don't. Two builds in turns, old/ and next/. ONLY=next,next: only these, 0 to 3 ms behind it. A picture of the window for each that is lost.
+$env:ONLY = 'next,next'
 mkdir out -Force | Out-Null
-Add-Type -Path .github\probe\way.cs
-$K = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
-function kept { $r = Get-ItemProperty $K; "    registry: ProxyEnable=$($r.ProxyEnable) ProxyServer='$($r.ProxyServer)' ProxyOverride='$($r.ProxyOverride)' AutoConfigURL='$($r.AutoConfigURL)'" }
-function none { foreach ($n in 'ProxyServer', 'ProxyOverride', 'AutoConfigURL') { Remove-ItemProperty $K $n -ErrorAction SilentlyContinue }; Set-ItemProperty $K ProxyEnable 0; $null = [Way]::Set(9, '', '', '') }
-"--- as it is"; [Way]::Says(); [Way]::Says(); [Way]::Says(); kept
-"--- only written into the registry, as scripts of companies do"
-Set-ItemProperty $K ProxyServer '127.0.0.1:3128'; Set-ItemProperty $K ProxyOverride '*.corp.test;<local>'; Set-ItemProperty $K ProxyEnable 1 -Type DWord; [Way]::Says(); [Way]::Says()
-Set-ItemProperty $K ProxyEnable 0; "off: $([Way]::Says())"
-Set-ItemProperty $K AutoConfigURL 'http://127.0.0.1:8767/proxy.pac'; "a script: $([Way]::Says())"
-none; "none: $([Way]::Says())"
-"--- as the settings of Windows do it"
-foreach ($x in @(3, '127.0.0.1:3128', '*.corp.test;10.*;<local>', ''), @(3, 'http=127.0.0.1:3128;https=127.0.0.1:3129;socks=127.0.0.1:1080', 'a.test b.test', ''), @(5, '', '', 'http://127.0.0.1:8767/proxy.pac'), @(15, 'http://127.0.0.1:3128', '', 'http://127.0.0.1:8767/proxy.pac'), @(1, '127.0.0.1:3128', '', 'http://127.0.0.1:8767/proxy.pac'), @(9, '', '', '')) { "$([Way]::Set($x[0], $x[1], $x[2], $x[3])) $($x -join ' | ')"; "    $([Way]::Says())"; kept }
-"--- the same for all users of the computer, by a policy"
-$P = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\CurrentVersion\Internet Settings'; $M = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings'
-New-Item $P -Force | Out-Null; Set-ItemProperty $P ProxySettingsPerUser 0 -Type DWord; Set-ItemProperty $M ProxyEnable 1 -Type DWord; Set-ItemProperty $M ProxyServer 'machine.test:80'; [Way]::Says()
-Remove-ItemProperty $P ProxySettingsPerUser; Remove-ItemProperty $M ProxyEnable; Remove-ItemProperty $M ProxyServer; [Way]::Says()
-$log = "$PWD\out\proxy.txt"; '' | Set-Content $log -Encoding ascii
-$proxy = Start-Process python "`"$PWD\.github\probe\proxy.py`" `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2
-"--- a script that picks one, run by Windows"
-foreach ($u in 'http://a.test/', 'https://a.test/', 'http://two.test/', 'http://x.direct.test/', 'http://a.test/again') { [Way]::For($u, 'http://127.0.0.1:8767/proxy.pac') }
-"looked for in the network: $([Way]::For('http://a.test/', $null))"; "once more: $([Way]::For('http://a.test/', $null))"
-"asked for: $((Get-Content $log | Where-Object { $_ }) -join '; ')"
-mkdir site -Force | Out-Null
-$all = 'http://corp.test/', 'http://a.corp.test/', 'http://notcorp.test/', 'http://star.test/', 'http://x.star.test/', 'http://dot.test/', 'http://x.dot.test/', 'http://10.1.2.3/', 'http://10.1.2.3:81/', 'http://11.1.2.3/', 'http://192.168.7.9/', 'http://172.16.0.5/', 'http://172.17.0.5/', 'http://printer/', 'http://port.test/', 'http://port.test:8080/', 'http://xmidx.test/', 'http://scheme.test/', 'https://scheme.test/', 'http://upper.test/', 'http://space.test/', 'http://169.254.7.7/', 'http://127.0.0.1:9/', 'http://localhost:9/', 'http://x.localhost:9/', 'http://[fd00::1]/', 'https://plain.test/', 'http://plain.test/'
-$near = 'corp.test;*.star.test;.dot.test;10.*;192.168.*;172.16.0.0/12;port.test:8080;*mid*;https://scheme.test;UPPER.test;<local> space.test'
-$images = ($all | ForEach-Object { '<img src="' + $_ + '">' }) -join ''; "<!doctype html><title>all</title>$images" | Set-Content site\all.html -Encoding ascii
-$server = Start-Process python '-m http.server 8765 --bind 127.0.0.1 --directory site' -PassThru -WindowStyle Hidden; Start-Sleep 1
-function who_asks($name, $servers) {
-    $set = [Way]::Set(3, $servers, $near, ''); $says = [Way]::Says(); "$name`: $set, $says"; if ($set -ne 'set' -or $says -notmatch [regex]::Escape($servers)) { '    NOT TRIED: Windows did not take it'; return }
-    foreach ($b in @('Chrome', 'C:\Program Files\Google\Chrome\Application\chrome.exe'), @('Edge', 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe')) {
-        $from = @(Get-Content $log).Count; $dir = "$env:TEMP\$($b[0])-$(Get-Random)"
-        $p = Start-Process $b[1] '--headless=new', "--user-data-dir=$dir", '--no-first-run', '--disable-component-update', '--enable-logging=stderr', '--dump-dom', '--timeout=9000', 'http://127.0.0.1:8765/all.html' -PassThru -RedirectStandardOutput "out\$($b[0]).html" -RedirectStandardError "out\$($b[0]).txt"
-        if (-not $p.WaitForExit(20000)) { '    (it had to be ended)' }; Get-Process chrome, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1
-        $got = @(Get-Content $log) | Select-Object -Skip $from | Where-Object { $_ -match 'test|1\d+\.\d+\.\d+\.\d+|printer|localhost|fd00' }
-        "$name, $($b[0]) $((Get-Item $b[1]).VersionInfo.ProductVersion), a page of $((Get-Item "out\$($b[0]).html").Length) bytes:"; "    by a proxy: $(($got | Sort-Object -Unique) -join '; ')"
-    }
+Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+Add-Type -ReferencedAssemblies System.Drawing, System.Windows.Forms @"
+using System; using System.Collections.Generic; using System.Runtime.InteropServices; using System.Text; using System.Threading;
+public static class K {
+  [StructLayout(LayoutKind.Sequential)] struct Key { public ushort key, scan; public uint flags, time; public IntPtr more; }
+  [StructLayout(LayoutKind.Sequential)] struct Mouse { public int x, y; public uint data, flags, time; public IntPtr more; }
+  [StructLayout(LayoutKind.Explicit)] struct Either { [FieldOffset(0)] public Key key; [FieldOffset(0)] public Mouse mouse; }
+  [StructLayout(LayoutKind.Sequential)] struct Input { public int kind; public Either it; }
+  [StructLayout(LayoutKind.Sequential)] public struct Box { public int l, t, r, b; }
+  delegate bool Each(IntPtr w, IntPtr m); [DllImport("user32")] static extern bool EnumWindows(Each f, IntPtr m); [DllImport("user32")] static extern bool IsWindowVisible(IntPtr w); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr w, StringBuilder t, int n); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr w, StringBuilder t, int n);
+  [DllImport("user32")] static extern uint SendInput(uint n, Input[] all, int size); [DllImport("user32")] static extern uint MapVirtualKeyW(uint k, uint how); [DllImport("user32", CharSet = CharSet.Unicode)] static extern short VkKeyScanW(char c);
+  [DllImport("user32")] static extern bool SetWindowPos(IntPtr w, IntPtr after, int x, int y, int cx, int cy, uint how); [DllImport("user32")] static extern bool SetForegroundWindow(IntPtr w); [DllImport("user32")] public static extern IntPtr GetForegroundWindow(); [DllImport("user32")] static extern bool SetCursorPos(int x, int y); [DllImport("user32")] static extern bool ShowWindow(IntPtr w, int how); [DllImport("user32")] static extern bool SetProcessDPIAware();
+  static Input One(uint k, bool up) { return new Input { kind = 1, it = new Either { key = new Key { key = (ushort)k, scan = (ushort)MapVirtualKeyW(k, 0), flags = up ? 2u : 0 } } }; }
+  /// All at once, as nobody is quicker.
+  public static void Press(params int[] keys) { var all = new List<Input>(); foreach (var k in keys) all.Add(One((uint)k, false)); Array.Reverse(keys); foreach (var k in keys) all.Add(One((uint)k, true)); SendInput((uint)all.Count, all.ToArray(), Marshal.SizeOf(typeof(Input))); }
+  public static void Type(string text) { foreach (var c in text) { int k = VkKeyScanW(c); if ((k & 0x100) != 0) Press(0x10, k & 0xFF); else Press(k & 0xFF); Thread.Sleep(5); } }
+  /// To the tenth of a millisecond, which Sleep has not.
+  public static void Wait(double ms) { var w = System.Diagnostics.Stopwatch.StartNew(); while (w.Elapsed.TotalMilliseconds < ms) Thread.SpinWait(20); }
+  /// An address, Enter, and so much later the next one: all by one thread, with nothing of PowerShell in between.
+  public static void Two(string one, string two, double ms, double each) { Type(one); Press(0x0D); Wait(ms); Press(0x11, 0x4C); foreach (var c in two) { int k = VkKeyScanW(c); if ((k & 0x100) != 0) Press(0x10, k & 0xFF); else Press(k & 0xFF); Wait(each); } Press(0x0D); }
+  public static void Click(int x, int y) { SetCursorPos(x, y); Thread.Sleep(40); foreach (var f in new uint[] { 1, 2, 4 }) SendInput(1, new[] { new Input { kind = 0, it = new Either { mouse = new Mouse { flags = f } } } }, Marshal.SizeOf(typeof(Input))); }
+  public static string Title(IntPtr w) { var t = new StringBuilder(400); GetWindowTextW(w, t, 400); return t.ToString(); }
+  public static IntPtr Find(string kind) { SetProcessDPIAware(); IntPtr found = IntPtr.Zero; EnumWindows((w, m) => { var t = new StringBuilder(100); GetClassNameW(w, t, 100); if (IsWindowVisible(w) && t.ToString() == kind && Title(w) != "") { found = w; return false; } return true; }, IntPtr.Zero); return found; }
+  public static void Shot(string file) { var s = System.Windows.Forms.SystemInformation.VirtualScreen; using (var b = new System.Drawing.Bitmap(s.Width, s.Height)) using (var g = System.Drawing.Graphics.FromImage(b)) { g.CopyFromScreen(s.X, s.Y, 0, 0, b.Size); b.Save(file, System.Drawing.Imaging.ImageFormat.Png); } }
+  /// Whether the machine itself stands still: a thread that wants to run every 5 ms, and when it didn't for more than 80.
+  static readonly List<string> gaps = new List<string>(); public static void Watch() { new Thread(() => { var w = System.Diagnostics.Stopwatch.StartNew(); double last = 0; while (true) { Thread.Sleep(5); var now = w.Elapsed.TotalMilliseconds; if (now - last > 80) lock (gaps) gaps.Add(DateTime.UtcNow.ToString("HH:mm:ss.f") + " " + (int)(now - last) + " ms"); last = now; } }) { IsBackground = true, Priority = ThreadPriority.AboveNormal }.Start(); }
+  public static string Stood() { lock (gaps) { var s = gaps.Count == 0 ? "never" : string.Join(", ", gaps.ToArray()); gaps.Clear(); return s; } }
+  public static bool Front(IntPtr w) { ShowWindow(w, 9); SetWindowPos(w, IntPtr.Zero, 40, 30, 940, 700, 0x40); for (int i = 0; i < 10 && GetForegroundWindow() != w; i++) { Press(0x12); SetForegroundWindow(w); Thread.Sleep(200); } return GetForegroundWindow() == w; }
 }
-"--- which exceptions the settings of Windows take, each alone"
-foreach ($x in 'corp.test', '*.star.test', '.dot.test', '10.*', '192.168.*', '172.16.0.0/12', 'port.test:8080', '*mid*', 'https://scheme.test', 'UPPER.test', '<local>', '<-loopback>', 'space.test tab.test', '*') { $set = [Way]::Set(3, '127.0.0.1:3128', $x, ''); "    '$x': $set, $([Way]::Says())"; none }
-"  and what stands in the registry without being asked"
-Set-ItemProperty $K ProxyServer '127.0.0.1:3128'; Set-ItemProperty $K ProxyOverride $near; Set-ItemProperty $K ProxyEnable 1 -Type DWord; "    $([Way]::Says())"; none
-$near = 'corp.test;*.star.test;10.*;192.168.*;port.test:8080;*mid*;UPPER.test;<local> space.test'
-$ours = "$PWD\hemo.exe"; $zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1
-if ($zip) { & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; "ours: $(& $ours --version)" }
-function log_from { $script:from = @(Get-Content $log).Count }
-function log_since { (@(Get-Content $log) | Select-Object -Skip $from | Sort-Object -Unique) -join '; ' }
-function who_asks($name, $servers, $near, [switch]$written) {
-    if ($written) { none; Set-ItemProperty $K ProxyServer $servers; Set-ItemProperty $K ProxyOverride $near; Set-ItemProperty $K ProxyEnable 1 -Type DWord; $set = 'written' } else { $set = [Way]::Set(3, $servers, $near, '') }
-    $says = [Way]::Says(); "$name`: $set, $says"; if ($says -notmatch [regex]::Escape($servers)) { '    NOT TRIED: Windows did not take it'; return }
-    foreach ($b in @('Chrome', 'C:\Program Files\Google\Chrome\Application\chrome.exe'), @('Edge', 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'), @('ours', $ours)) {
-        if (-not (Test-Path $b[1])) { continue }; log_from; $dir = "$env:TEMP\$($b[0])-$(Get-Random)"
-        if ($b[0] -eq 'ours') { & $ours --session who open http://127.0.0.1:8765/all.html | Out-Null; Start-Sleep 6; & $ours --session who quit | Out-Null }
-        else {
-            $p = Start-Process $b[1] '--headless=new', "--user-data-dir=$dir", '--no-first-run', '--disable-component-update', '--dump-dom', '--timeout=9000', 'http://127.0.0.1:8765/all.html' -PassThru -RedirectStandardOutput "out\$($b[0]).html" -RedirectStandardError "out\$($b[0]).txt"
-            if (-not $p.WaitForExit(20000)) { '    (it had to be ended)' }; Get-Process chrome, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1
-        }
-        $got = (log_since) -split '; ' | Where-Object { $_ -match 'test|1\d+\.\d+\.\d+\.\d+|printer|localhost|fd00|SOCKS' -and $_ -notmatch 'google|gvt1|SOCKS4 040101bb' } | ForEach-Object { $_ -replace '^(\d+) (GET|CONNECT|SOCKS5) (http://)?([^/ ]*)/?.*', '$4>$1' }
-        "    $($b[0].PadRight(6)) by a proxy: $(($got | Sort-Object -Unique) -join ' ')"
-    }
-}
-"--- which addresses browsers send to the proxy"; "asked: $($all -join ' ')"
-$usual = 'corp.test;*.star.test;10.*;192.168.*;port.test:8080;*mid*;UPPER.test;<local> space.test'
-who_asks 'one for all' '127.0.0.1:3128' $usual
-who_asks 'each its own' 'http=127.0.0.1:3128;https=127.0.0.1:3129' $usual
-who_asks 'only for http' 'http=127.0.0.1:3128' $usual
-who_asks 'socks' 'socks=127.0.0.1:1080' $usual
-who_asks 'exceptions that only the registry takes' '127.0.0.1:3128' '.dot.test;172.16.0.0/12;https://scheme.test;http://plain.test;[fd00::1]' -written
-who_asks 'none of the names' '127.0.0.1:3128' '' -written
-none
-if ($zip) {
-    "--- a company: nobody gets out but by the proxy"
-    $page = 'https://example.com/'
-    function ask($what, $url = $page) { log_from; $t = Get-Date; $said = (& $ours --session firm open $url 2>&1 | Out-String).Trim() -replace '\s+', ' '; "  $what`: $($said.Substring(0, [Math]::Min(520, $said.Length))) [$([int]((Get-Date) - $t).TotalMilliseconds) ms; proxy: $(log_since)]" }
-    ask 'before the firewall'
-    $rule = New-NetFirewallRule -DisplayName 'Nobody gets out' -Direction Outbound -Program $ours -Action Block -Profile Any; Start-Sleep 2
-    & $ours --session firm quit | Out-Null
-    ask 'no proxy is set'
-    Set-ItemProperty $K ProxyServer '127.0.0.1:3128'; Set-ItemProperty $K ProxyEnable 1 -Type DWord; Start-Sleep 4; ask 'now one is, and the browser goes on running'
-    ask 'http' 'http://neverssl.com/'
-    ask 'a server of its own on this computer' 'http://127.0.0.1:8765/'
-    $null = [Way]::Set(3, 'http=127.0.0.1:3128;https=127.0.0.1:3129', '', ''); Start-Sleep 4; ask 'https has another one' 'https://www.iana.org/'
-    $null = [Way]::Set(3, 'socks=127.0.0.1:1080', '', ''); Start-Sleep 4; ask 'SOCKS' 'https://www.gnu.org/'
-    $null = [Way]::Set(3, '127.0.0.1:3130', '', ''); Start-Sleep 4; ask 'one that wants to know who is signed in' 'https://www.kernel.org/'
-    $null = [Way]::Set(3, '127.0.0.1:9', '', ''); Start-Sleep 4; ask 'one that is gone' 'https://www.debian.org/'
-    none; Start-Sleep 4; ask 'none again' 'https://www.python.org/'
-    $null = [Way]::Set(5, '', '', 'http://127.0.0.1:8767/proxy.pac'); Start-Sleep 4; ask 'only a script'; ask 'only a script, and this computer' 'http://127.0.0.1:9/'
-    & $ours --session firm quit | Out-Null
-    $env:HTTPS_PROXY = 'http://127.0.0.1:3129'; $null = [Way]::Set(3, '127.0.0.1:3128', '', ''); ask 'the environment names another one'; & $ours --session firm quit | Out-Null; Remove-Item Env:HTTPS_PROXY
-    "--- the same in a window, whose four tabs all begin at once"
-    Add-Type -AssemblyName System.Drawing, System.Windows.Forms; Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms; [Hands]::Sharp()
-    log_from; $w = Start-Process $ours 'https://example.com/ https://example.org/ https://example.net/ https://www.iana.org/' -PassThru -NoNewWindow; Start-Sleep 9; "  title: $([Hands]::Title()), proxy: $(log_since)"; [Hands]::Shot("$PWD\out\by-proxy.png")
-    $null = [Way]::Set(5, '', '', 'http://proxy.corp.test/proxy.pac'); Start-Sleep 4; [Hands]::Do(@('key', 'ctrl+t', 'wait', '500', 'type', 'www.kernel.org', 'key', 'enter', 'wait', '4000')); "  title: $([Hands]::Title())"; [Hands]::Shot("$PWD\out\by-script.png")
-    $r = [Hands]::Place(); [Hands]::Do(@('click', ($r.Width - 23), 18, 'wait', 2000)); Stop-Process $w -Force -ErrorAction SilentlyContinue
-    Remove-NetFirewallRule -DisplayName 'Nobody gets out'
-}
-none; Stop-Process $proxy, $server -Force
-exit 0
+"@
+"$((Get-CimInstance Win32_OperatingSystem).Caption), $((Get-CimInstance Win32_Processor | Select-Object -First 1).Name)"
+$log = "$PWD\out\hasty.txt"; '' | Set-Content $log -Encoding ascii; $server = Start-Process python ".github\probe\hasty.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2
+foreach ($x in 'old', 'next') { $zip = Get-ChildItem $x -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if ($zip) { mkdir "is-$x" -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C "is-$x" hemo.exe; "$x is $(& ".\is-$x\hemo.exe" --version)" } }
+$at = 'http://127.0.0.1:8768'; $n = 0; [K]::Watch(); function name { $script:n++; 'q{0:0000}' -f $script:n }
+function there($what, $ms) { $until = (Get-Date).AddMilliseconds($ms); while ($true) { if (@(Get-Content $log | Where-Object { $_ -match $what }).Count) { return $true }; if ((Get-Date) -gt $until) { return $false }; Start-Sleep -Milliseconds 20 } }
+foreach ($who in $(if ($env:ONLY) { $env:ONLY -split ',' } else { 'old', 'next', 'old', 'next' })) {
+  if (-not (Test-Path "is-$who")) { continue }; $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\keen-$who-$n"; mkdir $env:LOCALAPPDATA -Force | Out-Null; Start-Process ".\is-$who\hemo.exe" "$at/start"; $env:LOCALAPPDATA = $was
+  foreach ($i in 1..60) { Start-Sleep -Milliseconds 250; $w = [K]::Find('Hemoglobin'); if ($w -ne [IntPtr]::Zero -and [K]::Title($w) -match 'start') { break } }; Start-Sleep 2; "=== $who, in front: $([K]::Front($w)), $([K]::Title($w))"; $sum = 0; $all = 0
+  foreach ($ms in $(if ($env:ONLY) { 0, 1, 2, 3, 0, 1, 2, 3 } else { 0, 2, 4, 7, 11, 16, 25 })) { $lost = @(); foreach ($i in 1..15) { $a = name; $b = name; [K]::Press(0x11, 0x4C); Start-Sleep -Milliseconds 60; [K]::Two("$at/$a.0.0", "$at/$b", $ms, 3); $all++
+      if (-not (there "GET /$b\b" 1200)) { $sum++; $lost += "$b as " + ([K]::Title($w) -replace '^Can.t open ' -replace ' . Hemoglobin$'); [K]::Shot("$PWD\out\$who-$b.png") } }
+    "  $ms ms behind Enter: $(15 - $lost.Count) of 15 second addresses got there$(if ($lost.Count) { '; not: ' + ($lost -join ' | ') })" }
+  "  ${who}: $sum of $all lost; the machine itself stood still for more than 80 ms: $([K]::Stood())"; Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1 }
+Stop-Process $server -Force; exit 0

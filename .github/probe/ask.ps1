@@ -1,47 +1,27 @@
-# How long WinHttpGetIEProxyConfigForCurrentUser takes, which our browser asks before a request (driver, issues 46 and 48): as the computer is, and with what it may lean on taken away.
-$ErrorActionPreference = 'Continue'
-New-Item -ItemType Directory -Force out | Out-Null
-$said = "$env:GITHUB_WORKSPACE\out\ways.txt"
-Add-Type -TypeDefinition @'
-using System; using System.Diagnostics; using System.Runtime.InteropServices; using System.Threading; using System.Collections.Generic; using System.Linq;
-public static class Ways {
-  [StructLayout(LayoutKind.Sequential)] struct Conf { public int detect; public IntPtr url, proxy, bypass; }
-  [DllImport("winhttp.dll", SetLastError = true)] static extern bool WinHttpGetIEProxyConfigForCurrentUser(ref Conf c);
-  // As in the browser: each time on a thread of its own. ms for each: the first one, the middle and the slowest of `n`, with `pause` ms in between.
-  public static string Ask(int n, int pause) {
-    var all = new List<double>(); string what = "";
-    for (int i = 0; i < n; i++) {
-      double ms = -1; var t = new Thread(() => { var c = new Conf(); var w = Stopwatch.StartNew(); bool ok = WinHttpGetIEProxyConfigForCurrentUser(ref c); ms = w.Elapsed.TotalMilliseconds;
-        what = (ok ? "ok" : "error " + Marshal.GetLastWin32Error()) + " detect " + c.detect + " script " + Marshal.PtrToStringUni(c.url) + " proxy " + Marshal.PtrToStringUni(c.proxy); });
-      t.Start(); if (!t.Join(60000)) { all.Add(60000); break; } all.Add(ms); if (pause > 0) Thread.Sleep(pause);
-    }
-    var s = all.OrderBy(x => x).ToList();
-    return string.Format("first {0:F1} ms, middle {1:F1}, slowest {2:F1} of {3}; {4}", all[0], s[s.Count / 2], s[s.Count - 1], s.Count, what);
-  }
-}
-'@
-function Say($x) { $x | Tee-Object -Append $said }
-function Try-It($name) { Say ("{0,-46} {1}" -f $name, [Ways]::Ask(12, 200)) }
-$os = Get-CimInstance Win32_OperatingSystem; Say "$($os.Caption) $($os.BuildNumber)"
-Get-Service RasMan, RasAuto, WinHttpAutoProxySvc, Dhcp, Dnscache, iphlpsvc, NlaSvc, netprofm, RemoteAccess -ErrorAction SilentlyContinue | ForEach-Object { Say "  $($_.Name) $($_.Status) $($_.StartType)" }
-Try-It 'as it is'
-Start-Sleep 5; Try-It 'after five quiet seconds'
-$key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
-$raw = (Get-ItemProperty "$key\Connections" -ErrorAction SilentlyContinue).DefaultConnectionSettings; Say "  DefaultConnectionSettings: $(if ($raw) { ($raw[0..15] | ForEach-Object { $_.ToString('x2') }) -join ' ' } else { 'none' })"
-foreach ($s in 'RasMan', 'WinHttpAutoProxySvc', 'NlaSvc', 'netprofm', 'iphlpsvc', 'RasAuto', 'Dnscache') {
-  $was = (Get-Service $s -ErrorAction SilentlyContinue); if (-not $was) { continue }
-  Stop-Service $s -Force -ErrorAction SilentlyContinue; $now = (Get-Service $s).Status; Try-It "$s stopped ($now)"
-  $k = "HKLM:\SYSTEM\CurrentControlSet\Services\$s"; $start = (Get-ItemProperty $k).Start; Set-ItemProperty $k Start 4 -ErrorAction SilentlyContinue; Stop-Service $s -Force -ErrorAction SilentlyContinue; Try-It "$s disabled ($((Get-Service $s).Status))"
-  Set-ItemProperty $k Start $start -ErrorAction SilentlyContinue; if ($was.Status -eq 'Running') { Start-Service $s -ErrorAction SilentlyContinue }
-}
-# A connection by VPN that is there and not used, as laptops of companies have.
-try { Add-VpnConnection -Name probe -ServerAddress 192.0.2.7 -TunnelType Ikev2 -ErrorAction Stop; Try-It 'a VPN that is not connected'; Stop-Service RasMan -Force -ErrorAction SilentlyContinue; Try-It 'a VPN, and RasMan stopped'; $j = Start-Job { rasdial probe }; Start-Sleep 1; Try-It 'a VPN that is dialling'; Remove-Job $j -Force; rasdial /disconnect | Out-Null; Remove-VpnConnection -Name probe -Force } catch { Say "  no VPN: $_" }
-# Settings that ask the network: "detect automatically", and a script on a server that doesn't answer.
-$old = Get-ItemProperty $key
-Set-ItemProperty $key AutoConfigURL 'http://192.0.2.9/proxy.pac'; Try-It 'a script at an address that never answers'; Set-ItemProperty $key AutoConfigURL 'http://no-such-name.example/proxy.pac'; Try-It 'a script at a name that is not there'; Remove-ItemProperty $key AutoConfigURL
-# Name servers that never answer: the runner itself needs the net again afterwards.
-$if = Get-DnsClientServerAddress -AddressFamily IPv4 | Where-Object { $_.ServerAddresses.Count -gt 0 }
-$if | ForEach-Object { Set-DnsClientServerAddress -InterfaceIndex $_.InterfaceIndex -ServerAddresses 192.0.2.1 }; Clear-DnsClientCache
-Try-It 'name servers that never answer'; Stop-Service WinHttpAutoProxySvc -Force -ErrorAction SilentlyContinue; Try-It 'the same, WinHttpAutoProxySvc stopped'
-$if | ForEach-Object { Set-DnsClientServerAddress -InterfaceIndex $_.InterfaceIndex -ServerAddresses $_.ServerAddresses }
-Try-It 'as it was'
+# What a restart after an update hands over from one version to the next, on Windows (win-handover.sh OLD NEW): a sign-in that ends with the browser, typed text in two windows, the tabs; that nothing of a password goes along; what a private window makes of it; and that the public version OPENS (ONLY=0.7.0) finds its way back. old/ is that version with a feed and keys of a test, next/ the build that comes, as it is.
+mkdir out, feed -Force | Out-Null; Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms; . .github\probe\reader.ps1
+[Hands]::Sharp(); function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }; $n = 0; function shot($what) { $script:n++; [Hands]::Shot("$PWD\out\$('{0:00}' -f $script:n)-$what.png") }
+$to = "$env:LOCALAPPDATA\Programs\Hemoglobin"; $log = "$PWD\out\log.txt"; '' | Set-Content $log -Encoding ascii; $tar = "$env:SystemRoot\System32\tar.exe"
+Copy-Item .github\probe\SHA256SUMS, .github\probe\SHA256SUMS.sig feed; Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Copy-Item -Destination feed; $version = ((Get-Content feed\SHA256SUMS)[0] -split ' ')[-1]
+$server = Start-Process python ".github\probe\hand.py `"$log`" `"$PWD\feed`" $version" -PassThru -WindowStyle Hidden; Start-Sleep 2; "$((Get-CimInstance Win32_OperatingSystem).Caption); the next one is $version"
+function puts($zip) { Get-Process hemo, Hemoglobin -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1; Remove-Item $to -Recurse -Force -ErrorAction SilentlyContinue; mkdir $to | Out-Null; & $tar -xf $zip -C $to; $b = [IO.File]::ReadAllBytes("$to\hemo.exe"); $b[[BitConverter]::ToInt32($b, 60) + 92] = 2; [IO.File]::WriteAllBytes("$to\Hemoglobin.exe", $b) }
+function pick($like, $rest = 800) { (one 'Menu').GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); hands wait 800
+  $all = (window_of).FindAll($Scope::Descendants, (New-Object System.Windows.Automation.PropertyCondition $A::ControlTypeProperty, ([System.Windows.Automation.ControlType]::MenuItem))); $it = $all | Where-Object { $_.Current.Name -like $like } | Select-Object -First 1
+  "  $like`: $(if ($it) { $it.Current.Name } else { "none of $(($all | ForEach-Object { $_.Current.Name }) -join ', ')" })"; if ($it) { try { $it.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() } catch { '    (the window went away under it)' } } else { hands key escape }; if ($rest) { hands wait $rest } }
+function heard { $all = @(Get-Content $log); $new = $all[$script:seen..($all.Count)]; $script:seen = $all.Count; $new | Where-Object { $_ } | ForEach-Object { "    $_" } }; $seen = 0
+function here { "  $(@(Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^(hemo|Hemoglobin)' } | ForEach-Object { "$($_.Name)$(($_.CommandLine -replace '^("[^"]*"|\S+)', '') -replace '\s+', ' ')" }) -join '; ')"; "  windows: $(@($A::RootElement.FindAll($Scope::Children, (New-Object System.Windows.Automation.PropertyCondition $A::ClassNameProperty, 'Hemoglobin')) | ForEach-Object { $_.Current.Name }) -join ' | '); $(& "$to\hemo.exe" --version)" }
+$site = 'http://127.0.0.1:8770'
+Add-Type 'using System; using System.Runtime.InteropServices; public static class F { [DllImport("user32")] public static extern bool SetForegroundWindow(IntPtr w); [DllImport("user32")] public static extern void keybd_event(byte k, byte s, uint h, UIntPtr m); }'
+function front($title) { foreach ($w in $A::RootElement.FindAll($Scope::Children, (New-Object System.Windows.Automation.PropertyCondition $A::ClassNameProperty, 'Hemoglobin'))) { if ($w.Current.Name -match $title) { [F]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero); [F]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero); $null = [F]::SetForegroundWindow([IntPtr]$w.Current.NativeWindowHandle); hands wait 700 } }; "  in front: $([Hands]::Title())" }
+foreach ($private in $false, $true) { "=== $(if ($private) { 'with a private window beside it' } else { 'two windows' })"; $env:LOCALAPPDATA = "$env:TEMP\hand-$private"; mkdir $env:LOCALAPPDATA -Force | Out-Null; $to = "$env:LOCALAPPDATA\Programs\Hemoglobin"
+  puts (Get-ChildItem old -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1).FullName; "  $(& "$to\hemo.exe" --version) begins"; Start-Process "$to\Hemoglobin.exe" "$site/login"; Start-Sleep 5; [Hands]::Restore(); hands wait 500
+  hands key ctrl+t wait 700 type "$site/form" key enter wait 2500 click 200 100 wait 300 text 'written before' key tab text 'and two more words' key tab text 'top secret' wait 900; shot 'typed'
+  if ($private) { hands key ctrl+shift+n wait 2500 type "$site/private" key enter wait 2500; shot 'private' } else { hands key ctrl+n wait 2500 type "$site/other" key enter wait 2500 click 200 100 wait 300 text 'in the second window' wait 900; shot 'second' }
+  heard; if ($private) { front '^form' }; pick 'Update to*'; foreach ($i in 1..120) { if (Get-ChildItem $to -Filter *.old) { break }; Start-Sleep -Milliseconds 500 }; hands wait 1500; "  there: $((Get-ChildItem $to | ForEach-Object Name) -join ', ')"; heard; shot 'there'
+  pick 'Restart with*' 1500; shot 'asked'; $sheet = @((window_of).FindAll($Scope::Descendants, (New-Object System.Windows.Automation.PropertyCondition $A::ControlTypeProperty, ([System.Windows.Automation.ControlType]::Button))) | Where-Object { $_.Current.Name -match '^(Restart|Cancel|OK)' }); if ($sheet) { "  it asks: $(($sheet | ForEach-Object { $_.Current.Name }) -join ', ')"; $yes = $sheet | Where-Object { $_.Current.Name -match '^(Restart|OK)' } | Select-Object -First 1; if ($yes) { try { $yes.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() } catch { } } }
+  Start-Sleep 7; '  after the restart'; here; heard; shot 'after'
+  [Hands]::Restore(); hands key ctrl+t wait 700 type "$site/again" key enter wait 2500; heard; foreach ($i in 1..3) { hands key ctrl+tab wait 2500 }; heard; shot 'tabs'
+  if (-not $private) { '  back to the public version'; & "$to\hemo.exe" quit; Start-Sleep 2; $was = $to; $env:OUR = $env:LOCALAPPDATA; curl.exe -sfL -m 120 -o public.zip "https://github.com/G-man3207/Hemoglobin/releases/download/v$(if ($env:ONLY) { $env:ONLY } else { '0.7.0' })/hemoglobin-windows-x86_64.zip"; puts "$PWD\public.zip"; Start-Process "$to\Hemoglobin.exe" "$site/back"; Start-Sleep 5; here; heard; shot 'back' }
+  Get-Process hemo, Hemoglobin -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1 }
+Stop-Process $server -Force; exit 0

@@ -1,5 +1,5 @@
 # HOW SOON THE COMPOSITOR OF WINDOWS SHOWS WHAT A WINDOW DRAWS AFTER A REST, by the way that the window tells it: compose.cpp. On Windows 2022 (the compositor of Windows 10) and 2025 (that of Windows 11).
-$env:ONLY = 'x costs'
+$env:ONLY = 'x now gdi,gdi+flush,flip,gdi+quiet,gdi+flush+quiet 24 3'
 # ONLY='x costs': what a chain of pictures would cost us.
 # ONLY='x 1920x1080@60,1920x1080@144 gdi,gdi+flush 24 3': screens that pretend to have such a rate (none: the one that is there), the ways, how many times each, and rounds.
 $s = Get-Content .github\probe\roll.ps1 -Raw; Invoke-Expression $s.Substring(0, $s.IndexOf('foreach ($size in $sizes) {')); $words = "$env:ONLY" -split ' '
@@ -21,7 +21,7 @@ function only($wide, $high, $rate) {
   "  with it: $([Roll]::Devices()); the other one off: $([Roll]::Put($script:real, 0, 0, 0, 0, 0, $false))"; Start-Sleep 3
 }
 # The questions of a new Windows 11 lie above everything.
-Get-Process WWAHost, CloudExperienceHost*, UserOOBEBroker -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2
+Get-Process WWAHost, CloudExperienceHost*, UserOOBEBroker -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 3; [System.Windows.Forms.SendKeys]::SendWait('{ESC}'); Start-Sleep 1; [Hands]::Shot("$PWD\out\begin.png")
 if ($words[1] -eq 'costs') { foreach ($x in @(1280, 800), @(1920, 1080), @(2560, 1440)) { "=== $($x -join ' x ')"; .\compose.exe costs @x }; exit 0 }
 foreach ($size in $sizes) {
   if ($size -match '(\d+)x(\d+)@(\d+)') { only ([int]$Matches[1]) ([int]$Matches[2]) ([int]$Matches[3]) }; "=== $size`: $([Roll]::Devices()), a beat $([Math]::Round([Roll]::Beat(), 2)) ms"

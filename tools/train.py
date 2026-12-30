@@ -6,8 +6,8 @@ makes a list of the functions that a start with a window runs and, below an empt
     tools/train.py [FOLDER]
 
 Needs blood, clang, llvm-profdata of the same version, the network, and on Linux a desktop: `xvfb-run tools/train.py` where there is none. A function that
-changed later is built as if there were no profile, so a new one is worth it only now and then, and a compiler of another version may not know what to do
-with it.
+changed later is built as if there were no profile, so a new one is the last thing before a release: with one of its very source 0.7.3 was 1 % quicker in
+Speedometer than with that of an hour before. A compiler of another version may not know what to do with it.
 """
 import argparse
 import lzma
@@ -20,6 +20,8 @@ import subprocess
 import sys
 import tempfile
 import time
+
+import pack
 
 HERE = pathlib.Path(__file__).resolve().parent.parent
 # A page that is locked in can't write down what it counted, nor one that is stopped before its end, nor a browser that leaves at once. So these
@@ -60,7 +62,8 @@ def main():
             if text.count(old) != 1:
                 sys.exit(f'{name} no longer has {old.strip()} once: change tools/train.py as well')
             (source / name).write_text(text.replace(old, new))
-        subprocess.run(['blood', 'build', 'hemo.main', '--lto', 'thin', '--pgo', f'generate={counts}', '-o', hemo], check=True, cwd=source)
+        with pack.scripts_compiled(source):
+            subprocess.run(['blood', 'build', 'hemo.main', '--lto', 'thin', '--pgo', f'generate={counts}', '-o', hemo], check=True, cwd=source)
         names = in_window(hemo, counts, merge) if platform.system() == 'Linux' else []
 
         def train(url, *then, seconds):

@@ -1,32 +1,20 @@
-# WHAT A PAGE COSTS WHILE IT WORKS, BY KIND OF PROCESS (old/ beside next/, in turns): ms of the processor in each second by cycles, and how many pictures the page made. The page is beats.html (of probe-late).
-$env:ONLY = 'mode=whole&w=0.8 5'
-# ONLY='mode=whole&w=0 6': its query, and how many turns. The screen is as GitHub has it, 1920x1080 at 60 a second, the window as large as it.
-$ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null; "$((Get-CimInstance Win32_OperatingSystem).Caption), $((Get-CimInstance Win32_Processor).Name)"; Add-Type -AssemblyName System.Drawing, System.Windows.Forms
-Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
-Add-Type @"
-using System; using System.Runtime.InteropServices; using System.Text;
-public static class W {
-  [DllImport("kernel32")] static extern IntPtr OpenProcess(uint access, bool inherits, int id); [DllImport("kernel32")] static extern bool CloseHandle(IntPtr h); [DllImport("kernel32")] static extern bool QueryProcessCycleTime(IntPtr p, out ulong c); [DllImport("kernel32")] static extern bool QueryThreadCycleTime(IntPtr t, out ulong c); [DllImport("kernel32")] static extern IntPtr GetCurrentThread();
-  static double each; public static double Took(int id) {
-    if (each == 0) { ulong a, b; var w = System.Diagnostics.Stopwatch.StartNew(); System.Threading.Thread.CurrentThread.Priority = System.Threading.ThreadPriority.Highest; QueryThreadCycleTime(GetCurrentThread(), out a); w.Restart(); while (w.ElapsedMilliseconds < 300) { } QueryThreadCycleTime(GetCurrentThread(), out b); each = (b - a) / w.Elapsed.TotalMilliseconds; System.Threading.Thread.CurrentThread.Priority = System.Threading.ThreadPriority.Normal; }
-    var h = OpenProcess(0x1000, false, id); if (h == IntPtr.Zero) return 0; ulong c; var ok = QueryProcessCycleTime(h, out c); CloseHandle(h); return ok ? c / each : 0; }
-  public static double PerMs() { Took(0); return each; }
+# A page whose pictures take W beats of the screen: how many a second does it make, with the old build (old/), the new one (next/) and Edge, on screens that pretend (Windows 2022)?
+$env:ONLY = 'x 1920x1080@60,1920x1080@144,1920x1080@280 whole'
+# ONLY='x 280+240 whole': two such screens, the first with 280 and the second, which has the window, with 240 (each word of a list the same way). ONLY='x 1280x720@60,1280x720@280', behind that the modes of the page if not all: 'x 1280x720@280 script'. The page is tools/smooth/beats.html, which counts its own, and with 'whole' all of the window changes each time. A new picture every max(1, W) beats is the most there is.
+$two = $env:ONLY -match '\d\+\d'; $rates = (($env:ONLY -split ' ')[1] -split ',' | ForEach-Object { if ($two) { $_ -split '\+' } else { ($_ -split '@')[1] } } | ForEach-Object { "<g_refresh_rate>$_</g_refresh_rate>" } | Sort-Object -Unique) -join ''
+$s = (Get-Content .github\probe\roll.ps1 -Raw).Replace('Set-Content C:\Virtual', '$xml = $xml.Replace("</global>", "$rates</global>"); if ($two) { $xml = $xml.Replace("<count>1</count>", "<count>2</count>") }; Set-Content C:\Virtual')
+Invoke-Expression $s.Substring(0, $s.IndexOf('foreach ($size in $sizes) {')); $sizes = @($sizes | Where-Object { $_ -match '^\d' }); $modes = ($env:ONLY -split ' ')[2]; $modes = if ($modes) { $modes -split ',' } else { 'script', 'whole' }
+$log = "$PWD\out\late.txt"; '' | Set-Content $log; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2
+foreach ($size in $sizes) {
+  if ($two) { if (-not $has_one) { $has_one = $true; pretended; $both = @([regex]::Matches([Roll]::Devices(), '\\\\\.\\DISPLAY\d+(?= Virtual)') | ForEach-Object Value) }; $rate, $other = $size -split '\+'; "=== $size`: $([Roll]::Put($both[0], 0, 0, 1280, 720, [int]$rate, $true)), $([Roll]::Put($both[1], 1280, 0, 1280, 720, [int]$other, $false)), now $([Roll]::Devices())" }
+  else { $part, $rate = $size -split '@'; $wide, $high = $part -split 'x' | ForEach-Object { [int]$_ }; if ($rate -and -not $has_one) { $has_one = $true; pretended }; "=== $size`: $(suit $wide $high $rate), now $([Roll]::Devices())" }; Start-Sleep 3; "a beat of the compositor: $([Math]::Round([Roll]::Beat(), 2)) ms"
+  foreach ($mode in $modes) { foreach ($x in 'one', 'two', 'Edge') { $page = "http://127.0.0.1:8765/beats.html?hz=$rate&mode=$mode&t=2000&w=$(if ($two) { '0.1,0.1,0.3,0.9,1.2,1.4,1.6,2.2' } else { '0.3,0.9,1.2,1.4,1.6,2.2' })"; $from = (Get-Content $log).Count
+    if ($x -eq 'Edge') { Start-Process 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' "--user-data-dir=$env:TEMP\late-edge", '--no-first-run', '--no-default-browser-check', '--start-maximized', $page; Start-Sleep 5; $w = [Roll]::Find('Chrome_WidgetWin_1') }
+    else { if (-not (Test-Path ".\$x\hemo.exe")) { continue }; $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\late-$(Get-Random)"; mkdir $env:LOCALAPPDATA | Out-Null; Start-Process ".\$x\hemo.exe" $page; $env:LOCALAPPDATA = $was; Start-Sleep 5; $w = [Roll]::Find('Hemoglobin') }
+    # The first two rounds are for the way to the other screen.
+    if ($two) { $null = [Roll]::MoveWindow($w, 1300, 10, 980, 660, $true); Start-Sleep -Milliseconds 300; $null = [Roll]::ShowWindow($w, 3) }
+    foreach ($i in 1..90) { if ((Get-Content $log | Select-Object -Skip $from) -match '"end":1') { break }; Start-Sleep -Milliseconds 500 }
+    $said = foreach ($l in Get-Content $log | Select-Object -Skip $from | Where-Object { $_ -match '^\{' }) { $o = $l | ConvertFrom-Json; if ($o.end) { "($($o.seen) $($o.size))" } else { $beat = 1000 / [double]$rate; $by = $o.gaps | Group-Object { [Math]::Round($_ / $beat) } | Sort-Object { [int]$_.Name } | ForEach-Object { "$($_.Name)x$($_.Count)" }; "w $($o.w): $([Math]::Round($o.n * 1000 / $o.ms)) [$(($by | Select-Object -First 5) -join ' ')]" } }
+    "$x, $mode`: $($said -join '; ')"; [Hands]::Shot("$PWD\out\$x-$mode-$rate.png"); Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 } }
 }
-"@
-foreach ($x in @('old', 'one'), @('next', 'two')) { $zip = Get-ChildItem $x[0] -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; mkdir $x[1] -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C $x[1] }
-function middle($all) { $s = @($all | Sort-Object); if ($s.Count) { '{0:0.0}' -f $s[[int][Math]::Floor($s.Count / 2)] } else { '-' } }
-Add-Type @"
-using System; using System.Runtime.InteropServices;
-public static class Glass { [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] public struct Mode { [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string name; public short version, driver, size, extra; public int fields, x, y, turned, fixedOut; public short color, duplex, yres, tt, collate; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string form; public short logPixels; public int bits, width, height, flags, rate, a, b, c, d, e, f, g, h; }
-  [DllImport("user32", CharSet = CharSet.Unicode)] static extern bool EnumDisplaySettingsW(string device, int which, ref Mode m); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int ChangeDisplaySettingsW(ref Mode m, int how); [DllImport("user32")] public static extern bool ShowWindow(IntPtr w, int how); [DllImport("user32")] public static extern IntPtr GetForegroundWindow();
-  public static int Set(int w, int h) { var m = new Mode { size = (short)Marshal.SizeOf(typeof(Mode)) }; for (int i = 0; EnumDisplaySettingsW(null, i, ref m); i++) if (m.width == w && m.height == h) return ChangeDisplaySettingsW(ref m, 0); return -9; } }
-"@
-"the screen: $([Glass]::Set(1920, 1080))"; $query, $turns = $env:ONLY -split ' '; $turns = if ($turns) { [int]$turns } else { 6 }
-$log = "$PWD\out\cost.txt"; '' | Set-Content $log; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2; $null = [W]::Took($PID); $rows = @()
-foreach ($k in 1..$turns) { foreach ($x in $(if ($k % 2) { 'one', 'two' } else { 'two', 'one' })) { $from = @(Get-Content $log).Count; $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$PWD\p-$x"; mkdir $env:LOCALAPPDATA -Force | Out-Null; $null = Start-Process "$PWD\$x\hemo.exe" "http://127.0.0.1:8765/beats.html?hz=60&t=14000&$query" -PassThru; $env:LOCALAPPDATA = $was
-  Start-Sleep 3; $null = [Glass]::ShowWindow([Glass]::GetForegroundWindow(), 3); Start-Sleep 2; $who = @{}; foreach ($p in Get-CimInstance Win32_Process -Filter "Name='hemo.exe'") { $who[[int]$p.ProcessId] = if ($p.CommandLine -match '--([a-z0-9]+)') { $Matches[1] } else { 'browser' } }
-  $before = @{}; $c = [Diagnostics.Stopwatch]::StartNew(); foreach ($id in $who.Keys) { $before[$id] = [W]::Took($id) }; Start-Sleep 8; $sums = @{}; foreach ($id in $who.Keys) { $sums[$who[$id]] += [W]::Took($id) - $before[$id] }; $s = $c.Elapsed.TotalSeconds
-  foreach ($i in 1..40) { $said = @(Get-Content $log | Select-Object -Skip $from | Where-Object { $_ -match '"gaps"' }); if ($said) { break }; Start-Sleep -Milliseconds 300 }; $o = if ($said) { $said[0] | ConvertFrom-Json }; $n = if ($o) { $o.n * 1000 / $o.ms } else { 0 }
-  $rows += @{ x = $x; n = $n; all = ($sums.Values | Measure-Object -Sum).Sum / $s; page = $sums.page / $s; browser = $sums.browser / $s; user32 = $sums.user32 / $s }; Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1 } }
-foreach ($x in 'one', 'two') { $mine = @($rows | Where-Object { $_.x -eq $x }); "  $x ($(& "$PWD\$x\hemo.exe" --version)): $(middle @($mine | ForEach-Object { $_.n })) pictures a second; ms a second: " + (@(foreach ($w in 'all', 'page', 'browser', 'user32') { "$w $(middle @($mine | ForEach-Object { $_[$w] })) ($(@($mine | ForEach-Object { '{0:0}' -f $_[$w] }) -join ' '))" }) -join ', ') }
 Stop-Process $server -Force; exit 0

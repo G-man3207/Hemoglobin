@@ -1,20 +1,28 @@
-# A page whose pictures take W beats of the screen: how many a second does it make, with the old build (old/), the new one (next/) and Edge, on screens that pretend (Windows 2022)?
-$env:ONLY = 'x 1920x1080@60,1920x1080@144 script,whole'
-# ONLY='x 280+240 whole': two such screens, the first with 280 and the second, which has the window, with 240 (each word of a list the same way). ONLY='x 1280x720@60,1280x720@280', behind that the modes of the page if not all: 'x 1280x720@280 script'. The page is tools/smooth/beats.html, which counts its own, and with 'whole' all of the window changes each time. A new picture every max(1, W) beats is the most there is.
-$two = $env:ONLY -match '\d\+\d'; $rates = (($env:ONLY -split ' ')[1] -split ',' | ForEach-Object { if ($two) { $_ -split '\+' } else { ($_ -split '@')[1] } } | ForEach-Object { "<g_refresh_rate>$_</g_refresh_rate>" } | Sort-Object -Unique) -join ''
-$s = (Get-Content .github\probe\roll.ps1 -Raw).Replace('Set-Content C:\Virtual', '$xml = $xml.Replace("</global>", "$rates</global>"); if ($two) { $xml = $xml.Replace("<count>1</count>", "<count>2</count>") }; Set-Content C:\Virtual')
-Invoke-Expression $s.Substring(0, $s.IndexOf('foreach ($size in $sizes) {')); $sizes = @($sizes | Where-Object { $_ -match '^\d' }); $modes = ($env:ONLY -split ' ')[2]; $modes = if ($modes) { $modes -split ',' } else { 'script', 'whole' }
-$log = "$PWD\out\late.txt"; '' | Set-Content $log; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2
-foreach ($size in $sizes) {
-  if ($two) { if (-not $has_one) { $has_one = $true; pretended; $both = @([regex]::Matches([Roll]::Devices(), '\\\\\.\\DISPLAY\d+(?= Virtual)') | ForEach-Object Value) }; $rate, $other = $size -split '\+'; "=== $size`: $([Roll]::Put($both[0], 0, 0, 1280, 720, [int]$rate, $true)), $([Roll]::Put($both[1], 1280, 0, 1280, 720, [int]$other, $false)), now $([Roll]::Devices())" }
-  else { $part, $rate = $size -split '@'; $wide, $high = $part -split 'x' | ForEach-Object { [int]$_ }; if ($rate -and -not $has_one) { $has_one = $true; pretended }; "=== $size`: $(suit $wide $high $rate), now $([Roll]::Devices())" }; Start-Sleep 3; "a beat of the compositor: $([Math]::Round([Roll]::Beat(), 2)) ms"
-  foreach ($mode in $modes) { foreach ($x in 'one', 'two', 'Edge') { $page = "http://127.0.0.1:8765/beats.html?hz=$rate&mode=$mode&t=2000&w=$(if ($two) { '0.1,0.1,0.3,0.9,1.2,1.4,1.6,2.2' } else { '0.3,0.9,1.2,1.4,1.6,2.2' })"; $from = (Get-Content $log).Count
-    if ($x -eq 'Edge') { Start-Process 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' "--user-data-dir=$env:TEMP\late-edge", '--no-first-run', '--no-default-browser-check', '--start-maximized', $page; Start-Sleep 5; $w = [Roll]::Find('Chrome_WidgetWin_1') }
-    else { if (-not (Test-Path ".\$x\hemo.exe")) { continue }; $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\late-$(Get-Random)"; mkdir $env:LOCALAPPDATA | Out-Null; Start-Process ".\$x\hemo.exe" $page; $env:LOCALAPPDATA = $was; Start-Sleep 5; $w = [Roll]::Find('Hemoglobin') }
-    # The first two rounds are for the way to the other screen.
-    if ($two) { $null = [Roll]::MoveWindow($w, 1300, 10, 980, 660, $true); Start-Sleep -Milliseconds 300; $null = [Roll]::ShowWindow($w, 3) }
-    foreach ($i in 1..90) { if ((Get-Content $log | Select-Object -Skip $from) -match '"end":1') { break }; Start-Sleep -Milliseconds 500 }
-    $said = foreach ($l in Get-Content $log | Select-Object -Skip $from | Where-Object { $_ -match '^\{' }) { $o = $l | ConvertFrom-Json; if ($o.end) { "($($o.seen) $($o.size))" } else { $beat = 1000 / [double]$rate; $by = $o.gaps | Group-Object { [Math]::Round($_ / $beat) } | Sort-Object { [int]$_.Name } | ForEach-Object { "$($_.Name)x$($_.Count)" }; "w $($o.w): $([Math]::Round($o.n * 1000 / $o.ms)) [$(($by | Select-Object -First 5) -join ' ')]" } }
-    "$x, $mode`: $($said -join '; ')"; [Hands]::Shot("$PWD\out\$x-$mode-$rate.png"); Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 } }
+# HOW SOON THE COMPOSITOR OF WINDOWS SHOWS WHAT A WINDOW DRAWS AFTER A REST, by the way that the window tells it: compose.cpp. On Windows 2022 (the compositor of Windows 10) and 2025 (that of Windows 11).
+$env:ONLY = 'x now gdi,gdi+flush,flip,gdi+quiet,gdi+flush+quiet 24 3'
+# ONLY='x 1920x1080@60,1920x1080@144 gdi,gdi+flush 24 3': screens that pretend to have such a rate (none: the one that is there), the ways, how many times each, and rounds.
+$s = Get-Content .github\probe\roll.ps1 -Raw; Invoke-Expression $s.Substring(0, $s.IndexOf('foreach ($size in $sizes) {')); $words = "$env:ONLY" -split ' '
+$sizes = if ($words[1]) { $words[1] -split ',' } else { 'as it is', '1920x1080@60', '1920x1080@144', '1920x1080@280' }; $ways = if ($words[2]) { $words[2] -split ',' } else { 'gdi', 'gdi+flush', 'gdi+commit', 'gdi+pixel', 'gdi+chain', 'gdi+border', 'gdi+move', 'gdi+wait', 'flip', 'surface', 'gdi+quiet', 'gdi+flush+quiet', 'gdi+commit+quiet', 'flip+quiet' }
+$times = if ($words[3]) { [int]$words[3] } else { 16 }; $rounds = if ($words[4]) { [int]$words[4] } else { 1 }
+$vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+$kit = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'vcvarsarm64.bat' } else { 'vcvars64.bat' }
+cmd /c "`"$vs\VC\Auxiliary\Build\$kit`" >nul && cl /nologo /O2 /EHsc /std:c++17 .\.github\probe\compose.cpp /Fecompose.exe" | Select-String 'error|warning'
+# A screen that pretends, and that can do nothing but this one size and rate: Windows 2025 takes the first of a list and lets nobody choose another.
+function only($wide, $high, $rate) {
+  if (-not (Test-Path vdd)) { Invoke-WebRequest https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/25.5.2/Signed-Driver-v24.12.24-x64.zip -OutFile vdd.zip -UseBasicParsing; Expand-Archive vdd.zip vdd -Force; Invoke-WebRequest https://github.com/nefarius/nefcon/releases/download/v1.21.1/nefcon_v1.21.1.zip -OutFile nefcon.zip -UseBasicParsing; Expand-Archive nefcon.zip nefcon -Force; $script:real = [Roll]::First() }
+  mkdir C:\VirtualDisplayDriver -Force | Out-Null; $xml = Get-Content (Get-ChildItem vdd -Recurse -Filter vdd_settings.xml | Select-Object -First 1).FullName -Raw
+  $xml = $xml -replace '(?s)<g_refresh_rate>.*</g_refresh_rate>', "<g_refresh_rate>$rate</g_refresh_rate>" -replace '(?s)<resolutions>.*</resolutions>', "<resolutions><resolution><width>$wide</width><height>$high</height><refresh_rate>$rate</refresh_rate></resolution></resolutions>"; Set-Content C:\VirtualDisplayDriver\vdd_settings.xml $xml -Encoding utf8
+  $there = Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object { $_.HardwareID -contains 'Root\MttVDD' }
+  if ($there) { $null = pnputil /restart-device $there.InstanceId; Start-Sleep 6 } else {
+    $inf = (Get-ChildItem vdd -Recurse -Filter MttVDD.inf | Select-Object -First 1).FullName; $tool = (Get-ChildItem nefcon -Recurse -Filter nefconc.exe | Where-Object FullName -Match 'x64' | Select-Object -First 1).FullName
+    $signer = (Get-AuthenticodeSignature (Get-ChildItem vdd -Recurse -Filter *.cat | Select-Object -First 1).FullName).SignerCertificate; $store = New-Object System.Security.Cryptography.X509Certificates.X509Store 'TrustedPublisher', 'LocalMachine'; $store.Open('ReadWrite'); $store.Add($signer); $store.Close()
+    $null = & $tool --create-device-node --hardware-id 'Root\MttVDD' --class-name Display --class-guid '4D36E968-E325-11CE-BFC1-08002BE10318' 2>&1; $null = & $tool --install-driver --inf-path $inf 2>&1; Start-Sleep 8 }
+  "  with it: $([Roll]::Devices()); the other one off: $([Roll]::Put($script:real, 0, 0, 0, 0, 0, $false))"; Start-Sleep 3
 }
-Stop-Process $server -Force; exit 0
+# The questions of a new Windows 11 lie above everything.
+Get-Process WWAHost, CloudExperienceHost*, UserOOBEBroker -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2
+foreach ($size in $sizes) {
+  if ($size -match '(\d+)x(\d+)@(\d+)') { only ([int]$Matches[1]) ([int]$Matches[2]) ([int]$Matches[3]) }; "=== $size`: $([Roll]::Devices()), a beat $([Math]::Round([Roll]::Beat(), 2)) ms"
+  foreach ($round in 1..$rounds) { foreach ($way in $ways) { "  $(& .\compose.exe $way $times 2>&1)" } }
+}
+[Hands]::Shot("$PWD\out\end.png"); exit 0

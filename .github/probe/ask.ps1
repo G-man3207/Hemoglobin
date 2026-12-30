@@ -1,20 +1,21 @@
-# How long after a key, a click or a turn of the wheel does one see what came of it? The old build (old/), the new one (next/) and Edge, on screens that pretend (Windows 2022), quiet and while another program spins on twice as many threads as there are processors. ONLY='x 1920x1080@60,1920x1080@144'.
-$env:ONLY = 'justwheel 1920x1080@144'
-$s = Get-Content .github\probe\roll.ps1 -Raw; Invoke-Expression $s.Substring(0, $s.IndexOf('foreach ($size in $sizes) {'))
-$vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
-cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && cl /nologo /O2 .\.github\probe\felt.c /Fefelt.exe" | Select-String 'error|warning'
-Add-Type -OutputType ConsoleApplication -OutputAssembly "$PWD\spin.exe" 'using System.Threading; public static class P { static double x; public static void Main(string[] a) { for (int i = 0; i < int.Parse(a[0]); i++) new Thread(() => { double y = 1; while (true) { for (int k = 0; k < 1000000; k++) y = y * 1.0000001 + 0.5; x = y; } }).Start(); } }'
-$log = "$PWD\out\felt.txt"; '' | Set-Content $log; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2; (Get-Process -Id $PID).PriorityClass = 'High'
-$whats = @(@('key', 40, 100, 160), @('click', 40, 700, 160), @('wheel', 20, 500, 600)); if ($env:ONLY -match 'justwheel') { $whats = @(, @('wheel', 60, 500, 600)) }
-foreach ($size in $sizes) {
-  $part, $rate = $size -split '@'; $wide, $high = $part -split 'x' | ForEach-Object { [int]$_ }; if ($rate -and -not $has_one) { $has_one = $true; pretended }; "=== $size`: $([Roll]::Put([Roll]::First(), 0, 0, $wide, $high, [int]$rate, $false)), now $([Roll]::Devices())"; Start-Sleep 3
-  foreach ($x in $(if ($env:ONLY -match 'justwheel') { 'one', 'two', 'two', 'one' } else { 'one', 'two', 'Edge' })) { $page = 'http://127.0.0.1:8765/felt.html'
-    if ($x -eq 'Edge') { Start-Process 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' "--user-data-dir=$env:TEMP\felt-edge", '--no-first-run', '--no-default-browser-check', '--start-maximized', $page; Start-Sleep 9; $w = [Roll]::Find('Chrome_WidgetWin_1') }
-    else { if (-not (Test-Path ".\$x\hemo.exe")) { continue }; $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\felt-$(Get-Random)"; mkdir $env:LOCALAPPDATA | Out-Null; Start-Process ".\$x\hemo.exe" $page; $env:LOCALAPPDATA = $was; Start-Sleep 6; [Hands]::Restore(); $w = [Roll]::Find('Hemoglobin') }
-    $null = [Roll]::ShowWindow($w, 3); Start-Sleep 2; [Hands]::Shot("$PWD\out\$x-$($size -replace '\W', '-').png")
-    foreach ($load in $(if ($env:ONLY -match 'justwheel') { , 0 } else { 0, 2 })) { $spin = if ($load) { Start-Process .\spin.exe "$($load * [Environment]::ProcessorCount)" -PassThru -WindowStyle Hidden }; Start-Sleep 1
-      foreach ($what in $whats) { "$x, $(if ($load) { 'full load' } else { 'quiet' }), $(& .\felt.exe @what)" }
-      if ($spin) { Stop-Process $spin -Force } }
-    [Hands]::Shot("$PWD\out\$x-$($size -replace '\W', '-')-end.png"); Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 }
-}
-Stop-Process $server -Force; exit 0
+# Issue #46: how long does the first page of a new installation take, from the start of the program with an address on: old/ (0.7.1) and next/ in turns, each time with a new profile, so that all fonts are read anew. ONLY='4000 on 3': so many hundredths of a percent of the processors (0: all of them), Microsoft Defender on, which has forgotten each time what it knew, and rounds.
+$env:ONLY = '2250 3'
+$ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null; $ProgressPreference = 'SilentlyContinue'; Add-Type -AssemblyName System.Drawing, System.Windows.Forms; Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms; Add-Type -Path .github\probe\first.cs -ReferencedAssemblies System.Drawing, System.Core; [Hands]::Sharp()
+Add-Type @"
+using System; using System.Runtime.InteropServices;
+public static class Z { [DllImport("user32", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowW(string k, string t); [DllImport("user32")] static extern bool ShowWindow(IntPtr w, int how);
+  public static void Hide() { foreach (var k in new[] { "CASCADIA_HOSTING_WINDOW_CLASS", "ConsoleWindowClass" }) { var t = FindWindowW(k, null); if (t != IntPtr.Zero) ShowWindow(t, 6); } } }
+"@
+$what = "$env:ONLY" -split ' '; $rate = if ($what[0]) { [int]$what[0] } else { 2250 }; $watched = $what -contains 'on'; $rounds = if ($what[-1] -match '^\d+$' -and $what.Count -gt 1) { [int]$what[-1] } else { 3 }
+foreach ($x in 'old', 'next') { $zip = Get-ChildItem $x -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; mkdir "p-$x" -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C "p-$x"; "${x}: $(& "p-$x\hemo.exe" --version)" }
+if ($watched) { Remove-Item 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender' -Recurse -Force -ErrorAction SilentlyContinue; Set-MpPreference -DisableRealtimeMonitoring $false -DisableBehaviorMonitoring $false -DisableIOAVProtection $false -MAPSReporting Advanced -SubmitSamplesConsent NeverSend; foreach ($x in 'C:\', 'D:\') { Remove-MpPreference -ExclusionPath $x -ErrorAction SilentlyContinue }; Start-Sleep 5 }
+function forget { Set-MpPreference -DisableRealtimeMonitoring $true; Start-Sleep 3; Set-MpPreference -DisableRealtimeMonitoring $false; foreach ($k in 1..20) { Start-Sleep 1; if ((Get-MpComputerStatus).RealTimeProtectionEnabled) { break } }; Start-Sleep 2 }
+"$((Get-CimInstance Win32_OperatingSystem).Caption), $((Get-CimInstance Win32_Processor | Select-Object -First 1).Name), $env:NUMBER_OF_PROCESSORS processors; ours gets $(if ($rate) { "$($rate / 100) % of them, on two" } else { 'all' }); Defender live: $((Get-MpComputerStatus).RealTimeProtectionEnabled); fonts: $(@(Get-ChildItem C:\Windows\Fonts -Include *.ttf, *.ttc, *.otf -Recurse).Count)"
+$server = Start-Process python ".github\probe\serve.py `"$PWD\out\said.txt`"" -PassThru -WindowStyle Hidden; Start-Sleep 2; [Z]::Hide(); [Windows.Forms.Cursor]::Position = New-Object Drawing.Point 5, 5; Start-Sleep 1; $was = $env:LOCALAPPDATA; $n = 0; $all = @{}
+$sites = @{ here = 'http://127.0.0.1:8765/fonts.html'; wolf = 'https://en.wikipedia.org/wiki/Wolf'; bbc = 'https://www.bbc.com/news' }
+foreach ($round in 1..$rounds) { foreach ($site in 'here', 'wolf', 'bbc') { $order = if (($round + $(if ($site -eq 'wolf') { 1 } else { 0 })) % 2) { 'old', 'next' } else { 'next', 'old' }
+  foreach ($x in $order) { $n++; if ($watched) { forget }; $data = "$PWD\d-$n"; mkdir $data -Force | Out-Null; $env:LOCALAPPDATA = $data; $began = Get-Date; $said = [First]::Run("`"$PWD\p-$x\hemo.exe`" $($sites[$site])", $rate, 14000, $(if ($round -eq 1) { "$PWD\out\$site-$x" } else { '' })); $env:LOCALAPPDATA = $was
+    $f = Get-ChildItem $data -Recurse -Filter fonts -ErrorAction SilentlyContinue | Where-Object { -not $_.PSIsContainer } | Select-Object -First 1; "  $site ${x}: $said, all fonts known $(if ($f) { [int]($f.LastWriteTime - $began).TotalMilliseconds } else { 'never' })"; if ($said -match 'pictures\s+(-?\d+), mostly as at the end\s+(-?\d+)') { $all["$site $x"] += , @([int]$Matches[1], [int]$Matches[2]) }
+    Get-Process hemo, Hemoglobin -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1; Remove-Item $data -Recurse -Force -ErrorAction SilentlyContinue } } }
+'=== the middle: words | as at the end'; foreach ($k in $all.Keys | Sort-Object) { $w = @($all[$k] | ForEach-Object { $_[0] } | Sort-Object); $e = @($all[$k] | ForEach-Object { $_[1] } | Sort-Object); "  {0,-10} {1,5} | {2,5} ms" -f $k, $w[[int][Math]::Floor(($w.Count - 1) / 2)], $e[[int][Math]::Floor(($e.Count - 1) / 2)] }
+Stop-Process $server -Force -ErrorAction SilentlyContinue; exit 0

@@ -1,5 +1,5 @@
 # WHAT A PAGE COSTS WHILE IT WORKS, BY KIND OF PROCESS (old/ beside next/, in turns): ms of the processor in each second by cycles, and how many pictures the page made. The page is beats.html (of probe-late).
-$env:ONLY = 'mode=whole&w=0.3 5'
+$env:ONLY = 'mode=whole&w=0.8 5'
 # ONLY='mode=whole&w=0 6': its query, and how many turns. The screen is as GitHub has it, 1920x1080 at 60 a second, the window as large as it.
 $ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null; "$((Get-CimInstance Win32_OperatingSystem).Caption), $((Get-CimInstance Win32_Processor).Name)"; Add-Type -AssemblyName System.Drawing, System.Windows.Forms
 Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms

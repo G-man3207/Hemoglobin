@@ -88,7 +88,8 @@ priv const SOCKET_TIME: i32 = 60_000
 /// tells us.
 priv fn watch_over(fd: std.os.Fd) needs { std.os.Libc } {
     let (keeps_alive, idle, every, times) = if std.os.windows() { (8i32, 3i32, 17i32, 16i32) } else if std.os.macos() { (8i32, 0x10i32, 0x101i32, 0x102i32) } else { (9i32, 4i32, 5i32, 6i32) }
-    for (level, what, value) in [(std.os.SOL_SOCKET, keeps_alive, 1i32), (std.os.IPPROTO_TCP, idle, 45), (std.os.IPPROTO_TCP, every, 10), (std.os.IPPROTO_TCP, times, 3)] {
+    // Let even the first question fall in a 70 second tunnel and still get an answer (`tools/slownet/rail`).
+    for (level, what, value) in [(std.os.SOL_SOCKET, keeps_alive, 1i32), (std.os.IPPROTO_TCP, idle, 45), (std.os.IPPROTO_TCP, every, 10), (std.os.IPPROTO_TCP, times, 8)] {
         std.os.set_option(fd, level, what, value) ?? ()
     }
 }
@@ -201,7 +202,7 @@ priv fn State.destination(s: State, u: url.Url, by: Option<Proxy>, circle: str) 
 fn Net.destination(n: Net, u: url.Url, circle: str) -> str { std.sync.Shared.with_mutex(n.state, { mut s => s.destination(u, s.proxies.find(u), circle) }) }
 
 /// A request still dialing can switch connections: nothing of it has gone out yet.
-fn Net.request_line(n: Net, mut h: Hand, u: url.Url, from: Space) -> Conn needs { Outside } fails { Error } {
+fn Net.request_line(n: Net, mut h: Hand, u: url.Url, from: Space, time: u64) -> Conn needs { Outside } fails { Error } {
     let since = std.sys.Clock.now()
     loop {
         let to = n.destination(u, h.circle)
@@ -210,7 +211,7 @@ fn Net.request_line(n: Net, mut h: Hand, u: url.Url, from: Space) -> Conn needs 
         })
         let _ = n.orders.try_send(.Dials)
         h.dial = .Some(Dial { to: to.clone(), u: u.clone(), from, since })
-        let made = try n.connect(mut h, u, from, true, (since + CONNECT_TIME).saturating_sub(std.sys.Clock.now()))
+        let made = try n.connect(mut h, u, from, true, (since + time).saturating_sub(std.sys.Clock.now()))
         h.dial = .None
         std.sync.Shared.with_mutex(n.state, { mut s => if s.job(h.key) is .Some(i) { s.jobs[i].dialing = .None } })
         match move made {
@@ -260,6 +261,7 @@ fn Net.connect(n: Net, mut h: Hand, u: url.Url, from: Space, many: bool, time: u
         Error.Aborted => fail .Aborted
         e => return n.go_around(mut h, u, from, many, until, is_socket, proxy, e)?
     }
+    if time > CONNECT_TIME { until = std.num.min(until, std.sys.Clock.now() + CONNECT_TIME) }
     h.steps.linking = h.steps.found
     // What an HTTP proxy can read it passes on request by request: `head_of`.
     let forward: Option<Proxy> = if !secure && !is_socket && proxy is .Some(p) && p.kind == "http" { std.mem.replace(mut proxy, Option<Proxy>.None) } else { .None }
@@ -309,7 +311,7 @@ priv fn Net.reach(n: Net, mut h: Hand, goal: str, gate: u16, through: Option<str
     needs { Outside } fails { Error } {
     let (begun, trouble) = (std.sys.Clock.now(), "")
     let places: Vec<(std.sys.SocketAddr, Space)> = []
-    let (found, is_whole) = n.find_host(mut h, goal, until, whole)?
+    let (found, is_whole) = n.find_host(mut h, goal, std.num.min(until, begun + CONNECT_TIME), whole)?
     h.steps.found = wall_ms()
     for text in take_turns(found) {
         // A proxy looks up the names itself, so there only an address says how far away it is.
@@ -326,7 +328,8 @@ priv fn Net.reach(n: Net, mut h: Hand, goal: str, gate: u16, through: Option<str
         .Err(.Aborted) => fail .Aborted
         .Err(.Failed(why)) => {
             let again = if places.is_empty() { !is_whole } else { n.forget_host(goal, is_whole, begun) }
-            if again && !whole { return n.reach(mut h, goal, gate, through, name, from, until, true)? }
+            // After a dial used all the time, another lookup would blame the name server instead.
+            if again && !whole && std.sys.Clock.now() < until { return n.reach(mut h, goal, gate, through, name, from, until, true)? }
             fail .Failed("Could not connect to ${if through.is_some() && !places.is_empty() { "the proxy $goal:$gate" } else { name.clone() }}: $why")
         }
     }
@@ -372,6 +375,7 @@ fn Net.race(n: Net, mut h: Hand, addresses: Vec<std.sys.SocketAddr>, until: u64)
     // Which address, and whether it is quick. `localhost` is two of them, and most servers there listen on one alone.
     let turns: Vec<(u64, bool)> = [(i, std.os.windows() && space_of(addresses[i].ip().text()) is .Local) for i in 0..addresses.len()]
     let (next, start) = (0u64, 0u64)
+    let again = std.sys.Clock.now() + CONNECT_TIME
     let trouble = std.sys.IoKind.TimedOut
     let done: Result<u64, Error> = try {
         loop {
@@ -397,7 +401,7 @@ fn Net.race(n: Net, mut h: Hand, addresses: Vec<std.sys.SocketAddr>, until: u64)
                 }
                 continue
             }
-            if open.is_empty() {
+            if open.is_empty() && !(next > 0 && trouble is .TimedOut && again < until) {
                 if !h.try_route_again(trouble) { fail Error.Failed(lower_first(trouble.message())) }
                 h.check(n)?
                 // Only the first address again, and still within the original deadline.
@@ -405,7 +409,18 @@ fn Net.race(n: Net, mut h: Hand, addresses: Vec<std.sys.SocketAddr>, until: u64)
                 continue
             }
             h.check(n)?
-            let late = h.next_look(n, now, if next < turns.len() { std.num.min(until, start) } else { until })?
+            // After half a minute the system's next try may be a minute away. Replace one silent dial, not the whole field.
+            if now >= again {
+                let address = if open.is_empty() { 0u64 } else {
+                    let (i, fd) = open.swap_remove(0) ?? continue
+                    h.let_go(move fd)
+                    turns[i].0
+                }
+                turns.push((address, false))
+                again = now + CONNECT_TIME
+                continue
+            }
+            let late = h.next_look(n, now, std.num.min(until, if next < turns.len() { start } else { again }))?
             let count = std.sys.Poll.wait(mut h.poll, mut h.events, .Some(late - now)) catch { e => { h.poll_failed = true; fail io_error(e) } }
             let first: Option<u64> = .None
             for k in 0..count {

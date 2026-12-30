@@ -219,7 +219,7 @@ One to use and to learn from is `plugin/examples/others`: copied there, or with 
 - Films with copy protection.
 - Websites that open a folder of yours or write into your files (`showDirectoryPicker`, `showSaveFilePicker`). A page could do too much with that, so Firefox and Safari leave it out, too. You can choose files and folders for a page to read, and what it makes is a download.
 - In calls: the sound of what you show, AV1, and pictures of you in anything but VP8 and H.264.
-- `hyphens: auto` divides words of English, German and Swedish only, and lines in Lao, Khmer and Burmese end between syllables, not always between words.
+- `hyphens: auto` divides words of nineteen languages of Europe, but not of Czech, Slovak, Hungarian, Bulgarian or Latvian, and lines in Lao, Khmer and Burmese end between syllables, not always between words.
 - A check for revoked certificates. Hemoglobin doesn't know if the issuer has withdrawn a website's certificate before it expires.
 - An audit of its TLS by somebody outside the project: version 1.3 is Blood's own package. For servers that it can't talk to, the handshakes are `net/newer.blood`, and `net/older.blood` with version 1.2.
 - HTTP/3; requests go over HTTP/2 and HTTP/1.1.

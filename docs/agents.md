@@ -2,6 +2,42 @@
 
 [The README](../README.md#test-with-it) shows what answers look like. This is the rest, and `hemo help` lists all commands.
 
+## Connect your agent
+
+Your agent starts `hemo mcp` on your computer. It's a local server (stdio), not a web address. Started by hand, it waits silently.
+
+| Agent | Run once at a terminal | Check in the agent |
+|---|---|---|
+| Claude Code | `claude mcp add --scope user hemo -- hemo mcp` | `/mcp` |
+| Codex CLI | `codex mcp add hemo -- hemo mcp` | `/mcp verbose` |
+| Gemini CLI | `gemini mcp add --scope user hemo hemo mcp` | `/mcp` |
+| OpenCode v2 | `opencode mcp add hemo --global -- hemo mcp` | `/mcps` |
+
+For an editor, use the file below. If the section is there already, add just the `hemo` entry.
+
+**Cursor**, `~/.cursor/mcp.json`. Check Output → MCP Logs.
+
+    {"mcpServers": {"hemo": {"type": "stdio", "command": "hemo", "args": ["mcp"]}}}
+
+**VS Code with Copilot**, `~/.copilot/mcp-config.json` by default. Check MCP: List Servers → hemo → Show Output.
+
+    {"mcpServers": {"hemo": {"type": "stdio", "command": "hemo", "args": ["mcp"], "tools": ["*"]}}}
+
+**Zed**, `zed: open settings file`. In Settings → AI → MCP Servers, point at the dot beside `hemo`.
+
+    {"context_servers": {"hemo": {"command": "hemo", "args": ["mcp"], "env": {}}}}
+
+**Failed to connect**, `DISCONNECTED` or `ENOENT`? Try `hemo --version`. Even if that works, your editor may not know `hemo`. Replace the second `hemo` (the program, not the name) with its full path. Keep `mcp` separate: without it `hemo` tries to open a window instead. For example, after `install.sh`:
+
+    codex mcp add hemo -- "$HOME/.local/bin/hemo" mcp
+
+- In JSON, put the full path in `command`, spaces and all, not `~` or `$HOME`. `echo "$HOME/.local/bin/hemo"` prints it after a standard install on Linux or Mac.
+- From the archive, use `bin/hemo` where you unpacked it. Make an AppImage executable first. If it says `Cannot mount AppImage` (which can look like bad JSON to the agent), use `"args": ["--appimage-extract-and-run", "mcp"]` or take the archive.
+- With Homebrew, `command -v hemo` gives the path. Inside the Mac app it's `Hemoglobin.app/Contents/MacOS/hemo`.
+- On Windows restart the editor after installing, or get the path in PowerShell with `"$env:LOCALAPPDATA\Programs\Hemoglobin\hemo.exe"`. In JSON write each backslash twice.
+
+Reconnect or restart your agent. Its four tools from `hemo` are `open`, `do`, `look` and `eval`. Ask it to use `hemo` to open `data:text/html,Hello`. The answer includes `Hello`, without a window or a visit to a website. [Sharing a tab](#in-the-browser-of-a-user) is a separate step.
+
 ## The first minute
 
 The same at a terminal, and with the tools of `hemo mcp`:
@@ -12,8 +48,8 @@ The same at a terminal, and with the tools of `hemo mcp`:
     do   {"steps": [["fill", "Email", "ada@example.com"], ["click", "Join"]]}
 
 - A step is a list of words, numbers too: `["wait", "Saved", "5000"]`. `hemo help wait`, or `["help", "wait"]`, explains a command. `look {"what": "snapshot", "target": "main"}` shows a part of the page, and `eval {"script": "document.title"}` runs JavaScript.
-- `then` and `do` stop at the first step that fails, with the exit status 1, or `isError` over MCP. 2 means that the line itself was wrong. `--json` gives a line with `ok` for each step. A line with `!` is no failure: a click has worked even if the page threw an error over it, so look for what should be there now.
-- Read the answer first. Commands wait until the page is at rest, so there is no need for a `wait` or a `snapshot` behind each. If something is still to come, the answer says so: wait for what you expect then, as with `wait '[role=alert]' 2000`, which gives up after 2 s. Timers more than 3 s away aren't reported.
+- `then` and `do` stop at the first step that fails, with the exit status 1, or `isError` over MCP. 2 means that the line itself was wrong. `--json` gives a line with `ok` for each step. A line with `!` need not mean the command failed: a click can work even if the page throws an error over it, so look for what should be there now.
+- Read the answer first. Commands wait for the page to settle, so there is no need for a `wait` or a `snapshot` behind each. A click can tell you of a timer due in the next 3 s, but a page can change later without warning. If you expect something, wait for it: `wait '[role=alert]' 2000` gives up after 2 s.
 - `fill` replaces what a field holds, `type` adds to it, key by key. Many pages check a field only when it is left: `press Tab`. A dialog of the page is dismissed, unless `dialog accept` comes before the command that leads to it. `downloads` says where files were saved.
 - The first command starts a browser in the background, and the next ones use it, until `hemo quit` or 30 minutes without one. `--session NAME` keeps several apart, and belongs into each command, `quit` too. `--once` leaves nothing running, for scripts and CI. Over MCP the browser lives as long as `hemo mcp`.
 
@@ -32,7 +68,7 @@ The same at a terminal, and with the tools of `hemo mcp`:
 
 - `e1` is a reference. It never means another thing later, and stays when the page makes the same thing anew. Commands also take a name or a text as answers have it, such as `Add` or `'button "Add"'`, a CSS selector, or a point of a screenshot such as `120,300`. `'dialog "Your cart" button "Remove"'` is a thing in another one.
 - If a name fits several things equally well, also in frames, nothing is done, and the answer has up to five of them with their references. Take one of these, and go on from that step.
-- Actions go the way of a real mouse and keyboard. What a person couldn't click, because it is hidden, disabled or covered, is refused with the reason.
+- Actions go the way of a real mouse and keyboard. A click tells you if something is disabled or covered. For something hidden, asking by name may give `Nothing matches`.
 - `--size 390x844@3 --touch` makes it a phone: pages are as wide as their `<meta name=viewport>` asks for, clicks are taps, and `drag` swipes. `resize` changes that later.
 - `hemo new localhost:3000 ada` opens a tab for another user, whose cookies and storage nobody else has, to see what two people do at the same time. `tabs` lists all, and `select 1` goes back to the first.
 - `hemo open URL then pdf page.pdf` prints, with what `@media print` and `@page` say. A PDF file is a page, too: `fill`, `check` and `choose` work on its form, and `pdf` saves the file itself with what stands in there.
@@ -54,7 +90,11 @@ The same at a terminal, and with the tools of `hemo mcp`:
 
 ## In the browser of a user
 
-Commands work in a browser of their own unless you say otherwise. `--window`, over MCP `window: "front"`, asks for the tab in front of the user and stays with it if they switch tabs. `--behind`, over MCP `window: "behind"`, gives you tabs behind their window: `hemo --behind open localhost:3000`.
+`No page is open` refers to the agent's own browser. To ask for the tab in front of the user, use `hemo --window snapshot`, over MCP `look {"what": "snapshot", "window": "front"}`. Once they agree you stay with that tab if they switch tabs. Keep `--window` or `"window": "front"` on each call.
+
+`No window of Hemoglobin is open`? Open a page in Hemoglobin on the same computer, as the same user. A blank tab has no website to share. On Linux the agent and the window need the same `XDG_RUNTIME_DIR` if set.
+
+`--behind`, over MCP `window: "behind"`, gives you tabs behind their window: `hemo --behind open localhost:3000`.
 
 - Each `--session NAME` has its own tabs, cookies and storage until `hemo --behind --session NAME quit`, 30 minutes without a command, or the end of `hemo mcp`. Tabs still in a window then belong to the user.
 - While the user has such a tab in front of them, actions wait for a second of quiet, and `close`, `move`, `zoom` and `resize` are theirs. What they typed into a field or an editor is told as `(filled in by the user)`, with all else that is in it, until you `fill` it, and `network` leaves out what the page sent meanwhile; a script of yours could still read it in the page.

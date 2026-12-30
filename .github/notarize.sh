@@ -26,8 +26,8 @@ security list-keychains -d user -s "$keys" login.keychain-db
 id=$(security find-identity -p codesigning "$keys" | sed -n 's/.*) \([0-9A-F]*\) "Developer ID Application: .*/\1/p' | head -1)
 [ -n "$id" ] || { echo 'MACOS_CERTIFICATE has no "Developer ID Application" with its key' >&2; exit 1; }
 
-# It keeps the rights to camera and microphone that it was packed with.
-codesign --force --sign "$id" --options runtime --preserve-metadata=entitlements --timestamp "$app"
+# Each keeps the rights that it was packed with: camera and microphone has only the small app. The big one vouches for what lies in it, so it comes last.
+for what in "$app/Contents/Resources/calls/Hemoglobin.app" "$app"; do codesign --force --sign "$id" --options runtime --preserve-metadata=entitlements --timestamp "$what"; done
 rm "$zip"
 ditto -c -k --norsrc --keepParent "$app" "$zip"
 xcrun notarytool submit "$zip" --key "$work/key.p8" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER" --wait > "$work/said" 2>&1 || { cat "$work/said"; exit 1; }

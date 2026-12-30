@@ -39,6 +39,8 @@ main() {
         mkdir -p "$apps"
         [ ! -e "$apps/Hemoglobin.app" ] || mv "$apps/Hemoglobin.app" "$new/old"
         mv "$new/Hemoglobin.app" "$apps/"
+        # And the app around it, until it ends: without that VoiceOver sees nothing of its windows any more. The next start takes the folder away.
+        for own in "$HOME/Library/Caches/hemo/running"/*; do ! kill -0 "${own##*/}" 2> /dev/null || mv "$new/old" "$own/old" 2> /dev/null || true; done
         # Otherwise it takes macOS a while to come across it, and until then no link and no name leads there.
         /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$apps/Hemoglobin.app" 2> /dev/null || true
         ln -sf "$apps/$app/hemo" "$to/bin/hemo"

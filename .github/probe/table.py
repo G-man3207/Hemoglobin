@@ -163,7 +163,9 @@ def e_nowhere(): type_address('127.0.0.1:9'); nap(0.5); g.key('A-left'); nap(0.8
 def e_back(): g.key('A-left'); nap(0.6); g.key('A-right'); nap(0.7)
 def e_tab(): g.key('C-tab'); nap(0.25); g.key('C-tab'); nap(0.3)
 def e_new_tab(): g.key('C-t'); nap(0.35); g.key('C-w'); nap(0.35)
-def e_close(): g.key('C-w'); nap(0.35); g.key('C-S-t'); nap(1.0)
+def shot(name):
+    w = window(); w and 'shots' in opt and g.picture(w[0], w[1], w[2], w[3], f'{OUT}/shot-{count}-{name}.png')
+def e_close(): shot('1-before'); g.key('C-w'); nap(0.35); shot('2-closed'); g.key('C-S-t'); nap(1.0); shot('3-again')
 def e_kill():
     for p in g.pages(browser.pid): g.kill(p)
     nap(0.5); g.key('f5'); nap(0.8)
@@ -270,7 +272,7 @@ def hasty():
             if not fresh():
                 try: picture(f'stuck-{seed}-{i}')
                 except Exception: pass
-                trouble.append('no page comes any more'); browser.kill(); browser.wait(); begin(f'http://{AT}/short'); g.key('C-t'); nap(0.3); fresh()
+                trouble.append('no page comes any more, in front: ' + g.who()); browser.kill(); browser.wait(); begin(f'http://{AT}/short'); g.key('C-t'); nap(0.3); fresh()
         elif run('quiet()', 0.8) is not None: compare(f'hasty-{seed}-{i}', trouble)
         else: trouble.append('a fresh page does not answer')
         if not alive(): begin(f'http://{AT}/short'); g.key('C-t'); nap(0.3); fresh()
@@ -301,7 +303,7 @@ def wild(states, ends):
             if window() and window()[4]: g.key('f11'); nap(0.5)
             if not fresh():
                 g.key('esc'); g.key('esc')
-                if not fresh(): trouble.append('no page comes any more'); browser.kill(); browser.wait(); begin(f'http://{AT}/short'); g.key('C-t'); nap(0.3); fresh()
+                if not fresh(): trouble.append('no page comes any more, in front: ' + g.who()); browser.kill(); browser.wait(); begin(f'http://{AT}/short'); g.key('C-t'); nap(0.3); fresh()
             if trouble: bad += 1; print(f'!! {i} {" > ".join(row)}: ' + ' | '.join(trouble), flush=True)
             row = []
         if i % 100 == 99: print(f'{i + 1} done, {bad} with trouble, {time.time() - t0:.0f} s', flush=True)
@@ -310,6 +312,8 @@ def seen(s):
     w = window()
     if w and not os.path.exists(f'{OUT}/state-{s}.png'): g.picture(w[0], w[1], w[2], w[3], f'{OUT}/state-{s}.png')
 def main():
+    # One of an earlier table that was stopped would take the address and open it itself: they meet at the same socket.
+    sp.run(['taskkill', '/F', '/IM', 'hemo.exe'], capture_output=True); nap(1)
     g.ev(g.READY); g.ev('Main.overview.hide()'); g.scales([BASE, BASE]); nap(0.8); states = opt['states'].split(',') if 'states' in opt else list(STATES); ends = opt['ends'].split(',') if 'ends' in opt else list(ENDS)
     begin(f'http://{AT}/short'); type_address(f'{AT}/short?second'); nap(0.3); g.key('C-t'); nap(0.3)
     if not fresh(): print('the first page never came', said(), window(), flush=True); return
@@ -334,7 +338,7 @@ def main():
         if js('return w.is_fullscreen()'): g.key('f11'); nap(0.4); trouble.append('still over the full screen') if s != 'film_full' else None
         if not fresh():
             g.key('esc'); g.key('esc')
-            if not fresh(): trouble.append('no page comes any more'); browser.kill(); browser.wait(); begin(f'http://{AT}/short'); g.key('C-t'); nap(0.3); fresh()
+            if not fresh(): trouble.append('no page comes any more, in front: ' + g.who()); browser.kill(); browser.wait(); begin(f'http://{AT}/short'); g.key('C-t'); nap(0.3); fresh()
         if trouble: bad += 1; print(f'!! {i} {what}: ' + ' | '.join(trouble), flush=True)
         if i % 50 == 49: print(f'{i + 1} done, {bad} with trouble, {time.time() - t0:.0f} s', flush=True)
     print(f'DONE {len(pairs)} pairs, {bad} with trouble, {time.time() - t0:.0f} s', flush=True)

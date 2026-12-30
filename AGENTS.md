@@ -35,6 +35,7 @@ A web browser written from scratch in [Blood](https://blood-lang.org), for Linux
 | `cocoa/` | `cocoa` | The windows on macOS: AppKit, in a process of its own that decides nothing. `window/desk.blood` does |
 | `user32/` | `user32` | The same on Windows: USER32 and its neighbours |
 | `desk/` | `desk` | What the two of them say to each other |
+| `calls/` | `calls` | What sees and hears for calls on a Mac: a small app of its own, as only that one has the right to |
 | `browser/` | `hemo` | Tabs (`tab.blood`), windows, downloads (`downloads.blood`), printing and updates |
 | `processes/` | `hemo` | A page (`child.blood`) talks to the browser (`process.blood`) by `engine/page/protocol.blood`. `hear.blood` checks what it asks for. The locks on the processes are here too |
 | `profile/` | `hemo` | Bookmarks, settings, passwords, passkeys and what websites keep on disk |

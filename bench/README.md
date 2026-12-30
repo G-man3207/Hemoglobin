@@ -95,3 +95,32 @@ Sign in, create three tasks with due dates and labels, rename one, move one to a
 We ran three pairs of fresh agents, one pair at a time: Hemoglobin 0c23d4f0e and Playwright MCP 0.0.88 with Chrome for Testing 159.0.8154.112 and Node 22.24.0. For calls, commands and tokens we took the middle of three for each number. One `do` call can hold several commands. We counted the text of all replies from opening the page to the last call, not the list of tools or files the replies link to.
 
 One more pair with Hemoglobin 4fd53b322, not in the table: 21 and 73 calls, 8,135 and 22,807 tokens. All eight finished. We checked the saved tasks and every ZIP: the two tasks kept their dates and labels, in the right projects. One job and a few agents say little about other jobs.
+
+## An agent's working day
+
+One agent did twelve jobs with both browsers on 30 December 2026. **Both finished the first eleven.** On the last, the agent needed somebody else to approve a change. With Hemoglobin the request went unanswered, twice. That was our test's fault. We kept the run and tried again below.
+
+H is `hemo mcp` at b2ddc0e35. P is Playwright MCP 0.0.88 with Chrome 159.0.8154.112. The agent knew both, wrote the test pages and chose the jobs beforehand. H went first on odd rows and P on even ones. Each had a fresh browser, files and data, but the agent could learn from going first. This was one try each, not a blind test.
+
+| Job | H calls | P calls | H tokens | P tokens | H seconds | P seconds |
+|---|--:|--:|--:|--:|--:|--:|
+| 1. Fill in 16 fields, correct the postal code the library rejected and send the loan request | 3 | 7 | 668 | 1,478 | 8.74 | 25.48 |
+| 2. Find the duplicate invoice in 30 expenses and explain the €36 difference | 1 | 2 | 520 | 2,282 | 0.02 | 0.55 |
+| 3. Drag two cards to different columns of a dispatch board | 2 | 4 | 274 | 770 | 3.43 | 6.31 |
+| 4. Correct two counts out of 32, save and give the total | 2 | 4 | 881 | 986 | 3.59 | 6.43 |
+| 5. Upload a CSV to Incoming | 3 | 6 | 771 | 2,018 | 18.52 | 13.87 |
+| 6. Download the latest signed manifest, not the newer draft | 4 | 6 | 1,014 | 1,746 | 18.29 | 13.35 |
+| 7. Pick 30 January to 2 February on a calendar and book for four | 4 | 9 | 634 | 1,702 | 14.95 | 30.51 |
+| 8. Replace a notice in Quill and make just the first of two lines bold | 2 | 7 | 146 | 701 | 5.86 | 5.99 |
+| 9. Wait for a late dialog, reserve a pump and give the collection bay | 4 | 8 | 263 | 1,018 | 14.34 | 22.19 |
+| 10. Look up a rate in a second tab and finish an order in the first | 3 | 10 | 449 | 1,182 | 7.32 | 34.07 |
+| 11. Rename a file and move it to Archive | 7 | 16 | 1,336 | 4,323 | 32.70 | 84.19 |
+| **First eleven** | **35** | **79** | **6,956** | **18,206** | **127.76** | **242.94** |
+| 12. Prepare a rota change for a supervisor to approve. **H: not approved. P: approved, asked outside MCP.** | 5 | 5 | 351 | 586 | 57.99 | 18.47 |
+
+- Jobs 5, 6 and 11 used File Browser 2.63.23. The rest were our own pages, including Quill 2.0.3. All ran locally on the same shared Linux machine, without a window except in job 12. We checked the answers against the data, the saved records including the formatting, and the names, places and contents of the files.
+- The agent chose calls from the text of the answers. No scripts, pictures or reading files a reply linked to. We counted all replies, errors and retries included, not requests or the list of tools. Tokens as above (`o200k_base`). For the first eleven jobs H's 35 calls held 72 commands, P's 79 held 79. One `do` can send several commands. One `browser_fill_form` can fill all 16 fields.
+- Seconds run from the first request to the last reply, including pauses to think and the connection between calls. We added the times shown. No setup or work after the last reply: in job 2 the agent still had to do the sums. These aren't browser speeds. H took longer for both the upload and the download.
+- H repeated all 16 values just entered and showed all 32 counts. P's `browser_find` picked out the two rows we needed. In Quill, H showed two paragraphs as one line. In job 6 H reported both “There is no page in this tab” and “Saved”. One more call confirmed the download. In job 11 a click only selected `..`. The agent tried a double-click and knew to do that with P. With P it often took another call to see a change when the answer only named a file.
+
+**What happened in job 12.** A simulated supervisor used the keyboard only if the window title showed the right draft. P had a visible window and the agent asked separately, not counted as a browser call. H worked behind the window and asked with `show`. The test clicked just below the Show button. We reproduced the miss, then moved that click up 18 pixels. The right title appeared. The supervisor approved the change and gave the tab back. On a fresh repeat with the same H build it took 3 calls, 322 tokens and 14.49 seconds. The reply said “Rota approved by supervisor” and the saved shift was right.

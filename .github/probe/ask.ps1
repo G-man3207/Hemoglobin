@@ -1,20 +1,17 @@
-# A developer's own server: how long until http://localhost:PORT answers when the server listens on 127.0.0.1 alone, on ::1 alone, on both, or nobody does. Ours (one session, a port that is new each time, and then the same one again), Edge and curl beside it.
-$ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null; $ProgressPreference = 'SilentlyContinue'
-$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe
-"$((Get-CimInstance Win32_OperatingSystem).Caption), $(.\hemo.exe --version)"
-$server = Start-Process python '.github\probe\homes.py' -PassThru -WindowStyle Hidden; Start-Sleep 4
-function took($what) { $c = [Diagnostics.Stopwatch]::StartNew(); $said = & $what 2>&1 | Out-String; [int]$c.ElapsedMilliseconds; $script:said = $said }
-$null = .\hemo.exe open 'data:text/html,<p>start'
-$kinds = [ordered]@{ 'on 127.0.0.1 alone' = 9110; 'on ::1 alone' = 9120; 'on both' = 9130; 'nobody there' = 9140 }
-foreach ($k in $kinds.Keys) { $p = $kinds[$k]
-  "=== $k"
-  "  ours, by the page: $((0..7 | ForEach-Object { $u = "http://localhost:$($p + $_)/"; $null = .\hemo.exe open $u; if ($k -match 'nobody') { '-' } else { (.\hemo.exe eval 'document.body.textContent' | Out-String).Trim() } }) -join ' | ')"
-  "  ours, the whole command, ms: $((0..7 | ForEach-Object { $c = [Diagnostics.Stopwatch]::StartNew(); $null = .\hemo.exe --session "s$k$_".Replace(' ', '').Replace(':', '').Replace('.', '') open "http://localhost:$($p + $_)/" 2>&1; [int]$c.ElapsedMilliseconds }) -join ' ')"
-  "  ours, 127.0.0.1 by its number, ms: $((0..7 | ForEach-Object { $c = [Diagnostics.Stopwatch]::StartNew(); $null = .\hemo.exe --session "n$k$_".Replace(' ', '').Replace(':', '').Replace('.', '') open "http://127.0.0.1:$($p + $_)/" 2>&1; [int]$c.ElapsedMilliseconds }) -join ' ')"
-  if ($k -match 'nobody') { "  what it says: $((.\hemo.exe open "http://localhost:$p/" 2>&1 | Out-String).Trim() -replace '\s+', ' ')" }
-  "  curl, ms: $((0..4 | ForEach-Object { $c = [Diagnostics.Stopwatch]::StartNew(); $null = curl.exe -s -o NUL "http://localhost:$($p + $_)/"; [int]$c.ElapsedMilliseconds }) -join ' ')"
-  $null = .\hemo.exe quit; $null = .\hemo.exe open 'data:text/html,<p>start' }
-$edge = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
-"=== Edge, by the page (a new one each time)"
-foreach ($k in $kinds.Keys) { $p = $kinds[$k]; "  $k`: $((0..4 | ForEach-Object { $c = [Diagnostics.Stopwatch]::StartNew(); $o = (& $edge --headless=new --disable-gpu --no-first-run "--user-data-dir=$env:TEMP\homes-$p-$_" --virtual-time-budget=100 --dump-dom "http://localhost:$($p + $_)/" 2>$null | Out-String); $m = [regex]::Match($o, 'connect \d+ ms, answer after \d+ ms'); "$(if ($m.Success) { $m.Value } else { 'no page' }) (whole $([int]$c.ElapsedMilliseconds))" }) -join ' | ')" }
-Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Stop-Process $server -Force; exit 0
+# How long Windows takes to say that nobody listens at a port, or that nobody answers at all, as it is and with SIO_TCP_INITIAL_RTO (mstcpip.h: how long the first wait is, and how often it knocks again; 0xFE: never). By plain sockets, without us.
+$ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null
+Add-Type @"
+using System; using System.Diagnostics; using System.Net; using System.Net.Sockets;
+public static class Knock {
+  public static string On(string to, int port, int rtt, int again) { var a = IPAddress.Parse(to); var s = new Socket(a.AddressFamily, SocketType.Stream, ProtocolType.Tcp); string how = "";
+    if (again >= 0) try { s.IOControl(unchecked((int)0x98000011), new byte[] { (byte)rtt, (byte)(rtt >> 8), (byte)again, 0 }, null); } catch (SocketException e) { how = " (ioctl " + e.SocketErrorCode + ")"; }
+    var c = Stopwatch.StartNew(); string said; try { s.Connect(new IPEndPoint(a, port)); said = "connected"; } catch (SocketException e) { said = e.SocketErrorCode.ToString(); } var ms = c.Elapsed.TotalMilliseconds; s.Close(); return ms.ToString("0.0") + " " + said + how; } }
+"@
+"$((Get-CimInstance Win32_OperatingSystem).Caption) $([Environment]::OSVersion.Version)"
+function name-of($h) { try { ([Net.Dns]::GetHostAddresses($h) | Where-Object AddressFamily -eq 'InterNetwork' | Select-Object -First 1).ToString() } catch { $null } }
+$door = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 9333); $door.Start()
+$mine = (Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notmatch '^127' } | Select-Object -First 1).IPAddress; $gate = (Get-NetRoute -DestinationPrefix 0.0.0.0/0 -ErrorAction SilentlyContinue | Select-Object -First 1).NextHop
+$places = [ordered]@{ "127.0.0.1, nobody" = @('127.0.0.1', 9334); "::1, nobody" = @('::1', 9334); "127.0.0.1, somebody" = @('127.0.0.1', 9333); "this computer by its number ($mine), nobody" = @($mine, 9334); "the way out ($gate), nobody" = @($gate, 9334); 'neverssl.com, no https' = @((name-of 'neverssl.com'), 443); 'scanme.nmap.org, a closed port' = @((name-of 'scanme.nmap.org'), 9334); 'nobody anywhere (10.255.255.1)' = @('10.255.255.1', 81) }
+foreach ($k in $places.Keys) { $to, $port = $places[$k]; if (-not $to) { "=== ${k}: no address"; continue }; "=== $k"
+  foreach ($way in @(@('as it is', 0, -1), @('never again', 0xFFFF, 0xFE), @('never again, first wait of 300 ms', 300, 0xFE), @('never again, first wait of 1000 ms', 1000, 0xFE), @('once again, first wait of 300 ms', 300, 1))) { $n = if ($k -match 'anywhere') { 1 } else { 4 }; "  $($way[0]): $((1..$n | ForEach-Object { [Knock]::On($to, $port, $way[1], $way[2]) }) -join ' | ')" } }
+$door.Stop(); exit 0

@@ -1,12 +1,13 @@
 # Taking part
 
-Thank you for helping. What helps most is an [issue](https://github.com/G-man3207/Hemoglobin/issues/new/choose): a website that looks wrong, a command that fails, something in the window that you couldn't find.
+Thank you for helping. To report a bug, suggest something or ask a question, [open an issue](https://github.com/G-man3207/Hemoglobin/issues/new/choose) on GitHub. A few words in each box are enough.
 
 ## Issues
 
-- Say what you did, step by step, which version you have and on which system. With that a bug can often be mended the same day.
-- If you know the cause, write it down as well.
-- A wish is read, too, and gets an answer once we had time to think about it.
+- If a website can read files without your permission or see another site's data, [tell us privately](https://github.com/G-man3207/Hemoglobin/security/advisories/new). A tab that just crashes is an ordinary bug.
+- Issues are public. Leave out passwords, private links and personal details, even in screenshots.
+- For a bug, tell us your Hemoglobin version (Menu → Settings → About), your system, the website, what you did and what happened instead. A screenshot can help.
+- Bugs on a single website are welcome. We may close reports we can't reproduce after trying your steps and requests for features meant for just one website.
 - Whoever reports a bug is named in the commit that mends it and thanked in the notes of the release. If you don't want that, just say so.
 
 ## Code

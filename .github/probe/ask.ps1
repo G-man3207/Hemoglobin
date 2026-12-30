@@ -1,71 +1,28 @@
-# What people hear on Windows: the pages of tools/access-day with real screen readers. NVDA with ours (next/) and Chrome, each word that it says, and Narrator with ours.
-# With 'Debug' among the Readers NVDA writes down each event of UI Automation and what it makes of that: out/nvda-*.log.
-param([string]$Who = 'ours Chrome', [string]$Readers = 'NVDA Narrator', [string]$Pages = 'book live values')
-$both = $Who -split ' '; mkdir out, site -Force | Out-Null
-Add-Type -AssemblyName System.Drawing, System.Windows.Forms, UIAutomationClient, UIAutomationTypes, WindowsBase
-Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
-Add-Type @"
-using System; using System.Runtime.InteropServices; using System.Text;
-public static class W {
-  delegate bool Each(IntPtr w, IntPtr m); [DllImport("user32")] static extern bool EnumWindows(Each f, IntPtr m); [DllImport("user32")] static extern bool IsWindowVisible(IntPtr w); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr w, StringBuilder t, int n); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr w, StringBuilder t, int n);
-  [DllImport("user32")] public static extern bool SetForegroundWindow(IntPtr w); [DllImport("user32")] public static extern bool ShowWindow(IntPtr w, int how); [DllImport("user32")] public static extern void keybd_event(byte k, byte s, uint f, IntPtr m);
-  public static IntPtr Find(string kind) { IntPtr found = IntPtr.Zero; EnumWindows((w, m) => { var t = new StringBuilder(100); GetClassNameW(w, t, 100); if (IsWindowVisible(w) && t.ToString() == kind) { var n = new StringBuilder(300); GetWindowTextW(w, n, 300); if (n.Length > 0) { found = w; return false; } } return true; }, IntPtr.Zero); return found; }
-}
-"@
-[Hands]::Sharp(); Copy-Item .github\probe\*.html site; $n = 0
-function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }
-function shot($name) { $script:n++; [Hands]::Shot("$PWD\out\$('{0:00}' -f $script:n)-$name.png") }
-$server = Start-Process python '-m http.server 8765 --bind 127.0.0.1 --directory site' -PassThru -WindowStyle Hidden; Start-Sleep 2
-$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1
-if ($zip) { & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe }
-$chrome = 'C:\Program Files\Google\Chrome\Application\chrome.exe'
-"--- ours $(.\hemo.exe --version), Chrome $((Get-Item $chrome).VersionInfo.ProductVersion), Windows $((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').CurrentBuild).$((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').UBR)"
-function opens($who, $page) {
-    $url = "http://127.0.0.1:8765/$page.html"
-    if ($who -eq 'ours') { $script:p = Start-Process .\hemo.exe $url -PassThru -NoNewWindow; $class = 'Hemoglobin' } else { $script:p = Start-Process $chrome "--user-data-dir=$env:TEMP\access-$(Get-Random) --no-first-run --no-default-browser-check --window-position=40,20 --window-size=940,700 $url" -PassThru; $class = 'Chrome_WidgetWin_1' }
-    foreach ($i in 1..100) { $script:w = [W]::Find($class); if ($script:w -ne [IntPtr]::Zero) { break }; Start-Sleep -Milliseconds 100 }; Start-Sleep 4; [W]::SetForegroundWindow($script:w) | Out-Null; Start-Sleep 1
-}
-function ends { Get-Process hemo, chrome -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 }
-# The steps that access wrote down, for each page: keys, and what they are about.
-$steps = @{
-    book = @(@('it came'), @('Tab to the reference', 'key', 'tab'), @('Enter, nothing in it', 'key', 'enter'), @('ab and Enter', 'type', 'ab', 'key', 'enter'), @('123', 'key', 'ctrl+a', 'type', '123'), @('Tab to the date', 'key', 'tab'), @('up', 'key', 'up'), @('right', 'key', 'right'), @('up', 'key', 'up'), @('right', 'key', 'right'), @('up', 'key', 'up'), @('Tab on', 'key', 'tab'), @('Space', 'key', 'space'), @('Escape', 'key', 'escape'), @('Tab to the seat', 'key', 'tab'), @('down', 'key', 'down'), @('Tab to the tick', 'key', 'tab'), @('Space', 'key', 'space'), @('Tab to the button', 'key', 'tab'), @('Enter', 'key', 'enter'))
-    live = @(@('it came'), @('Tab to the button', 'key', 'tab')) + @(1..9 | ForEach-Object { , @("Space $_", 'key', 'space', 'wait', '900') })
-    values = @(@('it came'), @('Tab 1', 'key', 'tab'), @('Tab 2', 'key', 'tab'), @('Tab 3', 'key', 'tab'))
-    # A website asks for something, in ours beside the page and not over it.
-    asks = @(@('it came'), @('Tab to the button', 'key', 'tab'), @('Space, it asks for the place', 'key', 'space', 'wait', '900'), @('F6', 'key', 'f6'), @('Tab', 'key', 'tab'), @('Tab again', 'key', 'tab'), @('Escape', 'key', 'escape', 'wait', '600'), @('F6 once more', 'key', 'f6'), @('Escape there', 'key', 'escape', 'wait', '600'), @('Tab to the other button', 'key', 'tab'), @('Space, it asks to notify', 'key', 'space', 'wait', '900'), @('F6 to that', 'key', 'f6'), @('Tab to the next', 'key', 'tab'), @('Space on it', 'key', 'space', 'wait', '900'))
-}
-if ($Readers -match 'NVDA') {
-    $by = if ($env:GH_TOKEN) { @{ Authorization = "Bearer $env:GH_TOKEN" } } else { @{} }
-    Invoke-WebRequest (((Invoke-RestMethod https://api.github.com/repos/nvaccess/nvda/releases/latest -Headers $by).assets | Where-Object name -like 'nvda_*.exe' | Select-Object -First 1).browser_download_url) -OutFile C:\nvda.exe -UseBasicParsing
-    Start-Process C:\nvda.exe '--create-portable-silent --portable-path=C:\nvda --minimal' -Wait
-    mkdir C:\nvda\userConfig -Force | Out-Null; "[general]`n`tshowWelcomeDialogAtStartup = False`n[update]`n`tautoCheck = False`n`taskedAllowUsageStats = True$(if ($Readers -match 'Debug') { "`n[debugLog]`n`tUIA = True`n`tevents = True" })" | Set-Content C:\nvda\userConfig\nvda.ini -Encoding ascii
-    $quoted = '''((?:[^''\\]|\\.)*)''|"((?:[^"\\]|\\.)*)"'
-    function says($what) {
-        hands wait 1100; $all = @(Get-Content C:\nvda.log -Encoding utf8); $new = @($all | Select-Object -Skip $script:read); $script:read = $all.Count
-        $words = @($new | Where-Object { $_ -like 'Speaking *' } | ForEach-Object { @([regex]::Matches($_, $script:quoted) | ForEach-Object { $_.Groups[1].Value + $_.Groups[2].Value } | Where-Object { $_ -notmatch '^en(_US)?$' }) -join ', ' })
-        "    $what`: " + ($words -join ' | '); $new | Where-Object { $_ -match '^(ERROR|CRITICAL)' } | Select-Object -First 2 | ForEach-Object { "      $_" }
-    }
-    foreach ($who in $both) { foreach ($page in $Pages -split ' ') {
-        "=== NVDA $([Diagnostics.FileVersionInfo]::GetVersionInfo('C:\nvda\nvda.exe').ProductVersion), $who, $page"
-        opens $who $page; Remove-Item C:\nvda.log -ErrorAction SilentlyContinue; Start-Process C:\nvda\nvda.exe "--log-level=$(if ($Readers -match 'Debug') { 10 } else { 12 }) --log-file=C:\nvda.log --minimal --disable-addons"; hands wait 9000; $script:read = 0; [W]::SetForegroundWindow($script:w) | Out-Null; hands wait 1500
-        foreach ($s in $steps[$page]) { if ($s.Count -gt 1) { hands $s[1..($s.Count - 1)] }; says $s[0] }
-        shot "nvda-$who-$page"; Copy-Item C:\nvda.log "out\nvda-$who-$page.log"; Start-Process C:\nvda\nvda.exe '--quit' -Wait; ends
-    } }
-}
-if ($Readers -match 'Narrator') {
-    New-Item HKCU:\Software\Microsoft\Narrator\NarratorHome -Force | Out-Null; Set-ItemProperty HKCU:\Software\Microsoft\Narrator\NarratorHome AutoStart 0; Set-ItemProperty HKCU:\Software\Microsoft\Narrator\NarratorHome MinimizeType 0
-    # All that it said since it began, from its own list (Narrator+Alt+X, Windows 2025), and otherwise what it said last (Narrator+Ctrl+X).
-    $A = [System.Windows.Automation.AutomationElement]
-    function recap { hands key caps+alt+x wait 1500; $found = foreach ($x in $A::RootElement.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)) { if ($x.Current.Name -match 'recap|Recap') { $x } }; if (-not $found) { return $null }
-        $texts = @(foreach ($e in $found.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)) { $v = $null; if ($e.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$v)) { $v.DocumentRange.GetText(-1) } elseif ($e.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$v)) { $v.Current.Value } elseif ($e.Current.ControlType -eq [System.Windows.Automation.ControlType]::Text) { $e.Current.Name } }); shot 'recap'; hands key alt+f4 wait 500; $texts }
-    # The first time it has a window of its own to show, somewhere in between.
-    Start-Process narrator; hands wait 25000 key enter wait 1000; Get-Process Narrator, *narrator* -ErrorAction SilentlyContinue | Stop-Process -Force; hands wait 1000
-    foreach ($page in $Pages -split ' ') {
-        "=== Narrator, ours, $page"; opens 'ours' $page; Start-Process narrator; hands wait 9000; Get-Process *narratorhome* -ErrorAction SilentlyContinue | Stop-Process; [W]::ShowWindow($script:w, 9) | Out-Null; [W]::SetForegroundWindow($script:w) | Out-Null; hands wait 2500
-        foreach ($s in $steps[$page]) { if ($s.Count -gt 1) { hands $s[1..($s.Count - 1)] }; hands wait 1700; Set-Clipboard '-'; hands key caps+ctrl+x wait 400; "    $($s[0]): $(Get-Clipboard)" }
-        shot "narrator-$page"; $all = recap; if ($all) { "    ALL THAT IT SAID:"; $all | ForEach-Object { $_ -split "`n" } | Where-Object { $_.Trim() } | Select-Object -Last 160 | ForEach-Object { "      $($_.Trim())" } } else { '    (it has no list of what it said here)' }
-        Get-Process Narrator, *narrator* -ErrorAction SilentlyContinue | Stop-Process -Force; ends
-    }
-}
-Stop-Process $server -Force
-exit 0
+# ONLY='0.7.1 real': old/ is the released program itself, and real.py makes it ask here. What a restart after an update hands over from one version to the next, on Windows (win-handover.sh OLD NEW): a sign-in that ends with the browser, typed text in two windows, the tabs; that nothing of a password goes along; what a private window makes of it; and that the public version OPENS (ONLY=0.7.0) finds its way back. old/ is that version with a feed and keys of a test, next/ the build that comes, as it is.
+$env:ONLY = '0.7.1 real'
+mkdir out, feed -Force | Out-Null; Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms; . .github\probe\reader.ps1
+[Hands]::Sharp(); function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }; $n = 0; function shot($what) { $script:n++; [Hands]::Shot("$PWD\out\$('{0:00}' -f $script:n)-$what.png") }
+$to = "$env:LOCALAPPDATA\Programs\Hemoglobin"; $log = "$PWD\out\log.txt"; '' | Set-Content $log -Encoding ascii; $tar = "$env:SystemRoot\System32\tar.exe"
+Copy-Item .github\probe\SHA256SUMS, .github\probe\SHA256SUMS.sig feed; Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Copy-Item -Destination feed; $version = ((Get-Content feed\SHA256SUMS)[0] -split ' ')[-1]
+$server = Start-Process python ".github\probe\hand.py `"$log`" `"$PWD\feed`" $version" -PassThru -WindowStyle Hidden; Start-Sleep 2; "$((Get-CimInstance Win32_OperatingSystem).Caption); the next one is $version"
+function puts($zip) { Get-Process hemo, Hemoglobin -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1; Remove-Item $to -Recurse -Force -ErrorAction SilentlyContinue; mkdir $to | Out-Null; & $tar -xf $zip -C $to; if ($env:ONLY -match 'real' -and $zip -match '\\old\\') { "  $(python .github\probe\real.py "$to\hemo.exe" .github\probe\lab.pin)" }; $b = [IO.File]::ReadAllBytes("$to\hemo.exe"); $b[[BitConverter]::ToInt32($b, 60) + 92] = 2; [IO.File]::WriteAllBytes("$to\Hemoglobin.exe", $b) }
+function pick($like, $rest = 800) { (one 'Menu').GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); hands wait 800
+  $all = (window_of).FindAll($Scope::Descendants, (New-Object System.Windows.Automation.PropertyCondition $A::ControlTypeProperty, ([System.Windows.Automation.ControlType]::MenuItem))); $it = $all | Where-Object { $_.Current.Name -like $like } | Select-Object -First 1
+  "  $like`: $(if ($it) { $it.Current.Name } else { "none of $(($all | ForEach-Object { $_.Current.Name }) -join ', ')" })"; if ($it) { try { $it.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() } catch { '    (the window went away under it)' } } else { hands key escape }; if ($rest) { hands wait $rest } }
+function heard { $all = @(Get-Content $log); $new = $all[$script:seen..($all.Count)]; $script:seen = $all.Count; $new | Where-Object { $_ } | ForEach-Object { "    $_" } }; $seen = 0
+function here { "  $(@(Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^(hemo|Hemoglobin)' } | ForEach-Object { "$($_.Name)$(($_.CommandLine -replace '^("[^"]*"|\S+)', '') -replace '\s+', ' ')" }) -join '; ')"; "  windows: $(@($A::RootElement.FindAll($Scope::Children, (New-Object System.Windows.Automation.PropertyCondition $A::ClassNameProperty, 'Hemoglobin')) | ForEach-Object { $_.Current.Name }) -join ' | '); $(& "$to\hemo.exe" --version)" }
+$site = 'http://127.0.0.1:8770'
+Add-Type 'using System; using System.Runtime.InteropServices; public static class F { [DllImport("user32")] public static extern bool SetForegroundWindow(IntPtr w); [DllImport("user32")] public static extern void keybd_event(byte k, byte s, uint h, UIntPtr m); }'
+function front($title) { foreach ($w in $A::RootElement.FindAll($Scope::Children, (New-Object System.Windows.Automation.PropertyCondition $A::ClassNameProperty, 'Hemoglobin'))) { if ($w.Current.Name -match $title) { [F]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero); [F]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero); $null = [F]::SetForegroundWindow([IntPtr]$w.Current.NativeWindowHandle); hands wait 700 } }; "  in front: $([Hands]::Title())" }
+foreach ($private in $false, $true) { "=== $(if ($private) { 'with a private window beside it' } else { 'two windows' })"; $env:LOCALAPPDATA = "$env:TEMP\hand-$private"; mkdir $env:LOCALAPPDATA -Force | Out-Null; $to = "$env:LOCALAPPDATA\Programs\Hemoglobin"
+  puts (Get-ChildItem old -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1).FullName; "  $(& "$to\hemo.exe" --version) begins"; Start-Process "$to\Hemoglobin.exe" "$site/login"; Start-Sleep 5; [Hands]::Restore(); hands wait 500
+  hands key ctrl+t wait 700 type "$site/form" key enter wait 2500 click 200 100 wait 300 text 'written before' key tab text 'and two more words' key tab text 'top secret' wait 900; shot 'typed'
+  if ($private) { hands key ctrl+shift+n wait 2500 type "$site/private" key enter wait 2500; shot 'private' } else { hands key ctrl+n wait 2500 type "$site/other" key enter wait 2500 click 200 100 wait 300 text 'in the second window' wait 900; shot 'second' }
+  heard; if ($private) { front '^form' }; pick 'Update to*'; foreach ($i in 1..120) { if (Get-ChildItem $to -Filter *.old) { break }; Start-Sleep -Milliseconds 500 }; hands wait 1500; "  there: $((Get-ChildItem $to | ForEach-Object Name) -join ', ')"; heard; shot 'there'
+  pick 'Restart with*' 1500; shot 'asked'; $sheet = @((window_of).FindAll($Scope::Descendants, (New-Object System.Windows.Automation.PropertyCondition $A::ControlTypeProperty, ([System.Windows.Automation.ControlType]::Button))) | Where-Object { $_.Current.Name -match '^(Restart|Cancel|OK)' }); if ($sheet) { "  it asks: $(($sheet | ForEach-Object { $_.Current.Name }) -join ', ')"; $yes = $sheet | Where-Object { $_.Current.Name -match '^(Restart|OK)' } | Select-Object -First 1; if ($yes) { try { $yes.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() } catch { } } }
+  Start-Sleep 7; '  after the restart'; here; heard; shot 'after'
+  [Hands]::Restore(); hands key ctrl+t wait 700 type "$site/again" key enter wait 2500; heard; foreach ($i in 1..3) { hands key ctrl+tab wait 2500 }; heard; shot 'tabs'
+  if (-not $private) { '  back to the public version'; & "$to\hemo.exe" quit; Start-Sleep 2; $was = $to; $env:OUR = $env:LOCALAPPDATA; curl.exe -sfL -m 120 -o public.zip "https://github.com/G-man3207/Hemoglobin/releases/download/v$(if ($env:ONLY) { ($env:ONLY -split ' ')[0] } else { '0.7.0' })/hemoglobin-windows-x86_64.zip"; puts "$PWD\public.zip"; Start-Process "$to\Hemoglobin.exe" "$site/back"; Start-Sleep 5; here; heard; shot 'back' }
+  Get-Process hemo, Hemoglobin -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1 }
+Stop-Process $server -Force; exit 0

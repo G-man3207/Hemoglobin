@@ -1,27 +1,20 @@
-# An ASP.NET project as its developer has it: `dotnet new web`, `dotnet dev-certs https --trust` (Yes in the question of Windows), `dotnet run`. Does https://localhost:5001 open, in ours and in Edge, and may a page of http://localhost:5000 fetch from it?
-$ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null; $ProgressPreference = 'SilentlyContinue'; $env:DOTNET_CLI_TELEMETRY_OPTOUT = 1; $env:DOTNET_NOLOGO = 1
-Add-Type -AssemblyName System.Drawing, System.Windows.Forms, UIAutomationClient, UIAutomationTypes; Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms; [Hands]::Sharp(); $n = 0; function shot($what) { $script:n++; [Hands]::Shot("$PWD\out\$('{0:00}' -f $script:n)-$what.png") }
-Add-Type 'using System; using System.Text; using System.Runtime.InteropServices; public static class T { [DllImport("user32")] static extern bool SetCursorPos(int x, int y); [DllImport("user32")] static extern void mouse_event(uint f, int x, int y, uint d, UIntPtr e); public static void Tap(int x, int y) { SetCursorPos(x, y); System.Threading.Thread.Sleep(100); mouse_event(2, 0, 0, 0, UIntPtr.Zero); System.Threading.Thread.Sleep(50); mouse_event(4, 0, 0, 0, UIntPtr.Zero); System.Threading.Thread.Sleep(300); } delegate bool E(IntPtr w, IntPtr a); [DllImport("user32")] static extern bool EnumWindows(E f, IntPtr a); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr w, StringBuilder s, int n); [DllImport("user32")] static extern bool IsWindowVisible(IntPtr w); public static string All() { string r = ""; EnumWindows((w, a) => { var t = new StringBuilder(300); GetWindowTextW(w, t, 300); if (IsWindowVisible(w) && t.Length > 0) r += t + " | "; return true; }, IntPtr.Zero); return r; } }'
-"$((Get-CimInstance Win32_OperatingSystem).Caption), dotnet $(dotnet --version)"
-$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; .\hemo.exe --version
-dotnet new web -o app --no-restore 2>&1 | Select-Object -First 2
-@'
-var builder = WebApplication.CreateBuilder(args); builder.Services.AddCors(); var app = builder.Build(); app.UseCors(x => x.AllowAnyOrigin());
-app.MapGet("/", (HttpContext c) => Results.Content($"<!doctype html><title>{c.Request.Scheme} opens</title><p id=o>nothing yet<script>fetch('https://localhost:5001/api').then(r => r.text()).then(t => o.textContent = document.title = 'fetched ' + t, e => o.textContent = document.title = 'NOT fetched: ' + e)</script>", "text/html"));
-app.MapGet("/api", () => "by https"); app.Run();
-'@ | Set-Content app\Program.cs
-dotnet dev-certs https --clean 2>&1 | Out-Null
-"--- before anybody trusts it"; dotnet dev-certs https 2>&1 | Select-Object -Last 1
-$mine = Get-ChildItem Cert:\CurrentUser\My | Where-Object { "$($_.Subject)" -eq 'CN=localhost' } | Select-Object -First 1; "the certificate: $([Convert]::ToBase64String($mine.RawData))"
-"--- dotnet dev-certs https --trust"; $job = Start-Process dotnet 'dev-certs https --trust' -PassThru -NoNewWindow -RedirectStandardOutput out\trust.txt
-$A = [System.Windows.Automation.AutomationElement]; foreach ($i in 1..40) { Start-Sleep -Milliseconds 500; $w = $A::RootElement.FindAll('Children', [System.Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.Name -match 'Security Warning' } | Select-Object -First 1; if ($w) { shot 'question'; $b = $w.FindFirst('Descendants', (New-Object System.Windows.Automation.PropertyCondition $A::NameProperty, 'Yes')); if ($b) { $r = $b.Current.BoundingRectangle; [T]::Tap([int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2)); "  somebody said Yes to: $($w.Current.Name), at $r"; break } }; if ($job.HasExited) { break } }
-$null = $job.WaitForExit(20000); Get-Content out\trust.txt | Select-Object -Last 2
-$all = @(Get-ChildItem Cert:\CurrentUser\Root, Cert:\LocalMachine\Root | Where-Object { $_.Subject -match 'localhost' }); "in the list of roots: $($all.Count): $(($all | ForEach-Object { $c = $_; "$($c.Subject), $($c.PSParentPath -replace '.*::'), CA $(($c.Extensions | Where-Object { $_.Oid.Value -eq '2.5.29.19' }).CertificateAuthority), names $(($c.DnsNameList | ForEach-Object Unicode) -join ' ')" }) -join '; ')"
-if (-not $all) { "  nobody asked; put there by certutil"; $c = Get-ChildItem Cert:\CurrentUser\My | Where-Object Subject -eq 'CN=localhost' | Select-Object -First 1; [IO.File]::WriteAllBytes("$PWD\out\dev.cer", $c.RawData); certutil -addstore -f Root out\dev.cer | Select-Object -Last 1 }
-$server = Start-Process dotnet 'run --project app --urls "https://localhost:5001;http://localhost:5000"' -PassThru -WindowStyle Hidden -RedirectStandardOutput out\server.txt; foreach ($i in 1..60) { Start-Sleep 1; if ((Get-Content out\server.txt -ErrorAction SilentlyContinue) -match 'started') { break } }; Get-Content out\server.txt | Select-String 'listening'
-"--- Windows' own curl: $(curl.exe -s -m 10 -w ' %{http_code} %{errormsg}' https://localhost:5001/api)"
-"--- ours, an agent"; foreach ($u in 'https://localhost:5001/api', 'http://localhost:5000/') { "  $u -> $(((.\hemo.exe open $u 2>&1 | Out-String).Trim() -replace '\s*\r?\n\s*', ' | '))"; Start-Sleep 1; "     then: $((.\hemo.exe eval document.title 2>&1 | Out-String).Trim())" }
-"--- ours, a window"; Start-Process .\hemo.exe 'https://localhost:5001/'; Start-Sleep 7; "  $([Hands]::Title())"; shot 'ours'
-Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force
-"--- Edge"; Start-Process "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe" "--user-data-dir=$env:TEMP\dn-edge", '--no-first-run', '--no-default-browser-check', 'https://localhost:5001/'; Start-Sleep 10; "  $([T]::All() -split ' \| ' | Where-Object { $_ -match 'Edge' })"; shot 'edge'
-Get-Process msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Get-Process app, dotnet -ErrorAction SilentlyContinue | Stop-Process -Force; exit 0
+# `hemo mcp` on Windows from the folder where the installer puts it, with real clients: the Inspector of the protocol's own authors, their kit for Python, and the lines that docs/agents.md has for Claude Code, Codex and Gemini, whose lists of servers start ours and ask it. With RUN: its build in the place of the released one.
+$ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null; $ProgressPreference = 'SilentlyContinue'; [Console]::OutputEncoding = [Text.Encoding]::UTF8; $env:PYTHONIOENCODING = 'utf-8'; $env:PYTHONUTF8 = 1; $env:NO_COLOR = 1
+"$((Get-CimInstance Win32_OperatingSystem).Caption), Node $(node --version), $(python --version)"
+Invoke-RestMethod https://raw.githubusercontent.com/G-man3207/Hemoglobin/main/install.ps1 -OutFile install.ps1; Get-Content install.ps1 -Raw | Invoke-Expression 2>&1 | Select-Object -First 2
+$to = "$env:LOCALAPPDATA\Programs\Hemoglobin"; $env:Path = "$([Environment]::GetEnvironmentVariable('Path', 'Machine'));$([Environment]::GetEnvironmentVariable('Path', 'User'))"
+$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if ($zip) { & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C $to }
+"by its name: $((Get-Command hemo).Source), $(hemo --version)"
+function left { Start-Sleep 2; "  left of it: $(@(Get-Process hemo, Hemoglobin -ErrorAction SilentlyContinue).Count)" }
+'--- the Inspector'; $c = [Diagnostics.Stopwatch]::StartNew(); $all = npx.cmd -y '@modelcontextprotocol/inspector' --cli hemo mcp --method tools/list 2>&1 | Out-String; try { "  tools: $((($all.Substring($all.IndexOf('{')) | ConvertFrom-Json).tools | ForEach-Object name) -join ', ') ($([int]$c.Elapsed.TotalSeconds) s with fetching it)" } catch { "  $($all.Trim())" }
+$c.Restart(); $o = npx.cmd -y '@modelcontextprotocol/inspector' --cli hemo mcp --method tools/call --tool-name open --tool-arg 'url=data:text/html,Hello' 2>&1 | Out-String; "  open: $(($o -replace '\s+', ' ').Trim()) ($([int]$c.Elapsed.TotalMilliseconds) ms)"; left
+'--- the kit for Python'; python -m pip install -q mcp 2>&1 | Select-Object -Last 1; python .github\probe\client.py "$to\hemo.exe" 2>&1 | ForEach-Object { "$_" }; left
+'--- agents, by the lines of the guide'; npm.cmd install -g --silent '@anthropic-ai/claude-code' '@openai/codex' '@google/gemini-cli' 2>&1 | Select-Object -Last 2 | ForEach-Object { "  $_" }
+$text = { param($x) ($x | Out-String).Trim() -replace '\s*\r?\n\s*', ' | ' }
+"  Claude Code $(& $text (claude --version 2>&1)): $(& $text (claude mcp add --scope user hemo -- hemo mcp 2>&1))"; # It only starts servers in a folder that somebody trusts.
+$f = "$env:USERPROFILE\.claude.json"; $j = Get-Content $f -Raw | ConvertFrom-Json; $here = @{}; foreach ($p in "$PWD", ("$PWD" -replace '\\', '/')) { $here[$p] = @{ hasTrustDialogAccepted = $true } }; $j | Add-Member -NotePropertyName projects -NotePropertyValue $here -Force; [IO.File]::WriteAllText($f, ($j | ConvertTo-Json -Depth 20))
+"    its list: $(& $text (claude mcp list 2>&1))"; left
+"  Codex $(& $text (codex --version 2>&1)): $(& $text (codex mcp add hemo -- hemo mcp 2>&1))"; "    its list: $(& $text (codex mcp list 2>&1))"
+"  Gemini $(& $text (gemini --version 2>&1)): $(& $text (gemini mcp add --scope user hemo hemo mcp 2>&1))"; [IO.File]::WriteAllText("$env:USERPROFILE\.gemini\trustedFolders.json", (@{ "$PWD" = 'TRUST_FOLDER' } | ConvertTo-Json)); $env:GEMINI_CLI_TRUST_WORKSPACE = 'true'
+"    its list: $(& $text (gemini mcp list 2>&1))"; left
+exit 0

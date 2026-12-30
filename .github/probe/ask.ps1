@@ -1,56 +1,48 @@
-# The window of the browser is in some state (put away, covered, on the whole screen, with a sheet or a question open, only a private one is there), and somebody clicks a link in another program: is its page there, in front, and does it move?
-$env:ONLY = 'ours'
-mkdir out -Force | Out-Null
-Add-Type -AssemblyName System.Drawing, System.Windows.Forms
-Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
-Add-Type @"
-using System; using System.Collections.Generic; using System.Runtime.InteropServices; using System.Text;
-[ComImport, Guid("a5cd92ff-29be-454c-8d04-d82879fb3f1b"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)] interface IDesks { [PreserveSig] int IsHere(IntPtr w, out int here); [PreserveSig] int Which(IntPtr w, out Guid id); [PreserveSig] int Move(IntPtr w, ref Guid id); }
-public static class D {
-  delegate bool Each(IntPtr w, IntPtr a); [DllImport("user32")] static extern bool EnumWindows(Each f, IntPtr a); [DllImport("user32")] static extern bool IsWindowVisible(IntPtr w); [DllImport("user32")] static extern bool IsIconic(IntPtr w);
-  [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr w, StringBuilder s, int n); [DllImport("user32")] static extern uint GetWindowThreadProcessId(IntPtr w, out uint p); [DllImport("user32")] static extern IntPtr GetForegroundWindow();
-  [DllImport("user32", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowW(string k, string t); [DllImport("user32")] static extern bool ShowWindow(IntPtr w, int how); [DllImport("dwmapi")] static extern int DwmGetWindowAttribute(IntPtr w, int a, out int v, int n);
-  public static void Hide() { foreach (var k in new[] { "CASCADIA_HOSTING_WINDOW_CLASS", "ConsoleWindowClass" }) { var t = FindWindowW(k, null); if (t != IntPtr.Zero) ShowWindow(t, 6); } }
-  static IDesks desks = (IDesks)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("aa509086-5ca9-4c25-8f95-589d3c07b48a"))); static List<Guid> known = new List<Guid>();
-  // All windows of these programs: on which desktop, whether that is the one that shows, and which is in front.
-  public static string All(string programs) { var s = ""; var names = new HashSet<string>(programs.Split(' ')); EnumWindows((w, a) => { uint p; GetWindowThreadProcessId(w, out p); string n; try { n = System.Diagnostics.Process.GetProcessById((int)p).ProcessName.ToLower(); } catch { return true; }
-      if (!IsWindowVisible(w) || !names.Contains(n)) return true; var t = new StringBuilder(200); GetWindowTextW(w, t, 200); if (t.Length == 0) return true; int here; Guid id; int bad = desks.IsHere(w, out here), worse = desks.Which(w, out id); int cloaked; DwmGetWindowAttribute(w, 14, out cloaked, 4);
-      if (worse == 0 && id != Guid.Empty && !known.Contains(id)) known.Add(id);
-      s += "\n      " + n + " '" + t + "': desktop " + (worse == 0 ? (known.IndexOf(id) + 1).ToString() : "? " + worse.ToString("x")) + (bad == 0 ? here != 0 ? ", the one that shows" : ", not the one that shows" : ", bad " + bad.ToString("x")) + (cloaked != 0 ? ", cloaked " + cloaked : "") + (IsIconic(w) ? ", put away" : "") + (GetForegroundWindow() == w ? ", IN FRONT" : ""); return true; }, IntPtr.Zero); return s; } }
-"@
-[Hands]::Sharp(); function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }
-$log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding utf8; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2; [D]::Hide()
-$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if ($zip) { & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; "ours: $(.\hemo.exe --version)" }
-$others = @{ edge = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"; chrome = "$env:ProgramFiles\Google\Chrome\Application\chrome.exe" }; $here = "$PWD"
-function start-one($who, $n, $more) { $url = "http://127.0.0.1:8765/desks.html?who=$who&n=$n"; if ($others[$who]) { Start-Process $others[$who] "--user-data-dir=$env:TEMP\states-$who --no-first-run --no-default-browser-check --hide-crash-restore-bubble $more $(if ($n) { $url })" } else { Start-Process .\hemo.exe $(if ($n) { $url } else { '--window' }) -WindowStyle Normal } }
-# As the shell opens a link for a program that the user is in: by the box of Win+R, which has the keyboard then.
-function link($who, $n) { $url = "http://127.0.0.1:8765/desks.html?who=$who&n=$n"; $line = if ($others[$who]) { "`"$($others[$who])`" --user-data-dir=$env:TEMP\states-$who `"$url`"" } else { "`"$here\hemo.exe`" `"$url`"" }
-    [System.Windows.Forms.Clipboard]::SetText($line); hands key win+r wait 1500 key ctrl+a key ctrl+v wait 500 key enter wait 6000 }
-function say($what) { "   $what$([D]::All('hemo msedge chrome notepad'))" }
-function begin($who) { Get-Process hemo, msedge, chrome, notepad -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2; Remove-Item "$env:TEMP\states-$who", "$env:LOCALAPPDATA\hemo*", "$env:LOCALAPPDATA\Hemoglobin*" -Recurse -Force -ErrorAction SilentlyContinue; [D]::Hide(); start-one $who 1; Start-Sleep 7; [D]::Hide() }
-$n = 10
-foreach ($who in $(if ($env:ONLY) { -split $env:ONLY } else { 'ours', 'edge' })) {
-    if ($who -eq 'ours' -and !$zip) { continue }
-    "=== $who"
-    foreach ($state in 'put away', 'covered by another window', 'whole screen (F11)', 'half of the screen (Win+Left)', 'the print sheet is open', 'Find is open', 'a page asks (alert)', 'the menu is open', 'the address is being typed', 'only a private window', 'the last window was closed', 'put away while on the whole screen', 'the start menu was open') {
-        $n++; begin $who; $pad = $null
-        switch -Regex ($state) {
-            '^put away$' { hands key win+down wait 700 key win+down wait 1200 }
-            '^covered' { $pad = Start-Process notepad -PassThru; Start-Sleep 3; hands key win+up wait 1500 }
-            '^whole' { hands key f11 wait 2000; $pad = Start-Process notepad -PassThru; Start-Sleep 3 }
-            '^half' { hands key win+left wait 1500 key escape wait 700; $pad = Start-Process notepad -PassThru; Start-Sleep 3 }
-            'print' { hands key ctrl+p wait 4000 }
-            'Find' { hands key ctrl+f wait 800 type page wait 800 }
-            'alert' { hands key ctrl+l wait 500; [System.Windows.Forms.Clipboard]::SetText('data:text/html,<title>asks</title><button autofocus onclick="alert(1)">ask'); hands key ctrl+v wait 300 key enter wait 2000 key enter wait 1500 }
-            'menu is open' { if ($who -eq 'edge') { hands key alt+f wait 1500 } else { hands key f10 wait 1500 } }
-            'address' { hands key ctrl+l wait 500 type abc wait 1000 }
-            'private' { hands key ctrl+shift+n wait 4000; $p1 = [D]::All('hemo msedge'); hands wait 200; Start-Process $(if ($others[$who]) { $others[$who] } else { '.\hemo.exe' }) $(if ($others[$who]) { "--user-data-dir=$env:TEMP\states-$who --inprivate" } else { '--private' }) -ErrorAction SilentlyContinue; Start-Sleep 2; hands key alt+tab wait 1500 key ctrl+w wait 1500 }
-            'last window' { hands key alt+f4 wait 2500 }
-            'away while' { hands key f11 wait 1500 key win+m wait 1500 }
-            'start menu' { hands key win wait 1500 }
-        }
-        say "$state, before"; [D]::Hide(); link $who $n; say "$state, after the link $n"; [Hands]::Shot("$PWD\out\$who-$n.png")
-        $lines = Get-Content $log | Where-Object { $_ -match "$who page $n`:" }; "      page $n says: $(($lines | ForEach-Object { ($_ -split ': ', 2)[1] }) -join ' | ')"
-    }
-}
-Get-Process hemo, msedge, chrome, notepad -ErrorAction SilentlyContinue | Stop-Process -Force; Stop-Process $server -Force; exit 0
+# ONLY=ways: which ways another program has to bring a window to the front while the window of the toast has it.
+$env:ONLY = 'center'
+# A click on a notification brings the window of its page to the front, or should: which window is in front, every few milliseconds from the click on, ten times, with Notepad in front before. Windows 2022: 2025 shows no toasts on these machines. old/ beside next/.
+$ErrorActionPreference = 'Continue'; mkdir out, site -Force | Out-Null; Add-Type -AssemblyName System.Drawing, System.Windows.Forms, UIAutomationClient, UIAutomationTypes
+Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms; [Hands]::Sharp(); function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }; $n = 0; function shot($what) { $script:n++; [Hands]::Shot("$PWD\out\$('{0:00}' -f $script:n)-$what.png") }
+Add-Type 'using System; using System.Text; using System.Threading; using System.Collections.Generic; using System.Diagnostics; using System.Runtime.InteropServices;
+public static class Front { [DllImport("user32")] static extern IntPtr GetForegroundWindow(); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr w, StringBuilder t, int n); [DllImport("user32")] public static extern bool SetCursorPos(int x, int y); [DllImport("user32")] public static extern bool SetForegroundWindow(IntPtr w); [DllImport("user32", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(string kind, string title); [DllImport("user32")] public static extern void mouse_event(uint f, int x, int y, uint d, UIntPtr e); [DllImport("winmm")] static extern uint timeBeginPeriod(uint ms);
+  static string Kind(IntPtr w) { var t = new StringBuilder(200); GetClassNameW(w, t, 200); return w == IntPtr.Zero ? "nobody" : t.ToString(); }
+  [DllImport("user32", SetLastError = true)] static extern uint SendInput(uint n, byte[] all, int size); [DllImport("user32")] static extern uint GetWindowThreadProcessId(IntPtr w, IntPtr p); [DllImport("kernel32")] static extern uint GetCurrentThreadId(); [DllImport("user32")] static extern bool AttachThreadInput(uint a, uint b, bool on); [DllImport("user32")] static extern bool BringWindowToTop(IntPtr w);
+  [DllImport("user32")] public static extern bool MoveWindow(IntPtr w, int x, int y, int a, int b, bool r);
+  public static void Tap(int x, int y) { SetCursorPos(x, y); Thread.Sleep(60); mouse_event(2, 0, 0, 0, UIntPtr.Zero); Thread.Sleep(40); mouse_event(4, 0, 0, 0, UIntPtr.Zero); Thread.Sleep(200); }
+  static void Mouse() { SendInput(1, new byte[40], 40); }
+  static void Alt() { var down = new byte[40]; down[0] = 1; down[8] = 0x12; var up = (byte[])down.Clone(); up[12] = 2; SendInput(1, down, 40); SendInput(1, up, 40); }
+  public static string Bring(IntPtr w, string how) { bool ok = false; uint a = 0, b = GetCurrentThreadId();
+    if (how.StartsWith("mouse")) Mouse(); if (how.StartsWith("alt")) Alt(); if (how.EndsWith("+10")) Thread.Sleep(10); if (how.EndsWith("+50")) Thread.Sleep(50);
+    if (how == "attach") { a = GetWindowThreadProcessId(GetForegroundWindow(), IntPtr.Zero); AttachThreadInput(b, a, true); BringWindowToTop(w); }
+    if (how == "twice") { Mouse(); SetForegroundWindow(w); Thread.Sleep(30); Mouse(); }
+    ok = SetForegroundWindow(w); if (a != 0) AttachThreadInput(b, a, false); var at = Kind(GetForegroundWindow()); Thread.Sleep(300); return (ok ? "yes" : "no") + ", " + at + ", then " + Kind(GetForegroundWindow()); }
+  public static string Click(int x, int y, int ms) { timeBeginPeriod(1); SetCursorPos(x, y); Thread.Sleep(150); var said = new List<string>(); var c = Stopwatch.StartNew(); var was = Kind(GetForegroundWindow()); said.Add("before " + was); mouse_event(2, 0, 0, 0, UIntPtr.Zero); Thread.Sleep(40); mouse_event(4, 0, 0, 0, UIntPtr.Zero); c.Restart();
+    while (c.ElapsedMilliseconds < ms) { var now = Kind(GetForegroundWindow()); if (now != was) { said.Add(string.Format("{0:0.0} ms {1}", c.Elapsed.TotalMilliseconds, now)); was = now; } Thread.Sleep(1); } said.Add("at the end " + was); return string.Join(", ", said); } }'
+Get-Process WWAHost, CloudExperienceHost*, UserOOBEBroker -ErrorAction SilentlyContinue | Stop-Process -Force
+'<!doctype html><meta charset=utf-8><title>start</title><button style="position:fixed;inset:0;font-size:40px" onclick="Notification.requestPermission().then(r => document.title = who + r)">May it?</button><script>const who = location.search ? location.search.slice(1) + " " : ""; document.title = who + "start"; let k = 0, c = 0; onkeydown = e => { if (e.key === "n") setTimeout(() => { const i = ++k, x = new Notification(who + "Bread " + i, { body: "It is ready, number " + i }); x.onclick = () => { document.title = who + "clicked " + i + " in all " + ++c } }, 1200) }</script>' | Set-Content site\index.html -Encoding utf8
+$server = Start-Process python "-m http.server 8770 --bind 127.0.0.1 --directory site" -PassThru -WindowStyle Hidden; Start-Sleep 2; "$((Get-CimInstance Win32_OperatingSystem).Caption), the screen $([System.Windows.Forms.Screen]::PrimaryScreen.Bounds.Width)x$([System.Windows.Forms.Screen]::PrimaryScreen.Bounds.Height)"
+$A = [System.Windows.Automation.AutomationElement]; function press($name) { foreach ($w in $A::RootElement.FindAll('Children', (New-Object System.Windows.Automation.PropertyCondition $A::ClassNameProperty, 'Hemoglobin'))) { $e = $w.FindFirst('Descendants', (New-Object System.Windows.Automation.PropertyCondition $A::NameProperty, $name)); if ($e) { try { $e.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() } catch { }; return "pressed $name" } }; "NO $name" }
+# ONLY=private: a private window beside the usual one, each a process of its own: whose window comes to the front, and whose page hears of it. Windows calls the class of any of them.
+function windows { foreach ($w in $A::RootElement.FindAll('Children', (New-Object System.Windows.Automation.PropertyCondition $A::ClassNameProperty, 'Hemoglobin'))) { [pscustomobject]@{ Name = $w.Current.Name; At = [IntPtr]$w.Current.NativeWindowHandle; Process = $w.Current.ProcessId } } }
+if ($env:ONLY -match 'private') { $zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; "=== private: $(.\hemo.exe --version)"
+  foreach ($who in 'A', 'P') { Start-Process .\hemo.exe $(if ($who -eq 'P') { '--private', "http://127.0.0.1:8770/?$who" } else { "http://127.0.0.1:8770/?$who" }); Start-Sleep 6; $w = windows | Where-Object Name -Like "$who start*" | Select-Object -First 1; if (-not $w) { "NO window of $who"; windows | Format-Table | Out-String }
+    $null = [Front]::MoveWindow($w.At, $(if ($who -eq 'A') { 0 } else { 512 }), 80, 512, 480, $true); hands wait 800; [Front]::Tap($(if ($who -eq 'A') { 250 } else { 760 }), 350); hands wait 1500; shot "asks-$who"; "  $who`: $(press 'Allow')"; hands wait 800 }
+  windows | Format-Table | Out-String; Start-Process notepad; Start-Sleep 2; $pad = [Front]::FindWindowW('Notepad', [NullString]::Value); $null = [Front]::MoveWindow($pad, 0, 0, 700, 70, $true)
+  foreach ($k in 1..12) { $who = if ($k % 2) { 'A' } else { 'P' }; [Front]::Tap($(if ($who -eq 'A') { 250 } else { 760 }), 350); hands wait 500 key n wait 200; [Front]::Tap(300, 14); hands wait 2600; if ($k -le 2) { shot "toast-$who" }
+    $said = [Front]::Click(850, 650, 2000); "  $k of $who`: $said; in front $([Hands]::Front()); all: $((windows | ForEach-Object Name) -join ' | ')"; if ($k -le 2) { shot "after-$who" }; hands wait 1200 }
+  Get-Process hemo, notepad -ErrorAction SilentlyContinue | Stop-Process -Force; Stop-Process $server -Force; exit 0 }
+# ONLY=center: where Windows shows no toast (2025 and 11 on these machines) the same click in its notification center, Win+N.
+if ($env:ONLY -match 'center') { $zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; "=== center: $(.\hemo.exe --version)"
+  $null = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
+  Start-Process .\hemo.exe 'http://127.0.0.1:8770/'; Start-Sleep 6; [Hands]::Restore(); hands wait 500 click 500 400 wait 1500; "  $(press 'Allow'); title '$([Hands]::Title())'"; Start-Process notepad; Start-Sleep 2; $pad = [Front]::FindWindowW('Notepad', [NullString]::Value); $null = [Front]::MoveWindow($pad, 0, 0, 700, 70, $true)
+  foreach ($k in 1..5) { [Front]::Tap(500, 400); hands wait 500 key n wait 200; [Front]::Tap(300, 14); hands wait 2600; $kept = @([Windows.UI.Notifications.ToastNotificationManager]::History.GetHistory('Hemoglobin')).Count; hands key win+n wait 2500; shot "center-$k"
+    $e = $null; foreach ($w in $A::RootElement.FindAll('Children', [System.Windows.Automation.Condition]::TrueCondition)) { foreach ($x in $w.FindAll('Descendants', [System.Windows.Automation.Condition]::TrueCondition)) { if ($x.Current.Name -match "Bread $k" -and $x.Current.BoundingRectangle.Width -gt 50) { $e = $x; break } }; if ($e) { break } }
+    if (-not $e) { "  $k`: kept $kept, nothing of it in the center; in front $([Hands]::Front()); windows: $(($A::RootElement.FindAll('Children', [System.Windows.Automation.Condition]::TrueCondition) | ForEach-Object { $_.Current.ClassName + ' ' + $_.Current.Name }) -join ' | ')"; hands key escape wait 800; continue }
+    $r = $e.Current.BoundingRectangle; $said = [Front]::Click([int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2), 2000); "  $k`: kept $kept, '$($e.Current.Name)' at $r; $said; title '$([Hands]::Title())'"; shot "after-$k"; hands wait 1000 }
+  Get-Process hemo, notepad -ErrorAction SilentlyContinue | Stop-Process -Force; Stop-Process $server -Force; exit 0 }
+foreach ($x in 'old', 'next') { $zip = Get-ChildItem $x -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if (-not $zip) { continue }; mkdir "p-$x", "d-$x" -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C "p-$x"; $was_there = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$PWD\d-$x"
+  "=== ${x}: $(& ".\p-$x\hemo.exe" --version)"; Start-Process ".\p-$x\hemo.exe" 'http://127.0.0.1:8770/'; $env:LOCALAPPDATA = $was_there; Start-Sleep 5; [Hands]::Restore(); hands wait 500 click 500 400 wait 1200; "  $(press 'Allow'); title '$([Hands]::Title())'"; Start-Process notepad; Start-Sleep 2; $pad = [Front]::FindWindowW('Notepad', [NullString]::Value); $null = [Front]::MoveWindow($pad, 0, 0, 700, 70, $true); hands wait 500
+  $ways = @(if ($env:ONLY -match 'ways') { 'plain', 'mouse', 'mouse+10', 'mouse+50', 'alt', 'alt+10', 'attach', 'twice' } else { '-' }); foreach ($k in 1..$(if ($env:ONLY -match 'ways') { 32 } else { 8 })) { [Front]::Tap(900, 300); hands wait 500 key n wait 200; if ($k % 2) { [Front]::Tap(300, 14) }; hands wait 2600; $w = [Front]::FindWindowW('Hemoglobin', [NullString]::Value)
+    $said = [Front]::Click(850, 650, $(if ($env:ONLY -match 'ways') { 900 } else { 2000 })); $how = $ways[[Math]::Floor(($k - 1) / 4)]; "  $k`: $said; title '$([Hands]::Title())'$(if ($how -ne '-') { "; then by $how`: $([Front]::Bring($w, $how))" })"; if ($k -le 2) { shot "$x-$k-after" }; hands wait 1200 }
+  Get-Process hemo, notepad -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 3 }
+Stop-Process $server -Force; exit 0

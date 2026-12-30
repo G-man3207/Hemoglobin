@@ -1,0 +1,20 @@
+// kinds.mjs WINDOWS.json OUT.json [MADE-UP.reg]: which kind Chrome tells a website for a chosen file, by its ending; with MADE-UP.reg it writes a file for the registry that gives each ending a kind that nobody has
+import { spawn } from 'node:child_process'
+import fs from 'node:fs'; import os from 'node:os'; import path from 'node:path'
+const [has, out, reg] = process.argv.slice(2), windows = JSON.parse(fs.readFileSync(has)), sleep = t => new Promise(r => setTimeout(r, t))
+const known = JSON.parse(fs.readFileSync('.github/probe/uploads-chrome159.json')).map(x => /^a(\.[a-z0-9]+)$/i.exec(x.n)?.[1]?.toLowerCase()).filter(Boolean)
+const endings = [...new Set([...known, ...Object.keys(windows).filter(x => /^\.[a-z0-9_-]+$/.test(x))])].sort()
+if (reg) fs.writeFileSync(reg, '\ufeff' + 'Windows Registry Editor Version 5.00\r\n\r\n' + endings.map(x => `[HKEY_CURRENT_USER\\Software\\Classes\\${x}]\r\n"Content Type"="x-made/Up-${x.slice(1)}"\r\n`).join('\r\n'), 'utf16le')
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kinds-')); for (const x of endings) fs.writeFileSync(path.join(dir, 'a' + x), 'x')
+fs.writeFileSync(path.join(dir, 'page.html'), '<input type=file id=f multiple>'); const url = 'file:///' + path.join(dir, 'page.html').replaceAll('\\', '/')
+const c = spawn('C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe', ['--headless=new', '--no-first-run', '--remote-debugging-port=9333', '--user-data-dir=' + path.join(dir, 'p'), 'about:blank']); await sleep(6000)
+const v = await (await fetch('http://127.0.0.1:9333/json/version')).json(), page = (await (await fetch('http://127.0.0.1:9333/json')).json()).find(x => x.type === 'page'), s = new WebSocket(page.webSocketDebuggerUrl); await new Promise(r => s.onopen = r)
+let n = 0; const w = new Map; s.onmessage = e => { const m = JSON.parse(e.data); w.get(m.id)?.(m.result ?? m) }; const ask = (method, params = {}) => new Promise(r => { w.set(++n, r); s.send(JSON.stringify({ id: n, method, params })) })
+await ask('Page.navigate', { url }); await sleep(1500); const { root } = await ask('DOM.getDocument'), { nodeId } = await ask('DOM.querySelector', { nodeId: root.nodeId, selector: '#f' })
+await ask('DOM.setFileInputFiles', { nodeId, files: endings.map(x => path.join(dir, 'a' + x)) }); await sleep(1000)
+const theirs = Object.fromEntries(JSON.parse((await ask('Runtime.evaluate', { expression: 'JSON.stringify([...document.getElementById("f").files].map(x => [x.name.slice(1), x.type]))', returnByValue: true })).result.value)); c.kill()
+fs.writeFileSync(out, JSON.stringify(theirs, null, 1)); console.log(`${v.Browser}: ${Object.keys(theirs).length} endings`)
+const made = endings.filter(x => theirs[x] === 'x-made/Up-' + x.slice(1)); console.log(`${made.length} have the made-up kind`)
+if (!reg) console.log('ITS OWN: ' + endings.filter(x => !made.includes(x)).map(x => `${x} ${theirs[x] || '-'}`).join(', '))
+else console.log('NOT AS THE REGISTRY SAYS: ' + endings.filter(x => windows[x] && windows[x] !== theirs[x]).map(x => `${x} ${windows[x]} -> ${theirs[x] || '-'}`).join(', '))
+process.exit()

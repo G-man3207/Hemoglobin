@@ -277,6 +277,8 @@ priv fn Net.ask(n: Net, mut h: Hand, mut q: Quest, plain: Option<Relation> = .No
     let said = if knows && !is_named { n.login_for(q, .None, "") } else { "" }
     if !said.is_empty() { sent.push(("Authorization", said.clone())) }
     let plain = if word is .Change { .. } { Option<Relation>.None } else { plain }
+    // Whoever knows the way there can take long to say it, and that isn't the server's doing.
+    n.ask_script(mut h, q.to)?
     if plain.is_some() { h.trying_until = std.sys.Clock.now() + 3 * SECOND }
     let (conn, a) = n.exchange(mut h, q, from.space, sent, knows && !is_named) catch {
         Error.Aborted => fail .Aborted
@@ -382,7 +384,7 @@ priv fn Net.ask(n: Net, mut h: Hand, mut q: Quest, plain: Option<Relation> = .No
         }
     }
     let protocol = protocol_of(conn)
-    let r = Reply { decoder: Decoder.new(header(a.headers, "content-encoding") ?? ""), answer: move a, conn: move conn, body, space, protocol }
+    let r = Reply { decoder: Decoder.new(header(a.headers, "content-encoding") ?? "", q.mode is .Navigate), answer: move a, conn: move conn, body, space, protocol }
     if r.answer.status == 304 && move known is .Some(fresh) {
         fresh.renew(r.answer, now, q.mode is .Navigate)
         n.put_away(move r)
@@ -441,13 +443,27 @@ priv fn Net.get_consent(n: Net, mut h: Hand, q: Quest) needs { Outside } fails {
 /// A page or a resumed download can wait for a route. A player may give up on its own clock instead.
 fn Quest.may_redial(q: Quest) -> bool { q.purpose is .Document && q.method == "GET" && q.body.is_empty() }
 
-/// Milliseconds without an acknowledgement on a used connection. For HTTP/2: `Traffic.watch_acks`.
-fn Quest.unheard(q: Quest) -> i32 { if !q.body.is_empty() { 0 } else if q.may_repeat() { REPEAT_TIME } else { OLD_CONN_TIME } }
+/// So often a request goes out once more at the most.
+const MOST_TRIES: u32 = 3
+
+/// Whether it goes out once more when its connection ended before anything of an answer, after so many `tries`. A server that closes a new one at the first request
+/// would do so again. Where nobody said a word, not even that, a router or the line was at fault: a GET has one more try then.
+fn Quest.goes_again(q: Quest, why: Error, was_used: bool, tries: u32) -> bool {
+    q.may_repeat() && tries < MOST_TRIES && why is .Failed(text) && (was_used || tries == 0 && q.method == "GET" && fell_silent(text))
+}
+
+/// By our own ping, or by the system, which waits for acknowledgements: `Conn.bound`.
+priv fn fell_silent(why: str) -> bool { why == LOST || why.ends_with(lower_first(std.sys.IoKind.TimedOut.message())) }
+
+/// Milliseconds without an acknowledgement. What doesn't go out again takes its time on a new connection. Over HTTP/2: `Traffic.watch_acks`.
+fn Quest.unheard(q: Quest, goes_again: bool, was_used: bool) -> i32 {
+    if !q.body.is_empty() { 0 } else if goes_again { REPEAT_TIME } else if was_used { OLD_CONN_TIME } else { 0 }
+}
 
 /// Sends a request and reads the start of the answer. `knows`: whether the server may know who this is, also by the connection.
 priv fn Net.exchange(n: Net, mut h: Hand, q: Quest, from: Space, sent: [(str, str)], knows: bool = false) -> (Conn, Answer) from {}
     needs { Outside } fails { Error } {
-    n.ask_script(q.to)
+    n.ask_script(mut h, q.to)?
     let repeatable = q.may_repeat()
     let fresh = false
     let tries: u32 = 0
@@ -468,13 +484,14 @@ priv fn Net.exchange(n: Net, mut h: Hand, q: Quest, from: Space, sent: [(str, st
                 }
             }
         }
-        if c.used { c.bound(q.unheard()) }
+        let has_more = q.goes_again(.Failed(LOST), c.used, tries)
+        c.bound(q.unheard(has_more, c.used))
         h.steps.sent = wall_ms()
         let lost: Option<Error> = .None
         let early: Option<Answer> = .None
         let sending: Result<(), Error> = try {
             if c.line is .Stream(s, trunk) {
-                n.send_on(h.key, s, trunk, q, sent)
+                n.send_on(h.key, s, trunk, q, sent, has_more)
             } else {
                 let head = n.head_of(h.tab, c.forward, q.method, q.to, sent)
                 c.send(n, mut h, head.view_of())?
@@ -503,18 +520,19 @@ priv fn Net.exchange(n: Net, mut h: Hand, q: Quest, from: Space, sent: [(str, st
                     }
                 }
                 h.steps.came = wall_ms()
+                // An answer that has begun can't go out again.
+                c.bound(0)
                 return (c, a)
             }
             .Err(why) => {
                 // Silence doesn't tell us whether the server acted on a POST (RFC 9110, 9.2.2).
                 // Nor should an upload start over by itself on a new network, even a PUT.
-                let again = repeatable && c.used && c.rx.is_empty() && !(why is .Aborted) && (q.body.is_empty() || c.is_current(n))
+                let again = q.goes_again(why, c.used, tries) && c.rx.is_empty() && (q.body.is_empty() || c.is_current(n))
                 if c.line is .Stream(s, _) {
                     // It has gone out for sure, but for one that the server refused.
                     let refused = std.sync.Shared.with_mutex(s, { mut x => x.end is .Refused(_) })
-                    again = again || refused
+                    again = again || refused && tries < MOST_TRIES
                 }
-                again = again && tries < 3
                 tries += 1
                 n.hang_up(move c)
                 if !again {
@@ -628,7 +646,7 @@ fn Reply.next(mut r: Reply, n: Net, mut h: Hand) -> Vec<u8> needs { Outside } fa
         r.decoder.push([], mut out)?
         if !out.is_empty() { return out }
         if r.body.done {
-            if r.decoder.coding is .Brotli { n.wait_turn(mut h)? }
+            if r.decoder.coding is .Brotli && !r.decoder.in_steps { n.wait_turn(mut h)? }
             r.decoder.finish(mut out)?
             return out
         }
@@ -638,7 +656,7 @@ fn Reply.next(mut r: Reply, n: Net, mut h: Hand) -> Vec<u8> needs { Outside } fa
             r.taken += raw.len()
             r.peeked = false
             r.decoder.push(raw, mut out)?
-            if r.decoder.coding is .Brotli { n.gather(h.key, r.decoder.held.len())? }
+            if r.decoder.coding is .Brotli { n.gather(h.key, r.decoder.held.len() + r.decoder.brotli.past.len())? }
             if !out.is_empty() { return out }
             continue
         }
@@ -757,7 +775,8 @@ priv fn Net.deliver(n: Net, mut h: Hand, q: Quest, mut r: Reply, mut e: Entry) n
     }
     if q.mode is .Navigate {
         if q.frame is .Some(f) && !f.lets_show(q.to, a.headers) { fail .Failed("${q.to.origin()} doesn't let other websites show this page") }
-        let d = Document.of(q.to, if q.from is .Some(d) && !is_network(q.to) { d.space } else { r.space })
+        let space = if q.from is .Some(d) && !is_network(q.to) && q.to.scheme != "data" { d.space } else { r.space }
+        let d = Document.of(q.to, space)
         d.followed = q.from.is_some() && q.frame.is_none() && q.by_user && q.cache is .Default
         if q.frame is .Some(f) { d.place(f) }
         d.policy = policy_of(a)

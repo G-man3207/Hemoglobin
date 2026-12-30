@@ -51,6 +51,8 @@ pub struct Net {
 enum Order {
     Start(u64)
     Ended(u64)
+    /// A request begins to look for a connection: `Network.sample`.
+    Dials
     Stop
 }
 
@@ -67,6 +69,8 @@ struct State {
     awake: u64 = 0
     /// Connections that wait for another request.
     idle: Vec<Conn>
+    /// With their wake channels. On Windows each would otherwise leave a pair of local ports behind for every request.
+    pollers: Vec<std.sys.Poller> = []
     /// Those that take many at once.
     trunks: Vec<Trunk>
     /// What is known of hosts: `names.blood`.
@@ -104,6 +108,7 @@ struct State {
     /// Origins that turned us away once, and whether they serve us by our own name: `Net.agent_at`.
     by_own_name: Map<str, bool>
     proxies: Proxies = Proxies {}
+    asked: Asked = Asked {}
     /// How Windows says who we are to a proxy, by host and port, or nothing if that was in vain there, and whether it takes a typed name as it is, too. And whether Windows may say it
     /// by itself to servers: `signing.blood`.
     ways_in: Map<str, (str, bool)>
@@ -210,6 +215,8 @@ enum Work {
     Name { host: str, asked: u64, alone: bool }
     /// `Net.give_foreseen`, for a user.
     Foresee(Document, u32)
+    /// `Net.ask_windows`
+    Ways
 }
 
 /// A host that wants `https:` only (`Strict-Transport-Security`).
@@ -285,6 +292,8 @@ const MAX_WATCHED: u64 = 5000
 /// after they started.
 const MAX_WORKING: u64 = 80
 const MAX_LASTING: u64 = 120
+/// A whole burst on Windows, where ports linger. Elsewhere file descriptors are scarcer.
+const MAX_POLLERS: u64 = if std.os.windows() { MAX_WORKING } else { 1 }
 /// Of one page, so that others get their turn.
 const MAX_PAGE_WORKING: u64 = 48
 const MAX_PAGE_LASTING: u64 = 30
@@ -313,7 +322,7 @@ pub fn Net.new(move waker: std.sys.Waker, user_agent: str, languages: [str]) -> 
         if i > 0 { accept.push(";q=0.${std.num.max(10 - i.to_i64(), 1)}") }
     }
     Net {
-        state: std.sync.Shared.new_mutex(State { jobs: Vec.new_linear(), idle: Vec.new_linear(), trunks: Vec.new_linear(), names: Map.new(), whole: Map.new(), rusty: Set.new(), single: Set.new(), doubted: Map.new(), let_in: Map.new(), by_own_name: Map.new(), ways_in: Map.new(), lent: Map.new() }),
+        state: std.sync.Shared.new_mutex(State { asked: Asked { is_there: std.os.windows() }, jobs: Vec.new_linear(), idle: Vec.new_linear(), trunks: Vec.new_linear(), names: Map.new(), whole: Map.new(), rusty: Set.new(), single: Set.new(), doubted: Map.new(), let_in: Map.new(), by_own_name: Map.new(), ways_in: Map.new(), lent: Map.new() }),
         orders: std.sync.Channel.new(0), answers: std.sync.Channel.new(MAX_ANSWERS), filings: std.sync.Channel.new(0), boxes: std.sync.Shared.new_mutex(Boxes {}), guide: std.sync.Shared.new_mutex(-1), waker: move waker,
         agent: user_agent.clone(), languages: move accept,
     }
@@ -325,7 +334,7 @@ struct Network {
     addresses: Option<Vec<u32>> = .None
 }
 
-/// A request that came too soon for another look may itself be waiting on a lost connection. Look once when the second ends.
+/// Answers when to look again: a request that came too soon for a look, or has no connection yet, may wait for one that is lost by now. With 0 the next request is soon enough.
 fn Network.sample(mut last: Network, n: Net, wall: u64) -> u64 needs { Outside } {
     if wall >= last.checked && wall - last.checked < SECOND { return last.checked + SECOND }
     last.checked = wall
@@ -334,23 +343,19 @@ fn Network.sample(mut last: Network, n: Net, wall: u64) -> u64 needs { Outside }
     // What stays on this computer never loses its address, whether the system lists that or not.
     if !all.is_empty() { all.push(std.sys.Ipv4Addr.from_bits(0x7F00_0001)) }
     last.note(n, wall.saturating_sub(std.sys.Clock.now()), if all.is_empty() { .None } else { .Some(move all) })
-    0
+    if std.sync.Shared.with_mutex(n.state, { mut s => s.jobs.view_linear().any({ j => j.dialing.is_some() }) }) { wall + SECOND } else { 0 }
 }
 
 /// A laptop can be on another network before the old connections time out. Only the wall clock goes on in sleep.
 fn Network.note(mut last: Network, n: Net, gap: u64, all: Option<Vec<std.sys.Ipv4Addr>>) {
     let slept = if last.gap == 0 { 0u64 } else { gap.saturating_sub(last.gap) }
     let changed = slept > DOUBT
-    let lost = false
     last.gap = gap
     if all is .Some(found) {
         let addresses = [a.addr for a in found]
         addresses.sort()
         addresses.dedup()
-        if last.addresses is .Some(old) && old != addresses {
-            changed = true
-            lost = old.any({ a => !addresses.contains(a) })
-        }
+        if last.addresses is .Some(old) && old != addresses { changed = true }
         last.addresses = .Some(move addresses)
     }
     if !changed { return }
@@ -358,7 +363,8 @@ fn Network.note(mut last: Network, n: Net, gap: u64, all: Option<Vec<std.sys.Ipv
         s.network = " on ${std.sync.next_unique_id()}"
         s.addresses = last.addresses.clone()
         if slept >= 60 * SECOND { s.awake = std.sync.next_unique_id() }
-        if lost || slept >= 60 * SECOND { s.wakers(.None) } else { Vec.new_linear() }
+        // Whoever has a connection looks whether its address is still there, and who has none begins again.
+        s.wakers(.None)
     }))
 }
 
@@ -369,7 +375,7 @@ pub fn Net.run(n: Net) needs { Outside, std.tasks.Tasks } {
         let files: std.tasks.Task<(), std.tasks.NoError> = fork { while (try n.filings.recv()) is .Ok(x) { n.file(x) } }
         let asked = Asked {}
         // At once, or the first page would wait for what takes a moment.
-        if std.os.target() is .Windows { n.ask_windows(mut asked) }
+        let _ = n.look_for_ways()
         let (network, later) = (Network {}, 0u64)
         loop {
             let order = if later != 0 && hands.len_linear() != 0 {
@@ -382,7 +388,6 @@ pub fn Net.run(n: Net) needs { Outside, std.tasks.Tasks } {
             match order {
                 .Start(key) => {
                     later = network.sample(n, wall_now())
-                    if std.os.target() is .Windows { n.ask_windows(mut asked) }
                     if std.os.target() is .Linux { n.ask_linux(mut asked) }
                     let task: std.tasks.Task<(), std.tasks.NoError> = fork { n.work(key) }
                     hands.push_linear(Working { key, task: move task })
@@ -398,6 +403,7 @@ pub fn Net.run(n: Net) needs { Outside, std.tasks.Tasks } {
                     if move last is .Some(w) { w.join() }
                     n.schedule()
                 }
+                .Dials => if later == 0 { later = wall_now() + SECOND }
                 .Stop => break
             }
         }
@@ -431,10 +437,12 @@ pub fn Net.close(move n: Net) needs { Outside } {
     std.sync.Shared.with_mutex(guide, { mut fd => std.sys.close_raw(fd) })
     std.sync.Shared.release_mutex(move guide)
     std.sync.Shared.release_mutex_with(move state, { move s =>
-        let State { jobs, idle, trunks, roots, .. } = move s
+        let State { jobs, idle, trunks, roots, asked, pollers, .. } = move s
+        for fd in [asked.line, asked.seeker] { std.sys.close_raw(fd) }
         for j in move jobs { j.release() }
         for c in move idle { c.close() }
         for t in move trunks { t.close() }
+        for p in move pollers { std.sys.Poll.close(mut p) ?? () }
         if move roots is .Some(r) { r.release() }
     })
     orders.release()
@@ -891,12 +899,13 @@ priv fn Net.work(n: Net, key: u64) needs { Outside } {
 }
 
 priv fn Net.serve(n: Net, key: u64, tab: u64, id: u32, move work: Work) needs { Outside } {
-    let poll = std.sys.Poll.open() catch { std.sys.IoError { .. } => return n.lack_room(tab, id, work) }
+    let spare = std.sync.Shared.with_mutex(n.state, { mut s => (try s.pollers.pop()).ok() })
+    let poll = spare ?? (std.sys.Poll.open() catch { std.sys.IoError { .. } => return n.lack_room(tab, id, work) })
     let h = Hand { key, tab, id, poll: move poll }
+    // The same token shares the channel. A late call only makes the new job look again.
     match try h.poll.waker(CALL) {
         .Ok(w) => {
-            std.sync.Shared.with_mutex(n.state, { mut s => s.connect_waker(key, w.share()) })
-            w.release()
+            std.sync.Shared.with_mutex(n.state, { mut s => s.connect_waker(key, move w) })
             match move work {
                 .Load(q) => n.load(mut h, move q)
                 .Talk(p) => n.talk(mut h, move p)
@@ -909,11 +918,17 @@ priv fn Net.serve(n: Net, key: u64, tab: u64, id: u32, move work: Work) needs { 
                 }
                 .Name { host, asked, alone } => n.ask_name(mut h, host, asked, alone)
                 .Foresee(d, user) => n.give_foreseen(mut h, d, user)
+                .Ways => n.ask_windows(mut h)
             }
         }
-        .Err(_) => n.lack_room(tab, id, work)
+        .Err(_) => { h.poll_failed = true; n.lack_room(tab, id, work) }
     }
-    std.sys.Poll.close(mut h.poll) ?? ()
+    let extra: Option<std.sys.Poller> = std.sync.Shared.with_mutex(n.state, { mut s =>
+        if h.poll_failed || s.pollers.len() >= MAX_POLLERS { return .Some(move h.poll) }
+        s.pollers.push(move h.poll)
+        .None
+    })
+    if move extra is .Some(p) { std.sys.Poll.close(mut p) ?? () }
 }
 
 /// The system gives us nothing more to do a job with.
@@ -923,6 +938,7 @@ priv fn Net.lack_room(n: Net, tab: u64, id: u32, work: Work) needs { Outside } {
         // Nobody waits for these.
         .Warm { .. } | .Foresee(_, _) => {}
         .Name { host, asked, alone } => n.learn_name(host, asked, [], if alone { .None } else { .Some(.Err(.Failed(why))) })
+        .Ways => std.sync.Shared.with_mutex(n.state, { mut s => s.asked.since = 0 })
         _ => n.refuse(tab, id, why)
     }
 }

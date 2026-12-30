@@ -1,24 +1,22 @@
-# Windows on ARM (ON=windows-11-arm): the program for Intel, which Windows translates, is offered the same version once more, made for ARM, and becomes that (win-changeover.sh LAB ZIPS VERSION). With ONLY='public 0.7.1' (ON=windows-11-arm win-probe.sh changeover): the public 0.7.1 for Intel, by GitHub's own page of releases, twice: first the new version for Intel, then the same for ARM. old/ is a build for Intel with a feed and keys of a test, next/ has both zips of a run of win-arm-pack.sh.
-$env:ONLY = 'public 0.7.0'
-mkdir out, feed -Force | Out-Null; Add-Type -AssemblyName System.Drawing, System.Windows.Forms
-Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms; . .github\probe\reader.ps1
-[Hands]::Sharp(); function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }; $n = 0; function shot($what) { $script:n++; [Hands]::Shot("$PWD\out\$('{0:00}' -f $script:n)-$what.png") }
-$env:LOCALAPPDATA = "$env:TEMP\change"; $to = "$env:LOCALAPPDATA\Programs\Hemoglobin"; mkdir $to -Force | Out-Null; $log = "$PWD\out\log.txt"; '' | Set-Content $log -Encoding ascii
-$public = "$env:ONLY" -match '^public (\S+)'; if ($public) { $version = $Matches[1]; mkdir old -Force | Out-Null; $ProgressPreference = 'SilentlyContinue'; Invoke-WebRequest "https://github.com/G-man3207/Hemoglobin/releases/download/v$version/hemoglobin-windows-x86_64.zip" -OutFile old\hemoglobin-windows-x86_64.zip -UseBasicParsing } else { Copy-Item .github\probe\SHA256SUMS, .github\probe\SHA256SUMS.sig feed; Get-ChildItem next -Recurse -Filter 'hemoglobin-windows-*.zip' | Copy-Item -Destination feed; $version = ((Get-Content feed\SHA256SUMS)[0] -split ' ')[-1] }
-$server = Start-Process python ".github\probe\hand.py `"$log`" `"$PWD\feed`" $version" -PassThru -WindowStyle Hidden; Start-Sleep 2; "$((Get-CimInstance Win32_OperatingSystem).Caption), $((Get-CimInstance Win32_Processor | Select-Object -First 1).Name); the feed has $version"
-function kind($f) { $b = [IO.File]::ReadAllBytes($f); $p = [BitConverter]::ToInt32($b, 60); switch ([BitConverter]::ToUInt16($b, $p + 4)) { 0xAA64 { 'for ARM' } 0x8664 { 'for x86-64' } default { "for $_" } } }
-function pick($like, $rest = 800) { (one 'Menu').GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); hands wait 800
-  $all = (window_of).FindAll($Scope::Descendants, (New-Object System.Windows.Automation.PropertyCondition $A::ControlTypeProperty, ([System.Windows.Automation.ControlType]::MenuItem))); $it = $all | Where-Object { $_.Current.Name -like $like } | Select-Object -First 1
-  "  $like`: $(if ($it) { $it.Current.Name } else { "none of $(($all | ForEach-Object { $_.Current.Name }) -join ', ')" })"; if ($it) { try { $it.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() } catch { '    (the window went away under it)' } } else { hands key escape }; if ($rest) { hands wait $rest } }
-function heard { $all = @(Get-Content $log); $new = $all[$script:seen..($all.Count)]; $script:seen = $all.Count; $new | Where-Object { $_ } | ForEach-Object { "    $_" } }; $seen = 0
-function here { "  hemo.exe $(kind "$to\hemo.exe"), Hemoglobin.exe $(kind "$to\Hemoglobin.exe"), $(& "$to\hemo.exe" --version); in the folder: $((Get-ChildItem $to).Name -join ', ')"; "  $(@(Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^(hemo|Hemoglobin)' } | ForEach-Object { "$($_.Name)$(($_.CommandLine -replace '^("[^"]*"|\S+)', '') -replace '\s+', ' ')" }) -join '; ')" }
-# A fresh Windows 11 may ask about privacy over the whole screen, and gets all keys then.
-"over the screen: $(@(Get-Process WWAHost -ErrorAction SilentlyContinue).Count)"; Get-Process WWAHost -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2
-$site = 'http://127.0.0.1:8770'; & "$env:SystemRoot\System32\tar.exe" -xf (Get-ChildItem old -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1).FullName -C $to; $b = [IO.File]::ReadAllBytes("$to\hemo.exe"); $b[[BitConverter]::ToInt32($b, 60) + 92] = 2; [IO.File]::WriteAllBytes("$to\Hemoglobin.exe", $b)
-'=== it begins'; Start-Process "$to\Hemoglobin.exe" "$site/login"; Start-Sleep 8; [Hands]::Restore(); hands wait 500; here; hands key ctrl+t wait 900; shot 'an empty tab'; hands type "$site/form" key enter wait 3000 click 200 100 wait 300 text 'written before' wait 900; heard
-foreach ($turn in $(if ($public) { 1, 2 } else { , 1 })) {
-'=== the offer'; pick 'Update to*'; foreach ($i in 1..120) { if (Get-ChildItem $to -Filter *.old) { break }; Start-Sleep -Milliseconds 500 }; hands wait 2000; shot 'there'; here; heard
-'=== the restart'; pick 'Restart with*' 1500; Start-Sleep 7; shot 'after'; here; heard; [Hands]::Restore(); hands wait 500; "  the window: $([Hands]::Title())"; hands key ctrl+t wait 900 type "$site/again" key enter wait 2500; heard
-}
-pick 'About*'; hands wait 800; shot 'about'
-Get-Process hemo, Hemoglobin -ErrorAction SilentlyContinue | Stop-Process -Force; Stop-Process $server -Force; exit 0
+# Printing 24 sheets: how long until Windows has all of them and until the file of its PDF printer is whole, and which process computes for how long meanwhile. next/, old/ if it is there, and Edge.
+mkdir out -Force | Out-Null; Add-Type -AssemblyName System.Drawing, System.Windows.Forms; Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms; [Hands]::Sharp()
+function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }
+$server = Start-Process python ".github\probe\serve.py `"$PWD\out\said.txt`"" -PassThru -WindowStyle Hidden; $printed = 'C:\Users\Public\printed.pdf'; Add-PrinterPort $printed; Add-Printer 'Into a file' -DriverName 'Microsoft Print To PDF' -PortName $printed; (New-Object -ComObject WScript.Network).SetDefaultPrinter('Into a file'); Start-Sleep 2
+"$((Get-CimInstance Win32_Processor | Select-Object -First 1).Name) x $env:NUMBER_OF_PROCESSORS"
+# Seconds of the processor that each process has had so far, by what it is.
+function spent { $lines = @{}; Get-CimInstance Win32_Process -Filter "Name like 'hemo%' or Name = 'msedge.exe'" | ForEach-Object { $lines[[int]$_.ProcessId] = $_.CommandLine }; $o = @{}
+  foreach ($p in Get-Process hemo, msedge, spoolsv, printfilterpipelinesvc, splwow64, PrintIsolationHost, MsMpEng, dwm -ErrorAction SilentlyContinue) { $t = try { $p.TotalProcessorTime.TotalSeconds } catch { 0 }; $w = $lines[$p.Id]
+    $o["$($p.Name) $($p.Id)$(if ($w -and $p.Name -eq 'hemo') { ' ' + (($w -replace '^"[^"]*"|^\S+' -replace '\s+', ' ').Trim() -replace '^(.{40}).*', '$1') } elseif ($w) { ' ' + [regex]::Match($w, '--type=\S+( --utility-sub-type=\S+)?').Value })"] = $t }; $o }
+foreach ($x in 'old', 'next', 'edge') { if ($x -ne 'edge') { $zip = Get-ChildItem $x -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if (-not $zip) { continue }; mkdir "p-$x" -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C "p-$x"; "=== ${x}: $(& "p-$x\hemo.exe" --version)" } else { '=== Edge' }
+  foreach ($turn in 1, 2) { Remove-Item $printed -ErrorAction SilentlyContinue
+    if ($x -eq 'edge') { Start-Process msedge "--user-data-dir=$env:TEMP\edge-$turn --no-first-run --start-maximized http://127.0.0.1:8765/long.html" } else { Start-Process "p-$x\hemo.exe" 'http://127.0.0.1:8765/long.html' }; Start-Sleep 8; hands key ctrl+p wait 5000; [Hands]::Shot("$PWD\out\$x-$turn-1.png")
+    $before = spent; $c = [Diagnostics.Stopwatch]::StartNew(); hands key enter; $grew = New-Object Collections.Generic.List[string]; $last = -1; $gone = 0; $whole = 0
+    while ($c.Elapsed.TotalSeconds -lt 60) { $s = (Get-ChildItem "$env:SystemRoot\System32\spool\PRINTERS" -Filter *.SPL -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum; if (-not $s) { $s = 0 }
+      if ($s -ne $last) { $grew.Add("$([Math]::Round($c.Elapsed.TotalSeconds, 2)):$([Math]::Round($s / 1MB, 1))"); $last = $s }
+      try { $f = [IO.File]::Open($printed, 'Open', 'Read', 'None'); $n = $f.Length; $f.Close(); if ($n) { $whole = $c.Elapsed.TotalSeconds; break } } catch {}; Start-Sleep -Milliseconds 60 }
+    $after = spent; $b = if ($whole) { [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($printed)) } else { '' }
+    "  ${turn}: whole after $([Math]::Round($whole, 2)) s, $($b.Length) bytes, $([regex]::Matches($b, '/Type\s*/Page[^s]').Count) sheets"
+    '    computed for: ' + (($after.Keys | ForEach-Object { [pscustomobject]@{ n = $_; t = $after[$_] - $(if ($before.ContainsKey($_)) { $before[$_] } else { 0 }) } } | Where-Object { $_.t -ge 0.05 } | Sort-Object t -Descending | ForEach-Object { "$($_.n) $([Math]::Round($_.t, 2)) s" }) -join '; ')
+    "    megabytes waiting for the printer, by the time: $($grew -join ' ')"
+    [Hands]::Shot("$PWD\out\$x-$turn-2.png"); Get-Process hemo, Hemoglobin, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 } }
+Stop-Process $server -Force -ErrorAction SilentlyContinue; exit 0

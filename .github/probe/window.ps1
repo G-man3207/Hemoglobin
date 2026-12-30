@@ -5,18 +5,6 @@ mkdir out, site -Force | Out-Null
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms
 Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
 [Hands]::Sharp(); [Hands]::WholeWindows()
-Add-Type @"
-using System; using System.Runtime.InteropServices;
-public static class Glass {
-  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] public struct Mode {
-    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string name; public short version, driver, size, extra; public int fields, x, y, turned, fixedOut; public short color, duplex, yres, tt, collate;
-    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string form; public short logPixels; public int bits, width, height, flags, rate, a, b, c, d, e, f, g, h; }
-  [DllImport("user32", CharSet = CharSet.Unicode)] static extern bool EnumDisplaySettingsW(string device, int which, ref Mode m); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int ChangeDisplaySettingsW(ref Mode m, int how);
-  public static int Set(int w, int h) { var m = new Mode { size = (short)Marshal.SizeOf(typeof(Mode)) }; for (int i = 0; EnumDisplaySettingsW(null, i, ref m); i++) if (m.width == w && m.height == h) return ChangeDisplaySettingsW(ref m, 0); return -9; }
-}
-"@
-$magnified = 1.5; "the screen: $([Glass]::Set(1920, 1080)), at $($magnified * 100) %"; Start-Sleep 2; [Hands]::Scale(2); Start-Sleep 3
-function in_points { $r = [Hands]::Place(); [pscustomobject]@{ X = [int]($r.X / $magnified); Y = [int]($r.Y / $magnified); Width = [int]($r.Width / $magnified); Height = [int]($r.Height / $magnified); Right = [int]($r.Right / $magnified); Bottom = [int]($r.Bottom / $magnified) } }
 @'
 <!doctype html><html lang=en><title>Tasks</title><style>body { font: 16px system-ui; margin: 24px } p { margin: 6px 0 } .long { height: 3000px; background: linear-gradient(#fff, #9cf) }</style>
 <h1 id=lock onclick="this.requestPointerLock()">Tasks</h1><form onsubmit="event.preventDefault(); done.textContent = n.value; n.value = ''"><input id=n aria-label=New> <button>Add</button> <b id=done></b></form>
@@ -52,13 +40,9 @@ foreach ($i in 1..50) { try { $null = Invoke-WebRequest http://127.0.0.1:8765/ -
 $n = 0
 function shot($name) { $script:n++; [Hands]::Shot("$PWD\out\$('{0:00}' -f $script:n)-$name.png") }
 function title($what) { hands wait 400; "$what`: $([Hands]::Title() -replace ' \S+ Hemoglobin$')" }
-function place { $r = (in_points); "$($r.X) $($r.Y) $($r.Width) $($r.Height)" }
+function place { $r = [Hands]::Place(); "$($r.X) $($r.Y) $($r.Width) $($r.Height)" }
 # Places count from the upper left of the window in front.
-function hands {
-  $all = @($args | ForEach-Object { $_ }); $left = 0; $skip = 0
-  $out = foreach ($x in $all) { if ($skip) { $skip--; $x } elseif ($left -and "$x" -match '^-?[0-9.]+$') { $left--; [int]([double]$x * $magnified) } else { $left = switch -Exact ("$x") { 'click' { 2 } 'move' { 2 } 'down' { 2 } 'drag' { 2 } 'up' { 2 } 'right' { 2 } 'middle' { 2 } 'touch' { 2 } 'fingers' { $skip = 1; 8 } default { 0 } }; $x } }
-  [Hands]::Do(@($out))
-}
+function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }
 function part($name) { $script:is_on = -not $Only -or $Only -match $name; if ($script:is_on) { "--- $name" }; $script:is_on }
 # The first start has to look at all fonts, once from the disk and once from memory, and the last one knows them.
 $fonts = "$env:LOCALAPPDATA\Hemoglobin\Cache\fonts"
@@ -71,7 +55,7 @@ foreach ($start in 'first', 'again', 'last') {
     "The $start window came after $([int]((Get-Date) - $from).TotalMilliseconds) ms"
     foreach ($ms in 300, 700, 1500, 4000) { Start-Sleep -Milliseconds ([Math]::Max(1, $ms - ((Get-Date) - $from).TotalMilliseconds)); shot "$start-$ms" }
     "It took $([int]((Get-Process -Id $hemo.Id).CPU * 1000)) ms of the processor, and the list of fonts was there after $([int]((Get-Item $fonts).LastWriteTime - $from).TotalMilliseconds) ms"
-    if ($start -ne 'last') { $r = (in_points); hands click ($r.Width - 23) 18; "it ended: $($hemo.WaitForExit(5000)), status $($hemo.ExitCode)" }
+    if ($start -ne 'last') { $r = [Hands]::Place(); [Hands]::Do(@('click', ($r.Width - 23), 18)); "it ended: $($hemo.WaitForExit(5000)), status $($hemo.ExitCode)" }
 }
 "There are $((Get-ChildItem C:\Windows\Fonts -Include *.ttf, *.ttc, *.otf -Recurse).Count) fonts"
 "It is at $(place), and has $([Hands]::Things())"
@@ -103,8 +87,8 @@ if (part Files) {
     'one' | Set-Content out\one.txt -Encoding ascii; 'two' | Set-Content 'out\two words.txt' -Encoding ascii
     hands click $at.pick wait 2000; shot 'file-dialog'; hands type "$PWD\out\one.txt" key enter wait 1000; title 'a file'
     hands click $at.pick wait 2000 type "`"$PWD\out\one.txt`" `"$PWD\out\two words.txt`"" key enter wait 1000; title 'two files'
-    [Hands]::Drop(@("$PWD\out\one.txt", "$PWD\out\two words.txt"), $null, 600, 750); Start-Sleep 1; title 'dropped files'; shot 'after-drop'
-    [Hands]::Drop($null, 'some text', 600, 750); Start-Sleep 1; title 'a dropped text'
+    [Hands]::Drop(@("$PWD\out\one.txt", "$PWD\out\two words.txt"), $null, 400, 500); Start-Sleep 1; title 'dropped files'; shot 'after-drop'
+    [Hands]::Drop($null, 'some text', 400, 500); Start-Sleep 1; title 'a dropped text'
 }
 if (part Mouse) {
     hands move 500 500 wheel 0 -120 wait 600; title 'a notch'; hands wheel 0 360 wait 600; title 'and back'
@@ -123,11 +107,11 @@ if (part Restore) {
     hands down 500 18 drag 500 -20 up 500 -42 wait 500
     foreach ($before in 'nothing', 'f11', 'double', 'win+left') {
         switch ($before) { 'f11' { hands key f11 wait 1000 key f11 wait 1000 } 'double' { hands click 600 18 2 wait 800 click 600 18 2 wait 800 } 'win+left' { hands key win+left wait 1500 key escape wait 500 } }
-        $r = (in_points); hands click ($r.Width - 115) 18 wait 1000; $away = [Hands]::State(); [Hands]::Restore(); hands wait 1000; "after $before`: $([Hands]::State())  ($away)"
+        $r = [Hands]::Place(); hands click ($r.Width - 115) 18 wait 1000; $away = [Hands]::State(); [Hands]::Restore(); hands wait 1000; "after $before`: $([Hands]::State())  ($away)"
     }
     shot restored; hands down 300 18 drag 400 70 drag 600 80 up 600 80 wait 800; "pulled off the edge: $(place)"
     # The parts after this one click on things at its left.
-    $r = (in_points); hands down 500 18 drag (550 - $r.X) (85 - $r.Y) up 0 0 wait 500; "and back: $(place)"
+    $r = [Hands]::Place(); hands down 500 18 drag (550 - $r.X) (85 - $r.Y) up 0 0 wait 500; "and back: $(place)"
 }
 if (part Keyboards) {
     # The keys by their places: german = q+AltGr, ' then e, y, sz; french = the row of digits; us-international = ' then e, ' then space
@@ -188,14 +172,14 @@ if (part Window) {
     hands down 500 18 drag 460 -2 up 460 -2 wait 500; "moved by -40, -20 from $was`: $(place)"
     hands click 600 18 2 wait 800; "double click on the bar: $(place)"; shot large; title large; hands click 600 18 2 wait 800; "and once more: $(place)"
     # What one pulls at lies around what one sees.
-    $r = (in_points); $x, $y = ($r.Width + 2), ($r.Height + 2); hands down $x $y
+    $r = [Hands]::Place(); $x, $y = ($r.Width + 2), ($r.Height + 2); hands down $x $y
     foreach ($by in 40, 80, 120, 60, 100) { hands drag ($x - $by) ($y - $by); shot "pulled-by-$by" }
     hands up ($x - 100) ($y - 100) wait 600; "smaller: $(place)"; title resized; shot smaller
     hands key f11 wait 1200; shot full; title 'full screen'; place; hands key f11 wait 1200; title 'no longer'; place
-    $r = (in_points); hands move ($r.Width - 69) 18 wait 1500; shot 'over-large-button'; hands click ($r.Width - 69) 18 wait 800; "by the button: $(place)"; $r = (in_points); hands click ($r.Width - 69) 18 wait 800; "and back: $(place)"
+    $r = [Hands]::Place(); hands move ($r.Width - 69) 18 wait 1500; shot 'over-large-button'; hands click ($r.Width - 69) 18 wait 800; "by the button: $(place)"; $r = [Hands]::Place(); hands click ($r.Width - 69) 18 wait 800; "and back: $(place)"
     hands key alt+space wait 600; shot 'system-menu'; hands key escape right 500 18 wait 600; shot 'menu-of-bar'; hands key escape
     hands key win+left wait 1200; "Win+Left: $(place)"; shot left-half; hands key win+up wait 800 key win+down wait 800; "and Win+Up, Win+Down: $(place)"
-    $r = (in_points); hands click ($r.Width - 115) 18 wait 1000; "put away: $([Hands]::IsIconic()) $([Hands]::State())"; [Hands]::Restore(); foreach ($ms in 50, 200, 1000) { Start-Sleep -Milliseconds $ms; "back after $ms ms: $([Hands]::State())" }; title 'back again'
+    $r = [Hands]::Place(); hands click ($r.Width - 115) 18 wait 1000; "put away: $([Hands]::IsIconic()) $([Hands]::State())"; [Hands]::Restore(); foreach ($ms in 50, 200, 1000) { Start-Sleep -Milliseconds $ms; "back after $ms ms: $([Hands]::State())" }; title 'back again'
 }
 if (part Looks) {
     $themes = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
@@ -219,7 +203,7 @@ if ([Environment]::OSVersion.Version.Build -lt 26100 -and (part Japanese)) {
 if (part End) {
     Get-CimInstance Win32_Process -Filter "Name='hemo.exe'" | Format-Table ProcessId, ParentProcessId, @{n='private MB';e={[int]($_.PrivatePageCount/1MB)}}, @{n='working MB';e={[int]($_.WorkingSetSize/1MB)}}, @{n='ms';e={($_.KernelModeTime + $_.UserModeTime)/1e4}}, CommandLine | Out-String -Width 200
     "It has $([Hands]::Things())"
-    $r = (in_points); hands click ($r.Width - 23) 18
+    $r = [Hands]::Place(); hands click ($r.Width - 23) 18
     if ($hemo.WaitForExit(5000)) { "ended by its button with status $($hemo.ExitCode)" } else { 'still there after its button'; shot 'still-there' }
     Start-Sleep 1; "so many are left: $((Get-Process hemo -ErrorAction SilentlyContinue | Measure-Object).Count)"
 }

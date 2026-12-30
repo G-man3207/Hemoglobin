@@ -347,22 +347,40 @@ fn Hand.try_route_again(mut h: Hand, why: std.sys.IoKind) -> bool {
     std.mem.replace(mut h.spare_dial, false) && why is .Other { code } && (code == std.os.EHOSTUNREACH || code == std.os.ENETUNREACH)
 }
 
+/// Starts to connect. Where nobody listens Windows knocks for two seconds before it says so. `is_quick`: one no is enough.
+priv fn knock(to: std.sys.SocketAddr, is_quick: bool) -> std.os.TcpConnectStart from {} needs { Outside } fails { std.sys.IoError } {
+    if !is_quick { return std.sys.Net.connect_start(to)? }
+    let fd = std.sys.Net.socket(to.family(), .Stream)?
+    let made = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        hemo.knock_once(fd.borrow())
+        std.sys.Net.connect_fd(fd, to)?
+    }
+    if made is .Err(e) && e.kind != .WouldBlock {
+        std.sys.Net.close(move fd) ?? ()
+        fail e.clone()
+    }
+    .InProgress { fd: move fd }
+}
+
 /// Connects to whichever of these addresses answers first, and says which one that was. Each has a head start over the
 /// next: some lead nowhere, and only their silence tells. This is what RFC 8305 asks for.
 fn Net.race(n: Net, mut h: Hand, addresses: Vec<std.sys.SocketAddr>, until: u64) -> (std.os.Fd, u64) from {}
     needs { Outside } fails { Error } {
     let open: Vec<(u64, std.os.Fd)> = []
-    let (next, start, end) = (0u64, 0u64, addresses.len())
+    // Which address, and whether it is quick. `localhost` is two of them, and most servers there listen on one alone.
+    let turns: Vec<(u64, bool)> = [(i, std.os.windows() && space_of(addresses[i].ip().text()) is .Local) for i in 0..addresses.len()]
+    let (next, start) = (0u64, 0u64)
     let trouble = std.sys.IoKind.TimedOut
     let done: Result<u64, Error> = try {
         loop {
             let now = std.sys.Clock.now()
             if now >= until { fail Error.Failed("it doesn't answer") }
-            if next < end && (open.is_empty() || now >= start) {
+            if next < turns.len() && (open.is_empty() || now >= start) {
                 let i = next
                 next += 1
                 start = now + HEAD_START
-                match try std.sys.Net.connect_start(addresses[i]) {
+                match try knock(addresses[turns[i].0], turns[i].1) {
                     .Ok(.Connected { fd }) => {
                         open.push((i, move fd))
                         break i
@@ -371,7 +389,10 @@ fn Net.race(n: Net, mut h: Hand, addresses: Vec<std.sys.SocketAddr>, until: u64)
                         if (try std.sys.Poll.register_fd(mut h.poll, fd.borrow(), std.sys.Token { raw: RACERS + i }, std.sys.Interest.of(.Writable))).is_err() { h.poll_failed = true }
                         open.push((i, move fd))
                     }
-                    .Err(e) => trouble = e.kind
+                    .Err(e) => {
+                        trouble = e.kind
+                        if turns[i].1 { turns.push((turns[i].0, false)) }
+                    }
                 }
                 continue
             }
@@ -379,12 +400,11 @@ fn Net.race(n: Net, mut h: Hand, addresses: Vec<std.sys.SocketAddr>, until: u64)
                 if !h.try_route_again(trouble) { fail Error.Failed(lower_first(trouble.message())) }
                 h.check(n)?
                 // Only the first address again, and still within the original deadline.
-                end = 1
-                next = 0
+                turns.push((0, false))
                 continue
             }
             h.check(n)?
-            let late = h.next_look(n, now, if next < end { std.num.min(until, start) } else { until })?
+            let late = h.next_look(n, now, if next < turns.len() { std.num.min(until, start) } else { until })?
             let count = std.sys.Poll.wait(mut h.poll, mut h.events, .Some(late - now)) catch { e => { h.poll_failed = true; fail io_error(e) } }
             let first: Option<u64> = .None
             for k in 0..count {
@@ -392,8 +412,10 @@ fn Net.race(n: Net, mut h: Hand, addresses: Vec<std.sys.SocketAddr>, until: u64)
                 if (try std.sys.Net.connect_finish(open[at].1)) is .Err(e) {
                     trouble = e.kind
                     start = 0
-                    let (_, fd) = open.swap_remove(at) ?? continue
+                    let (i, fd) = open.swap_remove(at) ?? continue
                     h.let_go(move fd)
+                    // A busy server on Windows says no as well. So it gets a patient turn behind the others.
+                    if turns[i].1 { turns.push((turns[i].0, false)) }
                 } else if first.is_none() {
                     first = .Some(open[at].0)
                 }
@@ -409,7 +431,7 @@ fn Net.race(n: Net, mut h: Hand, addresses: Vec<std.sys.SocketAddr>, until: u64)
             h.spare_dial = false
             h.unwatch(fd.borrow())
             watch_over(fd)
-            (fd, i)
+            (fd, turns[i].0)
         }
         .None => {
             let _ = done?

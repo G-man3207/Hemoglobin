@@ -10,7 +10,6 @@ is in it is the runtime of the AppImage project; it is downloaded, and only take
 """
 import argparse
 import base64
-import contextlib
 import hashlib
 import lzma
 import os
@@ -91,34 +90,19 @@ def built(folder, cpu=CPU):
     hemo = folder / ('hemo.exe' if WINDOWS else 'hemo')
     clang = clang_for_windows(folder) if WINDOWS else clang_for_all(folder)
     for_arm = ['--target', 'aarch64-pc-windows-msvc'] if WINDOWS and cpu == 'aarch64' else []
-    with scripts_compiled(HERE):
-        build = subprocess.Popen(['blood', 'build', 'hemo.main', *for_arm, '--lto', 'thin', *trained(folder, cpu), '-o', hemo], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=HERE, env={**os.environ, 'BLOOD_CC': str(clang)})
-        said = b''
-        for line in build.stdout:
-            sys.stdout.buffer.write(line)
-            sys.stdout.flush()
-            said += line
-        if build.wait():
-            sys.exit(build.returncode)
+    build = subprocess.Popen(['blood', 'build', 'hemo.main', *for_arm, '--lto', 'thin', *trained(folder, cpu), '-o', hemo], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=HERE, env={**os.environ, 'BLOOD_CC': str(clang)})
+    said = b''
+    for line in build.stdout:
+        sys.stdout.buffer.write(line)
+        sys.stdout.flush()
+        said += line
+    if build.wait():
+        sys.exit(build.returncode)
     # A function that changed since the profile was made is built as if there were none. Nothing breaks by that, so somebody has to be told.
     lost = max(map(int, re.findall(rb'stale fn.*?up to (\d+) count', said)), default=0)
     if lost > 300_000_000:
         print(f'::warning::This build is slower than it could be: what changed since the profile was made ran {lost:,} times in it. Run tools/train.py again', flush=True)
     return hemo
-
-
-@contextlib.contextmanager
-def scripts_compiled(source):
-    """Has the program bring its built-in scripts compiled, so that no page has to do that. There are none in the source: whoever works on how scripts are read would wait for them each time."""
-    ready = source / 'engine/js/ready.blood'
-    before, made = ready.read_bytes(), subprocess.run(['blood', 'run', 'hemo.ready.main'], check=True, stdout=subprocess.PIPE, cwd=source).stdout
-    if made.count(b'\n    ("') < 100:
-        sys.exit('hemo.ready.main says too few scripts')
-    ready.write_bytes(made)
-    try:
-        yield
-    finally:
-        ready.write_bytes(before)
 
 
 def clang_for_all(folder):
@@ -413,5 +397,4 @@ def main():
         print(f'{file}: {file.stat().st_size / 1e6:.1f} MB')
 
 
-if __name__ == '__main__':
-    main()
+main()

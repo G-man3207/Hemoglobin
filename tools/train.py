@@ -21,8 +21,6 @@ import sys
 import tempfile
 import time
 
-import pack
-
 HERE = pathlib.Path(__file__).resolve().parent.parent
 # A page that is locked in can't write down what it counted, nor one that is stopped before its end, nor a browser that leaves at once. So these
 # builds, in a copy of the source that goes away again, do none of that, and a page ends because its socket is closed. Nothing in the program itself
@@ -62,8 +60,7 @@ def main():
             if text.count(old) != 1:
                 sys.exit(f'{name} no longer has {old.strip()} once: change tools/train.py as well')
             (source / name).write_text(text.replace(old, new))
-        with pack.scripts_compiled(source):
-            subprocess.run(['blood', 'build', 'hemo.main', '--lto', 'thin', '--pgo', f'generate={counts}', '-o', hemo], check=True, cwd=source)
+        subprocess.run(['blood', 'build', 'hemo.main', '--lto', 'thin', '--pgo', f'generate={counts}', '-o', hemo], check=True, cwd=source)
         names = in_window(hemo, counts, merge) if platform.system() == 'Linux' else []
 
         def train(url, *then, seconds):

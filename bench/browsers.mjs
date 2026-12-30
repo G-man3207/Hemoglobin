@@ -32,7 +32,7 @@ async function read(tab, address) {
     return tab.evaluate(() => [document.title, document.links.length, document.body.innerText.length])
 }
 
-/** The memory of a process and of all that it started, in MB. What several share counts once. */
+/** The memory of a process and of all that it started, in MiB. What several share counts once. */
 function memory(of) {
     const children = new Map
     for (const pid of readdirSync('/proc').filter(name => /^\d+$/.test(name))) {
@@ -100,7 +100,7 @@ for (const [name, program] of browsers.map(b => b.split('='))) {
     names.push(`${name} (${await browser.version()})`)
     await browser.close()
     texts.push(all)
-    rows.push([`${size(program).toFixed(0)} MB`, `${median(starts).toFixed(0)} ms`, `${alone.toFixed(0)} MB`, `${(took / 1000).toFixed(1)} s`, `${most.toFixed(0)} MB`, (await speed(program)).toFixed(1)])
+    rows.push([`${size(program).toFixed(0)} MB`, `${median(starts).toFixed(0)} ms`, `${alone.toFixed(0)} MiB`, `${(took / 1000).toFixed(1)} s`, `${most.toFixed(0)} MiB`, (await speed(program)).toFixed(1)])
 }
 server.close()
 console.log(`${cpus()[0].model}, ${cpus().length} cores\n\n| | ${names.join(' | ')} |\n|---|${names.map(() => '---:|').join('')}`)

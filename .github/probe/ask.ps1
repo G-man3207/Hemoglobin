@@ -1,20 +1,20 @@
-# How long after a key, a click or a turn of the wheel does one see what came of it? The old build (old/), the new one (next/) and Edge, on screens that pretend (Windows 2022), quiet and while another program spins on twice as many threads as there are processors. ONLY='x 1920x1080@60,1920x1080@144'.
-$env:ONLY = 'x 1920x1080@144'
+# When the compositor of Windows reads a window that is drawn with BitBlt: tears.c, on the screens of $env:ONLY ('x 1920x1080,1280x720@144'; those with @ pretend, and only Windows 2022 can do that). ONLY='beside 1280x720@144': on such a screen beside GitHub's own, which stays the first. ONLY='twins 60+144,144+60': two that pretend, the first and the second, and first by which clock a window hears of the beats on each (two.c); 'twins-row ...': the second screen again, but by the beats that the compositor names.
+$env:ONLY = 'x 1920x1080@60,1920x1080@144,1920x1080@280'
 $s = Get-Content .github\probe\roll.ps1 -Raw; Invoke-Expression $s.Substring(0, $s.IndexOf('foreach ($size in $sizes) {'))
 $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
-cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && cl /nologo /O2 .\.github\probe\felt.c /Fefelt.exe" | Select-String 'error|warning'
-Add-Type -OutputType ConsoleApplication -OutputAssembly "$PWD\spin.exe" 'using System.Threading; public static class P { static double x; public static void Main(string[] a) { for (int i = 0; i < int.Parse(a[0]); i++) new Thread(() => { double y = 1; while (true) { for (int k = 0; k < 1000000; k++) y = y * 1.0000001 + 0.5; x = y; } }).Start(); } }'
-$log = "$PWD\out\felt.txt"; '' | Set-Content $log; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2; (Get-Process -Id $PID).PriorityClass = 'High'
-$whats = @(@('key', 40, 100, 160), @('click', 40, 700, 160), @('wheel', 20, 500, 600)); if ($env:ONLY -match 'justwheel') { $whats = @(, @('wheel', 60, 500, 600)) }
-foreach ($size in $sizes) {
-  $part, $rate = $size -split '@'; $wide, $high = $part -split 'x' | ForEach-Object { [int]$_ }; if ($rate -and -not $has_one) { $has_one = $true; pretended }; "=== $size`: $(suit $wide $high $rate), now $([Roll]::Devices())"; Start-Sleep 3
-  foreach ($x in $(if ($env:ONLY -match 'justwheel') { 'one', 'two', 'two', 'one' } else { 'one', 'two', 'Edge' })) { $page = 'http://127.0.0.1:8765/felt.html'
-    if ($x -eq 'Edge') { Start-Process 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' "--user-data-dir=$env:TEMP\felt-edge", '--no-first-run', '--no-default-browser-check', '--start-maximized', $page; Start-Sleep 9; $w = [Roll]::Find('Chrome_WidgetWin_1') }
-    else { if (-not (Test-Path ".\$x\hemo.exe")) { continue }; $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\felt-$(Get-Random)"; mkdir $env:LOCALAPPDATA | Out-Null; Start-Process ".\$x\hemo.exe" $page; $env:LOCALAPPDATA = $was; Start-Sleep 6; [Hands]::Restore(); $w = [Roll]::Find('Hemoglobin') }
-    $null = [Roll]::ShowWindow($w, 3); Start-Sleep 2; [Hands]::Shot("$PWD\out\$x-$($size -replace '\W', '-').png")
-    foreach ($load in $(if ($env:ONLY -match 'justwheel') { , 0 } else { 0, 2 })) { $spin = if ($load) { Start-Process .\spin.exe "$($load * [Environment]::ProcessorCount)" -PassThru -WindowStyle Hidden }; Start-Sleep 1
-      foreach ($what in $whats) { "$x, $(if ($load) { 'full load' } else { 'quiet' }), $(& .\felt.exe @what)" }
-      if ($spin) { Stop-Process $spin -Force } }
-    [Hands]::Shot("$PWD\out\$x-$($size -replace '\W', '-')-end.png"); Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 }
+cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && cl /nologo /O2 .\.github\probe\tears.c /Fetears.exe" | Select-String 'error|warning'
+if ($url -eq 'beside') { Invoke-Expression "function pretended { $(${function:pretended}.ToString() -replace '; Start-Sleep 3; "  alone: .*', '') }" }
+$rows = if ($url -eq 'twins-row') { $url = 'twins'; 'row' }
+if ($url -eq 'twins') {
+  cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && cl /nologo /O2 .\.github\probe\two.c /Fetwo.exe" | Select-String 'error|warning'
+  Invoke-Expression "function pretended { $(${function:pretended}.ToString() -replace 'Set-Content C:', '$xml = $xml -replace ''<count>1</count>'', ''<count>2</count>''; Set-Content C:') }"; pretended; "now $([Roll]::Devices())"
+  $both = @([regex]::Matches([Roll]::Devices(), '\\\\\.\\DISPLAY\d+(?= Virtual)') | ForEach-Object Value); "two: $($both -join ', ')"
+  foreach ($pair in $sizes) { $a, $b = $pair -split '\+'; "=== the first with $a, the second with $b`: $([Roll]::Put($both[0], 0, 0, 1280, 720, [int]$a, $true)), $([Roll]::Put($both[1], 1280, 0, 1280, 720, [int]$b, $false)), now $([Roll]::Devices())"; Start-Sleep 4; if (-not $rows) { .\two.exe }; .\tears.exe 1240 640 1 1280 $rows }
+  exit 0
 }
-Stop-Process $server -Force; exit 0
+foreach ($size in $sizes) {
+  $part, $rate = $size -split '@'; $wide, $high = $part -split 'x' | ForEach-Object { [int]$_ }; if ($rate -and -not $has_one) { $has_one = $true; pretended }
+  if ($url -eq 'beside') { "=== beside the first, $size`: $([Roll]::Put([Roll]::Named('Virtual'), 1024, 0, $wide, $high, [int]$rate, $false)), now $([Roll]::Devices())"; Start-Sleep 3; .\tears.exe ($wide - 40) ($high - 80) 1 1024; continue }
+  "=== $size`: $(suit $wide $high $rate), now $([Roll]::Devices())"; Start-Sleep 3; .\tears.exe ($wide - 40) ($high - 80)
+}
+exit 0

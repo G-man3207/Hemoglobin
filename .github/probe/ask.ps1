@@ -1,27 +1,29 @@
-# An ASP.NET project as its developer has it: `dotnet new web`, `dotnet dev-certs https --trust` (Yes in the question of Windows), `dotnet run`. Does https://localhost:5001 open, in ours and in Edge, and may a page of http://localhost:5000 fetch from it?
-$ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null; $ProgressPreference = 'SilentlyContinue'; $env:DOTNET_CLI_TELEMETRY_OPTOUT = 1; $env:DOTNET_NOLOGO = 1
-Add-Type -AssemblyName System.Drawing, System.Windows.Forms, UIAutomationClient, UIAutomationTypes; Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms; [Hands]::Sharp(); $n = 0; function shot($what) { $script:n++; [Hands]::Shot("$PWD\out\$('{0:00}' -f $script:n)-$what.png") }
-Add-Type 'using System; using System.Text; using System.Runtime.InteropServices; public static class T { [DllImport("user32")] static extern bool SetCursorPos(int x, int y); [DllImport("user32")] static extern void mouse_event(uint f, int x, int y, uint d, UIntPtr e); public static void Tap(int x, int y) { SetCursorPos(x, y); System.Threading.Thread.Sleep(100); mouse_event(2, 0, 0, 0, UIntPtr.Zero); System.Threading.Thread.Sleep(50); mouse_event(4, 0, 0, 0, UIntPtr.Zero); System.Threading.Thread.Sleep(300); } delegate bool E(IntPtr w, IntPtr a); [DllImport("user32")] static extern bool EnumWindows(E f, IntPtr a); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr w, StringBuilder s, int n); [DllImport("user32")] static extern bool IsWindowVisible(IntPtr w); public static string All() { string r = ""; EnumWindows((w, a) => { var t = new StringBuilder(300); GetWindowTextW(w, t, 300); if (IsWindowVisible(w) && t.Length > 0) r += t + " | "; return true; }, IntPtr.Zero); return r; } }'
-"$((Get-CimInstance Win32_OperatingSystem).Caption), dotnet $(dotnet --version)"
-$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; .\hemo.exe --version
-dotnet new web -o app --no-restore 2>&1 | Select-Object -First 2
-@'
-var builder = WebApplication.CreateBuilder(args); builder.Services.AddCors(); var app = builder.Build(); app.UseCors(x => x.AllowAnyOrigin());
-app.MapGet("/", (HttpContext c) => Results.Content($"<!doctype html><title>{c.Request.Scheme} opens</title><p id=o>nothing yet<script>fetch('https://localhost:5001/api').then(r => r.text()).then(t => o.textContent = document.title = 'fetched ' + t, e => o.textContent = document.title = 'NOT fetched: ' + e)</script>", "text/html"));
-app.MapGet("/api", () => "by https"); app.Run();
-'@ | Set-Content app\Program.cs
-dotnet dev-certs https --clean 2>&1 | Out-Null
-"--- before anybody trusts it"; dotnet dev-certs https 2>&1 | Select-Object -Last 1
-$mine = Get-ChildItem Cert:\CurrentUser\My | Where-Object { "$($_.Subject)" -eq 'CN=localhost' } | Select-Object -First 1; "the certificate: $([Convert]::ToBase64String($mine.RawData))"
-"--- dotnet dev-certs https --trust"; $job = Start-Process dotnet 'dev-certs https --trust' -PassThru -NoNewWindow -RedirectStandardOutput out\trust.txt
-$A = [System.Windows.Automation.AutomationElement]; foreach ($i in 1..40) { Start-Sleep -Milliseconds 500; $w = $A::RootElement.FindAll('Children', [System.Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.Name -match 'Security Warning' } | Select-Object -First 1; if ($w) { shot 'question'; $b = $w.FindFirst('Descendants', (New-Object System.Windows.Automation.PropertyCondition $A::NameProperty, 'Yes')); if ($b) { $r = $b.Current.BoundingRectangle; [T]::Tap([int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2)); "  somebody said Yes to: $($w.Current.Name), at $r"; break } }; if ($job.HasExited) { break } }
-$null = $job.WaitForExit(20000); Get-Content out\trust.txt | Select-Object -Last 2
-$all = @(Get-ChildItem Cert:\CurrentUser\Root, Cert:\LocalMachine\Root | Where-Object { $_.Subject -match 'localhost' }); "in the list of roots: $($all.Count): $(($all | ForEach-Object { $c = $_; "$($c.Subject), $($c.PSParentPath -replace '.*::'), CA $(($c.Extensions | Where-Object { $_.Oid.Value -eq '2.5.29.19' }).CertificateAuthority), names $(($c.DnsNameList | ForEach-Object Unicode) -join ' ')" }) -join '; ')"
-if (-not $all) { "  nobody asked; put there by certutil"; $c = Get-ChildItem Cert:\CurrentUser\My | Where-Object Subject -eq 'CN=localhost' | Select-Object -First 1; [IO.File]::WriteAllBytes("$PWD\out\dev.cer", $c.RawData); certutil -addstore -f Root out\dev.cer | Select-Object -Last 1 }
-$server = Start-Process dotnet 'run --project app --urls "https://localhost:5001;http://localhost:5000"' -PassThru -WindowStyle Hidden -RedirectStandardOutput out\server.txt; foreach ($i in 1..60) { Start-Sleep 1; if ((Get-Content out\server.txt -ErrorAction SilentlyContinue) -match 'started') { break } }; Get-Content out\server.txt | Select-String 'listening'
-"--- Windows' own curl: $(curl.exe -s -m 10 -w ' %{http_code} %{errormsg}' https://localhost:5001/api)"
-"--- ours, an agent"; foreach ($u in 'https://localhost:5001/api', 'http://localhost:5000/') { "  $u -> $(((.\hemo.exe open $u 2>&1 | Out-String).Trim() -replace '\s*\r?\n\s*', ' | '))"; Start-Sleep 1; "     then: $((.\hemo.exe eval document.title 2>&1 | Out-String).Trim())" }
-"--- ours, a window"; Start-Process .\hemo.exe 'https://localhost:5001/'; Start-Sleep 7; "  $([Hands]::Title())"; shot 'ours'
-Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force
-"--- Edge"; Start-Process "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe" "--user-data-dir=$env:TEMP\dn-edge", '--no-first-run', '--no-default-browser-check', 'https://localhost:5001/'; Start-Sleep 10; "  $([T]::All() -split ' \| ' | Where-Object { $_ -match 'Edge' })"; shot 'edge'
-Get-Process msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Get-Process app, dotnet -ErrorAction SilentlyContinue | Stop-Process -Force; exit 0
+# OUR OWN PARTS OF THE WINDOW AT 100, 125 AND 150 %, old/ beside next/, each in a new profile: the empty tab, the menu, all bookmarks, the history, downloads, the bar of bookmarks, tabs at the side, find, the box of a bookmark, about this site, and the settings from top to bottom. Only our window is photographed: out/PERCENT-old/NN-name.png and out/PERCENT-next/NN-name.png, for `python3 -I window-diff.py out/125-old out/125-next sheet.png`.
+$ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null; $ProgressPreference = 'SilentlyContinue'; Add-Type -AssemblyName System.Drawing, System.Windows.Forms; Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms; [Hands]::Sharp()
+Add-Type @"
+using System; using System.Runtime.InteropServices;
+public static class Glass {
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] public struct Mode {
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string name; public short version, driver, size, extra; public int fields, x, y, turned, fixedOut; public short color, duplex, yres, tt, collate;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string form; public short logPixels; public int bits, width, height, flags, rate, a, b, c, d, e, f, g, h; }
+  [DllImport("user32", CharSet = CharSet.Unicode)] static extern bool EnumDisplaySettingsW(string device, int which, ref Mode m); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int ChangeDisplaySettingsW(ref Mode m, int how);
+  public static int Set(int w, int h) { var m = new Mode { size = (short)Marshal.SizeOf(typeof(Mode)) }; for (int i = 0; EnumDisplaySettingsW(null, i, ref m); i++) if (m.width == w && m.height == h) return ChangeDisplaySettingsW(ref m, 0); return -9; }
+}
+"@
+function hands { try { [Hands]::Do(@($args | ForEach-Object { $_ })) } catch { "    ($($_.Exception.InnerException.Message): $args)" } }
+$server = Start-Process python ".github\probe\day.py `"$PWD\out\said.txt`"" -PassThru -WindowStyle Hidden; Start-Sleep 2; $at = 'http://127.0.0.1:8765'
+"$((Get-CimInstance Win32_OperatingSystem).Caption), the screen: $([Glass]::Set(1920, 1080))"; Start-Sleep 2; $real = $env:LOCALAPPDATA
+foreach ($percent in 100, 125, 150) { [Hands]::Scale((100, 125, 150).IndexOf($percent)); Start-Sleep 3
+  foreach ($x in 'old', 'next') { $zip = Get-ChildItem $x -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if (-not $zip) { continue }; if (-not (Test-Path "p-$x")) { mkdir "p-$x" | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C "p-$x" }
+    $to = "$PWD\out\$percent-$x"; mkdir $to -Force | Out-Null; $env:LOCALAPPDATA = "$PWD\d-$percent-$x"; mkdir $env:LOCALAPPDATA -Force | Out-Null; $script:n = 0
+    function shot($name) { $script:n++; $r = [Hands]::Place(); if ($r.Width -lt 9) { "    ($($name): no window)"; return }; $b = New-Object Drawing.Bitmap $r.Width, $r.Height; $g = [Drawing.Graphics]::FromImage($b); $g.CopyFromScreen($r.X, $r.Y, 0, 0, $b.Size); $b.Save(('{0}\{1:00}-{2}.png' -f $to, $script:n, $name)); $g.Dispose(); $b.Dispose() }
+    function away { [System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point 1910, 1070 }
+    Start-Process "p-$x\hemo.exe" "$at/a.html"; Start-Sleep 6; [Hands]::Restore(); away; $r = [Hands]::Place(); "$percent %, ${x}: $(& "p-$x\hemo.exe" --version), the window $($r.X),$($r.Y) $($r.Width)x$($r.Height)"; shot 'page'
+    hands key ctrl+d wait 1200; shot 'bookmark'; hands key enter wait 900 key ctrl+l wait 300 text "$at/b.html" key enter wait 1500 key ctrl+d wait 900 key enter wait 900 key ctrl+shift+b wait 900; shot 'bar'; hands key ctrl+f wait 500 type 'other' wait 900; shot 'find'; hands key escape wait 400
+    hands key ctrl+t wait 1500; shot 'empty'; hands type 'pag' wait 900; shot 'typed'; hands key escape wait 300 key escape wait 300 key ctrl+w wait 700
+    hands key alt+f wait 900; shot 'menu'; hands key escape wait 400 key ctrl+j wait 900; shot 'downloads'; hands key escape wait 400
+    hands key ctrl+shift+o wait 1500; shot 'bookmarks'; hands key escape wait 700 key ctrl+h wait 1500; shot 'history'; hands key escape wait 700 key ctrl+shift+delete wait 1500; shot 'clear'; hands key escape wait 400
+    hands key ctrl+shift+s wait 1500; shot 'side'; hands key ctrl+shift+s wait 1200
+    hands key 'ctrl+#BC' wait 1800; shot 'settings'; foreach ($i in 1..3) { hands key pagedown wait 700; shot "settings-$i" }
+    "  $($script:n) pictures, $((Get-Process hemo -ErrorAction SilentlyContinue).Count) processes, in front $([Hands]::Title())"; Get-Process hemo, Hemoglobin -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 } }
+[Hands]::Scale(0); Stop-Process $server -Force -ErrorAction SilentlyContinue; exit 0

@@ -1,5 +1,5 @@
 # Speedometer 3.1 IN A WINDOW of 1920x1080, where pages are painted (probe-pair does it without one): the build of old/ and that of next/ in turns, and Edge once. The benchmark comes from its own repository and is served from here, with one script more that says the score.
-$env:ONLY = 'rounds=4 iterations=5'
+$env:ONLY = 'rounds=4 iterations=6'
 # ONLY='rounds=4 iterations=5'
 mkdir out -Force | Out-Null
 Add-Type @"

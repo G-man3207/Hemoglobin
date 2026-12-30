@@ -23,6 +23,8 @@ The same at a terminal, and with the tools of `hemo mcp`:
 - `= sent:` and `= copied:` say what went to the server and to the clipboard, `= meanwhile: Loading…` what showed only until the page had an answer. An address is told unless it is the one that you opened, and the focus when it isn't where the command was.
 - `!` stands before errors in the console, failed requests with what the server said, those that got no answer yet, a lost focus, a page that scrolls sideways, dialogs and crashes.
 - What looks like the row of a table is told as one: `row: Tea | 2 € | button "Pay" e7`. So are short items of lists, and boxes of one kind: `item: Tea | 4.5 of 5`.
+- Where several rows end in the same field, its name may stand once above them: `rows with textbox "Count" (required):`, then `Tea | e7 = "3"`, `Milk | e8 = "4"` and so on.
+- In a series of steps, `= As asked.` means the field you named by number changed just as you asked. Over MCP several of these count as one line: `= 3 steps as asked.` Other changes, such as a new total, are told instead.
 - Of a page that you saw before only what is different is told, with `= As before in tab 2 at /list?page=1` if it was like that elsewhere. `snapshot` shows the page again. Long lists are shortened, and logs to the last 20 entries. `snapshot '[role=log]'` asks for the whole log. Very long answers still have a limit.
 - An empty page gets up to 5 s more if something is still on its way. Where scripts only draw, as in a game, it says `canvas`: take a `screenshot`.
 

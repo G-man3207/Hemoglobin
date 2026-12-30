@@ -3,7 +3,7 @@
 Both run on any Linux with glibc 2.34, from 2021, or later, and are for the processor that this runs on: x86-64 or arm64. On a Mac it makes
 Hemoglobin.app in a zip, for that version of macOS and later, and on Windows a zip with hemo.exe, for x86-64 or with --arm for ARM.
 
-    tools/pack.py [FOLDER] [--arm]
+    tools/pack.py [FOLDER] [--arm] [--without-profile]
 
 Needs blood, clang, and on Linux mksquashfs from the package squashfs-tools. The part of the AppImage that mounts the file and starts what
 is in it is the runtime of the AppImage project; it is downloaded, and only taken with the checksum below.
@@ -55,29 +55,33 @@ def runtime():
 
 
 def trained(folder, cpu):
-    """The options for a build with a profile. Without one the program does the same, only slower."""
+    """The options for a build with a profile."""
     # What runs all the time on Windows is what does so on Linux.
-    name = f'hemo-{"linux" if WINDOWS else platform.system()}-{cpu}.profdata.xz'.lower()
+    if not fetched(f'hemo-{"linux" if WINDOWS else platform.system()}-{cpu}.profdata.xz'.lower(), folder / 'profile'):
+        return []
     here = int(re.search(r'version (\d+)', subprocess.run(['clang', '--version'], check=True, capture_output=True, text=True).stdout)[1])
     if here < CLANG:
-        print(f'Building without a profile: that takes clang {CLANG}, and this is {here}')
-        return []
-    return ['--pgo', f'use={folder / "profile"}'] if fetched(name, folder / 'profile') else []
+        stop(f'the profile takes clang {CLANG} and this is {here}')
+    return ['--pgo', f'use={folder / "profile"}']
 
 
 def fetched(name, to):
-    """Puts there what tools/train.py made, if it can be had."""
-    if not PROFILES.get(name):
+    """Puts there what tools/train.py made, unless somebody asked for a build without that."""
+    if not PROFILES:
         return False
     try:
         data = urllib.request.urlopen(PROFILE + name).read()
     except OSError as error:
-        print(f'Building without {PROFILE}{name}: {error}')
-        return False
+        stop(f'{PROFILE}{name} can\'t be fetched ({error})')
     if hashlib.sha256(data).hexdigest() != PROFILES[name]:
         sys.exit(f'{PROFILE}{name} is not the file it was')
     to.write_bytes(lzma.decompress(data))
     return True
+
+
+def stop(why):
+    """Without its profile the program does the same, only slower. Nobody would notice, so nobody gets that who didn't ask for it."""
+    sys.exit(f'::error::Nothing is built, as {why}: without its profile the program is slower, and only --without-profile makes such a one')
 
 
 def built(folder, cpu=CPU):
@@ -354,7 +358,10 @@ def main():
     options = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     options.add_argument('folder', nargs='?', default='.')
     options.add_argument('--arm', action='store_true', help='the program for Windows on ARM; that for x86-64 lies in FOLDER already')
+    options.add_argument('--without-profile', action='store_true', help='a slower program, for a trial where the profile or a clang for it is missing')
     asked = options.parse_args()
+    if asked.without_profile:
+        PROFILES.clear()
     out = pathlib.Path(asked.folder).resolve()
     out.mkdir(parents=True, exist_ok=True)
     if MAC:

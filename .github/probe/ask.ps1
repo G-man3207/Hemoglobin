@@ -1,82 +1,78 @@
-# What people hear on Windows: the pages of tools/access-day with real screen readers. NVDA with ours (next/) and Chrome, each word that it says, and Narrator with ours.
-# With 'Debug' among the Readers NVDA writes down each event of UI Automation and what it makes of that: out/nvda-*.log.
-param([string]$Who = 'ours Chrome', [string]$Readers = 'NVDA Narrator', [string]$Pages = 'book live values')
-$both = $Who -split ' '; mkdir out, site -Force | Out-Null
-Add-Type -AssemblyName System.Drawing, System.Windows.Forms, UIAutomationClient, UIAutomationTypes, WindowsBase
+# The network goes and comes back (first only the way out, then the whole adapter), ours beside Chrome, and Windows closes the browser and starts it again, as after an update that restarts the computer: with the Restart Manager, which asks the same of a program.
+mkdir out -Force | Out-Null
+Add-Type -AssemblyName System.Drawing, System.Windows.Forms, UIAutomationClient, UIAutomationTypes
 Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
 Add-Type @"
 using System; using System.Runtime.InteropServices; using System.Text;
-public static class W {
-  delegate bool Each(IntPtr w, IntPtr m); [DllImport("user32")] static extern bool EnumWindows(Each f, IntPtr m); [DllImport("user32")] static extern bool IsWindowVisible(IntPtr w); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr w, StringBuilder t, int n); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr w, StringBuilder t, int n);
-  [DllImport("user32")] public static extern bool SetForegroundWindow(IntPtr w); [DllImport("user32")] public static extern bool ShowWindow(IntPtr w, int how); [DllImport("user32")] public static extern void keybd_event(byte k, byte s, uint f, IntPtr m);
-  public static IntPtr Find(string kind) { IntPtr found = IntPtr.Zero; EnumWindows((w, m) => { var t = new StringBuilder(100); GetClassNameW(w, t, 100); if (IsWindowVisible(w) && t.ToString() == kind) { var n = new StringBuilder(300); GetWindowTextW(w, n, 300); if (n.Length > 0) { found = w; return false; } } return true; }, IntPtr.Zero); return found; }
+public static class Rm {
+  [StructLayout(LayoutKind.Sequential)] struct Who { public int id; public System.Runtime.InteropServices.ComTypes.FILETIME start; }
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct Info { public Who who; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string name; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string service; public int type; public uint status, session; [MarshalAs(UnmanagedType.Bool)] public bool returns; }
+  [DllImport("rstrtmgr", CharSet = CharSet.Unicode)] static extern int RmStartSession(out uint session, int flags, StringBuilder key);
+  [DllImport("rstrtmgr")] static extern int RmEndSession(uint session);
+  [DllImport("rstrtmgr", CharSet = CharSet.Unicode)] static extern int RmRegisterResources(uint session, uint files, string[] names, uint n, [In] Who[] all, uint services, string[] those);
+  [DllImport("rstrtmgr")] static extern int RmGetList(uint session, out uint needed, ref uint n, [In, Out] Info[] all, ref uint reasons);
+  [DllImport("rstrtmgr")] static extern int RmShutdown(uint session, uint flags, IntPtr status);
+  [DllImport("rstrtmgr")] static extern int RmRestart(uint session, int flags, IntPtr status);
+  static uint session;
+  public static string Begin(int id) {
+    int a = RmStartSession(out session, 0, new StringBuilder(64)); long t = System.Diagnostics.Process.GetProcessById(id).StartTime.ToFileTime();
+    var who = new Who { id = id }; who.start.dwLowDateTime = (int)(t & 0xFFFFFFFF); who.start.dwHighDateTime = (int)(t >> 32);
+    int b = RmRegisterResources(session, 0, null, 1, new[] { who }, 0, null); uint needed, n = 5, reasons = 0; var all = new Info[5]; int c = RmGetList(session, out needed, ref n, all, ref reasons);
+    return string.Format("began {0}, {1}, {2}: '{3}' of the kind {4}, comes back: {5}, reasons against a restart of the computer: {6}", a, b, c, all[0].name, all[0].type, all[0].returns, reasons);
+  }
+  /// Only if it comes back afterwards.
+  public static int Shut() { return RmShutdown(session, 0x10, IntPtr.Zero); }
+  public static int Again() { int a = RmRestart(session, 0, IntPtr.Zero); RmEndSession(session); return a; }
 }
 "@
-[Hands]::Sharp(); Copy-Item .github\probe\*.html site; $n = 0
-function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }
+[Hands]::Sharp(); $n = 0
 function shot($name) { $script:n++; [Hands]::Shot("$PWD\out\$('{0:00}' -f $script:n)-$name.png") }
-$server = Start-Process python '-m http.server 8765 --bind 127.0.0.1 --directory site' -PassThru -WindowStyle Hidden; Start-Sleep 2
-$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1
-if ($zip) { & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe }
-$chrome = 'C:\Program Files\Google\Chrome\Application\chrome.exe'
-"--- ours $(.\hemo.exe --version), Chrome $((Get-Item $chrome).VersionInfo.ProductVersion), Windows $((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').CurrentBuild).$((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').UBR)"
-function opens($who, $page) {
-    $name, $place = $page -split '#'; $url = "http://127.0.0.1:8765/$name.html$(if ($place) { "#$place" })"
-    if ($who -eq 'ours') { $script:p = Start-Process .\hemo.exe $url -PassThru -NoNewWindow; $class = 'Hemoglobin' } else { $script:p = Start-Process $chrome "--user-data-dir=$env:TEMP\access-$(Get-Random) --no-first-run --no-default-browser-check --window-position=40,20 --window-size=940,700 $url" -PassThru; $class = 'Chrome_WidgetWin_1' }
-    foreach ($i in 1..100) { $script:w = [W]::Find($class); if ($script:w -ne [IntPtr]::Zero) { break }; Start-Sleep -Milliseconds 100 }; Start-Sleep 4; [W]::SetForegroundWindow($script:w) | Out-Null; Start-Sleep 1
+function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }
+$log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding utf8
+$server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2
+function said { Start-Sleep -Milliseconds 300; $script:from = if ($script:from) { $script:from } else { 0 }; $all = @(Get-Content $log -Encoding utf8 | Where-Object { $_ }); (($all | Select-Object -Skip $from) -join ' | ') -replace '### / \| ', ''; $script:from = $all.Count }
+function clock { '{0:0.00}' -f (([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() % 1000000) / 1000) }
+$A = [System.Windows.Automation.AutomationElement]; $S = [System.Windows.Automation.TreeScope]
+function ours { $A::RootElement.FindAll($S::Children, (New-Object System.Windows.Automation.PropertyCondition $A::ClassNameProperty, 'Hemoglobin')) }
+function tabs { foreach ($w in ours) { foreach ($e in $w.FindAll($S::Descendants, (New-Object System.Windows.Automation.PropertyCondition $A::ControlTypeProperty, ([System.Windows.Automation.ControlType]::TabItem)))) { $on = try { $e.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected } catch { '?' }; "$($e.Current.Name)$(if ($on -eq $true) { ' (shown)' })" } } }
+function processes { Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^(hemo|Hemoglobin)' } | ForEach-Object { "    $($_.ProcessId) of $($_.ParentProcessId): $($_.CommandLine)" } }
+function windows_of { (Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match '--user32' } | Select-Object -First 1).ProcessId }
+$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe
+$ways = Get-NetRoute -DestinationPrefix '0.0.0.0/0', '::/0' -ErrorAction SilentlyContinue; $up = Get-NetAdapter | Where-Object Status -eq 'Up'
+"ways out: $(($ways | ForEach-Object { "$($_.DestinationPrefix) by $($_.NextHop) on $($_.InterfaceAlias)" }) -join ', '); adapters: $(($up | ForEach-Object { "$($_.Name) ($($_.InterfaceDescription))" }) -join ', '); addresses: $((Get-NetIPAddress | ForEach-Object { $_.IPAddress }) -join ', ')"
+"  $((Get-NetAdapter | ForEach-Object { "$($_.Name): $($_.Status), hardware $($_.HardwareInterface), connector $($_.ConnectorPresent)" }) -join '; ')"
+# Whatever goes wrong here, the machine is back in its network after a while.
+$names = ($up | ForEach-Object { "'$($_.Name)'" }) -join ','; Start-Process powershell "-NoProfile -Command `"Start-Sleep 150; Enable-NetAdapter -Name $names -Confirm:`$false`"" -WindowStyle Hidden
+$chrome = "$env:ProgramFiles\Google\Chrome\Application\chrome.exe"; Start-Process $chrome "--no-first-run --no-default-browser-check --user-data-dir=$PWD\chrome http://127.0.0.1:8765/away.html?chrome"; Start-Sleep 5
+$hemo = Start-Process .\hemo.exe 'http://127.0.0.1:8765/away.html?ours' -PassThru; $null = $hemo.Handle; Start-Sleep 5; [Hands]::Restore(); hands wait 500; "$(clock): $(said)"
+$before = (Get-Process -Id $hemo.Id).TotalProcessorTime.TotalMilliseconds; Start-Sleep 10; "at rest the browser took $([int]((Get-Process -Id $hemo.Id).TotalProcessorTime.TotalMilliseconds - $before)) ms in 10 s; $(said)"
+function page_of($what) { "  ${what}: '$([Hands]::Title())'" }
+function waits_for($like, $most = 30) { $t = Get-Date; while ([Hands]::Title() -notmatch $like -and ((Get-Date) - $t).TotalSeconds -lt $most) { Start-Sleep -Milliseconds 100 }; "  '$([Hands]::Title())' after $('{0:0.0}' -f ((Get-Date) - $t).TotalSeconds) s" }
+'=== the way out goes, but the adapter keeps its address: still in a network'; "  $(clock)"; $ways | Remove-NetRoute -Confirm:$false; Start-Sleep 3; "  $(said)"
+hands key ctrl+t wait 500 type 'https://example.com/' key enter; waits_for "Can't|open|example" 25; Start-Sleep 1; page_of 'a website'; shot 'no-way'; hands key ctrl+w wait 400
+hands key ctrl+t wait 500 type 'http://127.0.0.1:8765/away.html?two' key enter wait 1500; page_of 'a page of this computer'; hands key ctrl+w wait 500; "  $(said)"
+'=== and is back'; "  $(clock)"; foreach ($w in $ways) { New-NetRoute -DestinationPrefix $w.DestinationPrefix -InterfaceIndex $w.InterfaceIndex -NextHop $w.NextHop -RouteMetric $w.RouteMetric -PolicyStore ActiveStore | Out-Null }; Start-Sleep 2; "  $(said)"
+'=== a short break'; "  $(clock)"; $ways | Remove-NetRoute -Confirm:$false; Start-Sleep -Milliseconds 100; foreach ($w in $ways) { New-NetRoute -DestinationPrefix $w.DestinationPrefix -InterfaceIndex $w.InterfaceIndex -NextHop $w.NextHop -RouteMetric $w.RouteMetric -PolicyStore ActiveStore | Out-Null }; Start-Sleep 3; "  $(clock): $(said)"
+'=== the adapter goes'; "  $(clock)"; $up | Disable-NetAdapter -Confirm:$false; Start-Sleep 3; "  $(clock), addresses: $((Get-NetIPAddress | ForEach-Object { $_.IPAddress }) -join ', '); $(said)"
+hands key ctrl+t wait 500 type 'https://example.org/' key enter; waits_for "Can't|open|example" 25; Start-Sleep 1; page_of 'a website'; shot 'no-adapter'
+'=== and is back'; "  $(clock)"; $up | Enable-NetAdapter -Confirm:$false; waits_for 'Example Domain' 60; "  $(said)"; shot 'adapter-back'
+"handles of the browser: $((Get-Process -Id $hemo.Id).HandleCount)"
+# As install.ps1 leaves it: the program without a terminal beside the other one.
+Get-Process hemo, Hemoglobin -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1; mkdir inst | Out-Null; Set-Content inst\remove.ps1 ''
+function put { Copy-Item hemo.exe inst\hemo.exe; $program = [IO.File]::ReadAllBytes("$PWD\hemo.exe"); $program[[BitConverter]::ToInt32($program, 60) + 92] = 2; [IO.File]::WriteAllBytes("$PWD\inst\Hemoglobin.exe", $program) }
+put
+function again($name) {
+  "  tabs: $((tabs) -join ' | ')"; "  $([Rm]::Begin((windows_of)))"; $t = Get-Date
+  "  shut: $([Rm]::Shut()) after $('{0:0.0}' -f ((Get-Date) - $t).TotalSeconds) s; the browser ended: $($hemo.WaitForExit(8000)), status $($hemo.ExitCode); left: $(@(processes).Count)"
+  "  again: $([Rm]::Again())"; Start-Sleep 7; $null = [Hands]::Restore(); hands wait 800; processes | Where-Object { $_ -notmatch '--page' }; "  tabs: $((tabs) -join ' | ')"; shot $name
 }
-function ends { Get-Process hemo, chrome -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 }
-# The steps that access wrote down, for each page: keys, and what they are about.
-$steps = @{
-    book = @(@('it came'), @('Tab to the reference', 'key', 'tab'), @('Enter, nothing in it', 'key', 'enter'), @('ab and Enter', 'type', 'ab', 'key', 'enter'), @('123', 'key', 'ctrl+a', 'type', '123'), @('Tab to the date', 'key', 'tab'), @('up', 'key', 'up'), @('right', 'key', 'right'), @('up', 'key', 'up'), @('right', 'key', 'right'), @('up', 'key', 'up'), @('Tab on', 'key', 'tab'), @('Space', 'key', 'space'), @('Escape', 'key', 'escape'), @('Tab to the seat', 'key', 'tab'), @('down', 'key', 'down'), @('Tab to the tick', 'key', 'tab'), @('Space', 'key', 'space'), @('Tab to the button', 'key', 'tab'), @('Enter', 'key', 'enter'))
-    live = @(@('it came'), @('Tab to the button', 'key', 'tab')) + @(1..9 | ForEach-Object { , @("Space $_", 'key', 'space', 'wait', '900') })
-    # Links to places in the same page: does one hear where one gets to? 'arrival#garden' opens at such a place.
-    arrival = @(@('it came'), @('Tab to the first link', 'key', 'tab'), @('Enter: Botanical garden', 'key', 'enter', 'wait', '900'), @('Tab to the second', 'key', 'tab'), @('Enter: Beech woods', 'key', 'enter', 'wait', '900'), @('Tab to the third', 'key', 'tab'), @('Enter: in the northern hills', 'key', 'enter', 'wait', '900'), @('Tab to the fourth', 'key', 'tab'), @('Enter: the field', 'key', 'enter', 'wait', '900'))
-    'arrival#garden' = @(@('it came: Botanical garden'), @('Tab to the second link', 'key', 'tab'), @('Enter: Beech woods', 'key', 'enter', 'wait', '900'))
-    values = @(@('it came'), @('Tab 1', 'key', 'tab'), @('Tab 2', 'key', 'tab'), @('Tab 3', 'key', 'tab'))
-    # What is ours and no page: searches that find nothing, all settings again, the list of downloads before and after one, F7 once and twice in a row. WHO=ours, and 0.7.3 beside it by its run.
-    own = @(@('it came'), @('Ctrl+H', 'key', 'ctrl+h', 'wait', '900'), @('zzz', 'type', 'zzz', 'wait', '1200'), @('Escape', 'key', 'escape', 'wait', '700'), @('Escape again', 'key', 'escape', 'wait', '500'), @('Ctrl+Shift+O', 'key', 'ctrl+shift+o', 'wait', '900'), @('zzz there', 'type', 'zzz', 'wait', '1200'), @('Escape', 'key', 'escape', 'wait', '700'), @('Escape again', 'key', 'escape', 'wait', '500'),
-        @('Ctrl+J, no downloads yet', 'key', 'ctrl+j', 'wait', '900'), @('Escape', 'key', 'escape', 'wait', '500'), @('Tab to the link', 'key', 'tab'), @('Enter: it saves a file', 'key', 'enter', 'wait', '1500'), @('Ctrl+J, one download', 'key', 'ctrl+j', 'wait', '900'), @('Escape', 'key', 'escape', 'wait', '500'),
-        @('F7, it asks', 'key', 'f7', 'wait', '1500'), @('Enter: on', 'key', 'enter', 'wait', '1500'), @('F7: off', 'key', 'f7', 'wait', '1500'), @('F7: on', 'key', 'f7', 'wait', '1500'), @('F7: off again', 'key', 'f7', 'wait', '1500'), @('F7 twice in a row', 'key', 'f7', 'wait', '150', 'key', 'f7', 'wait', '1500'),
-        @('the settings', 'key', 'ctrl+#BC', 'wait', '1500'), @('Ctrl+F, downl', 'key', 'ctrl+f', 'wait', '400', 'type', 'downl', 'wait', '1200'), @('Escape, all of them again', 'key', 'escape', 'wait', '1200'))
-    # A dialog closes: is the button that opened it said once? One made by a script, closed by Escape and by its button, then a <dialog>.
-    echo = @(@('it came'), @('Tab to the button', 'key', 'tab'), @('Enter: the dialog', 'key', 'enter', 'wait', '900'), @('ab', 'type', 'ab'), @('Tab to the city', 'key', 'tab'), @('back to the street', 'key', 'shift+tab'), @('Escape', 'key', 'escape', 'wait', '900'), @('Enter again', 'key', 'enter', 'wait', '900'), @('Tab, Tab to Cancel', 'key', 'tab', 'wait', '600', 'key', 'tab'), @('Enter: Cancel', 'key', 'enter', 'wait', '900'),
-        @('Tab to the other button', 'key', 'tab'), @('Enter: a real dialog', 'key', 'enter', 'wait', '900'), @('a word', 'type', 'a word'), @('Escape', 'key', 'escape', 'wait', '900'), @('Enter once more', 'key', 'enter', 'wait', '900'), @('Tab to Done', 'key', 'tab'), @('Enter: Done', 'key', 'enter', 'wait', '900'))
-    # A website asks for something, in ours beside the page and not over it.
-    asks = @(@('it came'), @('Tab to the button', 'key', 'tab'), @('Space, it asks for the place', 'key', 'space', 'wait', '900'), @('F6', 'key', 'f6'), @('Tab', 'key', 'tab'), @('Tab again', 'key', 'tab'), @('Escape', 'key', 'escape', 'wait', '600'), @('F6 once more', 'key', 'f6'), @('Escape there', 'key', 'escape', 'wait', '600'), @('Tab to the other button', 'key', 'tab'), @('Space, it asks to notify', 'key', 'space', 'wait', '900'), @('F6 to that', 'key', 'f6'), @('Tab to the next', 'key', 'tab'), @('Space on it', 'key', 'space', 'wait', '900'))
-}
-if ($Readers -match 'NVDA') {
-    $by = if ($env:GH_TOKEN) { @{ Authorization = "Bearer $env:GH_TOKEN" } } else { @{} }
-    Invoke-WebRequest (((Invoke-RestMethod https://api.github.com/repos/nvaccess/nvda/releases/latest -Headers $by).assets | Where-Object name -like 'nvda_*.exe' | Select-Object -First 1).browser_download_url) -OutFile C:\nvda.exe -UseBasicParsing
-    Start-Process C:\nvda.exe '--create-portable-silent --portable-path=C:\nvda --minimal' -Wait
-    mkdir C:\nvda\userConfig -Force | Out-Null; "[general]`n`tshowWelcomeDialogAtStartup = False`n[update]`n`tautoCheck = False`n`taskedAllowUsageStats = True$(if ($Readers -match 'Debug') { "`n[debugLog]`n`tUIA = True`n`tevents = True" })" | Set-Content C:\nvda\userConfig\nvda.ini -Encoding ascii
-    $quoted = '''((?:[^''\\]|\\.)*)''|"((?:[^"\\]|\\.)*)"'
-    function says($what) {
-        hands wait 1100; $all = @(Get-Content C:\nvda.log -Encoding utf8); $new = @($all | Select-Object -Skip $script:read); $script:read = $all.Count
-        $words = @($new | Where-Object { $_ -like 'Speaking *' } | ForEach-Object { @([regex]::Matches($_, $script:quoted) | ForEach-Object { $_.Groups[1].Value + $_.Groups[2].Value } | Where-Object { $_ -notmatch '^en(_US)?$' }) -join ', ' })
-        "    $what`: " + ($words -join ' | '); $new | Where-Object { $_ -match '^(ERROR|CRITICAL)' } | Select-Object -First 2 | ForEach-Object { "      $_" }
-    }
-    foreach ($who in $both) { foreach ($page in $Pages -split ' ') {
-        "=== NVDA $([Diagnostics.FileVersionInfo]::GetVersionInfo('C:\nvda\nvda.exe').ProductVersion), $who, $page"
-        opens $who $page; Remove-Item C:\nvda.log -ErrorAction SilentlyContinue; Start-Process C:\nvda\nvda.exe "--log-level=$(if ($Readers -match 'Debug') { 10 } else { 12 }) --log-file=C:\nvda.log --minimal --disable-addons"; hands wait 9000; $script:read = 0; [W]::SetForegroundWindow($script:w) | Out-Null; hands wait 1500
-        foreach ($s in $steps[$page]) { if ($s.Count -gt 1) { hands $s[1..($s.Count - 1)] }; says $s[0] }
-        shot "nvda-$who-$($page -replace '#', '-')"; Copy-Item C:\nvda.log "out\nvda-$who-$($page -replace '#', '-').log"; Start-Process C:\nvda\nvda.exe '--quit' -Wait; ends
-    } }
-}
-if ($Readers -match 'Narrator') {
-    New-Item HKCU:\Software\Microsoft\Narrator\NarratorHome -Force | Out-Null; Set-ItemProperty HKCU:\Software\Microsoft\Narrator\NarratorHome AutoStart 0; Set-ItemProperty HKCU:\Software\Microsoft\Narrator\NarratorHome MinimizeType 0
-    # All that it said since it began, from its own list (Narrator+Alt+X, Windows 2025), and otherwise what it said last (Narrator+Ctrl+X).
-    $A = [System.Windows.Automation.AutomationElement]
-    function recap { hands key caps+alt+x wait 1500; $found = foreach ($x in $A::RootElement.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)) { if ($x.Current.Name -match 'recap|Recap') { $x } }; if (-not $found) { return $null }
-        $texts = @(foreach ($e in $found.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)) { $v = $null; if ($e.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$v)) { $v.DocumentRange.GetText(-1) } elseif ($e.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$v)) { $v.Current.Value } elseif ($e.Current.ControlType -eq [System.Windows.Automation.ControlType]::Text) { $e.Current.Name } }); shot 'recap'; hands key alt+f4 wait 500; $texts }
-    # The first time it has a window of its own to show, somewhere in between.
-    Start-Process narrator; hands wait 25000 key enter wait 1000; Get-Process Narrator, *narrator* -ErrorAction SilentlyContinue | Stop-Process -Force; hands wait 1000
-    foreach ($page in $Pages -split ' ') {
-        "=== Narrator, ours, $page"; opens 'ours' $page; Start-Process narrator; hands wait 9000; Get-Process *narratorhome* -ErrorAction SilentlyContinue | Stop-Process; [W]::ShowWindow($script:w, 9) | Out-Null; [W]::SetForegroundWindow($script:w) | Out-Null; hands wait 2500
-        foreach ($s in $steps[$page]) { if ($s.Count -gt 1) { hands $s[1..($s.Count - 1)] }; hands wait 1700; Set-Clipboard '-'; hands key caps+ctrl+x wait 400; "    $($s[0]): $(Get-Clipboard)" }
-        shot "narrator-$($page -replace '#', '-')"; $all = recap; if ($all) { "    ALL THAT IT SAID:"; $all | ForEach-Object { $_ -split "`n" } | Where-Object { $_.Trim() } | Select-Object -Last 160 | ForEach-Object { "      $($_.Trim())" } } else { '    (it has no list of what it said here)' }
-        Get-Process Narrator, *narrator* -ErrorAction SilentlyContinue | Stop-Process -Force; ends
-    }
-}
-Stop-Process $server -Force
+'=== Windows ends it and starts it again'
+$hemo = Start-Process inst\Hemoglobin.exe 'http://127.0.0.1:8765/away.html?one', 'http://127.0.0.1:8765/away.html?two' -PassThru; $null = $hemo.Handle; Start-Sleep 5; [Hands]::Restore(); hands wait 500
+hands key ctrl+n wait 2500 key ctrl+l wait 300 type 'http://127.0.0.1:8765/away.html?window' key enter wait 1500 key ctrl+t wait 500 type 'http://127.0.0.1:8765/away.html?three#stay' key enter wait 1500; $r = [Hands]::Place(); hands click ([int]($r.Width / 2)) ([int]($r.Height / 2)) wait 500; again 'again'; "  $(said)"
+'=== after an update of its own, whose file lies beside while the old one runs'
+Get-Process hemo, Hemoglobin -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1; $hemo = Start-Process inst\Hemoglobin.exe 'http://127.0.0.1:8765/away.html?four' -PassThru; $null = $hemo.Handle; Start-Sleep 5
+Get-Item inst\*.exe | ForEach-Object { Rename-Item $_ "$(New-Guid).old" }; put; again 'after-its-own-update'
+'=== a private window doesn''t come back'
+Get-Process hemo, Hemoglobin -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1; Start-Process inst\Hemoglobin.exe '--private http://127.0.0.1:8765/away.html?private'; Start-Sleep 5; "  $([Rm]::Begin((windows_of)))"; "  shut, if it came back: $([Rm]::Shut()) (351 means no); still there: $(@(processes).Count -gt 0)"
+Get-Process hemo, Hemoglobin, chrome -ErrorAction SilentlyContinue | Stop-Process -Force; Stop-Process $server -Force
 exit 0

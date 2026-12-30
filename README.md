@@ -208,9 +208,11 @@ One to use and to learn from is `plugin/examples/others`: copied there, or with 
 - **The engine can't reach the system either.** The package `engine` has no capabilities, and the compiler checks that.
 - **No JIT**, so no memory is ever both written by a page and run as code.
 - For an `http:` link to a public website the window tries `https:` first. It goes back to `http:` if that fails, but never when the site asked for HTTPS only: the profile remembers that even after a restart.
+- An address that you type without `http:` or `https:` opens over `https:`. If its server has none, as with some printers and routers, the page that says so has a button to open it without encryption. That holds for this name and port until you quit.
 - Some servers forget to send a certificate between their own and the root. Then the browser asks the address that their certificate names for it, as Chrome does: over plain HTTP and without cookies. What comes only counts if the whole chain holds with it.
 - The interface of the window is itself a page, drawn by the engine.
 - The usual user agent is that of Chrome with `Hemoglobin/` and its version in the first brackets: many sites turn away names they don't know, or send them old fonts. `navigator.vendor` and `productSub` are what the HTML standard asks of browsers with such a name.
+- A website learns less about your computer than in Chrome 159, beside which we looked at all of it. It doesn't see which graphics card you have, as the processor draws and WebGL says the same everywhere. It doesn't hear how much memory you have, how fast your network is, where the window stands or whether there is a second screen. Only a page that shares memory between Workers hears how many processors you have, up to 16. As in Chrome it can find out the size of your screen, your time zone, your languages and which of its fonts you have.
 
 ## What it lacks
 
@@ -219,7 +221,7 @@ One to use and to learn from is `plugin/examples/others`: copied there, or with 
 - Films with copy protection.
 - Websites that open a folder of yours or write into your files (`showDirectoryPicker`, `showSaveFilePicker`). A page could do too much with that, so Firefox and Safari leave it out, too. You can choose files and folders for a page to read, and what it makes is a download.
 - In calls: the sound of what you show, AV1, and pictures of you in anything but VP8 and H.264.
-- `hyphens: auto` divides words of English, German and Swedish only, and lines in Lao, Khmer and Burmese end between syllables, not always between words.
+- `hyphens: auto` divides words of nineteen languages of Europe, but not of Czech, Slovak, Hungarian, Bulgarian or Latvian, and lines in Lao, Khmer and Burmese end between syllables, not always between words.
 - A check for revoked certificates. Hemoglobin doesn't know if the issuer has withdrawn a website's certificate before it expires.
 - An audit of its TLS by somebody outside the project: version 1.3 is Blood's own package. For servers that it can't talk to, the handshakes are `net/newer.blood`, and `net/older.blood` with version 1.2.
 - HTTP/3; requests go over HTTP/2 and HTTP/1.1.
@@ -232,6 +234,14 @@ Needs [Blood](https://blood-lang.org) 0.0.26; `workspace.blood` picks the versio
     blood build hemo.main --lto thin -o ./hemo
 
 `tools/pack.py` makes what others download, which also runs on older systems. GitHub does that for tags matching `v*`, and `gh attestation verify FILE -R G-man3207/Hemoglobin` shows that a file comes from there. `AGENTS.md` has the map of the code and the rules for changing it.
+
+A release for Linux can be built again, to the byte, so you can check that ours came from this source. In a container (`docker run -it -e HOME=/home/runner ubuntu:24.04`) with Blood and Ubuntu's `curl git python3 clang-20 lld-20 libgcc-14-dev squashfs-tools`, these lines build version 0.7.3 and compare it with the list that we published:
+
+    git clone -b v0.7.3 https://github.com/G-man3207/Hemoglobin && cd Hemoglobin && blood pkg fetch
+    PATH=/usr/lib/llvm-20/bin:$PATH tools/pack.py out && cd out
+    curl -fsSL https://github.com/G-man3207/Hemoglobin/releases/download/v0.7.3/SHA256SUMS | sha256sum -c --ignore-missing
+
+They end with `OK` for the archive and the AppImage of your processor. The packages have to be those of the day of the release: once Ubuntu has newer ones, take an older image and `apt-get --snapshot`.
 
 ## License
 

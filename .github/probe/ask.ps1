@@ -1,0 +1,7 @@
+# A song that somebody opens in a tab behind: is it really silent until they go there? The loudness in steps of 100 ms (SOUND=1), in a browser that has played nothing before, and in one that has. next/.
+$ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null; Add-Type -AssemblyName System.Drawing, System.Windows.Forms; Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms; [Hands]::Sharp(); function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }
+$server = Start-Process python ".github\probe\day.py `"$PWD\out\said.txt`"" -PassThru -WindowStyle Hidden; Start-Sleep 2; $at = 'http://127.0.0.1:8765'; function loud($n) { (1..$n | ForEach-Object { [Math]::Round([Hands]::Peak(100), 4) }) -join ' ' }
+$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; mkdir p -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C p; $env:LOCALAPPDATA = "$PWD\d"; mkdir d -Force | Out-Null; "$(& p\hemo.exe --version); nothing runs: $(loud 10)"
+Start-Process p\hemo.exe "$at/links.html"; Start-Sleep 6; "the page with the link: $(loud 10)"
+foreach ($turn in 1, 2) { hands keydown ctrl click 300 300 keyup ctrl; "turn ${turn}, opened behind: $(loud 40)"; hands key ctrl+tab; "  there: $(loud 20)"; hands key ctrl+w; "  closed: $(loud 30)" }
+Get-Process hemo, Hemoglobin -ErrorAction SilentlyContinue | Stop-Process -Force; Stop-Process $server -Force -ErrorAction SilentlyContinue; exit 0

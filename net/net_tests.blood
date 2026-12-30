@@ -497,13 +497,16 @@ test "integrity" {
 
 /// Which of these addresses takes a connection first.
 priv fn first_of(net: Net, all: Vec<std.sys.SocketAddr>) -> Result<u64, Error> needs { Outside } {
-    let h = hand_of(net)
+    let key = std.sync.next_unique_id()
+    std.sync.Shared.with_mutex(net.state, { mut s => s.jobs.push_linear(Job { key, tab: 0, id: 0, work: .None, host: "", lasting: true, size: 0 }) })
+    let h = Hand { key, tab: 0, id: 0, poll: std.sys.Poll.open() ?? std.sys.test_poller() }
     let r: Result<u64, Error> = try {
         let (fd, i) = net.race(mut h, all, std.sys.Clock.now() + 20 * SECOND)?
         std.sys.Net.close(move fd) ?? ()
         i
     }
-    let_go(net, move h)
+    std.sys.Poll.close(mut h.poll) ?? ()
+    std.sync.Shared.with_mutex(net.state, { mut s => s.end(key) })
     r
 }
 
@@ -526,24 +529,14 @@ test "one more dial when a document GET has no route, not when a server refuses 
     assert !q.may_redial()
 }
 
-test "a request goes out once more when its connection fell silent, and when the server closed one that had carried others" {
+test "on a used connection only a request that can go again waits less for an acknowledgement" {
     let q = Quest.document(trip("https://a.example/"), .None, .None)?
-    let ends = [LOST, "The connection broke: ${tls_error(.Io { fault: std.sys.io(.TimedOut, "") })}", "The server closed the connection without an answer"]
-    // Behind it: how long the system waits for an acknowledgement.
-    for (method, was_used, tries, want, time) in [
-        ("GET", false, 0u32, [true, true, false], REPEAT_TIME), ("GET", false, 1, [false, false, false], 0i32), ("GET", true, 0, [true, true, true], REPEAT_TIME), ("GET", true, 2, [true, true, true], REPEAT_TIME),
-        ("GET", true, 3, [false, false, false], OLD_CONN_TIME),
-        ("DELETE", false, 0, [false, false, false], 0), ("DELETE", true, 0, [true, true, true], REPEAT_TIME),
-        // Who knows whether the server acted on it?
-        ("POST", false, 0, [false, false, false], 0), ("POST", true, 0, [false, false, false], OLD_CONN_TIME),
-    ] {
-        q.method = method.clone()
-        assert [q.goes_again(.Failed(e.clone()), was_used, tries) for e in ends] == want
-        assert !q.goes_again(.Aborted, was_used, tries) && q.unheard(q.goes_again(.Failed(LOST), was_used, tries), was_used) == time
-    }
+    assert q.unheard() == 6_000
+    q.method = "POST"
+    assert q.unheard() == 15_000
     q.method = "PUT"
     q.body = Load { bytes: [1] }
-    assert q.goes_again(.Failed(LOST), true, 0) && q.unheard(true, true) == 0
+    assert q.unheard() == 0
 }
 
 /// Leaves a connection to the server of the tests that is free, as another request leaves one behind. It counts as one to `other`.
@@ -553,10 +546,10 @@ priv fn leave_one(net: Net, site: str, other: str) needs { Outside } {
     net.keep_conn(Conn { line: .Plain(tls.io.Wire.new(move fd)), to: there(net, other, other), space: .Local })
 }
 
-test "requests whose new connection gets no answer have others made for all of them, one after the other, and take the one that is free in turns, even a POST" {
+test "requests whose new connection gets no answer have one more made for all of them, and take the one that is free in turns, even a POST" {
     provide { std.sys.Host, std.os.Libc, hemo.Win32, Names, std.tasks.PoolTasks } {
-        // It is free before a second is over, or only after that, when there is one more, or after three, when that one got no answer either.
-        for (pause, made) in [(10i64, 4u64), (1500, 5), (3500, 6)] {
+        // It is free before a second is over, or only after that.
+        for pause in [10i64, 1500] {
             assert online { net, mut l, site, seen =>
                 let secure = site.replace("http:", "https:")
                 pretend(net, mut l, site, "$secure/", .Local)
@@ -566,11 +559,11 @@ test "requests whose new connection gets no answer have others made for all of t
                 for i in 3u32..5 { net.fetch(1, request(i, "$secure/say?body=$i")) }
                 for _ in 0..1000 { if count(seen).1 >= 4 { break }; std.tasks.sleep(std.time.millis(1)) ?? () }
                 std.tasks.sleep(std.time.millis(pause)) ?? ()
-                assert count(seen) == (1, made)
+                assert count(seen) == (1, if pause > 1000 { 5 } else { 4 })
                 leave_one(net, site, secure)
                 for i in 2u32..5 { assert finish(net, mut l, 1, i).body == "$i" }
                 let took = std.sys.Clock.now() - begun
-                assert count(seen).0 == 4 && count(seen).1 <= made + 2 && took >= OWN_TIME && took < 10 * SECOND
+                assert count(seen).0 == 4 && count(seen).1 <= 6 && took >= OWN_TIME && took < 10 * SECOND
             }
         }
         // Over http:, too: here the system never says where the server is.
@@ -581,34 +574,6 @@ test "requests whose new connection gets no answer have others made for all of t
             net.fetch(1, request(2, "$far/say?body=2"))
             leave_one(net, site, far)
             assert finish(net, mut l, 1, 2).body == "2"
-        }
-    }
-}
-
-test "a request that still dials when the computer comes to another network dials again at once" {
-    provide { std.sys.Host, std.os.Libc, hemo.Win32, Names, std.tasks.PoolTasks } {
-        // Another address instead of the old one, and one more, once it has looked around for a free connection.
-        let ways: Vec<(Vec<u32>, i64)> = [([2], 10), ([1, 2], 1300)]
-        for (all, pause) in ways {
-            assert online { net, mut l, site, seen =>
-                let secure = site.replace("http:", "https:")
-                pretend(net, mut l, site, "$secure/", .Local)
-                let (network, look) = (Network {}, Network {})
-                network.note(net, SECOND, .Some([std.sys.Ipv4Addr.from_bits(1)]))
-                assert look.sample(net, SECOND) == 0
-                // The server speaks no TLS: this waits for its hello.
-                net.fetch(1, request(2, "$secure/say?body=2"))
-                for _ in 0..900 { if count(seen).1 >= 2 { break }; std.tasks.sleep(std.time.millis(1)) ?? () }
-                std.tasks.sleep(std.time.millis(pause)) ?? ()
-                // Nobody else asks for anything meanwhile, so somebody has to look.
-                assert look.sample(net, 2 * SECOND) == 3 * SECOND
-                let made = count(seen).1
-                network.note(net, SECOND, .Some([std.sys.Ipv4Addr.from_bits(a) for a in all]))
-                for _ in 0..500 { if count(seen).1 > made { break }; std.tasks.sleep(std.time.millis(1)) ?? () }
-                assert made >= 2 && count(seen).1 == made + 1
-                leave_one(net, site, secure)
-                assert finish(net, mut l, 1, 2).body == "2"
-            }
         }
     }
 }

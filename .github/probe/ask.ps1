@@ -1,7 +1,9 @@
-# ANOTHER PROGRAM ASKS FOR PAGES (hemo URL) while a hand uses the window and page processes are killed: which pages does the server never hear of? $env:ONLY: 'SEED SECONDS KILLS', such as '1 600 0.2'. The build in next/.
-$env:ONLY = '3 600 0.2'
-$ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null; $ProgressPreference = 'SilentlyContinue'
-"$((Get-CimInstance Win32_OperatingSystem).Caption), $((Get-CimInstance Win32_Processor | Select-Object -First 1).Name)"; Get-Process WWAHost, CloudExperienceHost*, UserOOBEBroker -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2
+# WHAT UI AUTOMATION SAYS OF FIELDS, in ours and in Chrome (typed.html): role, properties, patterns, values, and the events between the steps. The build in next/.
+$ErrorActionPreference = 'Continue'; $ProgressPreference = 'SilentlyContinue'; mkdir out -Force | Out-Null
+"$((Get-CimInstance Win32_OperatingSystem).Caption)"; Get-Process WWAHost, CloudExperienceHost*, UserOOBEBroker -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2
 $zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; "ours: $(.\hemo.exe --version)"
-$more = if ($env:ONLY) { $env:ONLY } else { '1 600 0.2' }; $python = Start-Process python "-u .github\probe\asks.py `"$PWD\hemo.exe`" $more" -NoNewWindow -PassThru; $null = $python.Handle; if (-not $python.WaitForExit(740000)) { 'STOPPED AFTER TWELVE MINUTES'; taskkill /T /F /PID $python.Id | Out-Null }
-Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; exit 0
+python -m pip install --quiet comtypes 2>&1 | Select-Object -Last 1
+python -u .github\probe\uia.py ours "$PWD\hemo.exe"
+Start-Sleep 2; $chrome = 'C:\Program Files\Google\Chrome\Application\chrome.exe'; "Chrome $((Get-Item $chrome).VersionInfo.ProductVersion)"
+python -u .github\probe\uia.py Chrome $chrome "--user-data-dir=$env:TEMP\c1" --no-first-run --no-default-browser-check --force-renderer-accessibility
+exit 0

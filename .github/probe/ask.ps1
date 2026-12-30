@@ -1,5 +1,5 @@
 # How much memory the pages of some websites take in old/ and in next/, in a window, one website after the other: 14 s as it comes, 40 notches of the wheel, 22 s more. The three largest page processes, promised | in use | the most that it was, in MB. ONLY='https://... https://...': these.
-$env:ONLY = 'https://www.twitch.tv/ https://www.imdb.com/ https://www.cnn.com/ https://www.booking.com/ https://www.nasa.gov/ https://www.reddit.com/'
+$env:ONLY = 'https://www.nytimes.com/ https://www.apple.com/iphone/ https://threejs.org/examples/ https://www.ikea.com/us/en/ https://www.expressen.se/ https://www.bbc.com/news'
 $ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null; Add-Type -AssemblyName System.Drawing, System.Windows.Forms; Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms; [Hands]::Sharp()
 function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }
 $sites = if ($env:ONLY) { $env:ONLY -split ' ' } else { 'https://www.twitch.tv/', 'https://www.imdb.com/', 'https://www.cnn.com/', 'https://www.booking.com/', 'https://www.nasa.gov/', 'https://www.reddit.com/', 'https://www.nytimes.com/', 'https://www.apple.com/iphone/', 'https://threejs.org/examples/', 'https://www.ikea.com/us/en/', 'https://www.expressen.se/', 'https://www.bbc.com/news' }

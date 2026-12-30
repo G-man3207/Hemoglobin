@@ -15,7 +15,7 @@ public static class Glass {
   public static int Set(int w, int h) { var m = new Mode { size = (short)Marshal.SizeOf(typeof(Mode)) }; for (int i = 0; EnumDisplaySettingsW(null, i, ref m); i++) if (m.width == w && m.height == h) return ChangeDisplaySettingsW(ref m, 0); return -9; }
 }
 "@
-$magnified = 1.25; "the screen: $([Glass]::Set(1920, 1080)), at $($magnified * 100) %"; Start-Sleep 2; [Hands]::Scale(1); Start-Sleep 3
+$magnified = 1.5; "the screen: $([Glass]::Set(1920, 1080)), at $($magnified * 100) %"; Start-Sleep 2; [Hands]::Scale(2); Start-Sleep 3
 function in_points { $r = [Hands]::Place(); [pscustomobject]@{ X = [int]($r.X / $magnified); Y = [int]($r.Y / $magnified); Width = [int]($r.Width / $magnified); Height = [int]($r.Height / $magnified); Right = [int]($r.Right / $magnified); Bottom = [int]($r.Bottom / $magnified) } }
 @'
 <!doctype html><html lang=en><title>Tasks</title><style>body { font: 16px system-ui; margin: 24px } p { margin: 6px 0 } .long { height: 3000px; background: linear-gradient(#fff, #9cf) }</style>
@@ -103,8 +103,8 @@ if (part Files) {
     'one' | Set-Content out\one.txt -Encoding ascii; 'two' | Set-Content 'out\two words.txt' -Encoding ascii
     hands click $at.pick wait 2000; shot 'file-dialog'; hands type "$PWD\out\one.txt" key enter wait 1000; title 'a file'
     hands click $at.pick wait 2000 type "`"$PWD\out\one.txt`" `"$PWD\out\two words.txt`"" key enter wait 1000; title 'two files'
-    [Hands]::Drop(@("$PWD\out\one.txt", "$PWD\out\two words.txt"), $null, 500, 625); Start-Sleep 1; title 'dropped files'; shot 'after-drop'
-    [Hands]::Drop($null, 'some text', 500, 625); Start-Sleep 1; title 'a dropped text'
+    [Hands]::Drop(@("$PWD\out\one.txt", "$PWD\out\two words.txt"), $null, 600, 750); Start-Sleep 1; title 'dropped files'; shot 'after-drop'
+    [Hands]::Drop($null, 'some text', 600, 750); Start-Sleep 1; title 'a dropped text'
 }
 if (part Mouse) {
     hands move 500 500 wheel 0 -120 wait 600; title 'a notch'; hands wheel 0 360 wait 600; title 'and back'

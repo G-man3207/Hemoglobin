@@ -1,5 +1,4 @@
 # ONLY=ways: which ways another program has to bring a window to the front while the window of the toast has it.
-$env:ONLY = 'private'
 # A click on a notification brings the window of its page to the front, or should: which window is in front, every few milliseconds from the click on, ten times, with Notepad in front before. Windows 2025 shows toasts only once "Do not disturb" is off, by the button in Win+N. old/ beside next/.
 $ErrorActionPreference = 'Continue'; mkdir out, site -Force | Out-Null; Add-Type -AssemblyName System.Drawing, System.Windows.Forms, UIAutomationClient, UIAutomationTypes
 Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms; [Hands]::Sharp(); function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }; $n = 0; function shot($what) { $script:n++; [Hands]::Shot("$PWD\out\$('{0:00}' -f $script:n)-$what.png") }

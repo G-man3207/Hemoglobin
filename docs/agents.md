@@ -51,7 +51,7 @@ The same at a terminal, and with the tools of `hemo mcp`:
 - `then` and `do` stop at the first step that fails, with the exit status 1, or `isError` over MCP. 2 means that the line itself was wrong. `--json` gives a line with `ok` for each step. A line with `!` need not mean the command failed: a click can work even if the page throws an error over it, so look for what should be there now.
 - Read the answer first. Commands wait for the page to settle, so there is no need for a `wait` or a `snapshot` behind each. A click can tell you of a timer due in the next 3 s, but a page can change later without warning. If you expect something, wait for it: `wait '[role=alert]' 2000` gives up after 2 s.
 - `fill` replaces what a field holds, `type` adds to it, key by key. Many pages check a field only when it is left: `press Tab`. A dialog of the page is dismissed, unless `dialog accept` comes before the command that leads to it. `downloads` says where files were saved.
-- The first command starts a browser in the background, and the next ones use it, until `hemo quit` or 30 minutes without one. `--session NAME` keeps several apart, and belongs into each command, `quit` too. `--once` leaves nothing running, for scripts and CI. Over MCP the browser lives as long as `hemo mcp`.
+- The first command starts a browser in the background. The next commands use it until you close its last tab, run `hemo quit` or leave it idle for 30 minutes. `--session NAME` keeps several apart, and belongs into each command, `quit` too. `--once` leaves nothing running, for scripts and CI. Over MCP the browser lives as long as `hemo mcp`.
 
 ## What answers say
 

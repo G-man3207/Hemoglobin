@@ -83,8 +83,8 @@ const ROOM: u64 = 256 * 1024
 priv const BODY_QUEUE: u64 = 64 * 1024
 /// How long a trunk stays without requests if nobody needs its place.
 const TRUNK_TIME: u64 = 60 * SECOND
-/// A trunk on which nothing came for so long may be lost: routers forget connections, and nobody says so. Before a new request it is asked, and
-/// also now and then while someone waits for something. Who doesn't answer in time is gone.
+/// A router can forget a connection without a word. A request after three seconds of quiet waited 53 seconds then (`tools/slownet/quiet/run`).
+priv const EARLY_PING: u64 = 2 * SECOND
 const DOUBT: u64 = 10 * SECOND
 const LONG_DOUBT: u64 = 45 * SECOND
 const ECHO_TIME: u64 = 8 * SECOND
@@ -285,6 +285,10 @@ struct Traffic {
     /// When something came last, by `wall_now`, and when we asked whether anybody is there, by `Clock.now`: 0 once something came.
     heard: u64 = 0
     asked: u64 = 0
+    /// An early ping alone must not hold up a POST.
+    holds_post: bool = false
+    /// The system ends the connection once nobody acknowledges what goes out: `watch_acks`.
+    is_bound: bool = false
 }
 
 struct Block {
@@ -371,13 +375,11 @@ priv fn Traffic.run(mut t: Traffic, n: Net, mut h: Hand) needs { Outside } fails
         })
         for l in move fresh { t.lanes.push_linear(move l) }
         if t.is_lost(std.sys.Clock.now(), wall_now()) { fail .Failed("The connection to the server is lost") }
+        t.watch_acks()
         t.look_around(n)
 
         let got = t.conn.collect(n)?
-        if got is .Bytes {
-            t.heard = wall_now()
-            t.asked = 0
-        }
+        if got is .Bytes { t.heard_from(wall_now()) }
         if (try t.take_frames(n, h.key)) is .Err(why) {
             // The server hears why, if it still listens.
             let _ = try t.flush()
@@ -402,15 +404,33 @@ priv fn Traffic.run(mut t: Traffic, n: Net, mut h: Hand) needs { Outside } fails
 
 priv fn Traffic.echo_time(t: Traffic) -> u64 { if t.lanes.view_linear().any({ l => l.sent > ROOM }) { SLOW_ECHO_TIME } else { ECHO_TIME } }
 
+fn Traffic.heard_from(mut t: Traffic, wall: u64) {
+    t.heard = wall
+    t.asked = 0
+    t.holds_post = false
+}
+
+/// A server that computes for a minute says nothing, but its system acknowledges the request. On a line that is dead nobody does. A body goes by the system's
+/// own time: a server may take it slowly.
+fn Traffic.watch_acks(mut t: Traffic) needs { std.os.Libc } {
+    let is_bound = !t.lanes.view_linear().any({ l => l.size > 0 })
+    if std.mem.replace(mut t.is_bound, is_bound) != is_bound { t.conn.bound(if is_bound { OLD_CONN_TIME } else { 0 }) }
+}
+
 /// Asks the server whether it is still there, if there is doubt. Answers whether it is gone.
 fn Traffic.is_lost(mut t: Traffic, now: u64, wall: u64) -> bool {
-    if t.asked != 0 { return now >= t.asked + t.echo_time() }
     let quiet = wall.saturating_sub(t.heard)
-    let is_new = false
-    for l in t.lanes.view_linear() { if l.id == 0 { is_new = true } }
+    t.holds_post = quiet > DOUBT
+    if t.asked != 0 { return now >= t.asked + t.echo_time() }
+    // Who computes may leave a ping without an answer. So ask early only while the server has nothing to do, and only before what can go again.
+    let (is_new, is_early) = (false, false)
+    for l in t.lanes.view_linear() { if l.id == 0 {
+        is_new = true
+        is_early = is_early || l.may_repeat && t.streams() == 0
+    } }
     // Nobody used it for so long that it should be closed already: the computer slept.
     if is_new && t.streams() == 0 && quiet > 2 * TRUNK_TIME { return true }
-    if is_new && quiet > DOUBT || t.lanes.len_linear() > 0 && quiet > LONG_DOUBT {
+    if is_new && quiet > (if is_early { EARLY_PING } else { DOUBT }) || t.lanes.len_linear() > 0 && quiet > LONG_DOUBT {
         t.put(.Ping, 0, 0, [0u8; 8])
         t.asked = now
     }
@@ -437,7 +457,7 @@ fn Traffic.look_around(mut t: Traffic, n: Net) needs { std.sys.Fs, std.sys.Clock
         if t.lanes[i].id == 0 {
             if t.leaves { t.end_at(n, i, .Refused("The connection is closed")); continue }
             // Others have to end first, and what must not arrive twice waits until it is sure that somebody is there.
-            if t.streams() < t.most && (t.asked == 0 || t.lanes[i].may_repeat) { t.open(i) }
+            if t.streams() < t.most && (!t.holds_post || t.lanes[i].may_repeat) { t.open(i) }
         }
         if t.lanes[i].id != 0 { t.make_room(i) }
         i += 1

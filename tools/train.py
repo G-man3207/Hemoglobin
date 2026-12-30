@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Makes the profile that tools/pack.py builds releases with: how often each part of the program runs while it goes through Speedometer and some
 websites. With that, clang keeps what runs all the time close together and in registers, which takes a tenth or more off the work. On Linux it also
-makes a list of all functions that ran, there and when a window starts.
+makes a list of the functions that a start with a window runs and, below an empty line, of all others that ran.
 
     tools/train.py [FOLDER]
 
@@ -24,7 +24,8 @@ import time
 HERE = pathlib.Path(__file__).resolve().parent.parent
 # A page that is locked in can't write down what it counted, nor one that is stopped before its end, nor a browser that leaves at once. So these
 # builds, in a copy of the source that goes away again, do none of that, and a page ends because its socket is closed. Nothing in the program itself
-# can turn that off.
+# can turn that off. A page that writes just then would be gone by SIGPIPE before it has written that down, so they are all started with
+# `restore_signals=False`: Python ignores that signal, and so does whoever it starts like that, and whoever they start.
 CHANGES = [
     ('processes/child.blood', '(try lock_in(has_trays)) is .Err(e)', 'Result<(), std.os.Errno>.Ok(()) is .Err(e)'),
     ('processes/process.blood', '    let _ = std.sys.ProcSys.kill(c.pid, 9)\n', ''),
@@ -65,27 +66,32 @@ def main():
         def train(url, *then, seconds):
             """Answers what the browser said"""
             try:
-                return subprocess.run([hemo, '--session', 'train', '--once', 'open', url, *then], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=seconds).stdout.decode(errors='replace')
+                return subprocess.run([hemo, '--session', 'train', '--once', 'open', url, *then], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=seconds, restore_signals=False).stdout.decode(errors='replace')
             except subprocess.TimeoutExpired:
                 print(f'{url} took too long', file=sys.stderr)
                 return ''
+
+        def merged():
+            """All that was counted so far, as one profile"""
+            subprocess.run([merge, 'merge', '-sparse', '-o', f'{folder}/profile', *counts.glob('*.profraw')], check=True)
+            return pathlib.Path(folder, 'profile')
 
         # Most of what is learnt comes from here. On a machine with too much to do it can take longer, and half of it makes a bad profile. So it has to say itself
         # that it is through.
         said = train(SPEEDOMETER, 'then', 'wait', 'script=benchmarkClient._hasResults', '1750000', 'then', 'eval', "'It went ' + benchmarkClient._measuredValuesList.length + ' rounds'", seconds=1800)
         if 'It went 4 rounds' not in said:
             sys.exit(f'Speedometer has no result, and a profile without it is worse than the last one: {said[-600:]}')
+        # Once its page ended without writing down what it had counted, and releases with that profile were 5 % slower. The websites run three times as much, so
+        # they would hide that. On 29 December 2026 the page counted 859 million of one function, and each time that the interpreter gets quicker it is less.
+        said = subprocess.run([merge, 'show', merged()], stdout=subprocess.PIPE, check=True).stdout.decode()
+        if int(re.search(r'Maximum function count: (\d+)', said)[1]) < 300_000_000:
+            sys.exit(f'What Speedometer did is not in the profile: {said}')
         for site in WEBSITES:
             train(f'https://{site}', *'then wait 4000 then scroll down then scroll down then screenshot'.split(), f'{folder}/page.png', seconds=60)
-        subprocess.run([merge, 'merge', '-sparse', '-o', f'{folder}/profile', *counts.glob('*.profraw')], check=True)
-        thin(merge, pathlib.Path(folder, 'profile'))
-        # Once the page of Speedometer ended without writing down what it had counted, and releases with that profile were 5 % slower.
-        said = subprocess.run([merge, 'show', f'{folder}/profile'], stdout=subprocess.PIPE, check=True).stdout.decode()
-        if int(re.search(r'Maximum internal block count: (\d+)', said)[1]) < 700_000_000:
-            sys.exit(f'What Speedometer did is not in the profile: {said}')
+        thin(merge, merged())
         out.write_bytes(lzma.compress(pathlib.Path(folder, 'profile').read_bytes(), preset=9))
         if platform.system() == 'Linux':
-            order = ''.join(f'{name}\n' for name in sorted({*names, *ran(merge, f'{folder}/profile')}))
+            order = '\n'.join([*sorted({*names}), '', *sorted({*ran(merge, f'{folder}/profile')} - {*names}), ''])
             out.with_name(out.name.replace('.profdata.', '.order.')).write_bytes(lzma.compress(order.encode(), preset=9))
     print(f'{out}: {out.stat().st_size / 1e6:.1f} MB')
 
@@ -115,23 +121,25 @@ def ran(merge, profile):
 def in_window(hemo, counts, merge):
     """The functions that a start with a window runs, which the websites go without. Their counts stay out of the profile, or clang would make them small,
     as if they ran seldom."""
-    window = subprocess.Popen([hemo, '--session', 'window', f'https://{WEBSITES[0]}'])
-    time.sleep(20)
-    # Whoever asks a browser that isn't there gets one without a window.
-    if window.poll() is not None:
-        sys.exit('The window did not come')
-    for step in 'scroll down', 'scroll down', 'quit':
-        subprocess.run([hemo, '--session', 'window', *step.split()], check=True, timeout=90)
-    window.wait(60)
-    time.sleep(3)
-    files = list(counts.glob('*.profraw'))
-    subprocess.run([merge, 'merge', '-sparse', '-o', counts / 'window', *files], check=True)
-    names = ran(merge, counts / 'window')
-    if not any('hemo.ui.Shell' in name for name in names):
-        sys.exit('The browser ended without writing down what it ran')
-    for file in files:
-        file.unlink()
-    return names
+    for _ in range(3):
+        window = subprocess.Popen([hemo, '--session', 'window', f'https://{WEBSITES[0]}'], restore_signals=False)
+        time.sleep(20)
+        # Whoever asks a browser that isn't there gets one without a window.
+        if window.poll() is not None:
+            sys.exit('The window did not come')
+        for step in 'scroll down', 'scroll down', 'quit':
+            subprocess.run([hemo, '--session', 'window', *step.split()], timeout=90)
+        window.wait(60)
+        time.sleep(3)
+        files = list(counts.glob('*.profraw'))
+        subprocess.run([merge, 'merge', '-sparse', '-o', counts / 'window', *files], check=True)
+        for file in files:
+            file.unlink()
+        names = ran(merge, counts / 'window')
+        # Only the page unpacks the pictures of that article, and the website doesn't always answer.
+        if all(any(part in name for name in names) for part in ('hemo.ui.Shell', 'image_image.jpeg')):
+            return names
+    sys.exit('Three times the browser or its page ended without writing down what it ran')
 
 
 main()

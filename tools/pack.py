@@ -34,11 +34,13 @@ SHA256 = {'x86_64': '2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47e
 OLDEST = {'x86_64': (b'GLIBC_2.2.5\0', 0x09691A75), 'aarch64': (b'GLIBC_2.17\0', 0x06969197)}.get(CPU)
 # What tools/train.py found out about the program, so that clang can put what runs all the time together. An older clang than this can't read it, and Apple counts its own.
 CLANG = 17 if MAC else 20
-PROFILE = 'https://github.com/G-man3207/Hemoglobin/releases/download/profile-14/'
+PROFILE = 'https://github.com/G-man3207/Hemoglobin/releases/download/profile-15/'
 PROFILES = {
-    'hemo-linux-x86_64.profdata.xz': '2fbeb9f949497963a7f0b366df9028c7246b345e09a4436048097fd648614ba7',
-    'hemo-linux-aarch64.profdata.xz': '8629270598270287193ce898cfd85071d409311b411d874506ad1399a42f1337',
-    'hemo-darwin-arm64.profdata.xz': '8e0ce29c0146b5ca3e32bdf2ec236a838f4088994c1981b179b9a60efdb07f79',
+    'hemo-linux-x86_64.profdata.xz': '1062ae0c14018361d256494255d0e550a4f602807b7a755b8c4f3165bc673133',
+    'hemo-linux-x86_64.order.xz': '58aef8f3158be652ff3d7c239c346d2b2f854f095a4e6a11f164f1e51eca5803',
+    'hemo-linux-aarch64.profdata.xz': '06086827ddba71543eb1357121033272db97a93694cea5eedaf22c28c3cc77e4',
+    'hemo-linux-aarch64.order.xz': '9eb6c7176322c910474d1836b6c29748ea6b89dbc330ff723cbe1838b4c7d7d5',
+    'hemo-darwin-arm64.profdata.xz': 'a29fe2176c25a149f8f331b406cd4e3f0493b4e09b7bf0298e4cd3a689230081',
 }
 HERE = pathlib.Path(__file__).resolve().parent.parent
 SHARE = pathlib.Path('usr/share')
@@ -105,22 +107,30 @@ def clang_for_all(folder):
     # nor all that isn't among the hottest, which LLVM makes small as well once a profile has more than 12,500 hot places. And in very large functions it
     # looks at what uses an address only up to 100 times, unless told otherwise: the interpreter of scripts read its largest lists by a detour by that.
     more = '-Wl,-mllvm,-pgso-cold-code-only -Wl,-mllvm,-cgp-max-address-users-to-scan=100000' + ('' if MAC else ' -static-libgcc -Wl,-z,nopack-relative-relocs -Wl,-mllvm,-disable-constant-hoisting')
+    # The linker of a Mac takes the list of what a start runs, and then of what else ever ran, as it is. Nearly all of that is the same on Linux, only that each name
+    # has a line in front here. A start from the disk reads 19 MB of the program with it, and 28 without.
+    if MAC and fetched('hemo-linux-aarch64.order.xz', folder / 'order'):
+        (folder / 'order').write_text(re.sub('^(?=.)', '_', (folder / 'order').read_text(), flags=re.M))
+        more += ' -Wl,-order_file,"${0%/*}/order"'
     clang.write_text(f'''#!/bin/sh
 case " $* " in *" -c "*) exec clang "$@";; esac
 exec clang "$@" {more}
 ''')
     # The linker puts what runs most in front, by who calls whom. What it doesn't know that of, and what only a window needs, lies all over the other half of the
-    # program, that nobody ever runs, and each start had pieces from there in memory for it. So it links once more in the order that it chose, but all that ever
-    # ran comes before all that never did. No path that changes may stand in here, as Blood names the parts of the program after this file.
+    # program, that nobody ever runs, and each start had pieces from there in memory for it. So it links once more: what is hot, what a start with a window runs,
+    # what else ever ran, and the rest, each in the order that it chose. Some of these names are none for the linker, such as the seldom parts that LLVM splits off:
+    # they come last by themselves. No path that changes may stand in here, as Blood names the parts of the program after this file.
     if not MAC and fetched(f'hemo-linux-{CPU}.order.xz', folder / 'order'):
         clang.write_text(f'''#!/bin/sh
 case " $* " in *" -c "*) exec clang "$@";; *" -flto=thin "*) ;; *) exec clang "$@" {more};; esac
 here=${{0%/*}}
 clang "$@" {more} -Wl,--thinlto-cache-dir="$here/made" -Wl,-Map="$here/map" || exit
-sed -n 's/.*:(\\.text\\.\\(hot\\.\\|unlikely\\.\\)\\{{0,1\\}}\\(.*\\))$/\\2/p' "$here/map" > "$here/names"
-awk 'NR == FNR {{ wanted[$0]; next }} {{ name = $0; sub(/\\.llvm\\.[0-9]+$/, "", name) }} name in wanted {{ print; next }} {{ others[n++] = $0 }}
-END {{ for (i = 0; i < n; i++) print others[i] }}' "$here/order" "$here/names" > "$here/all"
-exec clang "$@" {more} -Wl,--thinlto-cache-dir="$here/made" -Wl,--symbol-ordering-file="$here/all"
+sed -n 's/.*:(\\.text\\.\\(.*\\))$/\\1/p' "$here/map" > "$here/names"
+awk 'NR == FNR {{ if ($0 == "") later = 1; else rank[$0] = 2 + later; next }}
+{{ name = $0; hot = sub(/^hot\\./, "", name); sub(/^unlikely\\./, "", name); plain = name; sub(/\\.llvm\\.[0-9]+$/, "", plain) }}
+{{ r = hot ? 1 : plain in rank ? rank[plain] : 4; all[r, ++n[r]] = name }}
+END {{ for (r = 1; r <= 4; r++) for (i = 1; i <= n[r]; i++) print all[r, i] }}' "$here/order" "$here/names" > "$here/all"
+exec clang "$@" {more} -Wl,--thinlto-cache-dir="$here/made" -Wl,--no-warn-symbol-ordering -Wl,--symbol-ordering-file="$here/all"
 ''')
     clang.chmod(0o755)
     return clang

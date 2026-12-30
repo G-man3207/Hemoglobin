@@ -15,6 +15,11 @@ NAMES = {'enter': 13, 'esc': 27, 'tab': 9, 'space': 32, ' ': 32, 'left': 0x25, '
 FAR = {0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x5B}
 def press(vk, on): u.keybd_event(vk, u.MapVirtualKeyW(vk, 0), (1 if vk in FAR else 0) | (0 if on else 2), 0)
 def key(name):
+    # Never into a window of somebody else: this one runs in a console that Ctrl+C or a closed window would end.
+    w, f = ours(), u.GetForegroundWindow()
+    if w and (not f or thread_of(f) != thread_of(w)): bring(w)
+    f = u.GetForegroundWindow()
+    if not w or not f or thread_of(f) != thread_of(w): return
     held, k = (name[:-2].split('-'), '-') if name.endswith('--') else (name.split('-')[:-1], name.split('-')[-1]) if len(name) > 1 else ([], name)
     for h in held: press(MODS[h], 1)
     vk = NAMES.get(k) or ord(k.upper()); press(vk, 1); time.sleep(0.015); press(vk, 0)

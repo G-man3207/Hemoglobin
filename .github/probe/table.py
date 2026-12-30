@@ -215,9 +215,9 @@ def unlike(a, b):
     return f'{len(rows)} rows {rows[0]}-{rows[-1]}' if rows else ''
 def compare(name, trouble):
     """Does the window look the same after a change of tab and back? Notices go, and the side slides away: only what differs again once all of that has come to rest counts."""
-    nap(0.15); a = picture('a'); g.key('C-tab'); nap(0.2); g.key('C-tab'); nap(0.35); b = picture('b')
+    nap(0.15); a = picture('a'); g.key('C-tab'); nap(0.2); g.key('C-S-tab'); nap(0.35); b = picture('b')
     if not unlike(a, b): return
-    nap(6); where = '[scrollY, document.hidden, getSelection().toString().length]'; y1 = run(where); a = picture('a'); g.key('C-tab'); nap(0.3); g.key('C-tab'); nap(1.5); b = picture('c'); d = unlike(a, b)
+    nap(6); where = '[scrollY, document.hidden, getSelection().toString().length]'; y1 = run(where); a = picture('a'); g.key('C-tab'); nap(0.3); g.key('C-S-tab'); nap(1.5); b = picture('c'); d = unlike(a, b)
     if not a or not b: trouble.append(f'NO WINDOW, code {browser.poll()} {said()[-900:]}'); return
     if d: shutil.copy(a[5], f'{OUT}/{name}-before.png'); shutil.copy(b[5], f'{OUT}/{name}-after.png'); trouble.append('LOOKS OTHERWISE after a change of tab: ' + d + f' (the page says {y1} and then {run(where)})')
 KEYS = 'f5 f5 f5 C-S-r C-t C-t C-t C-w C-w C-w C-w C-tab C-tab C-tab C-S-tab C-S-t A-left A-left A-right C-S-b C-S-b C-S-s C-S-s 58 58 C-p C-f C-, C-j C-S-o C-h C-d C-l C-= C-- C-0 f11 f11 esc esc esc pgdn pgdn pgup end home space tab enter S-tab C-a C-n Super-left Super-right Super-up Super-down'.split()

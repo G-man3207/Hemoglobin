@@ -25,6 +25,8 @@ struct Hand {
     trying_until: u64 = FOREVER
     /// One more try before anything has gone out: `Quest.may_redial`.
     spare_dial: bool = false
+    /// While a request waits for a connection of its own: `Net.request_line`.
+    dial: Option<Dial> = .None
     proxy_asking: str = ""
     /// Whoever signs in as Windows says wants what ties that to the certificate of the next connection: `binding_to`. Empty where there is none.
     binding: Option<Vec<u8>> = .None
@@ -33,6 +35,9 @@ struct Hand {
     /// `Quest.circle`
     circle: str = ""
 }
+
+/// Which server and where it is, for a page in which space, and since when.
+struct Dial { to: str, u: url.Url, from: Space, since: u64 }
 
 @derive(Copy, Eq, Show)
 enum Wake {
@@ -50,8 +55,14 @@ priv const RACERS: u64 = 16
 const SECOND: u64 = 1_000_000_000
 /// For finding a server, connecting, and the TLS handshake.
 const CONNECT_TIME: u64 = 30 * SECOND
+/// So long a request waits for nothing but its own connection: `Hand.next_look`.
+const OWN_TIME: u64 = SECOND
 /// How long an address may take to answer before the next one is tried, too.
 const HEAD_START: u64 = SECOND / 4
+/// So many are made ahead or beside others at a time, each by a thread of its own: `Net.dial_beside`.
+const MOST_BESIDE: u64 = 8
+/// Whoever was there so long ago is still there: enough for what must not arrive twice.
+const JUST_NOW: u64 = 2 * SECOND
 /// How long a server may stay silent.
 const SILENCE: u64 = 300 * SECOND
 const FOREVER: u64 = std.u64.MAX
@@ -109,7 +120,8 @@ fn Hand.pause(mut h: Hand, n: Net, until: u64) -> Wake needs { Outside } fails {
         h.check(n)?
         let now = std.sys.Clock.now()
         if now >= until { return .Late }
-        let time: Option<u64> = if until == FOREVER { .None } else { .Some(until - now) }
+        let next = h.next_look(n, now, until)?
+        let time: Option<u64> = if next == FOREVER { .None } else { .Some(next - now) }
         let count = std.sys.Poll.wait(mut h.poll, mut h.events, time) catch { e => fail io_error(e) }
         for i in 0..count { if h.events[i].token == SERVER { return .Ready } }
         if count > 0 {
@@ -117,6 +129,17 @@ fn Hand.pause(mut h: Hand, n: Net, until: u64) -> Wake needs { Outside } fails {
             return .Called
         }
     }
+}
+
+/// How long to wait before another look around, until `until` at the most. Some servers and routers take a new connection and never answer on it, while others to the same
+/// server are free. So a request that still has none after `OWN_TIME` takes one that is free by then, or gets free later: that is kept for it, and this ends the dial.
+priv fn Hand.next_look(h: Hand, n: Net, now: u64, until: u64) -> u64 needs { Outside } fails { Error } {
+    let Some(d) = h.dial else { return until }
+    if now < d.since + OWN_TIME { return std.num.min(until, d.since + OWN_TIME) }
+    let c = n.free_conn(d.to, d.from, JUST_NOW) ?? return until
+    c.saved_for = h.key
+    n.put_back(move c)
+    fail .Aborted
 }
 
 /// A connection to a server.
@@ -135,6 +158,8 @@ struct Conn {
     since: u64 = 0
     /// The job that closes it if nobody uses it.
     warmer: u64 = 0
+    /// The job that gave up its own dial for it.
+    saved_for: u64 = 0
 }
 
 enum Line {
@@ -167,13 +192,14 @@ fn Net.destination(n: Net, u: url.Url, circle: str) -> str { std.sync.Shared.wit
 
 /// A request still dialing can switch connections: nothing of it has gone out yet.
 fn Net.request_line(n: Net, mut h: Hand, u: url.Url, from: Space) -> Conn needs { Outside } fails { Error } {
-    if u.scheme != "https" { return n.connect(mut h, u, from, true)? }
     let to = n.destination(u, h.circle)
     std.sync.Shared.with_mutex(n.state, { mut s =>
         if s.job(h.key) is .Some(i) { s.jobs[i].dialing = .Some((to.clone(), from)) }
     })
-    let until = std.sys.Clock.now() + CONNECT_TIME
+    let since = std.sys.Clock.now()
+    h.dial = .Some(Dial { to: to.clone(), u: u.clone(), from, since })
     let made = try n.connect(mut h, u, from, true)
+    h.dial = .None
     std.sync.Shared.with_mutex(n.state, { mut s => if s.job(h.key) is .Some(i) { s.jobs[i].dialing = .None } })
     match move made {
         .Ok(c) => c
@@ -181,8 +207,9 @@ fn Net.request_line(n: Net, mut h: Hand, u: url.Url, from: Space) -> Conn needs 
             // A real cancellation still wins, even if a trunk has just arrived.
             h.check(n)?
             if move n.join_trunk(to, from, false) is .Some(c) { return c }
+            if move n.free_conn(to, from, JUST_NOW, h.key) is .Some(c) { return c }
             // It can have gone away again before the dial came to a stop.
-            n.connect(mut h, u, from, true, until.saturating_sub(std.sys.Clock.now()))?
+            n.connect(mut h, u, from, true, (since + CONNECT_TIME).saturating_sub(std.sys.Clock.now()))?
         }
         .Err(e) => fail e
     }
@@ -341,7 +368,7 @@ fn Net.race(n: Net, mut h: Hand, addresses: Vec<std.sys.SocketAddr>, until: u64)
                 continue
             }
             h.check(n)?
-            let late = if next < end { std.num.min(until, start) } else { until }
+            let late = h.next_look(n, now, if next < end { std.num.min(until, start) } else { until })?
             let count = std.sys.Poll.wait(mut h.poll, mut h.events, .Some(late - now)) catch { e => fail io_error(e) }
             let first: Option<u64> = .None
             for k in 0..count {
@@ -383,13 +410,46 @@ priv fn Hand.let_go(mut h: Hand, move fd: std.os.Fd) needs { Outside } {
 /// Waits for the server whatever the loop calls. Answers false when it's too late.
 fn Hand.wait_ready(mut h: Hand, n: Net, server: std.os.BorrowedFd, want: std.sys.InterestFlag, until: u64) -> bool
     needs { Outside } fails { Error } {
+    let quiet = if want == .Readable && h.dial.is_some() { std.num.min(until, std.sys.Clock.now() + h.patience()) } else { until }
     loop {
-        match h.wait(n, server, std.sys.Interest.of(want), until)? {
+        match h.wait(n, server, std.sys.Interest.of(want), quiet)? {
             .Ready => return true
-            .Late => return false
+            .Late => {
+                if quiet == until { return false }
+                quiet = if n.dial_beside(h) { until } else { std.num.min(until, std.sys.Clock.now() + OWN_TIME) }
+            }
             .Called => {}
         }
     }
+}
+
+/// How long a server may take for its next word before it gets a connection. Of 2,593 real ones that were there on 30 December 2026 the slowest took 0.94 seconds, and none that was silent
+/// longer said anything at all. On a slow line it goes by the way there.
+priv fn Hand.patience(h: Hand) -> u64 { std.num.max(OWN_TIME, ((h.steps.locking - h.steps.linking).max(0.0) * 3.0e6).to_u64()) }
+
+/// Has one more connection made beside one on which the server says nothing. It is for whoever still waits there when it comes: `Hand.next_look`. Answers false if
+/// there is one on its way, or too many to others.
+priv fn Net.dial_beside(n: Net, h: Hand) -> bool {
+    let Some(d) = h.dial else { return false }
+    let job = Job {
+        key: std.sync.next_unique_id(), tab: 0, id: 0, work: .Some(.Warm { to: d.u.clone(), from: d.from, circle: h.circle.clone() }), host: "", lasting: true, size: 0, warming: true,
+        dialing: .Some((d.to.clone(), d.from)),
+    }
+    let is_new = std.sync.Shared.with_mutex(n.state, { mut s =>
+        let (all, has_one) = (0u64, false)
+        for j in s.jobs.view_linear() {
+            if !j.warming { continue }
+            all += 1
+            if j.dialing is .Some((there, _)) && there == d.to { has_one = true }
+        }
+        if has_one || all >= MOST_BESIDE {
+            job.release()
+            return false
+        }
+        s.add(move job)
+    })
+    if is_new { n.schedule() }
+    is_new
 }
 
 fn Net.hello_group(n: Net, circle: str, host: str, port: u16) -> Option<u16> {

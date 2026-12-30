@@ -1,5 +1,5 @@
 # Issue #46: the very first start on a computer: when each font is there for a page, and how long a script that measures stands still for one. ONLY='old': old/ is the very first program, else next/. 'slow': with 22.5 % of the processors, on two. Then the same after an update: 0.7.1 made the list of fonts, its large files are out of memory, and old/ or next/ opens the same profile. One value a machine for each.
-$env:ONLY = 'next'
+$env:ONLY = 'old'
 $ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null; $ProgressPreference = 'SilentlyContinue'; Add-Type -AssemblyName System.Drawing, System.Windows.Forms; Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms; Add-Type -Path .github\probe\first.cs -ReferencedAssemblies System.Drawing, System.Core; [Hands]::Sharp()
 Add-Type @"
 using System; using System.Runtime.InteropServices;

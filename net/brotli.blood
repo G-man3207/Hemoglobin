@@ -1,0 +1,627 @@
+namespace hemo.net
+
+/// Undoes Brotli (RFC 7932) as the bytes arrive, so that a page shows its start while the rest is on its way: the package takes only all of them at once.
+/// It goes step by step. One that needs more than is here changes nothing, and is taken again with the next bytes.
+struct Brotli {
+    /// What came, up to half of it used up already, and the next bit of it.
+    held: Vec<u8> = []
+    at: u64 = 0
+    /// The last of what was made, which can be copied, and how much there was in all.
+    past: Vec<u8> = []
+    made: u64 = 0
+    window: u64 = 0
+    stage: Stage = .Window
+    /// How much this block still makes, and whether it is the last one.
+    left: u64 = 0
+    is_last: bool = false
+    /// Its literals, commands and distances.
+    runs: [Runs; 3] = [Runs {}, Runs {}, Runs {}]
+    /// How the last two bytes tell which code a literal has, for each kind of them.
+    modes: Vec<u8> = []
+    /// `NPOSTFIX` and `NDIRECT`.
+    low: u64 = 0
+    direct: u64 = 0
+    /// The tables of all codes, one behind the other, and where each of them begins: up to `ends` those of literals, of commands and of distances.
+    tables: Vec<u16> = []
+    starts: Vec<u32> = []
+    ends: [u64; 3] = [0; 3]
+    /// What is left of a command: so many literals, and then so many bytes from `from` bytes back, or from as far back as the last time.
+    insert: u64 = 0
+    copy: u64 = 0
+    from: u64 = 0
+    again: bool = false
+    /// The last four distances, the latest first.
+    last: [u64; 4] = [4, 11, 15, 16]
+    words: Vec<u8> = []
+}
+
+@derive(Copy, Eq)
+priv enum Stage { Window, Block, Skip, Plain, Runs, Maps, Codes, Command, Literals, Distance, Copy, End, Over }
+
+priv enum Trouble { Short, Broken }
+
+/// The literals, commands or distances of a block. They come in runs of several kinds, each with codes of its own.
+priv struct Runs {
+    kinds: u64 = 1
+    now: u64 = 0
+    before: u64 = 1
+    /// How many more there are of this kind.
+    left: u64 = 16_777_216
+    /// The codes that tell the next kind, and how many come of it.
+    next: u64 = 0
+    count: u64 = 0
+    /// Where the code begins for each kind, in each context: 64 of literals, 4 of distances.
+    codes: Vec<u32> = []
+}
+
+/// Takes the next bytes and adds what they make, at most about `STEP`. What is behind the end doesn't matter, and what is broken ends there, once there was something.
+fn Brotli.push(mut b: Brotli, piece: [u8], mut out: Vec<u8>) fails { Error } {
+    if b.stage == .Over { return }
+    b.held.push_bytes(piece)
+    let from = b.past.len()
+    while b.stage != .Over && b.past.len() < from + STEP {
+        let size = b.tables.len()
+        match try b.go_on(from + STEP) {
+            .Ok(_) => {}
+            .Err(.Short) => {
+                b.tables.truncate(size)
+                break
+            }
+            .Err(.Broken) => {
+                if b.made == 0 { fail broken(.Brotli) }
+                b.stage = .Over
+            }
+        }
+    }
+    if b.made > MAX_DECODED { fail broken(.Brotli) }
+    out.push_bytes(b.past[from..])
+    // After a pause many steps can be waiting, so the rest moves up only once at least half is done.
+    let used = b.at >> 3
+    if 2 * used >= b.held.len() {
+        b.held.copy_within(0, used, b.held.len() - used)
+        b.held.truncate(b.held.len() - used)
+        b.at &= 7
+    }
+    if b.past.len() > 2 * b.window {
+        b.past.copy_within(0, b.past.len() - b.window, b.window)
+        b.past.truncate(b.window)
+    }
+}
+
+/// Takes one step, or many commands until `past` is about `end` long.
+priv fn Brotli.go_on(mut b: Brotli, end: u64) fails { Trouble } {
+    let at = b.at
+    match b.stage {
+        .Window => {
+            let n = if take(b.held, mut at, 1)? == 0 { 16 } else { 17 + take(b.held, mut at, 3)? }
+            if n == 17 {
+                let x = take(b.held, mut at, 3)?
+                if x == 1 { fail .Broken }
+                if x > 1 { n = 8 + x }
+            }
+            b.window = (1 << n) - 16
+            b.stage = .Block
+        }
+        .Block => {
+            b.is_last = take(b.held, mut at, 1)? == 1
+            if b.is_last && take(b.held, mut at, 1)? == 1 { b.stage = .End } else {
+                let n = 4 + take(b.held, mut at, 2)?
+                if n < 7 {
+                    b.left = 1 + long(b.held, mut at, 4, n, 4)?
+                    let is_plain = !b.is_last && take(b.held, mut at, 1)? == 1
+                    if is_plain { align(b.held, mut at)? }
+                    b.stage = if is_plain { .Plain } else { .Runs }
+                } else {
+                    // Something that isn't meant for us.
+                    if take(b.held, mut at, 1)? != 0 { fail .Broken }
+                    let n = take(b.held, mut at, 2)?
+                    b.left = if n == 0 { 0 } else { 1 + long(b.held, mut at, 8, n, 1)? }
+                    align(b.held, mut at)?
+                    b.stage = .Skip
+                }
+            }
+        }
+        .Skip | .Plain => {
+            let i = at >> 3
+            let n = std.num.min(std.num.min(b.left, b.held.len() - i), end - b.past.len())
+            if n == 0 && b.left > 0 { fail .Short }
+            if b.stage == .Plain {
+                b.past.push_bytes(b.held[i..i + n])
+                b.made += n
+            }
+            at += 8 * n
+            b.left -= n
+            if b.left == 0 { b.stage = if b.is_last { .End } else { .Block } }
+        }
+        .Runs => {
+            b.tables.clear()
+            for k in 0..3u64 {
+                let r = Runs { kinds: many(b.held, mut at)? }
+                if r.kinds > 1 {
+                    r.next = read_code(b.held, mut at, r.kinds + 2, mut b.tables)?
+                    r.count = read_code(b.held, mut at, 26, mut b.tables)?
+                    r.left = length(b.held, mut at, b.tables, r.count)?
+                }
+                b.runs[k] = move r
+            }
+            b.low = take(b.held, mut at, 2)?
+            b.direct = take(b.held, mut at, 4)? << b.low
+            b.modes = []
+            for _ in 0..b.runs[0].kinds { b.modes.push(take(b.held, mut at, 2)?.to_u8()) }
+            b.stage = .Maps
+        }
+        .Maps => {
+            let first = many(b.held, mut at)?
+            b.runs[0].codes = read_map(b.held, mut at, 64 * b.runs[0].kinds, 0, first, mut b.tables)?
+            let second = first + b.runs[1].kinds
+            b.runs[1].codes = [i.to_u32() for i in first..second]
+            let third = many(b.held, mut at)?
+            b.runs[2].codes = read_map(b.held, mut at, 4 * b.runs[2].kinds, second, third, mut b.tables)?
+            b.ends = [first, second, second + third]
+            b.starts = []
+            b.stage = .Codes
+        }
+        .Codes => {
+            let n = b.starts.len()
+            if n < b.ends[2] {
+                let size = if n < b.ends[0] { 256 } else if n < b.ends[1] { MOST_SYMBOLS } else { 16 + b.direct + (48 << b.low) }
+                let start = read_code(b.held, mut at, size, mut b.tables)?
+                b.starts.push(start.to_u32())
+            } else {
+                for k in 0..3u64 { for i in 0..b.runs[k].codes.len() { b.runs[k].codes[i] = b.starts[b.runs[k].codes[i].to_u64()] } }
+                b.stage = .Command
+            }
+        }
+        .Command | .Literals | .Distance | .Copy => return b.obey(end)?
+        .End => {
+            align(b.held, mut at)?
+            b.stage = .Over
+        }
+        .Over => {}
+    }
+    b.at = at
+}
+
+/// Does what the commands of a block say: some literals, and then something that was there before.
+priv fn Brotli.obey(mut b: Brotli, end: u64) fails { Trouble } {
+    while b.left > 0 {
+        if b.past.len() >= end { return }
+        let at = b.at
+        match b.stage {
+            .Command => {
+                if b.runs[1].left == 0 {
+                    b.next_run(1)?
+                    continue
+                }
+                let x = symbol(b.held, mut at, b.tables, b.runs[1].codes[b.runs[1].now].to_u64())?
+                let (i, k) = (CELLS[x >> 6].0 + (x >> 3 & 7), CELLS[x >> 6].1 + (x & 7))
+                b.insert = INSERTS[i] + take(b.held, mut at, INSERT_BITS[i])?
+                b.copy = COPIES[k] + take(b.held, mut at, COPY_BITS[k])?
+                if b.insert > b.left { fail .Broken }
+                b.again = x < 128
+                b.runs[1].left -= 1
+                b.stage = .Literals
+            }
+            .Literals => {
+                if b.insert == 0 {
+                    b.stage = .Distance
+                    continue
+                }
+                if b.runs[0].left == 0 {
+                    b.next_run(0)?
+                    continue
+                }
+                let n = std.num.min(std.num.min(b.insert, b.runs[0].left), end - b.past.len())
+                let done = b.add_literals(n)
+                b.insert -= done
+                b.runs[0].left -= done
+                b.left -= done
+                b.made += done
+                if done < n { fail .Short }
+                continue
+            }
+            .Distance => {
+                let (code, back) = (0u64, b.last[0])
+                if !b.again {
+                    if b.runs[2].left == 0 {
+                        b.next_run(2)?
+                        continue
+                    }
+                    code = symbol(b.held, mut at, b.tables, b.runs[2].codes[4 * b.runs[2].now + std.num.min(b.copy, 5) - 2].to_u64())?
+                    back = b.distance(mut at, code)?
+                    b.runs[2].left -= 1
+                }
+                let most = std.num.min(b.window, b.made)
+                if back > most {
+                    b.add_word(back - most - 1)?
+                    b.stage = .Command
+                } else {
+                    if b.copy > b.left { fail .Broken }
+                    if code != 0 { b.last = [back, b.last[0], b.last[1], b.last[2]] }
+                    b.from = back
+                    b.stage = .Copy
+                }
+            }
+            _ => {
+                let (n, from) = (std.num.min(b.copy, end - b.past.len()), b.from)
+                // With some room behind it goes sixteen bytes at a time.
+                let _ = b.past.write_spare_u8(n + 32, { mut w => w.copy_within(from, n) })
+                b.copy -= n
+                b.left -= n
+                b.made += n
+                if b.copy == 0 { b.stage = .Command }
+            }
+        }
+        b.at = at
+    }
+    b.stage = if b.is_last { .End } else { .Block }
+}
+
+/// Adds the next `most` literals, or as many as are here, and says how many.
+priv fn Brotli.add_literals(mut b: Brotli, most: u64) -> u64 {
+    let (at, bits, n) = (b.at, 8 * b.held.len(), b.past.len())
+    let (p1, p2) = (if n > 0 { b.past[n - 1].to_u64() } else { 0 }, if n > 1 { b.past[n - 2].to_u64() } else { 0 })
+    let (mode, row) = (b.modes[b.runs[0].now], 64 * b.runs[0].now)
+    for i in 0..most {
+        let context = match mode {
+            0 => p1 & 63
+            1 => p1 >> 2
+            2 => (LAST[p1] | BEFORE[p2]).to_u64()
+            _ => (SIGNED[p1] << 3 | SIGNED[p2]).to_u64()
+        }
+        let x = look(b.held, at, b.tables, b.runs[0].codes[row + context].to_u64())
+        if at + (x & 15) > bits {
+            b.at = at
+            return i
+        }
+        at += x & 15
+        p2 = p1
+        p1 = x >> 4
+        b.past.push(p1.to_u8())
+    }
+    b.at = at
+    most
+}
+
+/// The next run of literals, commands or distances.
+priv fn Brotli.next_run(mut b: Brotli, k: u64) fails { Trouble } {
+    if b.runs[k].kinds < 2 { fail .Broken }
+    let at = b.at
+    let x = symbol(b.held, mut at, b.tables, b.runs[k].next)?
+    let left = length(b.held, mut at, b.tables, b.runs[k].count)?
+    let (now, kinds) = (b.runs[k].now, b.runs[k].kinds)
+    b.runs[k].now = if x == 0 { b.runs[k].before } else if x == 1 { (now + 1) % kinds } else { x - 2 }
+    b.runs[k].before = now
+    b.runs[k].left = left
+    b.at = at
+}
+
+/// How far back something is (section 4).
+priv fn Brotli.distance(b: Brotli, mut at: u64, code: u64) -> u64 fails { Trouble } {
+    if code < 4 { return b.last[code] }
+    if code < 16 {
+        let (from, by) = (b.last[(code - 4) / 6], (code - 4) % 6 / 2 + 1)
+        if code & 1 == 1 { return from + by }
+        return if from > by { from - by } else { fail .Broken }
+    }
+    if code < 16 + b.direct { return code - 15 }
+    let x = code - b.direct - 16
+    let bits = 1 + (x >> b.low + 1)
+    let first = (2 + (x >> b.low & 1) << bits) - 4
+    (first + take(b.held, mut at, bits)? << b.low) + (x & (1 << b.low) - 1) + b.direct + 1
+}
+
+/// Adds a word of the dictionary, as long as the command says and in one of its forms (section 8).
+priv fn Brotli.add_word(mut b: Brotli, id: u64) fails { Trouble } {
+    let size = b.copy
+    if size < 4 || size > 24 || id >> WORD_BITS[size] >= FORMS.len() { fail .Broken }
+    if b.words.is_empty() { b.words = words() }
+    let (before, how, behind) = FORMS[id >> WORD_BITS[size]]
+    let start = (id & (1 << WORD_BITS[size]) - 1) * size
+    for n in 4..size { start += n << WORD_BITS[n] }
+    if start + size > b.words.len() { fail .Broken }
+    let how = how.to_u64()
+    let skipped = if how >= 3 && how <= 11 { std.num.min(how - 2, size) } else { 0 }
+    let cut = if how >= 12 { std.num.min(how - 11, size) } else { 0 }
+    let n = before.len() + size - skipped - cut + behind.len()
+    if n > b.left { fail .Broken }
+    b.past.push_bytes(before)
+    let i = b.past.len()
+    b.past.push_bytes(b.words[start + skipped..start + size - cut])
+    let word = b.past.len()
+    // Large letters, of the kinds that have two bytes, too.
+    while (how == 1 || how == 2) && i < word {
+        let c = b.past[i]
+        let (k, bit): (u64, u8) = if c < 192 { (0, if c >= 'a' && c <= 'z' { 32 } else { 0 }) } else if c < 224 { (1, 32) } else { (2, 5) }
+        if i + k < word { b.past[i + k] ^= bit }
+        i = if how == 1 { word } else { i + k + 1 }
+    }
+    b.past.push_bytes(behind)
+    b.left -= n
+    b.made += n
+}
+
+// --- Bits and codes -----------------------------------------------------------------------------
+
+/// At least 56 of the next bits, the lowest first. Behind the end there are only zeros.
+@inline(always)
+@overflow(wrap)
+priv fn bits_at(data: [u8], at: u64) -> u64 {
+    let i = at >> 3
+    if i + 8 <= data.len() { return std.bytes.load_u64_le(data, i) >> (at & 7) }
+    let x: u64 = 0
+    for k in i..data.len() { x |= data[k].to_u64() << 8 * (k - i) }
+    x >> (at & 7)
+}
+
+/// A number of up to 24 bits.
+priv fn take(data: [u8], mut at: u64, n: u64) -> u64 fails { Trouble } {
+    if at + n > 8 * data.len() { fail .Short }
+    let x = bits_at(data, at) & (1 << n) - 1
+    at += n
+    x
+}
+
+/// A number of `n` parts that are `size` bits each. Behind the first `few` of them the last one can't be nothing.
+priv fn long(data: [u8], mut at: u64, size: u64, n: u64, few: u64) -> u64 fails { Trouble } {
+    let x = take(data, mut at, size * n)?
+    if n > few && x >> size * (n - 1) == 0 { fail .Broken }
+    x
+}
+
+/// Goes to the start of a byte, past zeros.
+priv fn align(data: [u8], mut at: u64) fails { Trouble } { if take(data, mut at, 8 - (at & 7) & 7)? != 0 { fail .Broken } }
+
+/// How many kinds or codes there are: 1 to 256.
+priv fn many(data: [u8], mut at: u64) -> u64 fails { Trouble } {
+    if take(data, mut at, 1)? == 0 { return 1 }
+    let n = take(data, mut at, 3)?
+    1 + (1 << n) + take(data, mut at, n)?
+}
+
+/// What the table at `start` has for the next bits: a symbol, and in the lowest four bits how long its code is.
+@inline(always)
+@overflow(wrap)
+priv fn look(data: [u8], at: u64, tables: [u16], start: u64) -> u64 {
+    let bits = bits_at(data, at)
+    let x = tables[start + (bits & 255)].to_u64()
+    if x & 15 <= 8 { return x }
+    tables[start + (x >> 4) + (bits >> 8 & (1 << (x & 15) - 8) - 1)].to_u64()
+}
+
+@inline
+priv fn symbol(data: [u8], mut at: u64, tables: [u16], start: u64) -> u64 fails { Trouble } {
+    let x = look(data, at, tables, start)
+    if at + (x & 15) > 8 * data.len() { fail .Short }
+    at += x & 15
+    x >> 4
+}
+
+/// How long a run is.
+priv fn length(data: [u8], mut at: u64, tables: [u16], start: u64) -> u64 fails { Trouble } {
+    let i = symbol(data, mut at, tables, start)?
+    COUNTS[i] + take(data, mut at, COUNT_BITS[i])?
+}
+
+/// The largest alphabet, that of commands.
+priv const MOST_SYMBOLS: u64 = 704
+
+/// Reads a code for so many symbols (section 3) and adds its table. Answers where that begins.
+priv fn read_code(data: [u8], mut at: u64, symbols: u64, mut tables: Vec<u16>) -> u64 fails { Trouble } {
+    let sizes: [u8; 704] = [0; 704]
+    let skipped = take(data, mut at, 2)?
+    if skipped == 1 {
+        let n = 1 + take(data, mut at, 2)?
+        let found: Vec<u64> = []
+        for _ in 0..n {
+            let x = take(data, mut at, 64 - (symbols - 1).leading_zeros())?
+            if x >= symbols || found.contains(x) { fail .Broken }
+            found.push(x)
+        }
+        let lengths: [u8; 4] = if n < 3 { [n.to_u8() - 1; 4] } else if n == 3 { [1, 2, 2, 0] } else if take(data, mut at, 1)? == 0 { [2; 4] } else { [1, 2, 3, 3] }
+        for i in 0..n { sizes[found[i]] = lengths[i] }
+        return add_table(sizes[..symbols], found[0], mut tables)
+    }
+    // The lengths of the codes are packed with a code, too. Its own lengths come first.
+    let (space, only, count) = (32i64, 0u64, 0u64)
+    for i in skipped..18 {
+        if space <= 0 { break }
+        let (size, bits) = SIZES[bits_at(data, at) & 15]
+        let _ = take(data, mut at, bits)?
+        if size > 0 {
+            sizes[SIZE_ORDER[i]] = size
+            space -= 32 >> size.to_i64()
+            only = SIZE_ORDER[i]
+            count += 1
+        }
+    }
+    if count != 1 && space != 0 { fail .Broken }
+    if count == 1 { sizes[only] = 0 }
+    let own = add_table(sizes[..18], only, mut tables)
+    for i in 0..18u64 { sizes[i] = 0 }
+    let (space, i, before) = (32768i64, 0u64, 8u8)
+    let (repeats, times) = (0u64, 0u64)
+    while space > 0 && i < symbols {
+        let x = symbol(data, mut at, tables, own)?
+        let (size, n) = (x.to_u8(), 1u64)
+        if x < 16 {
+            if x > 0 { before = size }
+            repeats = 0
+        } else {
+            // The last length again, or nothing. The same once more makes it so many times more.
+            let had = if repeats == x { times } else { 0 }
+            let more = take(data, mut at, x - 14)?
+            times = 3 + more + if had > 0 { had - 2 << x - 14 } else { 0 }
+            n = times - had
+            size = if x == 16 { before } else { 0 }
+            repeats = x
+        }
+        if i + n > symbols { fail .Broken }
+        for k in i..i + n { sizes[k] = size }
+        if size > 0 { space -= n.to_i64() * (32768 >> size.to_i64()) }
+        i += n
+    }
+    if space != 0 { fail .Broken }
+    tables.truncate(own)
+    add_table(sizes[..symbols], 0, mut tables)
+}
+
+/// Adds the table for codes of these lengths. Its first 256 places are for the next eight bits. Where a code has more, they say where its own places are, and for how many
+/// bits. Without any lengths there is only one symbol, which takes no bits.
+priv fn add_table(sizes: [u8], only: u64, mut tables: Vec<u16>) -> u64 {
+    let start = tables.len()
+    for _ in 0..256 { tables.push((only << 4).to_u16()) }
+    let counts: [u64; 16] = [0; 16]
+    for size in sizes { counts[size.to_u64()] += 1 }
+    counts[0] = 0
+    // Codes of one length are numbers that follow each other, behind all shorter ones.
+    let next: [u64; 16] = [0; 16]
+    for size in 1..16u64 { next[size] = next[size - 1] + counts[size - 1] << 1 }
+    // How long the longest one is that begins with each eight bits.
+    let longest: [u64; 256] = [0; 256]
+    for size in 9..16u64 { for x in next[size] >> size - 8..next[size] + counts[size] + (1 << size - 8) - 1 >> size - 8 { longest[x] = size } }
+    for x in 0..256u64 {
+        if longest[x] == 0 { continue }
+        tables[start + turned(x, 8)] = (tables.len() - start << 4 | longest[x]).to_u16()
+        for _ in 0..1u64 << longest[x] - 8 { tables.push(0) }
+    }
+    for i in 0..sizes.len() {
+        let size = sizes[i].to_u64()
+        if size == 0 { continue }
+        let (x, entry) = (turned(next[size], size), (i << 4 | size).to_u16())
+        next[size] += 1
+        let (first, bits, from) = if size <= 8 { (start, 8u64, x) } else {
+            let there = tables[start + (x & 255)].to_u64()
+            (start + (there >> 4), (there & 15) - 8, x >> 8)
+        }
+        let by = 1u64 << if size <= 8 { size } else { size - 8 }
+        while from < 1 << bits {
+            tables[first + from] = entry
+            from += by
+        }
+    }
+    start
+}
+
+/// The first bit of a code is its highest, and the lowest of what comes.
+priv fn turned(x: u64, size: u64) -> u64 { x.reverse_bits() >> 64 - size }
+
+/// Reads which of `count` codes each place has (section 7.3). They are numbered from `first` on.
+priv fn read_map(data: [u8], mut at: u64, size: u64, first: u64, count: u64, mut tables: Vec<u16>) -> Vec<u32> fails { Trouble } {
+    let map = Vec.filled<u32>(size, first.to_u32())
+    if count == 1 { return map }
+    let runs = if take(data, mut at, 1)? == 0 { 0 } else { 1 + take(data, mut at, 4)? }
+    let code = read_code(data, mut at, count + runs, mut tables)?
+    let i: u64 = 0
+    while i < size {
+        let x = symbol(data, mut at, tables, code)?
+        if x == 0 || x > runs {
+            if x > 0 { map[i] = (first + x - runs).to_u32() }
+            i += 1
+        } else { i += (1 << x) + take(data, mut at, x)? }
+    }
+    if i > size { fail .Broken }
+    if take(data, mut at, 1)? == 1 {
+        // Each number says how many others were used since this one was.
+        let recent: Vec<u32> = [(first + i).to_u32() for i in 0..256u64]
+        for k in 0..size {
+            let i = map[k].to_u64() - first
+            map[k] = recent[i]
+            recent.copy_within(1, 0, i)
+            recent[0] = map[k]
+        }
+    }
+    map
+}
+
+// --- Tables of the standard ---------------------------------------------------------------------
+
+/// The dictionary, 122,784 bytes. The package has it, so it isn't in here once more: this packs something that says each of its words once.
+priv fn words() -> Vec<u8> {
+    let (all, at) = (Vec.zeroed_u8(32_768), 0u64)
+    // A window of 4,080 bytes, and as many zeros that aren't packed. From then on what lies 4,081 bytes back is the first word.
+    put(mut all, mut at, 65, 7)
+    put(mut all, mut at, 4079 << 3 | 1 << 19, 25)
+    at += 8 * 4080
+    for size in 4..25u64 {
+        let (count, k) = (1u64 << WORD_BITS[size], 23u64)
+        while COPIES[k] > size { k -= 1 }
+        // A block with one code of each kind: the literal is always a zero, and the command to copy so many bytes. The distance is of one of two sorts.
+        put(mut all, mut at, count * size - 1 << 3, 33)
+        put(mut all, mut at, 1, 12)
+        put(mut all, mut at, 1 | k + (if k < 8 { 128 } else { 184 }) << 4, 14)
+        put(mut all, mut at, 1 | 1 << 2 | 35 << 4 | 36 << 10, 16)
+        for i in 4084..4084 + count {
+            put(mut all, mut at, size - COPIES[k], COPY_BITS[k])
+            put(mut all, mut at, i >> 12, 1)
+            put(mut all, mut at, i, 10 + (i >> 12))
+        }
+    }
+    put(mut all, mut at, 3, 2)
+    let out = brotli.decompress(all[..(at + 7) / 8], 200_000) ?? return []
+    out[4080..].to_vec()
+}
+
+/// Writes the `n` lowest bits of a number at `at`, where there are zeros.
+@overflow(wrap)
+priv fn put(mut all: Vec<u8>, mut at: u64, x: u64, n: u64) {
+    let there = std.bytes.load_u64_le(all, at >> 3)
+    std.bytes.store_u64_le_slice(mut all, at >> 3, there | (x & (1 << n) - 1) << (at & 7))
+    at += n
+}
+
+/// How many words there are of each length: 1 << this.
+priv const WORD_BITS: [u64; 25] = [0, 0, 0, 0, 10, 10, 11, 11, 10, 10, 10, 10, 10, 9, 9, 8, 7, 7, 8, 7, 7, 6, 6, 5, 5]
+
+/// Which lengths of literals and copies each 64 commands have.
+priv const CELLS: [(u64, u64); 11] = [(0, 0), (0, 8), (0, 0), (0, 8), (8, 0), (8, 8), (0, 16), (16, 0), (8, 16), (16, 8), (16, 16)]
+priv const INSERTS: [u64; 24] = [0, 1, 2, 3, 4, 5, 6, 8, 10, 14, 18, 26, 34, 50, 66, 98, 130, 194, 322, 578, 1090, 2114, 6210, 22594]
+priv const INSERT_BITS: [u64; 24] = [0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 12, 14, 24]
+priv const COPIES: [u64; 24] = [2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 18, 22, 30, 38, 54, 70, 102, 134, 198, 326, 582, 1094, 2118]
+priv const COPY_BITS: [u64; 24] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 24]
+priv const COUNTS: [u64; 26] = [1, 5, 9, 13, 17, 25, 33, 41, 49, 65, 81, 97, 113, 145, 177, 209, 241, 305, 369, 497, 753, 1265, 2289, 4337, 8433, 16625]
+priv const COUNT_BITS: [u64; 26] = [2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 7, 8, 9, 10, 11, 12, 13, 24]
+
+/// What the next four bits say about a length of the code for lengths, and how many of them. In which order these come.
+priv const SIZES: [(u8, u64); 16] = [(0, 2), (4, 2), (3, 2), (2, 3), (0, 2), (4, 2), (3, 2), (1, 4), (0, 2), (4, 2), (3, 2), (2, 3), (0, 2), (4, 2), (3, 2), (5, 4)]
+priv const SIZE_ORDER: [u64; 18] = [1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+
+/// `Lut0`, `Lut1` and `Lut2`: what the last byte says about the next one, and the one before it.
+priv const LAST: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 12, 16, 12, 12, 20, 12, 16, 24, 28, 12, 12, 32, 12, 36, 12, 44,
+    44, 44, 44, 44, 44, 44, 44, 44, 44, 32, 32, 24, 40, 28, 12, 12, 48, 52, 52, 52, 48, 52, 52, 52, 48, 52, 52, 52, 52, 52, 48, 52, 52, 52, 52, 52, 48, 52, 52, 52, 52,
+    52, 24, 12, 28, 12, 12, 12, 56, 60, 60, 60, 56, 60, 60, 60, 56, 60, 60, 60, 60, 60, 56, 60, 60, 60, 60, 60, 56, 60, 60, 60, 60, 60, 24, 12, 28, 12, 0, 0, 1, 0, 1,
+    0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0,
+    1, 0, 1, 0, 1, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3,
+    2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3,
+]
+priv const BEFORE: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+]
+priv const SIGNED: [u8; 256] = [
+    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+    4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+    5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 7,
+]
+
+/// What is before a word, what is done to it, and what is behind it. 1 and 2 are a large letter and all large, 3 to 11 without the first bytes, 12 to 20 without the last ones.
+priv const FORMS: [(str, u8, str); 121] = [
+    ("", 0, ""), ("", 0, " "), (" ", 0, " "), ("", 3, ""), ("", 1, " "), ("", 0, " the "), (" ", 0, ""), ("s ", 0, " "), ("", 0, " of "), ("", 1, ""), ("", 0, " and "),
+    ("", 4, ""), ("", 12, ""), (", ", 0, " "), ("", 0, ", "), (" ", 1, " "), ("", 0, " in "), ("", 0, " to "), ("e ", 0, " "), ("", 0, "\""), ("", 0, "."),
+    ("", 0, "\">"), ("", 0, "\n"), ("", 14, ""), ("", 0, "]"), ("", 0, " for "), ("", 5, ""), ("", 13, ""), ("", 0, " a "), ("", 0, " that "), (" ", 1, ""),
+    ("", 0, ". "), (".", 0, ""), (" ", 0, ", "), ("", 6, ""), ("", 0, " with "), ("", 0, "'"), ("", 0, " from "), ("", 0, " by "), ("", 7, ""), ("", 8, ""),
+    (" the ", 0, ""), ("", 15, ""), ("", 0, ". The "), ("", 2, ""), ("", 0, " on "), ("", 0, " as "), ("", 0, " is "), ("", 18, ""), ("", 12, "ing "), ("", 0, "\n\t"),
+    ("", 0, ":"), (" ", 0, ". "), ("", 0, "ed "), ("", 11, ""), ("", 9, ""), ("", 17, ""), ("", 0, "("), ("", 1, ", "), ("", 19, ""), ("", 0, " at "), ("", 0, "ly "),
+    (" the ", 0, " of "), ("", 16, ""), ("", 20, ""), (" ", 1, ", "), ("", 1, "\""), (".", 0, "("), ("", 2, " "), ("", 1, "\">"), ("", 0, "=\""), (" ", 0, "."),
+    (".com/", 0, ""), (" the ", 0, " of the "), ("", 1, "'"), ("", 0, ". This "), ("", 0, ","), (".", 0, " "), ("", 1, "("), ("", 1, "."), ("", 0, " not "),
+    (" ", 0, "=\""), ("", 0, "er "), (" ", 2, " "), ("", 0, "al "), (" ", 2, ""), ("", 0, "='"), ("", 2, "\""), ("", 1, ". "), (" ", 0, "("), ("", 0, "ful "),
+    (" ", 1, ". "), ("", 0, "ive "), ("", 0, "less "), ("", 2, "'"), ("", 0, "est "), (" ", 1, "."), ("", 2, "\">"), (" ", 0, "='"), ("", 1, ","), ("", 0, "ize "),
+    ("", 2, "."), ("\u{a0}", 0, ""), (" ", 0, ","), ("", 1, "=\""), ("", 2, "=\""), ("", 0, "ous "), ("", 2, ", "), ("", 1, "='"), (" ", 1, ","), (" ", 2, "=\""),
+    (" ", 2, ", "), ("", 2, ","), ("", 2, "("), ("", 2, ". "), (" ", 2, "."), ("", 2, "='"), (" ", 2, ". "), (" ", 1, "=\""), (" ", 2, "='"), (" ", 1, "='"),
+]

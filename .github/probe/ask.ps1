@@ -1,15 +1,29 @@
-# Issue #46: ONE start on a computer that has never had a browser of ours, as after installing it, Microsoft Defender on, with 22.5 % of four processors on two of them (a small laptop): from the start with an address until its window, its first words, and until five sixths of the page look as at the end. $env:WHO: the folder of the build, $env:SITE: the page. win-firsts.sh has one machine for each.
-$ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null; $ProgressPreference = 'SilentlyContinue'; Add-Type -AssemblyName System.Drawing, System.Windows.Forms; Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms; Add-Type -Path .github\probe\first.cs -ReferencedAssemblies System.Drawing, System.Core; [Hands]::Sharp()
+# OUR OWN PARTS OF THE WINDOW AT 100, 125 AND 150 %, old/ beside next/, each in a new profile: the empty tab, the menu, all bookmarks, the history, downloads, the bar of bookmarks, tabs at the side, find, the box of a bookmark, about this site, and the settings from top to bottom. Only our window is photographed: out/PERCENT-old/NN-name.png and out/PERCENT-next/NN-name.png, for `python3 -I window-diff.py out/125-old out/125-next sheet.png`.
+$ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null; $ProgressPreference = 'SilentlyContinue'; Add-Type -AssemblyName System.Drawing, System.Windows.Forms; Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms; [Hands]::Sharp()
 Add-Type @"
 using System; using System.Runtime.InteropServices;
-public static class Z { [DllImport("user32", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowW(string k, string t); [DllImport("user32")] static extern bool ShowWindow(IntPtr w, int how);
-  public static void Hide() { foreach (var k in new[] { "CASCADIA_HOSTING_WINDOW_CLASS", "ConsoleWindowClass" }) { var t = FindWindowW(k, null); if (t != IntPtr.Zero) ShowWindow(t, 6); } } }
+public static class Glass {
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] public struct Mode {
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string name; public short version, driver, size, extra; public int fields, x, y, turned, fixedOut; public short color, duplex, yres, tt, collate;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string form; public short logPixels; public int bits, width, height, flags, rate, a, b, c, d, e, f, g, h; }
+  [DllImport("user32", CharSet = CharSet.Unicode)] static extern bool EnumDisplaySettingsW(string device, int which, ref Mode m); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int ChangeDisplaySettingsW(ref Mode m, int how);
+  public static int Set(int w, int h) { var m = new Mode { size = (short)Marshal.SizeOf(typeof(Mode)) }; for (int i = 0; EnumDisplaySettingsW(null, i, ref m); i++) if (m.width == w && m.height == h) return ChangeDisplaySettingsW(ref m, 0); return -9; }
+}
 "@
-$zip = Get-ChildItem $env:WHO -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; mkdir p -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C p
-Remove-Item 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender' -Recurse -Force -ErrorAction SilentlyContinue; Set-MpPreference -DisableRealtimeMonitoring $false -DisableBehaviorMonitoring $false -DisableIOAVProtection $false -MAPSReporting Advanced -SubmitSamplesConsent NeverSend; foreach ($x in 'C:\', 'D:\') { Remove-MpPreference -ExclusionPath $x -ErrorAction SilentlyContinue }; foreach ($k in 1..20) { Start-Sleep 1; if ((Get-MpComputerStatus).RealTimeProtectionEnabled) { break } }; Start-Sleep 3
-$server = Start-Process python ".github\probe\serve.py `"$PWD\out\said.txt`"" -PassThru -WindowStyle Hidden; Start-Sleep 2; [Z]::Hide(); [Windows.Forms.Cursor]::Position = New-Object Drawing.Point 5, 5; Start-Sleep 1
-$site = @{ here = 'http://127.0.0.1:8765/fonts.html'; wolf = 'https://en.wikipedia.org/wiki/Wolf'; bbc = 'https://www.bbc.com/news'; guardian = 'https://www.theguardian.com/international' }[$env:SITE]
-$data = "$PWD\d"; mkdir $data -Force | Out-Null; $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = $data; $began = Get-Date; $said = [First]::Run("`"$PWD\p\hemo.exe`" $site", 2250, 20000, "$PWD\out\$env:SITE-$env:WHO"); $env:LOCALAPPDATA = $was
-$f = Get-ChildItem $data -Recurse -Filter fonts -ErrorAction SilentlyContinue | Where-Object { -not $_.PSIsContainer } | Select-Object -First 1; [Hands]::Shot("$PWD\out\end.png")
-"ONE $env:SITE $env:WHO ($(& p\hemo.exe --version)), $((Get-CimInstance Win32_OperatingSystem).Caption -replace 'Microsoft Windows Server | Datacenter'), $((Get-CimInstance Win32_Processor | Select-Object -First 1).Name.Trim()), up for $([int]($began - (Get-CimInstance Win32_OperatingSystem).LastBootUpTime).TotalSeconds) s, Defender $((Get-MpComputerStatus).RealTimeProtectionEnabled): $said, all fonts known $(if ($f) { [int]($f.LastWriteTime - $began).TotalMilliseconds } else { 'never' })"
-Get-Process hemo, Hemoglobin -ErrorAction SilentlyContinue | Stop-Process -Force; Stop-Process $server -Force -ErrorAction SilentlyContinue; exit 0
+function hands { try { [Hands]::Do(@($args | ForEach-Object { $_ })) } catch { "    ($($_.Exception.InnerException.Message): $args)" } }
+$server = Start-Process python ".github\probe\day.py `"$PWD\out\said.txt`"" -PassThru -WindowStyle Hidden; Start-Sleep 2; $at = 'http://127.0.0.1:8765'
+"$((Get-CimInstance Win32_OperatingSystem).Caption), the screen: $([Glass]::Set(1920, 1080))"; Start-Sleep 2; $real = $env:LOCALAPPDATA
+foreach ($percent in 100, 125, 150) { [Hands]::Scale((100, 125, 150).IndexOf($percent)); Start-Sleep 3
+  foreach ($x in 'old', 'next') { $zip = Get-ChildItem $x -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if (-not $zip) { continue }; if (-not (Test-Path "p-$x")) { mkdir "p-$x" | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C "p-$x" }
+    $to = "$PWD\out\$percent-$x"; mkdir $to -Force | Out-Null; $env:LOCALAPPDATA = "$PWD\d-$percent-$x"; mkdir $env:LOCALAPPDATA -Force | Out-Null; $script:n = 0
+    function shot($name) { $script:n++; $r = [Hands]::Place(); if ($r.Width -lt 9) { "    ($($name): no window)"; return }; $b = New-Object Drawing.Bitmap $r.Width, $r.Height; $g = [Drawing.Graphics]::FromImage($b); $g.CopyFromScreen($r.X, $r.Y, 0, 0, $b.Size); $b.Save(('{0}\{1:00}-{2}.png' -f $to, $script:n, $name)); $g.Dispose(); $b.Dispose() }
+    function away { [System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point 1910, 1070 }
+    Start-Process "p-$x\hemo.exe" "$at/a.html"; Start-Sleep 6; [Hands]::Restore(); away; $r = [Hands]::Place(); "$percent %, ${x}: $(& "p-$x\hemo.exe" --version), the window $($r.X),$($r.Y) $($r.Width)x$($r.Height)"; shot 'page'
+    hands key ctrl+d wait 1200; shot 'bookmark'; hands key enter wait 900 key ctrl+l wait 300 text "$at/b.html" key enter wait 1500 key ctrl+d wait 900 key enter wait 900 key ctrl+shift+b wait 900; shot 'bar'; hands key ctrl+f wait 500 type 'other' wait 900; shot 'find'; hands key escape wait 400
+    hands key ctrl+t wait 1500; shot 'empty'; hands type 'pag' wait 900; shot 'typed'; hands key escape wait 300 key escape wait 300 key ctrl+w wait 700
+    hands key alt+f wait 900; shot 'menu'; hands key escape wait 400 key ctrl+j wait 900; shot 'downloads'; hands key escape wait 400
+    hands key ctrl+shift+o wait 1500; shot 'bookmarks'; hands key escape wait 700 key ctrl+h wait 1500; shot 'history'; hands key escape wait 700 key ctrl+shift+delete wait 1500; shot 'clear'; hands key escape wait 400
+    hands key ctrl+shift+s wait 1500; shot 'side'; hands key ctrl+shift+s wait 1200
+    hands key 'ctrl+#BC' wait 1800; shot 'settings'; foreach ($i in 1..3) { hands key pagedown wait 700; shot "settings-$i" }
+    "  $($script:n) pictures, $((Get-Process hemo -ErrorAction SilentlyContinue).Count) processes, in front $([Hands]::Title())"; Get-Process hemo, Hemoglobin -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 } }
+[Hands]::Scale(0); Stop-Process $server -Force -ErrorAction SilentlyContinue; exit 0

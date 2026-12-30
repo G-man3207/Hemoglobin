@@ -8,7 +8,7 @@ You are on a page, and something about it is wrong. Tell Claude Code or Codex to
 
 Without a window the same program works for agents and scripts alone. It tests web apps, runs Playwright and Puppeteer suites, and reads websites. Pages come as short text, and each click or edit says what it changed.
 
-Nothing in it comes from another browser. The HTML and CSS engines, layout, fonts, painting, JavaScript, WebAssembly, the software video decoders, the network code and the window are our own, in one program of 38 MB. On Linux it needs glibc and libgcc, which every desktop has, and nothing else.
+Nothing in it comes from another browser. The HTML and CSS engines, layout, fonts, painting, JavaScript, WebAssembly, the software video decoders, the network code and the window are our own, in one program. On Linux for x86-64 it takes 38 MB and links only to glibc.
 
 **It is young.** Many sites work, some don't, and nobody has audited its security. Don't do your banking in it yet.
 
@@ -16,7 +16,7 @@ Nothing in it comes from another browser. The HTML and CSS engines, layout, font
 
     curl -fsSL https://raw.githubusercontent.com/G-man3207/Hemoglobin/main/install.sh | sh
 
-This puts the [newest release](https://github.com/G-man3207/Hemoglobin/releases/latest) into `~/.local`, and the same line again updates it. It is for Linux with glibc 2.34, from 2021, or later, on arm64 or on x86-64 with AVX2. The AppImage there runs as it is, and in the archive it is `bin/hemo`. To remove the program and launcher, delete `~/.local/bin/hemo` and `~/.local/share/applications/hemoglobin.desktop`. Bookmarks, cookies, passwords and other data stay in `~/.local/share/hemo` and `~/.cache/hemo` until you delete those, too.
+This puts the [newest release](https://github.com/G-man3207/Hemoglobin/releases/latest) into `~/.local`, and the same line again updates it. It is for Linux with glibc 2.34, from 2021, or later, on arm64 or on x86-64 with AVX2. To run the AppImage, make it executable first (`chmod +x` followed by its name). Without FUSE use `bin/hemo` from the archive instead. To remove the program and launcher, delete `~/.local/bin/hemo` and `~/.local/share/applications/hemoglobin.desktop`. Bookmarks, cookies, passwords and other data stay in `~/.local/share/hemo` and `~/.cache/hemo` until you delete those, too.
 
 On a Mac with a chip of Apple and macOS 15 or later the same line puts the app into `~/Applications`, and the command into `~/.local/bin`. With Homebrew it is `brew install --cask g-man3207/tap/hemoglobin`. To remove it, delete the app and `~/.local/bin/hemo`. Your data stays in `~/Library/Application Support/hemo` and `~/Library/Caches/hemo` until you delete those, too. The window is new there. VoiceOver reads it. For films Hemoglobin can use the chip to play H.264, VP9, HEVC and, on Macs that support it, AV1. HDR colours still look flat.
 
@@ -69,17 +69,13 @@ Say "Fill in that form behind my window, and show it to me when I have to sign."
 | | Hemoglobin | Chrome 158 |
 |---|---:|---:|
 | The program on the disk | 38 MB | 481 MB |
-| Start, read a page, end | 119 ms | 438 ms |
-| Memory with one page open | 43 MB | 347 MB |
-| Read a website of 597 pages in 4 tabs | 15.6 s | 33.9 s |
-| Most memory for that | 787 MB | 1,675 MB |
-| Speedometer 3.1, more is better | 12.3 | 18.0 |
+| Start, read a page, end | 81 ms | 325 ms |
+| Memory with one page open | 43 MiB | 348 MiB |
+| Read a website of 597 pages in 4 tabs | 10.0 s | 24.1 s |
+| Most memory for that | 593 MiB | 1,718 MiB |
+| Speedometer 3.1, more is better | 20.9 | 30.2 |
 
-Both ran without a window, driven by Puppeteer, one after the other on the same machine of GitHub: version 0.7.2, the middle of three runs for each number. Those machines differ, so compare the columns and not one version with another. `bench/browsers.mjs` does the same on yours. Chrome is ahead where scripts compute for long, since we have no JIT.
-
-We also visited 100 websites in turns, each with a new profile and all of its ads. The one in the middle shows its first content after 275 ms and is loaded after 1.03 seconds, and in Chrome 159 after 326 ms and 1.04 seconds.
-
-Twelve news sites in tabs of a window, each with a yes to its question about cookies, take 3.2 GB of memory and 59 seconds of processor time here, where ads are left out from the start, and 4.0 GB and 253 seconds in Chrome 159. With all their ads they take 9.5 GB and 194 seconds here, so then Chrome needs much less memory.
+On 30 December 2026 Hemoglobin 0.7.3 and Chrome ran without a window, driven by Puppeteer, one after the other on the same machine of GitHub. Each number is the middle of three runs. Those machines differ, so compare the columns and not one version with another. `bench/browsers.mjs` does the same on yours. Chrome is ahead where scripts compute for long, since we have no JIT. On all 597 pages of the Python documentation the titles, numbers of links and lengths of the texts agreed.
 
 | For agents | `hemo mcp` | Playwright MCP |
 |---|---:|---:|
@@ -88,9 +84,9 @@ Twelve news sites in tabs of a window, each with a yes to its question about coo
 | The description of the tools, once | 1,100 tokens | 4,700 tokens |
 | Sign in, edit tasks and download a ZIP in Vikunja | 8,200 tokens | 24,900 tokens |
 
-We counted what the agent reads, not what it writes. Playwright MCP gives more of a long page. We left three of the 20 pages out of this table because `hemo` stopped at its limit. In Vikunja we took the middle of three runs with a fresh agent each time.
+On 28 December 2026 we counted what the agent read, not what it wrote. Playwright MCP gave more of a long page. We left three of the 20 pages out of this table because `hemo` stopped at its limit. In Vikunja we took the middle of three runs with a fresh agent each time.
 
-We hid ten bugs in each of three web apps. With three testers per app and tool, agents found 88 out of 90 with `hemo mcp` and 89 with Playwright MCP. With `hemo mcp` they took about two thirds of the time and read half as much text again.
+We hid ten bugs in each of three web apps. On 26 December 2026, with three testers per app and tool, agents found 88 out of 90 with `hemo mcp` and 89 with Playwright MCP. With `hemo mcp` they took about two thirds of the time and read half as much text again.
 
 [`bench/`](bench) has the scripts, the pages one by one, how we chose them, the job in Vikunja and the hunt for bugs.
 
@@ -139,7 +135,7 @@ A misspelled word gets a red line while you write, in your own languages and tha
 
 A website can use your camera and your microphone, once you allow it for that website. As long as it does, its tab and the toolbar have a red sign. Click the sign in the toolbar and choose what to stop. On a Mac macOS asks about the camera and microphone separately, once for all websites. A website can show others your screen or one of your windows, too: your system asks you which, and "Stop sharing" ends it. Calls go from browser to browser, or over a server as in Jitsi, LiveKit and apps built on mediasoup, with sound, pictures and messages. Others hear Opus and see VP8 or H.264 of you, and you see VP8, VP9 and H.264 of them. Without the camera or the microphone you still hear and see the others. In the same way a website learns where you are, once you allow it, for "Use my location" at a map or a shop, and has the sign while it follows you. Your system looks for your location if that is on in its settings. macOS and Windows 11 may ask for the browser as well. We write it down nowhere, and agents never hear it.
 
-Hemoglobin leaves out what websites want from companies that show ads or follow people from one website to the next. Uncheck "Block ads and trackers" in the settings to turn that off. With blocking on, the middle of 58 news sites, shops and forums whose question about cookies got a yes asks for 178 files instead of 384, is through after 2.5 seconds instead of 7.3, and takes 344 MB instead of 679. Many of the empty places that ads leave behind close, too. Some websites ask you to allow their ads again: "Allow ads and trackers on" with the name of the website, in the menu, does that for this one alone, and the settings list those that you allowed. The button at the front of the address says how many requests were left out. Which companies these are stands in [`adblock/quiet_names.blood`](adblock/quiet_names.blood), a list of our own: we looked at whom 1,240 websites ask. Test suites and agents browsing on their own see it all.
+Hemoglobin leaves out what websites want from companies that show ads or follow people from one website to the next. Uncheck "Block ads and trackers" in the settings to turn that off. On 30 December 2026 we visited 53 news sites, shops and forums from the United States, with nothing clicked, and 26 showed their page without a question over all of it. With blocking on, the middle one of these asks for 148 files instead of 386, is quiet after 2.9 seconds instead of 8.7, and takes 173 MiB instead of 360. Many of the empty places that ads leave behind close, too. Some websites ask you to allow their ads again: "Allow ads and trackers on" with the name of the website, in the menu, does that for this one alone, and the settings list those that you allowed. The button at the front of the address says how many requests were left out. Which companies these are stands in [`adblock/quiet_names.blood`](adblock/quiet_names.blood), a list of our own from the requests we saw. Test suites and agents browsing on their own see it all.
 
 When you sign in somewhere, it asks whether to save the password. From then on a click into the field offers it, at exactly that site; nothing fills itself in. Where you sign up, it offers a new password and keeps it. Passwords lie encrypted on your disk, with their key in the keyring of your desktop. The menu lists them and takes in the files of other browsers, and no agent gets at them. Passkeys are kept the same way, behind a PIN that you make up for them, and on Linux security keys on USB work, too. Windows asks for either one itself. Names and addresses that you sent with a form are offered in the next one that asks for them, with all that it would get.
 
@@ -188,7 +184,7 @@ Commands answer with what an agent, or a person at a terminal, wants to know nex
 
 - Commands wait until the page is at rest, and answers tell what is new since the last one: `+` came, `-` went, `~` is different now, `=` is a word of the browser.
 - `e1` is a reference, which never means another thing later. Commands also take a name, a text, a CSS selector or a point of a screenshot.
-- Actions go the way of a real mouse and keyboard. What a person couldn't click, because it is hidden, disabled or covered, is refused with the reason.
+- Actions go the way of a real mouse and keyboard. A click tells you if something is disabled or covered. For something hidden, asking by name may give `Nothing matches`.
 - Lines with `!` say what went wrong meanwhile: errors in the console, failed requests, a page that scrolls sideways, crashes. `hemo audit` finds what the text can't show: things that are covered, cut off, hard to read, too small, broken or without a name. `hemo styles e5` says why something looks as it does: its box, and the CSS rules that apply to it with their files and lines.
 - [Connect your agent](docs/agents.md#connect-your-agent) for the same answers over MCP, with or without a window.
 - Selenium and WebdriverIO use `hemo driver`. Playwright, from 1.57 on, and Puppeteer start `hemo` themselves. Give its path, here `./hemo`:
@@ -196,7 +192,7 @@ Commands answer with what an agent, or a person at a terminal, wants to know nex
       use: { browserName: 'firefox', channel: 'moz-firefox', launchOptions: { executablePath: './hemo' } }    // playwright.config.js
       puppeteer.launch({ browser: 'firefox', executablePath: './hemo' })
 
-  Suites that others wrote run like that, too: of those of SvelteKit, Astro, Django, Vue and Turbo we ran 121 tests with this one line changed, and all pass.
+  We ran 121 tests from the suites of SvelteKit, Astro, Django, Vue and Turbo. With one line changed per suite to start the browser, and a newer Playwright for Turbo, all 121 passed.
 
 [For agents and test suites](docs/agents.md) has the rest: phones, slow networks, other time zones, printing, and what is missing over BiDi.
 
@@ -221,7 +217,7 @@ One to use and to learn from is `plugin/examples/others`: copied there, or with 
 - Some servers forget to send a certificate between their own and the root. Then the browser asks the address that their certificate names for it, as Chrome does: over plain HTTP and without cookies. What comes only counts if the whole chain holds with it.
 - The interface of the window is itself a page, drawn by the engine.
 - The usual user agent is that of Chrome with `Hemoglobin/` and its version in the first brackets: many sites turn away names they don't know, or send them old fonts. `navigator.vendor` and `productSub` are what the HTML standard asks of browsers with such a name.
-- A website learns less about your computer than in Chrome 159, beside which we looked at all of it. It doesn't see which graphics card you have, as the processor draws and WebGL says the same everywhere. It doesn't hear how much memory you have, how fast your network is, where the window stands or whether there is a second screen. Only a page that shares memory between Workers hears how many processors you have, up to 16. As in Chrome it can find out the size of your screen, your time zone, your languages and which of its fonts you have.
+- A website learns less about your computer than in Chrome 159, beside which we looked at all of it. It doesn't see which graphics card you have, as the processor draws and WebGL says the same everywhere. It doesn't hear how much memory you have, how fast your network is, where the window stands or whether there is a second screen. Only a page that can share memory between Workers hears how many processors you have, up to 16. As in Chrome it can find out the size of your screen, your time zone, your languages and which of its fonts you have.
 
 ## What it lacks
 

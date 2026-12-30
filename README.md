@@ -35,12 +35,14 @@ If the terminal doesn't know `hemo` yet, use the path the installer printed. On 
 
 ## Share a tab with your agent
 
-Tell your agent about it once. From then on it starts `hemo mcp` by itself:
+At a terminal on this computer, run one of these lines once. From then on your agent starts `hemo mcp` itself:
 
     claude mcp add --scope user hemo -- hemo mcp    # Claude Code
-    codex mcp add hemo -- hemo mcp                  # Codex
+    codex mcp add hemo -- hemo mcp                  # Codex CLI
 
-Then open a page in Hemoglobin, and tell your agent something like "Use hemo. I'm on this page, and the total is wrong. Could you look?" Your window asks whether the agent may come in. Once you allow it, both of you are on the same page, signed in as you are:
+In a new chat, `/mcp` shows whether `hemo` is there. [Other agents and editors, and what to do if it isn't](docs/agents.md#connect-your-agent).
+
+Open a page in Hemoglobin and ask your agent: "Use hemo to look at my front tab. Why is the total wrong?" Your window asks whether the agent may come in. Once you allow it, both of you are on the same page, signed in as you are:
 
     = The user has selected "NaN" in e6 <span id="total">
     = The user has the mouse on button "Pay now" e5
@@ -141,9 +143,16 @@ Hemoglobin leaves out what websites want from companies that show ads or follow 
 
 When you sign in somewhere, it asks whether to save the password. From then on a click into the field offers it, at exactly that site; nothing fills itself in. Where you sign up, it offers a new password and keeps it. Passwords lie encrypted on your disk, with their key in the keyring of your desktop. The menu lists them and takes in the files of other browsers, and no agent gets at them. Passkeys are kept the same way, behind a PIN that you make up for them, and on Linux security keys on USB work, too. Windows asks for either one itself. Names and addresses that you sent with a form are offered in the next one that asks for them, with all that it would get.
 
-On Linux screen readers such as Orca read the pages and the window itself over AT-SPI. The browser builds the trees they read on demand. For the keys with which Orca goes through websites, and to hear what changes on them by itself, copy `packaging/Hemoglobin.py` to `~/.local/share/orca/orca-scripts`, or from version 49 on to `orca/scripts` where Python has Orca; 50 and later have most of the keys without.
+On Windows, Narrator and NVDA read pages, tell you which fields in a form are required and say what's wrong if you leave one empty. When a website asks for your location, they read the question. On reaching it with `F6`, Narrator may say just "group". `Tab` reads out your choices. On a Mac, VoiceOver names the buttons in the window as you go from one to the next with `Tab`.
 
-`F7` puts a caret in the page. Move it with the arrows, `Home`, `End`, `Page Up` and `Page Down`. Hold `Shift` as you go to select text. `Enter` opens the link at the caret. `F7` again turns it off. The first time it asks, and your profile remembers the choice.
+On Linux, Orca reads the window and the page. In browse mode `H` finds the next heading, `K` the next link and `T` the next table. Move from cell to cell with `Alt+Shift` and the arrows. For these keys and to hear messages such as "Tickets sent" without leaving your place, save [Hemoglobin.py](packaging/Hemoglobin.py) and restart Orca:
+
+- With Orca 48.1 and 49.1 the file goes in `~/.local/share/orca/orca-scripts/`.
+- With Orca 50.1.2, `H` and `K` work without the file. To hear the messages and move between cells, put it in Orca's own `scripts` folder instead. On Ubuntu that's `/usr/lib/python3/dist-packages/orca/scripts/`.
+
+On GNOME, turn on Zoom in Accessibility. The magnifier follows `Tab` from one place to the next and the caret as you type in a field or in the address bar. On GNOME 48 the on-screen keyboard can still cover a field the first time you tap it.
+
+`F7` puts a caret in the page. Move it with the arrows, `Home`, `End`, `Page Up` and `Page Down`. Hold `Shift` as you go to select text. `Enter` opens the link at the caret. `F7` again turns it off. The first time it asks, and your profile remembers the choice. If Orca takes the arrows for reading, `Insert+A` puts it in focus mode.
 
 `F6` leads from the page to its address, on to the tabs, and back. While a website waits for an answer, such as whether it may know where you are, or the browser asks to save a password, it leads to the question first. The page goes on meanwhile. Move between the tabs with the left and right arrows, or up and down at the side. `Enter` goes to one, `Shift+F10` opens its menu, and `Escape` goes back.
 
@@ -181,7 +190,7 @@ Commands answer with what an agent, or a person at a terminal, wants to know nex
 - `e1` is a reference, which never means another thing later. Commands also take a name, a text, a CSS selector or a point of a screenshot.
 - Actions go the way of a real mouse and keyboard. What a person couldn't click, because it is hidden, disabled or covered, is refused with the reason.
 - Lines with `!` say what went wrong meanwhile: errors in the console, failed requests, a page that scrolls sideways, crashes. `hemo audit` finds what the text can't show: things that are covered, cut off, hard to read, too small, broken or without a name. `hemo styles e5` says why something looks as it does: its box, and the CSS rules that apply to it with their files and lines.
-- `hemo mcp` offers the same over MCP: `claude mcp add --scope user hemo -- hemo mcp`, or `codex mcp add hemo -- hemo mcp`.
+- [Connect your agent](docs/agents.md#connect-your-agent) for the same answers over MCP, with or without a window.
 - Selenium and WebdriverIO use `hemo driver`. Playwright, from 1.57 on, and Puppeteer start `hemo` themselves. Give its path, here `./hemo`:
 
       use: { browserName: 'firefox', channel: 'moz-firefox', launchOptions: { executablePath: './hemo' } }    // playwright.config.js
@@ -208,7 +217,7 @@ One to use and to learn from is `plugin/examples/others`: copied there, or with 
 - **The engine can't reach the system either.** The package `engine` has no capabilities, and the compiler checks that.
 - **No JIT**, so no memory is ever both written by a page and run as code.
 - For an `http:` link to a public website the window tries `https:` first. It goes back to `http:` if that fails, but never when the site asked for HTTPS only: the profile remembers that even after a restart.
-- An address that you type without `http:` or `https:` opens over `https:`. If its server has none, as with some printers and routers, the page that says so has a button to open it without encryption. That holds for this name and port until you quit.
+- An address that you type without `http:` or `https:` opens over `https:`. If its server has none, as with some printers and routers, the page that says so has a button to open it without encryption. That holds only once: the next time it is tried with `https:` again.
 - Some servers forget to send a certificate between their own and the root. Then the browser asks the address that their certificate names for it, as Chrome does: over plain HTTP and without cookies. What comes only counts if the whole chain holds with it.
 - The interface of the window is itself a page, drawn by the engine.
 - The usual user agent is that of Chrome with `Hemoglobin/` and its version in the first brackets: many sites turn away names they don't know, or send them old fonts. `navigator.vendor` and `productSub` are what the HTML standard asks of browsers with such a name.

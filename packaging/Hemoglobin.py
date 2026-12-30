@@ -1,5 +1,5 @@
-"""With this Orca goes through websites in Hemoglobin by headings, links, tables and lines, as in other browsers. Up to version 48 it
-looks for it in ~/.local/share/orca/orca-scripts, and later only beside its own: in orca/scripts, where Python has Orca."""
+"""For Orca's keys on websites and to hear changes on a page. With Orca 48.1 and 49.1 put this file in ~/.local/share/orca/orca-scripts/.
+With 50.1.2 put it beside Orca's own scripts, on Ubuntu in /usr/lib/python3/dist-packages/orca/scripts/. Then restart Orca."""
 
 import orca
 from orca.scripts import default, web

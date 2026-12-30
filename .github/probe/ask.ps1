@@ -1,5 +1,5 @@
 # What Windows' own input methods do in ours and in Chrome: site.html (from exp/tmp/apps-ime) has a chat, a search, a form, a text and an editor, and tells serve.py what each key made of them. ONLY=ko|vi|ja|zh: the language, which Windows fetches first (some minutes); 'ko spy': only what Windows tells a window, 'ko ours': not Chrome.
-$env:ONLY = 'ko ours'
+$env:ONLY = 'ja ours'
 $ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null; $ProgressPreference = 'SilentlyContinue'; $lang, $which = "$env:ONLY" -split ' '; if (-not $lang) { $lang = 'ko' }
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms; Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms; [Hands]::Sharp(); $n = 0; function shot($what) { $script:n++; [Hands]::Shot("$PWD\out\$('{0:00}' -f $script:n)-$what.png") }
 Add-Type @'

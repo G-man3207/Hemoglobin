@@ -1,65 +1,48 @@
-# Two builds of ours in turns on the same computer, the one in old/ and that in next/: starts, Speedometer without a window, and what films cost on the whole screen of 1920x1080, in milliseconds of the processor by cycles. ONLY=films, starts, pictures or speed: that alone.
-mkdir out, .github\probe\films, one, two -Force | Out-Null
-Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+# A page that ends by a bad address (a thread that begins at 0x10 in its process): what does somebody see of it and how soon, in ours and in Edge? Does Windows put a notice of its own over the window, or leave a report?
+$env:ONLY = 'window'
+mkdir out -Force | Out-Null
+Add-Type -AssemblyName System.Drawing, System.Windows.Forms, UIAutomationClient, UIAutomationTypes
 Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
 Add-Type @"
-using System; using System.Runtime.InteropServices; using System.Text;
-public static class W {
-  delegate bool Each(IntPtr w, IntPtr m); [DllImport("user32")] static extern bool EnumWindows(Each f, IntPtr m); [DllImport("user32")] static extern bool IsWindowVisible(IntPtr w); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr w, StringBuilder t, int n);
-  [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr w, StringBuilder t, int n); [DllImport("user32")] public static extern bool SetForegroundWindow(IntPtr w); [DllImport("user32")] public static extern bool MoveWindow(IntPtr w, int x, int y, int a, int b, bool r);
-  [DllImport("kernel32")] static extern bool GetSystemTimes(out long idle, out long kernel, out long user);
-  /// Milliseconds in which any of the processors had something to do, for whomever.
-  public static double Busy() { long i, k, u; GetSystemTimes(out i, out k, out u); return (k + u - i) / 10000.0; }
-  [DllImport("kernel32")] static extern IntPtr OpenProcess(uint access, bool inherits, int id); [DllImport("kernel32")] static extern bool CloseHandle(IntPtr h); [DllImport("kernel32")] static extern bool QueryProcessCycleTime(IntPtr p, out ulong c); [DllImport("kernel32")] static extern bool QueryThreadCycleTime(IntPtr t, out ulong c); [DllImport("kernel32")] static extern IntPtr GetCurrentThread();
-  /// Milliseconds of the processor that a process took, by its cycles. Its times are no good: Windows looks with each tick of its clock who is at work, and never sees whoever begins right after one and is done before the next.
-  static double each; public static double Took(int id) {
-    if (each == 0) { ulong a, b; var w = System.Diagnostics.Stopwatch.StartNew(); System.Threading.Thread.CurrentThread.Priority = System.Threading.ThreadPriority.Highest; QueryThreadCycleTime(GetCurrentThread(), out a); w.Restart(); while (w.ElapsedMilliseconds < 300) { } QueryThreadCycleTime(GetCurrentThread(), out b); each = (b - a) / w.Elapsed.TotalMilliseconds; System.Threading.Thread.CurrentThread.Priority = System.Threading.ThreadPriority.Normal; }
-    var h = OpenProcess(0x1000, false, id); if (h == IntPtr.Zero) return 0; ulong c; var ok = QueryProcessCycleTime(h, out c); CloseHandle(h); return ok ? c / each : 0; }
-  public static double PerMs() { Took(0); return each; }
-  public static IntPtr Find(string kind) { IntPtr found = IntPtr.Zero; EnumWindows((w, m) => { var t = new StringBuilder(100); GetClassNameW(w, t, 100); if (IsWindowVisible(w) && t.ToString() == kind) { var n = new StringBuilder(300); GetWindowTextW(w, n, 300); if (n.Length > 0) { found = w; return false; } } return true; }, IntPtr.Zero); return found; }
-}
-public static class Glass {
-  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] public struct Mode {
-    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string name; public short version, driver, size, extra; public int fields, x, y, turned, fixedOut; public short color, duplex, yres, tt, collate;
-    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string form; public short logPixels; public int bits, width, height, flags, rate, a, b, c, d, e, f, g, h; }
-  [DllImport("user32", CharSet = CharSet.Unicode)] static extern bool EnumDisplaySettingsW(string device, int which, ref Mode m);
-  [DllImport("user32", CharSet = CharSet.Unicode)] static extern int ChangeDisplaySettingsW(ref Mode m, int how);
-  public static int Set(int w, int h) { var m = new Mode { size = (short)Marshal.SizeOf(typeof(Mode)) }; for (int i = 0; EnumDisplaySettingsW(null, i, ref m); i++) if (m.width == w && m.height == h) return ChangeDisplaySettingsW(ref m, 0); return -9; }
+using System; using System.Collections.Generic; using System.Runtime.InteropServices; using System.Text;
+public static class C {
+  [DllImport("kernel32", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherits, int id); [DllImport("kernel32", SetLastError = true)] static extern IntPtr CreateRemoteThread(IntPtr p, IntPtr s, UIntPtr n, IntPtr start, IntPtr with, uint how, IntPtr id);
+  public static string Hit(int id) { var p = OpenProcess(0x1FFFFF, false, id); if (p == IntPtr.Zero) return "no process: " + Marshal.GetLastWin32Error(); var t = CreateRemoteThread(p, IntPtr.Zero, UIntPtr.Zero, (IntPtr)0x10, IntPtr.Zero, 0, IntPtr.Zero); return t == IntPtr.Zero ? "no thread: " + Marshal.GetLastWin32Error() : "hit"; }
+  delegate bool Each(IntPtr w, IntPtr m); [DllImport("user32")] static extern bool EnumWindows(Each f, IntPtr m); [DllImport("user32")] static extern bool IsWindowVisible(IntPtr w); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr w, StringBuilder t, int n); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr w, StringBuilder t, int n);
+  public static string All() { var o = new List<string>(); EnumWindows((w, m) => { if (IsWindowVisible(w)) { var k = new StringBuilder(200); GetClassNameW(w, k, 200); var t = new StringBuilder(200); GetWindowTextW(w, t, 200); if (t.Length > 0) o.Add(k + " '" + t + "'"); } return true; }, IntPtr.Zero); return string.Join(" | ", o); }
 }
 "@
-[Hands]::Sharp(); function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }
-$log = "$PWD\out\seen.txt"; '' | Set-Content $log -Encoding ascii
-foreach ($x in @('one', 'old'), @('two', 'next')) { $zip = Get-ChildItem $x[1] -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C $x[0] hemo.exe; "$($x[0]) ($($x[1])/): $(& ".\$($x[0])\hemo.exe" --version), $([int]((Get-Item ".\$($x[0])\hemo.exe").Length / 1000)) kB" }
-$name = 'Big_Buck_Bunny_1080_10s_5MB'; $films = '.github\probe\films'; $from = 'https://test-videos.co.uk/vids/bigbuckbunny'
-$server = Start-Process python ".github\probe\films.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 3
-"$((Get-CimInstance Win32_Processor | Select-Object -First 1).Name) x $env:NUMBER_OF_PROCESSORS, the screen: $([Glass]::Set(1920, 1080)); $([int][W]::PerMs()) cycles are a millisecond"
-function mid($all) { $s = @($all | Sort-Object); $s[[int][Math]::Floor($s.Count / 2)] }
-function stopped { Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; foreach ($i in 1..60) { if (-not (Get-Process hemo -ErrorAction SilentlyContinue)) { break }; Start-Sleep -Milliseconds 50 } }
-function begun($exe, $url) { $dir = "$env:TEMP\pair-$(Get-Random)"; $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = $dir; mkdir $dir | Out-Null; Start-Process ".\$exe\hemo.exe" $url; $env:LOCALAPPDATA = $was }
-# Milliseconds of the processor so far, by what a process is for.
-function costs { $all = @{}; foreach ($x in Get-CimInstance Win32_Process -Filter "Name='hemo.exe' OR Name='dwm.exe'") { $role = if ($x.Name -ne 'hemo.exe') { 'dwm' } elseif ($x.CommandLine -match '--(page|user32)') { $Matches[1] } else { 'browser' }; $all[$role] += [W]::Took($x.ProcessId) }; $all }
-if ($env:ONLY -in $null, '', 'starts') {
-  $t = @{ one = @(); two = @() }
-  foreach ($i in 1..16) { foreach ($x in $(if ($i % 2) { 'one', 'two' } else { 'two', 'one' })) { $n = (Get-Content $log | Measure-Object).Count; $a = Get-Date; begun $x "http://127.0.0.1:8767/start.html?$x"; while ((Get-Content $log | Measure-Object).Count -le $n -and ((Get-Date) - $a).TotalSeconds -lt 15) { Start-Sleep -Milliseconds 10 }; $t[$x] += [int]((Get-Date) - $a).TotalMilliseconds; Start-Sleep -Milliseconds 300; stopped } }
-  foreach ($x in 'one', 'two') { "starts, $x`: median $(mid $t[$x]) ms until its page has run a script ($(($t[$x] | Sort-Object) -join ' '))" }
-}
-if ($env:ONLY -in $null, '', 'pictures') {
-  foreach ($x in 'one', 'two', 'two', 'one') { $n = @(Select-String -Path $log -Pattern 'pictures-').Count; begun $x "http://127.0.0.1:8767/pictures.html?$x"; foreach ($i in 1..300) { if (@(Select-String -Path $log -Pattern 'pictures-').Count -gt $n) { break }; Start-Sleep -Milliseconds 100 }; "pictures, ms each: $((Get-Content $log | Where-Object { $_ -match 'pictures-' } | Select-Object -Last 1) -replace '^\S+ pictures-')"; stopped }
-}
-if ($env:ONLY -in $null, '', 'speed') {
-  $url = 'https://browserbench.org/Speedometer3.1/?iterationCount=3&startAutomatically'
-  $all = @{ one = @(); two = @() }
-  foreach ($x in $(if ($env:ONLY -eq 'speed') { @('one', 'two', 'two', 'one') * 5 } else { 'one', 'two', 'two', 'one' })) { $said = & ".\$x\hemo.exe" --session "pair$(Get-Random)" --once open $url then wait 'script=benchmarkClient._hasResults' 400000 then eval 'document.getElementById(`"result-number`").textContent' 2>&1 | Select-Object -Last 2
-    if ("$said" -match '([0-9.]+)') { $all[$x] += [double]$Matches[1] } else { "Speedometer, $x`: $said" } }
-  foreach ($x in 'one', 'two') { "Speedometer, $x`: median $(mid $all[$x]), the mean $([Math]::Round(($all[$x] | Measure-Object -Average).Average, 2)) ($($all[$x] -join ' '))" }
-}
-if ($env:ONLY -in $null, '', 'films') {
-  foreach ($x in @('h264.mp4', "mp4/h264/1080/$name.mp4"), @('vp9.webm', "webm/vp9/1080/$name.webm"), @('av1.mp4', "mp4/av1/1080/$name.mp4")) { curl.exe -sfL -m 120 -o "$films\$($x[0])" "$from/$($x[1])" }
-  foreach ($film in 'h264.mp4', 'vp9.webm', 'av1.mp4') { foreach ($x in 'one', 'two', 'two', 'one') {
-    begun $x "http://127.0.0.1:8767/cost.html?f=$film&rate=$(if ($film -eq 'h264.mp4') { 60 } else { 30 })&who=$x$film"; Start-Sleep 5; $w = [W]::Find('Hemoglobin'); [W]::SetForegroundWindow($w) | Out-Null; hands key f11 wait 5000
-    $a = costs; $t = Get-Date; Start-Sleep 10; $b = costs; $s = ((Get-Date) - $t).TotalSeconds; $each = $b.Keys | ForEach-Object { [pscustomobject]@{ role = $_; ms = [int](($b[$_] - $a[$_]) / $s) } } | Sort-Object ms -Descending
-    $l = @(Get-Content $log | Where-Object { $_ -match " $x$film&" } | Select-Object -Last 9 | ForEach-Object { , ($_ -split '[ &]') }); $rate = if ($l.Count -gt 1) { "$([Math]::Round(([int]$l[-1][5] - [int]$l[0][5]) / ([double]$l[-1][0] - [double]$l[0][0]), 1)) a second went to the screen, $([int]$l[-1][6] - [int]$l[0][6]) left out" } else { 'no word of it' }
-    "$film, $x`: $(($each | Measure-Object ms -Sum).Sum) ms a second ($(($each | ForEach-Object { "$($_.role) $($_.ms)" }) -join ', ')); $rate"
-    if ($film -eq 'h264.mp4') { [Hands]::Shot("$PWD\out\$x.png") }; stopped; Start-Sleep 1 } }
-}
-Stop-Process $server -Force; Remove-Item $films -Recurse -Force; exit 0
+[Hands]::Sharp(); $server = Start-Process python '-m http.server 8765 --bind 127.0.0.1 --directory .github\probe\site' -PassThru -WindowStyle Hidden; mkdir .github\probe\site -Force | Out-Null; 'one', 'two' | ForEach-Object { "<title>$_</title><h1>The page $_</h1>" | Set-Content ".github\probe\site\$_.html" }; Start-Sleep 2
+Get-Process WWAHost, CloudExperienceHost*, UserOOBEBroker -ErrorAction SilentlyContinue | Stop-Process -Force
+$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; "ours: $(.\hemo.exe --version); $((Get-CimInstance Win32_OperatingSystem).Caption)"
+$edge = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
+function kids($program, $kind) { @(Get-CimInstance Win32_Process -Filter "Name='$program'" | Where-Object { $_.CommandLine -match $kind } | Sort-Object CreationDate) }
+# ONLY=window: the process that holds our windows ends by a bad address, by a trap's number and by force (Task Manager), after 25 seconds and right after the start: does the browser come back, with which tabs, and how soon?
+# ONLY=browser: the same with the browser process itself; what is left of it afterwards, and, with one more round, a second time within ten minutes, a third and a fourth: then an empty tab stands in front, and at last nothing comes any more.
+if ($env:ONLY -in 'window', 'browser') { $itself = $env:ONLY -eq 'browser'
+  function victim { if ($itself) { @(Get-CimInstance Win32_Process -Filter "Name='hemo.exe' or Name='Hemoglobin.exe'" | Where-Object { $_.CommandLine -notmatch '--user32|--page|--check' } | Sort-Object CreationDate)[-1] } else { @(@(kids 'hemo.exe' '--user32') + @(kids 'Hemoglobin.exe' '--user32'))[0] } }
+  Add-Type -MemberDefinition '[DllImport("kernel32")] public static extern bool TerminateProcess(IntPtr p, uint code);' -Name K -Namespace U
+  function seen { $w = [System.Windows.Automation.AutomationElement]::RootElement.FindFirst('Children', (New-Object System.Windows.Automation.PropertyCondition ([System.Windows.Automation.AutomationElement]::ClassNameProperty), 'Hemoglobin')); if ($w) { $all = @($w.FindAll('Descendants', [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::TabItem)) | ForEach-Object { $_.Current.Name }); "$($w.Current.Name) with tabs [$($all -join ', ')]" } }
+  # As install.ps1 leaves it, and as somebody has it who only unpacked the file.
+  mkdir installed -Force | Out-Null; Copy-Item hemo.exe installed; $program = [IO.File]::ReadAllBytes("$PWD\hemo.exe"); $program[[BitConverter]::ToInt32($program, 60) + 92] = 2; [IO.File]::WriteAllBytes("$PWD\installed\Hemoglobin.exe", $program); '' | Set-Content installed\remove.ps1
+  foreach ($x in @('a bad address, installed', 25, 0, 'installed\Hemoglobin.exe'), @('a bad address, unpacked', 25, 0, '.\hemo.exe'), @('a trap of ours (101)', 25, 101, 'installed\Hemoglobin.exe'), @('ended by the Task Manager (1)', 25, 1, 'installed\Hemoglobin.exe'), @('ended by PowerShell (-1)', 25, 4294967295, 'installed\Hemoglobin.exe'), @('a bad address right after the start', 4, 0, 'installed\Hemoglobin.exe')) {
+    $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\broke-$(Get-Random)"; mkdir $env:LOCALAPPDATA | Out-Null; $from = Get-Date; Start-Process $x[3] 'http://127.0.0.1:8765/one.html', 'http://127.0.0.1:8765/two.html'; $env:LOCALAPPDATA = $was
+    while (((Get-Date) - $from).TotalSeconds -lt $x[1]) { Start-Sleep -Milliseconds 200 }; $before = seen; $p = victim; $browsers = @(Get-Process hemo, Hemoglobin -ErrorAction SilentlyContinue | ForEach-Object Id)
+    $clock = [System.Diagnostics.Stopwatch]::StartNew(); $did = if ($x[2] -eq 0) { [C]::Hit($p.ProcessId) } else { [U.K]::TerminateProcess((Get-Process -Id $p.ProcessId).Handle, [uint32]$x[2]) }
+    $back = $null; while ($clock.ElapsedMilliseconds -lt 12000 -and !$back) { Start-Sleep -Milliseconds 50; $n = @(Get-Process hemo, Hemoglobin -ErrorAction SilentlyContinue | Where-Object { $browsers -notcontains $_.Id }); if ($n) { $now = seen; if ($now) { $back = $clock.ElapsedMilliseconds } } }
+    Start-Sleep 3; "$($x[0]): $did; before: $before; $(if ($back) { "BACK after $back ms: $(seen)" } else { 'gone' }), $(@(Get-Process hemo, Hemoglobin -ErrorAction SilentlyContinue).Count) processes"; [Hands]::Shot("$PWD\out\$($x[0] -replace '\W+', '-').png"); Get-Process hemo, Hemoglobin -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 }
+  if ($itself) { $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\broke-$(Get-Random)"; mkdir $env:LOCALAPPDATA | Out-Null; Start-Process installed\Hemoglobin.exe 'http://127.0.0.1:8765/one.html', 'http://127.0.0.1:8765/two.html'; $env:LOCALAPPDATA = $was; $log = "$PWD\out\asked.txt"
+    foreach ($time in 1..4) { Start-Sleep 24; $p = victim; $browsers = @(Get-Process hemo, Hemoglobin -ErrorAction SilentlyContinue | ForEach-Object Id); "time $time, process $($p.ProcessId): $([C]::Hit($p.ProcessId))"; Start-Sleep 5; $left = @(Get-Process hemo, Hemoglobin -ErrorAction SilentlyContinue | Where-Object { $browsers -contains $_.Id }).Count; "  now: $(seen); $(@(Get-Process hemo, Hemoglobin -ErrorAction SilentlyContinue).Count) processes, $left of the old ones"; [Hands]::Shot("$PWD\out\time-$time.png") } }
+  Get-Process hemo, Hemoglobin -ErrorAction SilentlyContinue | Stop-Process -Force
+  Stop-Process $server -Force; exit 0 }
+foreach ($who in 'ours', 'edge') { "=== $who"; $before = @(Get-ChildItem "$env:LOCALAPPDATA\CrashDumps", "$env:ProgramData\Microsoft\Windows\WER\ReportArchive", "$env:ProgramData\Microsoft\Windows\WER\ReportQueue" -ErrorAction SilentlyContinue).Count
+  if ($who -eq 'edge') { $program = 'msedge.exe'; $kind = '--type=renderer(?!.*--extension-process)'; $class = 'Chrome_WidgetWin_1'; Start-Process $edge "--user-data-dir=$env:TEMP\crash --no-first-run --no-default-browser-check http://127.0.0.1:8765/one.html" } else { $program = 'hemo.exe'; $kind = '--page'; $class = 'Hemoglobin'; Start-Process .\hemo.exe 'http://127.0.0.1:8765/one.html' }
+  Start-Sleep 14; $root = [System.Windows.Automation.AutomationElement]::RootElement; $of = New-Object System.Windows.Automation.PropertyCondition ([System.Windows.Automation.AutomationElement]::ClassNameProperty), $class; $w = $root.FindFirst('Children', $of); "  the window: $($w.Current.Name)"; [Hands]::Shot("$PWD\out\$who-0.png")
+  $all = kids $program $kind; "  its pages: $(($all | ForEach-Object { "$($_.ProcessId) $([int]($_.WorkingSetSize / 1MB)) MB" }) -join ', ')"
+  # Of ours the first is the bar of the window, and the last waits for the next tab.
+  $one = if ($who -eq 'ours') { $all[1] } else { $all | Sort-Object WorkingSetSize | Select-Object -Last 1 }; $clock = [System.Diagnostics.Stopwatch]::StartNew(); "  process $($one.ProcessId): $([C]::Hit($one.ProcessId))"; $gone = $null; $said = $null
+  while ($clock.ElapsedMilliseconds -lt 15000 -and !($gone -and $said)) { if (!$gone -and !(Get-Process -Id $one.ProcessId -ErrorAction SilentlyContinue)) { $gone = $clock.ElapsedMilliseconds }; if (!$said) { $names = @($w.FindAll('Descendants', [System.Windows.Automation.Condition]::TrueCondition) | ForEach-Object { try { $_.Current.Name } catch {} }) | Where-Object { $_ -match 'crash|problem|went wrong|STATUS_|stopped|snap|reload' -and $_ -notmatch '^(Reload|Refresh)$' }; if ($names) { $said = "$($clock.ElapsedMilliseconds) ms: $(($names | Select-Object -Unique -First 4) -join ' / ')" } }; Start-Sleep -Milliseconds 30 }
+  "  the process is gone after $gone ms; the window says after $said"; [Hands]::Shot("$PWD\out\$who-1.png"); Start-Sleep 4; "  windows there: $([C]::All())"; "  reports: $(Get-Process WerFault* -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }) $(@(Get-ChildItem "$env:LOCALAPPDATA\CrashDumps", "$env:ProgramData\Microsoft\Windows\WER\ReportArchive", "$env:ProgramData\Microsoft\Windows\WER\ReportQueue" -ErrorAction SilentlyContinue).Count - $before) more"; [Hands]::Shot("$PWD\out\$who-2.png")
+  Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000, 1001; StartTime = (Get-Date).AddMinutes(-1) } -ErrorAction SilentlyContinue | ForEach-Object { "  the log: $($_.Id) $(($_.Message -split "`n" | Select-Object -First 2) -join ' ')".Substring(0, 150) }
+  Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 }
+Stop-Process $server -Force; exit 0

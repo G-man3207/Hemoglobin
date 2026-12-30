@@ -1,44 +1,24 @@
-# A picture of a page (Ctrl+Alt+S) and "Save as PDF" out of the sheets of Ctrl+P: where they go, twice each, without and with "Ask where to save each file" (then in Windows' own window: Enter, another name, another folder, Escape), what the window says and what stands in its list. old/ (if it is there) beside next/.
-mkdir out, 'C:\Hier speichern' -Force | Out-Null
-Add-Type -AssemblyName System.Drawing, System.Windows.Forms, UIAutomationClient, UIAutomationTypes
-Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
-Add-Type @"
-using System; using System.Runtime.InteropServices; using System.Text;
-public static class D { [DllImport("user32", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowW(string k, string t); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr w, StringBuilder s, int n); [DllImport("user32")] static extern bool ShowWindow(IntPtr w, int how);
-  public static string Title(string kind) { var w = FindWindowW(kind, null); if (w == IntPtr.Zero) return null; var s = new StringBuilder(600); GetWindowTextW(w, s, 600); return s.ToString(); }
-  public static void Hide() { foreach (var k in new[] { "CASCADIA_HOSTING_WINDOW_CLASS", "ConsoleWindowClass" }) { var t = FindWindowW(k, null); if (t != IntPtr.Zero) ShowWindow(t, 6); } } }
-"@
-[Hands]::Sharp(); function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }; $A = [System.Windows.Automation.AutomationElement]; $any = [System.Windows.Automation.Condition]::TrueCondition
-$server = Start-Process python '.github\probe\files.py' -PassThru -WindowStyle Hidden; Start-Sleep 2; Get-Process WWAHost, CloudExperienceHost*, UserOOBEBroker -ErrorAction SilentlyContinue | Stop-Process -Force; [D]::Hide()
-"$((Get-CimInstance Win32_OperatingSystem).Caption)"; $folders = "$env:USERPROFILE\Downloads", [Environment]::GetFolderPath('MyPictures'), $env:USERPROFILE, 'C:\Hier speichern'; $folders | ForEach-Object { mkdir $_ -Force | Out-Null }; $home0 = @(Get-ChildItem $env:USERPROFILE -File | ForEach-Object { $_.Name })
-function ours { $A::RootElement.FindFirst('Children', (New-Object System.Windows.Automation.PropertyCondition $A::ClassNameProperty, 'Hemoglobin')) }
-function texts($like) { $w = ours; if (-not $w) { return 'no window' }; @($w.FindAll('Descendants', $any) | ForEach-Object { try { $_.Current.Name } catch { } } | Where-Object { $_ -match $like } | Select-Object -Unique) -join ' | ' }
-function press($name) { foreach ($i in 1..30) { $w = ours; if ($w) { foreach ($e in $w.FindAll('Descendants', (New-Object System.Windows.Automation.PropertyCondition $A::NameProperty, $name))) { try { $e.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); return } catch { } } }; Start-Sleep -Milliseconds 300 }; "    no '$name' to press" }
-function look { $w = $A::RootElement.FindFirst('Children', (New-Object System.Windows.Automation.PropertyCondition $A::ClassNameProperty, '#32770')); if (-not $w -and $(ours)) { $w = (ours).FindFirst('Descendants', (New-Object System.Windows.Automation.PropertyCondition $A::ClassNameProperty, '#32770')) }; if (-not $w) { return 'no such window' }
-  $all = @("'$($w.Current.Name)'"); foreach ($e in $w.FindAll('Descendants', (New-Object System.Windows.Automation.PropertyCondition $A::ControlTypeProperty, ([System.Windows.Automation.ControlType]::ComboBox)))) { $v = ''; try { $v = $e.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value } catch { }; if ($e.Current.Name -match 'name|type') { $all += "$($e.Current.Name)$(if ($v) { "=$v" })" } }
-  $f = @($w.FindAll('Descendants', (New-Object System.Windows.Automation.PropertyCondition $A::ControlTypeProperty, ([System.Windows.Automation.ControlType]::ToolBar))) | ForEach-Object { $_.Current.Name } | Where-Object { $_ -match '^Address' }); ($all + $f) -join ' | ' }
-function keys($k) { [System.Windows.Forms.SendKeys]::SendWait($k); Start-Sleep -Milliseconds 700 }
-# What each file is, by its first bytes, and whether Windows takes it for one from the web.
-function kind($f) { $b = [IO.File]::ReadAllBytes($f.FullName); $k = if ($b.Length -gt 24 -and $b[1] -eq 0x50 -and $b[2] -eq 0x4E) { "PNG $($b[16] * 16777216 + $b[17] * 65536 + $b[18] * 256 + $b[19])x$($b[20] * 16777216 + $b[21] * 65536 + $b[22] * 256 + $b[23])" } elseif ($b.Length -gt 4 -and $b[0] -eq 0x25 -and $b[1] -eq 0x50) { "PDF $([regex]::Matches([Text.Encoding]::GetEncoding(28591).GetString($b), '/Type\s*/Page[^s]').Count) sheets" } else { "$($b.Length) bytes of something" }; "$($f.Name) ($k$(if (Get-Item $f.FullName -Stream Zone.Identifier -ErrorAction SilentlyContinue) { ', from the web' }))" }
-function disk { foreach ($d in $folders) { $all = @(Get-ChildItem $d -File | Where-Object { $_.Name -ne 'desktop.ini' -and ($d -ne $env:USERPROFILE -or $home0 -notcontains $_.Name) } | Sort-Object LastWriteTime | ForEach-Object { kind $_ }); if ($all) { "    ${d}: $($all -join ', ')" } } }
-function clear_disk { foreach ($d in $folders) { Get-ChildItem $d -File | Where-Object { $_.Extension -match '\.(png|pdf|part)$' } | Remove-Item -Force } }
-$n = 0; function shot($what) { $script:n++; [Hands]::Shot("$PWD\out\$('{0:00}' -f $script:n)-$what.png") }
-function comes($what) { foreach ($i in 1..25) { Start-Sleep -Milliseconds 300; if ([D]::Title('#32770') -ne $null) { break } }; Start-Sleep 1; shot $what; "  $what`: $(look)" }
-foreach ($x in 'old', 'next') {
-  $zip = Get-ChildItem $x -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if (-not $zip) { continue }; mkdir "p-$x" -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C "p-$x"
-  foreach ($asks in $false, $true) { "=== ${x}: $(& "p-$x\hemo.exe" --version), $(if ($asks) { 'and it asks where to save' } else { 'as it comes' })"; clear_disk
-    $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\k-$x-$asks"; $own = "$env:LOCALAPPDATA\Hemoglobin\Profiles\default"; mkdir $own -Force | Out-Null; if ($asks) { [IO.File]::WriteAllText("$own\ask-save", "on`n") }; Start-Process ".\p-$x\hemo.exe" 'http://127.0.0.1:8765/'; $env:LOCALAPPDATA = $was; Start-Sleep 6; [Hands]::Restore(); Start-Sleep 1
-    if (-not $asks) {
-      foreach ($k in 1, 2) { hands key ctrl+alt+s wait 2500; "  a picture: $(texts 'Saved |could not')"; if ($k -eq 1) { shot "$x-picture" } }; disk
-      foreach ($k in 1, 2) { hands key ctrl+p wait 3000; press 'Save as PDF'; Start-Sleep 2; "  a PDF: $(texts 'Saved |could not')"; if ($k -eq 1) { shot "$x-pdf" } }; disk
-    } else {
-      hands key ctrl+alt+s; comes 'a picture'; keys '{ENTER}'; Start-Sleep 2; "    then: $(texts 'Saved |could not')"; disk
-      hands key ctrl+alt+s; comes 'another name'; keys '^a'; keys 'mein bild'; keys '{ENTER}'; Start-Sleep 2; disk
-      hands key ctrl+alt+s; comes 'not wanted'; keys '{ESC}'; Start-Sleep 2; "    then: $(texts 'Saved |could not')"; disk
-      hands key ctrl+p wait 3000; press 'Save as PDF'; comes 'a PDF'; keys '{ENTER}'; Start-Sleep 2; "    then: $(texts 'Saved |could not')"; disk
-      hands key ctrl+p wait 3000; press 'Save as PDF'; comes 'another folder'; keys '^a'; keys 'C:\Hier speichern\blatt'; keys '{ENTER}'; Start-Sleep 2; disk
-      hands key ctrl+p wait 3000; press 'Save as PDF'; comes 'a PDF not wanted'; keys '{ESC}'; Start-Sleep 2; "    then: $(texts 'Saved |could not')"; disk
-    }
-    hands key ctrl+j wait 1500; shot "$x-$asks-list"; "  in its list: $(texts '\.(png|pdf)')"; hands key escape; "  tabs at the end: $(@($(ours).FindAll('Descendants', (New-Object System.Windows.Automation.PropertyCondition $A::ControlTypeProperty, ([System.Windows.Automation.ControlType]::TabItem))) | ForEach-Object { $_.Current.Name }) -join ' | '); it still answers: $([Hands]::Title())"
-    Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 } }
+# ISSUE 39, THE REPORTER'S OWN WAY: the window maximized on a fast screen, 12 notches of the wheel 150 ms apart, begun some 4 s after it opened, a second of rest, 34 notches 60 ms apart. How long does the picture stand still, in the first second and later? A page like a shop with a bar over its lower edge and without, and amazon.es itself.
+$env:ONLY = '0.7.4,next,Edge 2560x1440@280 3 busy=500,bar=250+busy=500,bar=250+busy=350'
+# ONLY='0.7.4,next,Edge 2560x1440@280 3 bar=250+wheel,plain,https://www.amazon.es/': versions as published, the build in next/ and Edge; the screen; rounds; the pages. ON=windows-11-arm: on Windows 11 itself.
+$names, $size, $rounds, $pages = $env:ONLY -split ' '; $names = $names -split ','; $pages = "$pages" -split ','; $part, $rate = $size -split '@'; $wide, $high = $part -split 'x' | ForEach-Object { [int]$_ }; $rates = "<g_refresh_rate>$rate</g_refresh_rate>"
+$s = (Get-Content .github\probe\roll.ps1 -Raw).Replace('Set-Content C:\Virtual', '$xml = $xml.Replace("</global>", "$rates</global>"); Set-Content C:\Virtual'); Invoke-Expression $s.Substring(0, $s.IndexOf('foreach ($size in $sizes) {')); $ProgressPreference = 'SilentlyContinue'
+$names, $size, $rounds, $pages = $env:ONLY -split ' '; $names = $names -split ','; $pages = "$pages" -split ','
+$log = "$PWD\out\bar39.txt"; '' | Set-Content $log; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2
+foreach ($x in $names) { if ($x -match '^\d') { mkdir "p-$x" -Force | Out-Null; Invoke-WebRequest "https://github.com/G-man3207/Hemoglobin/releases/download/v$x/hemoglobin-windows-x86_64.zip" -OutFile "p-$x.zip" -UseBasicParsing; & "$env:SystemRoot\System32\tar.exe" -xf "p-$x.zip" -C "p-$x" } elseif ($x -ne 'Edge') { $zip = Get-ChildItem $x -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; mkdir "p-$x" -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C "p-$x" } }
+pretended; "=== $size`: $(suit $wide $high $rate), now $([Roll]::Devices())"; Start-Sleep 3; $beat = [Roll]::Beat(); "a beat of the compositor: $([Math]::Round($beat, 2)) ms"
+# The longest stands between two pictures that moved, in the first second after the first of them and after that; each in ms.
+function stands($file) { $t = @(Get-Content $file | Where-Object { $_ -match '^[\d.]+ -?\d' } | ForEach-Object { [double](($_ -split ' ')[0]) }); if ($t.Count -lt 5) { return "moved only $($t.Count) times" }
+  $a = @(); $b = @(); for ($i = 1; $i -lt $t.Count; $i++) { if ($t[$i - 1] -lt $t[0] + 1000) { $a += $t[$i] - $t[$i - 1] } else { $b += $t[$i] - $t[$i - 1] } }; "first second {0:0} ms ({1} pictures), later {2:0} ms" -f ($a | Measure-Object -Maximum).Maximum, $a.Count, $(if ($b) { ($b | Measure-Object -Maximum).Maximum } else { 0 }) }
+foreach ($page in $pages) { $url = if ($page -match '^https?:') { $page } elseif ($page -eq 'plain') { 'http://127.0.0.1:8765/bar39.html' } else { "http://127.0.0.1:8765/bar39.html?$($page -replace '\+', '&')" }; "--- $page"
+  foreach ($k in 1..$rounds) { $order = if ($k % 2) { $names } else { $names[($names.Count - 1)..0] }
+    foreach ($x in $order) { $tag = "$x-$($page -replace '\W+', '-')-$k"
+      if ($x -eq 'Edge') { Start-Process 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' "--user-data-dir=$env:TEMP\b39-$(Get-Random)", '--no-first-run', '--no-default-browser-check', '--start-maximized', $url; $kind = 'Chrome_WidgetWin_1' }
+      else { $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\b39-$(Get-Random)"; mkdir $env:LOCALAPPDATA | Out-Null; Start-Process ".\p-$x\hemo.exe" $url; $env:LOCALAPPDATA = $was; $kind = 'Hemoglobin' }
+      $w = [IntPtr]::Zero; foreach ($i in 1..100) { $w = [Roll]::Find($kind); if ($w -ne [IntPtr]::Zero) { break }; Start-Sleep -Milliseconds 100 }; $since = [Diagnostics.Stopwatch]::StartNew()
+      $null = [Roll]::ShowWindow($w, 3); $null = [Roll]::SetForegroundWindow($w); Start-Sleep -Milliseconds 700; $null = [Roll]::At($w, 0.36); [Roll]::Whose = if ($x -eq 'Edge') { [IntPtr]::Zero } else { $w }
+      while ($since.ElapsedMilliseconds -lt 4000) { Start-Sleep -Milliseconds 5 }
+      $one = [Roll]::Go(12, -120, 150, $false, $beat, "$PWD\out\$tag-slow.txt"); Start-Sleep 1; $two = [Roll]::Go(34, -120, 60, $false, $beat, "$PWD\out\$tag-fast.txt")
+      "  $($x.PadRight(6)) 12 slow notches: $(stands "$PWD\out\$tag-slow.txt"); 34 quick ones: $(stands "$PWD\out\$tag-fast.txt")"
+      if ($k -eq 1) { [Hands]::Shot("$PWD\out\$tag.png") }; Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 } } }
 Stop-Process $server -Force; exit 0

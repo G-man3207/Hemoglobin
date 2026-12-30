@@ -1,5 +1,5 @@
 # Issue #46: how long does the first page of a new installation take, from the start of the program with an address on: old/ (0.7.1) and next/ in turns, each time with a new profile, so that all fonts are read anew. ONLY='4000 on 3': so many hundredths of a percent of the processors (0: all of them), Microsoft Defender on, which has forgotten each time what it knew, and rounds.
-$env:ONLY = '0 3'
+$env:ONLY = '2250 on 2'
 $ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null; $ProgressPreference = 'SilentlyContinue'; Add-Type -AssemblyName System.Drawing, System.Windows.Forms; Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms; Add-Type -Path .github\probe\first.cs -ReferencedAssemblies System.Drawing, System.Core; [Hands]::Sharp()
 Add-Type @"
 using System; using System.Runtime.InteropServices;

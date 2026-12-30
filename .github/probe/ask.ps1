@@ -1,5 +1,5 @@
 # STATES TIMES ENDINGS IN A REAL WINDOW (fresh's table, table.py by take-table.py): a page is brought into a state by hand (scrolled in a box, still gliding, a button held, a menu open, a film over the whole screen ...), then something takes it away (reload, another page, Back, a tab, closing, killed, another size or scale ...): does the browser live, does the page answer, does the window look the same after a change of tab? $env:ONLY: 'ends=reload,back states=box from=3'. The build in next/.
-$env:ONLY = 'hasty=23,1400'
+$env:ONLY = 'hasty=1,3000'
 $ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null; $ProgressPreference = 'SilentlyContinue'
 Add-Type @"
 using System; using System.Runtime.InteropServices;
@@ -9,5 +9,5 @@ public static class Glass { [StructLayout(LayoutKind.Sequential, CharSet = CharS
 "@
 "$((Get-CimInstance Win32_OperatingSystem).Caption), the screen: $([Glass]::Set(1920, 1080))"; Get-Process WWAHost, CloudExperienceHost*, UserOOBEBroker -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2
 $zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; "ours: $(.\hemo.exe --version)"
-$more = @(if ($env:ONLY) { $env:ONLY -split ' ' }); python -u .github\probe\table.py "$PWD\hemo.exe" out=out @more 2>&1 | ForEach-Object { "$_" }
+$more = "$env:ONLY"; $python = Start-Process python "-u .github\probe\table.py `"$PWD\hemo.exe`" out=out $more" -NoNewWindow -PassThru; $null = $python.Handle; if (-not $python.WaitForExit(720000)) { 'STOPPED AFTER TWELVE MINUTES'; taskkill /T /F /PID $python.Id | Out-Null }
 Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; Get-ChildItem out -Filter '?.png' | Remove-Item; exit 0

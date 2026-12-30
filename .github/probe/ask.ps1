@@ -1,16 +1,47 @@
-# Issue #48 on Windows: a line that the browser keeps goes dead without a word, as behind a router that forgot it. swallow.py takes the packets of that one connection alone (by its port here) and new ones get through (a rule of Windows' firewall won't do: it closes the connection, and the browser hears that). How long does the next page of that website take, over HTTP/2 and HTTP/1.1, when the line was quiet for 3 s or for 15? And without any rule. $env:WHO: the folder of the build, or next. One session of commands, no window; the times are those of the page itself (performance).
-$ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null; $ProgressPreference = 'SilentlyContinue'; $who = if ($env:WHO) { $env:WHO } else { 'next' }
-$zip = Get-ChildItem $who -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; mkdir p -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C p; $exe = "$PWD\p\hemo.exe"
-"ONE $who ($(& $exe --version)), $((Get-CimInstance Win32_OperatingSystem).Caption), Defender $((Get-MpComputerStatus).RealTimeProtectionEnabled)"; python -m pip install -q pydivert 2>&1 | Select-Object -Last 2; "pydivert: $(python -c 'import pydivert; print(pydivert.__version__)' 2>&1)"
-$env:LOCALAPPDATA = "$PWD\d"; mkdir d -Force | Out-Null; $s = 'dead'; $js = "(e => [e.nextHopProtocol, 'asked ' + Math.round(e.requestStart), 'answer ' + Math.round(e.responseStart), 'connected ' + Math.round(e.connectEnd - e.connectStart), 'there ' + Math.round(e.domContentLoadedEventEnd)].join(', '))(performance.getEntriesByType('navigation')[0])"
-$null = & $exe --session $s open about:blank 2>&1
-function browser { @(Get-CimInstance Win32_Process -Filter "Name='hemo.exe'" | Where-Object { $_.CommandLine -notmatch '--page|--user32' }).ProcessId }
-function visit($u) { $t = [Diagnostics.Stopwatch]::StartNew(); $said = & $exe --session $s open $u 2>&1; $ms = $t.ElapsedMilliseconds; $e = & $exe --session $s eval $js 2>&1 | Select-Object -Last 1; "$e (the command took $ms ms$(if ("$said" -match 'answered yet|reach this|be reached') { ': ' + (($said | Where-Object { "$_" -match 'answered yet|reach this|be reached' } | Select-Object -First 1)) }))" }
-$hosts = @('www.rfc-editor.org', '/rfc/rfc9110.html', '/rfc/rfc9112.html'), @('www.gnu.org', '/software/bash/', '/software/make/'), @('lwn.net', '/Archives/', '/op/FAQ.lwn'), @('en.wikipedia.org', '/wiki/Wolf', '/wiki/Fox'), @('www.python.org', '/about/', '/downloads/')
-foreach ($h in $hosts) { $name = $h[0]; foreach ($way in 'healthy 3', 'dead 3', 'dead 15') { $what, $rest = $way -split ' '
-    "  $name, ${way} s: first $(visit "https://$name$($h[1])?$(Get-Random)")"; $ips = @([Net.Dns]::GetHostAddresses($name) | ForEach-Object { "$_" }); $c = @(Get-NetTCPConnection -OwningProcess (browser) -State Established -ErrorAction SilentlyContinue | Where-Object { $ips -contains $_.RemoteAddress -and $_.RemotePort -eq 443 }); $ports = @($c | ForEach-Object { $_.LocalPort })
-    $w = $null; if ($what -eq 'dead') { if ($ports.Count) { $w = Start-Process python (@('-u', '.github\probe\swallow.py') + $ports) -PassThru -WindowStyle Hidden -RedirectStandardOutput "$PWD\out\swallow.txt" -RedirectStandardError "$PWD\out\swallow-errors.txt"; foreach ($k in 1..40) { if ((Get-Content out\swallow.txt -ErrorAction SilentlyContinue) -match 'swallows') { break }; Start-Sleep -Milliseconds 100 } } else { '    no line of it is open' } }
-    Start-Sleep $rest; "    then $(visit "https://$name$($h[2])?$(Get-Random)"); lines before: $($ports.Count)"
-    $left = @(Get-NetTCPConnection -OwningProcess (browser) -ErrorAction SilentlyContinue | Where-Object { $ports -contains $_.LocalPort }); "    those lines now: $(if ($left) { ($left | ForEach-Object { $_.State }) -join ', ' } else { 'gone' })"
-    if ($w) { "    swallowed: $(@(Get-Content out\swallow.txt -ErrorAction SilentlyContinue | Where-Object { $_ -match ' out ' }).Count) out, $(@(Get-Content out\swallow.txt -ErrorAction SilentlyContinue | Where-Object { $_ -match ' in ' }).Count) in $(Get-Content out\swallow-errors.txt -ErrorAction SilentlyContinue | Select-Object -Last 1)"; Stop-Process $w -Force -ErrorAction SilentlyContinue }; Start-Sleep 1 } }
-$null = & $exe --session $s quit 2>&1; exit 0
+# How long WinHttpGetIEProxyConfigForCurrentUser takes, which our browser asks before a request (driver, issues 46 and 48): as the computer is, and with what it may lean on taken away.
+$ErrorActionPreference = 'Continue'
+New-Item -ItemType Directory -Force out | Out-Null
+$said = "$env:GITHUB_WORKSPACE\out\ways.txt"
+Add-Type -TypeDefinition @'
+using System; using System.Diagnostics; using System.Runtime.InteropServices; using System.Threading; using System.Collections.Generic; using System.Linq;
+public static class Ways {
+  [StructLayout(LayoutKind.Sequential)] struct Conf { public int detect; public IntPtr url, proxy, bypass; }
+  [DllImport("winhttp.dll", SetLastError = true)] static extern bool WinHttpGetIEProxyConfigForCurrentUser(ref Conf c);
+  // As in the browser: each time on a thread of its own. ms for each: the first one, the middle and the slowest of `n`, with `pause` ms in between.
+  public static string Ask(int n, int pause) {
+    var all = new List<double>(); string what = "";
+    for (int i = 0; i < n; i++) {
+      double ms = -1; var t = new Thread(() => { var c = new Conf(); var w = Stopwatch.StartNew(); bool ok = WinHttpGetIEProxyConfigForCurrentUser(ref c); ms = w.Elapsed.TotalMilliseconds;
+        what = (ok ? "ok" : "error " + Marshal.GetLastWin32Error()) + " detect " + c.detect + " script " + Marshal.PtrToStringUni(c.url) + " proxy " + Marshal.PtrToStringUni(c.proxy); });
+      t.Start(); if (!t.Join(60000)) { all.Add(60000); break; } all.Add(ms); if (pause > 0) Thread.Sleep(pause);
+    }
+    var s = all.OrderBy(x => x).ToList();
+    return string.Format("first {0:F1} ms, middle {1:F1}, slowest {2:F1} of {3}; {4}", all[0], s[s.Count / 2], s[s.Count - 1], s.Count, what);
+  }
+}
+'@
+function Say($x) { $x | Tee-Object -Append $said }
+function Try-It($name) { Say ("{0,-46} {1}" -f $name, [Ways]::Ask(12, 200)) }
+$os = Get-CimInstance Win32_OperatingSystem; Say "$($os.Caption) $($os.BuildNumber)"
+Get-Service RasMan, RasAuto, WinHttpAutoProxySvc, Dhcp, Dnscache, iphlpsvc, NlaSvc, netprofm, RemoteAccess -ErrorAction SilentlyContinue | ForEach-Object { Say "  $($_.Name) $($_.Status) $($_.StartType)" }
+Try-It 'as it is'
+Start-Sleep 5; Try-It 'after five quiet seconds'
+$key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
+$raw = (Get-ItemProperty "$key\Connections" -ErrorAction SilentlyContinue).DefaultConnectionSettings; Say "  DefaultConnectionSettings: $(if ($raw) { ($raw[0..15] | ForEach-Object { $_.ToString('x2') }) -join ' ' } else { 'none' })"
+foreach ($s in 'RasMan', 'WinHttpAutoProxySvc', 'NlaSvc', 'netprofm', 'iphlpsvc', 'RasAuto', 'Dnscache') {
+  $was = (Get-Service $s -ErrorAction SilentlyContinue); if (-not $was) { continue }
+  Stop-Service $s -Force -ErrorAction SilentlyContinue; $now = (Get-Service $s).Status; Try-It "$s stopped ($now)"
+  $k = "HKLM:\SYSTEM\CurrentControlSet\Services\$s"; $start = (Get-ItemProperty $k).Start; Set-ItemProperty $k Start 4 -ErrorAction SilentlyContinue; Stop-Service $s -Force -ErrorAction SilentlyContinue; Try-It "$s disabled ($((Get-Service $s).Status))"
+  Set-ItemProperty $k Start $start -ErrorAction SilentlyContinue; if ($was.Status -eq 'Running') { Start-Service $s -ErrorAction SilentlyContinue }
+}
+# A connection by VPN that is there and not used, as laptops of companies have.
+try { Add-VpnConnection -Name probe -ServerAddress 192.0.2.7 -TunnelType Ikev2 -ErrorAction Stop; Try-It 'a VPN that is not connected'; Stop-Service RasMan -Force -ErrorAction SilentlyContinue; Try-It 'a VPN, and RasMan stopped'; $j = Start-Job { rasdial probe }; Start-Sleep 1; Try-It 'a VPN that is dialling'; Remove-Job $j -Force; rasdial /disconnect | Out-Null; Remove-VpnConnection -Name probe -Force } catch { Say "  no VPN: $_" }
+# Settings that ask the network: "detect automatically", and a script on a server that doesn't answer.
+$old = Get-ItemProperty $key
+Set-ItemProperty $key AutoConfigURL 'http://192.0.2.9/proxy.pac'; Try-It 'a script at an address that never answers'; Set-ItemProperty $key AutoConfigURL 'http://no-such-name.example/proxy.pac'; Try-It 'a script at a name that is not there'; Remove-ItemProperty $key AutoConfigURL
+# Name servers that never answer: the runner itself needs the net again afterwards.
+$if = Get-DnsClientServerAddress -AddressFamily IPv4 | Where-Object { $_.ServerAddresses.Count -gt 0 }
+$if | ForEach-Object { Set-DnsClientServerAddress -InterfaceIndex $_.InterfaceIndex -ServerAddresses 192.0.2.1 }; Clear-DnsClientCache
+Try-It 'name servers that never answer'; Stop-Service WinHttpAutoProxySvc -Force -ErrorAction SilentlyContinue; Try-It 'the same, WinHttpAutoProxySvc stopped'
+$if | ForEach-Object { Set-DnsClientServerAddress -InterfaceIndex $_.InterfaceIndex -ServerAddresses $_.ServerAddresses }
+Try-It 'as it was'

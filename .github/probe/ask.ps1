@@ -1,20 +1,22 @@
-# How long after a key, a click or a turn of the wheel does one see what came of it? The old build (old/), the new one (next/) and Edge, on screens that pretend (Windows 2022), quiet and while another program spins on twice as many threads as there are processors. ONLY='x 1920x1080@60,1920x1080@144'.
-$env:ONLY = 'x 1920x1080@60'
-$s = Get-Content .github\probe\roll.ps1 -Raw; Invoke-Expression $s.Substring(0, $s.IndexOf('foreach ($size in $sizes) {'))
-$vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
-cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && cl /nologo /O2 .\.github\probe\felt.c /Fefelt.exe" | Select-String 'error|warning'
-Add-Type -OutputType ConsoleApplication -OutputAssembly "$PWD\spin.exe" 'using System.Threading; public static class P { static double x; public static void Main(string[] a) { for (int i = 0; i < int.Parse(a[0]); i++) new Thread(() => { double y = 1; while (true) { for (int k = 0; k < 1000000; k++) y = y * 1.0000001 + 0.5; x = y; } }).Start(); } }'
-$log = "$PWD\out\felt.txt"; '' | Set-Content $log; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2; (Get-Process -Id $PID).PriorityClass = 'High'
-$whats = @(@('key', 40, 100, 160), @('click', 40, 700, 160), @('wheel', 20, 500, 600)); if ($env:ONLY -match 'justwheel') { $whats = @(, @('wheel', 60, 500, 600)) }
-foreach ($size in $sizes) {
-  $part, $rate = $size -split '@'; $wide, $high = $part -split 'x' | ForEach-Object { [int]$_ }; if ($rate -and -not $has_one) { $has_one = $true; pretended }; "=== $size`: $(suit $wide $high $rate), now $([Roll]::Devices())"; Start-Sleep 3
-  foreach ($x in $(if ($env:ONLY -match 'justwheel') { 'one', 'two', 'two', 'one' } else { 'one', 'two', 'Edge' })) { $page = 'http://127.0.0.1:8765/felt.html'
-    if ($x -eq 'Edge') { Start-Process 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' "--user-data-dir=$env:TEMP\felt-edge", '--no-first-run', '--no-default-browser-check', '--start-maximized', $page; Start-Sleep 9; $w = [Roll]::Find('Chrome_WidgetWin_1') }
-    else { if (-not (Test-Path ".\$x\hemo.exe")) { continue }; $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\felt-$(Get-Random)"; mkdir $env:LOCALAPPDATA | Out-Null; Start-Process ".\$x\hemo.exe" $page; $env:LOCALAPPDATA = $was; Start-Sleep 6; [Hands]::Restore(); $w = [Roll]::Find('Hemoglobin') }
-    $null = [Roll]::ShowWindow($w, 3); Start-Sleep 2; [Hands]::Shot("$PWD\out\$x-$($size -replace '\W', '-').png")
-    foreach ($load in $(if ($env:ONLY -match 'justwheel') { , 0 } else { 0, 2 })) { $spin = if ($load) { Start-Process .\spin.exe "$($load * [Environment]::ProcessorCount)" -PassThru -WindowStyle Hidden }; Start-Sleep 1
-      foreach ($what in $whats) { "$x, $(if ($load) { 'full load' } else { 'quiet' }), $(& .\felt.exe @what)" }
-      if ($spin) { Stop-Process $spin -Force } }
-    [Hands]::Shot("$PWD\out\$x-$($size -replace '\W', '-')-end.png"); Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 }
-}
-Stop-Process $server -Force; exit 0
+# Somebody hasty at random for eleven minutes: opens, scrolls, selects, zooms, changes and closes tabs and windows, pulls them about; clicks and types only in our own pages (site/). Does a window ever hang, does a process end by itself, does an address always open? ONLY='seed 7': another walk. The build in next/.
+$env:ONLY = 'seed 11'
+mkdir out -Force | Out-Null; Add-Type -AssemblyName System.Drawing, System.Windows.Forms, System.Management; Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
+Add-Type -Path .github\probe\wild.cs -ReferencedAssemblies System.Drawing, System.Core, System.Management
+$seed = if ($env:ONLY -match 'seed (\d+)') { [int]$Matches[1] } else { 1 }; $os = (Get-CimInstance Win32_OperatingSystem); if ($os.Caption -match '2025') { $seed += 1000 }; "$($os.Caption), $($env:NUMBER_OF_PROCESSORS) processors, $([int]($os.TotalVisibleMemorySize / 1MB)) GB, seed $seed"
+[Hands]::Sharp()
+Add-Type @"
+using System; using System.Runtime.InteropServices;
+public static class Glass { [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] public struct Mode { [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string name; public short version, driver, size, extra; public int fields, x, y, turned, fixedOut; public short color, duplex, yres, tt, collate; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string form; public short logPixels; public int bits, width, height, flags, rate, a, b, c, d, e, f, g, h; }
+  [DllImport("user32", CharSet = CharSet.Unicode)] static extern bool EnumDisplaySettingsW(string device, int which, ref Mode m); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int ChangeDisplaySettingsW(ref Mode m, int how);
+  public static int Set(int w, int h) { var m = new Mode { size = (short)Marshal.SizeOf(typeof(Mode)) }; for (int i = 0; EnumDisplaySettingsW(null, i, ref m); i++) if (m.width == w && m.height == h) return ChangeDisplaySettingsW(ref m, 0); return -9; } }
+"@
+"the screen: $([Glass]::Set(1920, 1080))"; Start-Sleep 2
+$log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding utf8; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; $at = 'http://127.0.0.1:8765'; foreach ($k in 1..100) { try { $null = Invoke-WebRequest "$at/site/alive.html" -UseBasicParsing -TimeoutSec 2; break } catch { Start-Sleep -Milliseconds 200 } }
+$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; "ours: $(.\hemo.exe --version)"
+$sites = 'https://en.wikipedia.org/wiki/Stockholm', 'https://www.bbc.com/news', 'https://www.svt.se/', 'https://www.dn.se/', 'https://www.theguardian.com/international', 'https://news.ycombinator.com/', 'https://github.com/torvalds/linux', 'https://www.youtube.com/watch?v=aqz-KE-bpKQ', 'https://developer.mozilla.org/en-US/docs/Web/CSS/grid', 'https://www.aftonbladet.se/', 'https://www.spiegel.de/', 'https://www.nytimes.com/', 'https://www.ikea.com/se/sv/', 'https://www.apple.com/', 'https://stackoverflow.com/questions', 'https://www.openstreetmap.org/#map=13/59.33/18.07', 'https://excalidraw.com/', 'https://threejs.org/examples/#webgl_animation_keyframes', 'https://www.imdb.com/', 'https://www.nasa.gov/', 'https://www.reddit.com/r/programming/', 'https://www.lemonde.fr/', 'https://www.yr.no/en', 'https://www.booking.com/', 'https://www.twitch.tv/directory', 'https://docs.python.org/3/library/index.html', 'https://www.w3.org/TR/css-grid-2/', 'https://web.dev/', 'https://www.expressen.se/', 'https://www.cnn.com/'
+$local = Get-ChildItem .github\probe\site -Filter *.html | Where-Object Name -ne 'alive.html' | ForEach-Object Name
+$env:LOCALAPPDATA_WAS = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$PWD\profile"; mkdir $env:LOCALAPPDATA -Force | Out-Null; $from = Get-Date; Start-Process .\hemo.exe "$at/site/chat.html" -RedirectStandardError out\errors.txt; $env:LOCALAPPDATA = $env:LOCALAPPDATA_WAS; Start-Sleep 4
+[Wild]::Walk($seed, $(if ($env:ONLY -match 'for (\d+)') { [int]$Matches[1] } else { 640 }), $sites, $local, $at, $log, "$PWD\out"); [Wild]::Shot('end')
+"what the program wrote: $((Get-Content out\errors.txt -ErrorAction SilentlyContinue | Select-Object -First 12) -join ' / ')"
+Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000, 1001, 1002; StartTime = $from } -ErrorAction SilentlyContinue | ForEach-Object { $m = ($_.Message -split "`n" | Select-Object -First 9) -join ' '; "  the log of Windows: $($_.TimeCreated.ToString('HH:mm:ss')) $($_.Id) $($m.Substring(0, [Math]::Min(420, $m.Length)))" }
+Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; Stop-Process $server -Force; exit 0

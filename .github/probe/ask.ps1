@@ -1,22 +1,15 @@
-# ISSUE 41, THE PAGE AT ITS TOP: one small square that fades, and nothing else, in a window that fills the screen: how many calls of requestAnimationFrame in each of 14 seconds? Screens that pretend.
-$env:ONLY = 'next,Edge 2560x1440@280 4'
-# Since 21:30 on 30 December the page also says how far apart the calls were.
-# ONLY='0.6.7,0.7.3,0.7.4,next,Edge 2560x1440@280,2560x1440@60 2': versions as they were published, the build in next/, and Edge; the screens; and how many rounds, each in another order.
-$names, $screens, $rounds = $env:ONLY -split ' '; $names = $names -split ','; $rounds = if ($rounds) { [int]$rounds } else { 1 }
-$rates = ($screens -split ',' | ForEach-Object { "<g_refresh_rate>$(($_ -split '@')[1])</g_refresh_rate>" } | Sort-Object -Unique) -join ''
-$s = (Get-Content .github\probe\roll.ps1 -Raw).Replace('Set-Content C:\Virtual', '$xml = $xml.Replace("</global>", "$rates</global>"); Set-Content C:\Virtual')
-Invoke-Expression $s.Substring(0, $s.IndexOf('foreach ($size in $sizes) {')); $ProgressPreference = 'SilentlyContinue'
-$log = "$PWD\out\beat41.txt"; '' | Set-Content $log; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2
-foreach ($x in $names) { if ($x -match '^\d') { mkdir "p-$x" -Force | Out-Null; Invoke-WebRequest "https://github.com/G-man3207/Hemoglobin/releases/download/v$x/hemoglobin-windows-x86_64.zip" -OutFile "p-$x.zip" -UseBasicParsing; & "$env:SystemRoot\System32\tar.exe" -xf "p-$x.zip" -C "p-$x" } elseif ($x -ne 'Edge') { $zip = Get-ChildItem $x -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; mkdir "p-$x" -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C "p-$x" } }
-"$((Get-CimInstance Win32_OperatingSystem).Caption), $((Get-CimInstance Win32_Processor | Select-Object -First 1).Name)"
-foreach ($size in $screens -split ',') {
-  $part, $rate = $size -split '@'; $wide, $high = $part -split 'x' | ForEach-Object { [int]$_ }; if (-not $has_one) { $has_one = $true; pretended }; "=== $size`: $(suit $wide $high $rate), now $([Roll]::Devices())"; Start-Sleep 3; "a beat of the compositor: $([Math]::Round([Roll]::Beat(), 2)) ms"
-  foreach ($k in 1..$rounds) { $order = if ($k % 2) { $names } else { $names[($names.Count - 1)..0] }
-    foreach ($x in $order) { $from = @(Get-Content $log).Count; $page = "http://127.0.0.1:8765/beat41.html?hz=$rate"
-      if ($x -eq 'Edge') { Start-Process 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' "--user-data-dir=$env:TEMP\b41-edge", '--no-first-run', '--no-default-browser-check', '--start-maximized', $page; Start-Sleep 3; $w = [Roll]::Find('Chrome_WidgetWin_1') }
-      else { $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\b41-$(Get-Random)"; mkdir $env:LOCALAPPDATA | Out-Null; Start-Process ".\p-$x\hemo.exe" $page; $env:LOCALAPPDATA = $was; Start-Sleep 3; $w = [Roll]::Find('Hemoglobin') }
-      $null = [Roll]::ShowWindow($w, 3); foreach ($i in 1..60) { if (@(Get-Content $log | Select-Object -Skip $from | Where-Object { $_ -match '"all"' })) { break }; Start-Sleep -Milliseconds 500 }
-      $o = Get-Content $log | Select-Object -Skip $from | Where-Object { $_ -match '^\{.*"all"' } | Select-Object -Last 1; $o = if ($o) { $o | ConvertFrom-Json }; "  $($x.PadRight(6)) $(if ($o) { "$($o.all)  ($($o.size)); $($o.gaps)" } else { 'said nothing' })"
-      if ($k -eq 1) { [Hands]::Shot("$PWD\out\$x-$rate.png") }; Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 } }
-}
-Stop-Process $server -Force; exit 0
+# Issue #46: ONE start on a computer that has never had a browser of ours, as after installing it, Microsoft Defender on, with 22.5 % of four processors on two of them (a small laptop): from the start with an address until its window, its first words, and until five sixths of the page look as at the end. $env:WHO: the folder of the build, $env:SITE: the page. win-firsts.sh has one machine for each.
+$ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null; $ProgressPreference = 'SilentlyContinue'; Add-Type -AssemblyName System.Drawing, System.Windows.Forms; Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms; Add-Type -Path .github\probe\first.cs -ReferencedAssemblies System.Drawing, System.Core; [Hands]::Sharp()
+Add-Type @"
+using System; using System.Runtime.InteropServices;
+public static class Z { [DllImport("user32", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowW(string k, string t); [DllImport("user32")] static extern bool ShowWindow(IntPtr w, int how);
+  public static void Hide() { foreach (var k in new[] { "CASCADIA_HOSTING_WINDOW_CLASS", "ConsoleWindowClass" }) { var t = FindWindowW(k, null); if (t != IntPtr.Zero) ShowWindow(t, 6); } } }
+"@
+$zip = Get-ChildItem $env:WHO -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; mkdir p -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C p
+Remove-Item 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender' -Recurse -Force -ErrorAction SilentlyContinue; Set-MpPreference -DisableRealtimeMonitoring $false -DisableBehaviorMonitoring $false -DisableIOAVProtection $false -MAPSReporting Advanced -SubmitSamplesConsent NeverSend; foreach ($x in 'C:\', 'D:\') { Remove-MpPreference -ExclusionPath $x -ErrorAction SilentlyContinue }; foreach ($k in 1..20) { Start-Sleep 1; if ((Get-MpComputerStatus).RealTimeProtectionEnabled) { break } }; Start-Sleep 3
+$server = Start-Process python ".github\probe\serve.py `"$PWD\out\said.txt`"" -PassThru -WindowStyle Hidden; Start-Sleep 2; [Z]::Hide(); [Windows.Forms.Cursor]::Position = New-Object Drawing.Point 5, 5; Start-Sleep 1
+$site = @{ here = 'http://127.0.0.1:8765/fonts.html'; wolf = 'https://en.wikipedia.org/wiki/Wolf'; bbc = 'https://www.bbc.com/news'; guardian = 'https://www.theguardian.com/international' }[$env:SITE]
+$data = "$PWD\d"; mkdir $data -Force | Out-Null; $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = $data; $began = Get-Date; $said = [First]::Run("`"$PWD\p\hemo.exe`" $site", 2250, 20000, "$PWD\out\$env:SITE-$env:WHO"); $env:LOCALAPPDATA = $was
+$f = Get-ChildItem $data -Recurse -Filter fonts -ErrorAction SilentlyContinue | Where-Object { -not $_.PSIsContainer } | Select-Object -First 1; [Hands]::Shot("$PWD\out\end.png")
+"ONE $env:SITE $env:WHO ($(& p\hemo.exe --version)), $((Get-CimInstance Win32_OperatingSystem).Caption -replace 'Microsoft Windows Server | Datacenter'), $((Get-CimInstance Win32_Processor | Select-Object -First 1).Name.Trim()), up for $([int]($began - (Get-CimInstance Win32_OperatingSystem).LastBootUpTime).TotalSeconds) s, Defender $((Get-MpComputerStatus).RealTimeProtectionEnabled): $said, all fonts known $(if ($f) { [int]($f.LastWriteTime - $began).TotalMilliseconds } else { 'never' })"
+Get-Process hemo, Hemoglobin -ErrorAction SilentlyContinue | Stop-Process -Force; Stop-Process $server -Force -ErrorAction SilentlyContinue; exit 0

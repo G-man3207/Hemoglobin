@@ -1,30 +1,27 @@
-# A developer's own server: how long until http://localhost:PORT answers when the server listens on 127.0.0.1 alone, on ::1 alone, on both, or nobody does. Ours (one session, a port that is new each time, and then the same one again), Edge and curl beside it.
-$ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null; $ProgressPreference = 'SilentlyContinue'
-$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe
-"$((Get-CimInstance Win32_OperatingSystem).Caption), $(.\hemo.exe --version)"
-$server = Start-Process python '.github\probe\homes.py' -PassThru -WindowStyle Hidden; Start-Sleep 4
-function took($what) { $c = [Diagnostics.Stopwatch]::StartNew(); $said = & $what 2>&1 | Out-String; [int]$c.ElapsedMilliseconds; $script:said = $said }
-# A page with sixty pictures from a server that closes after each answer, as python -m http.server does.
-Add-Type 'using System; using System.Text; using System.Runtime.InteropServices; public static class T { delegate bool E(IntPtr w, IntPtr a); [DllImport("user32")] static extern bool EnumWindows(E f, IntPtr a); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr w, StringBuilder s, int n); public static string With(string what) { string r = ""; EnumWindows((w, a) => { var t = new StringBuilder(300); GetWindowTextW(w, t, 300); if (t.ToString().Contains(what)) { r = t.ToString(); return false; } return true; }, IntPtr.Zero); return r; } }'
-$msedge = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
-function many($who, $url, $k) { if ($who -eq 'ours') { $env:LOCALAPPDATA = "$PWD\many$k"; mkdir $env:LOCALAPPDATA -Force | Out-Null; Start-Process .\hemo.exe $url } else { Start-Process $msedge "--user-data-dir=$env:TEMP\many$k", '--no-first-run', '--no-default-browser-check', $url }
-  $said = ''; foreach ($i in 1..100) { Start-Sleep -Milliseconds 200; $said = [T]::With('all there after'); if ($said) { break } }; Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1; [regex]::Match($said, '\d+ ms').Value }
-$was = $env:LOCALAPPDATA; $k = 0
-"=== sixty pictures, each on a connection of its own"
-foreach ($round in 1..4) { foreach ($who in 'ours', 'edge') { foreach ($where in 'localhost:9110', '127.0.0.1:9110', 'localhost:9120') { $k++; "  $who, $where$(if ($where -match '9120') { ' (::1 alone)' } elseif ($where -match 'local') { ' (127.0.0.1 alone)' }): $(many $who "http://$where/many" $k)" } } }
-$env:LOCALAPPDATA = $was
-if ($env:ONLY -eq 'many') { Stop-Process $server -Force; exit 0 }
-$null = .\hemo.exe open 'data:text/html,<p>start'
-$kinds = [ordered]@{ 'on 127.0.0.1 alone' = 9110; 'on ::1 alone' = 9120; 'on both' = 9130; 'nobody there' = 9140 }
-foreach ($k in $kinds.Keys) { $p = $kinds[$k]
-  "=== $k"
-  "  ours, by the page: $((0..7 | ForEach-Object { $u = "http://localhost:$($p + $_)/"; $null = .\hemo.exe open $u; if ($k -match 'nobody') { '-' } else { (.\hemo.exe eval 'document.body.textContent' | Out-String).Trim() } }) -join ' | ')"
-  "  ours, the whole command, ms: $((0..7 | ForEach-Object { $c = [Diagnostics.Stopwatch]::StartNew(); $null = .\hemo.exe --session "s$k$_".Replace(' ', '').Replace(':', '').Replace('.', '') open "http://localhost:$($p + $_)/" 2>&1; [int]$c.ElapsedMilliseconds }) -join ' ')"
-  "  ours, 127.0.0.1 by its number, ms: $((0..7 | ForEach-Object { $c = [Diagnostics.Stopwatch]::StartNew(); $null = .\hemo.exe --session "n$k$_".Replace(' ', '').Replace(':', '').Replace('.', '') open "http://127.0.0.1:$($p + $_)/" 2>&1; [int]$c.ElapsedMilliseconds }) -join ' ')"
-  if ($k -match 'nobody') { "  what it says: $((.\hemo.exe open "http://localhost:$p/" 2>&1 | Out-String).Trim() -replace '\s+', ' ')" }
-  "  curl, ms: $((0..4 | ForEach-Object { $c = [Diagnostics.Stopwatch]::StartNew(); $null = curl.exe -s -o NUL "http://localhost:$($p + $_)/"; [int]$c.ElapsedMilliseconds }) -join ' ')"
-  $null = .\hemo.exe quit; $null = .\hemo.exe open 'data:text/html,<p>start' }
-$edge = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
-"=== Edge, by the page (a new one each time)"
-foreach ($k in $kinds.Keys) { $p = $kinds[$k]; "  $k`: $((0..4 | ForEach-Object { $c = [Diagnostics.Stopwatch]::StartNew(); $o = (& $edge --headless=new --disable-gpu --no-first-run "--user-data-dir=$env:TEMP\homes-$p-$_" --virtual-time-budget=100 --dump-dom "http://localhost:$($p + $_)/" 2>$null | Out-String); $m = [regex]::Match($o, 'connect \d+ ms, answer after \d+ ms'); "$(if ($m.Success) { $m.Value } else { 'no page' }) (whole $([int]$c.ElapsedMilliseconds))" }) -join ' | ')" }
-Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Stop-Process $server -Force; exit 0
+# An ASP.NET project as its developer has it: `dotnet new web`, `dotnet dev-certs https --trust` (Yes in the question of Windows), `dotnet run`. Does https://localhost:5001 open, in ours and in Edge, and may a page of http://localhost:5000 fetch from it?
+$ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null; $ProgressPreference = 'SilentlyContinue'; $env:DOTNET_CLI_TELEMETRY_OPTOUT = 1; $env:DOTNET_NOLOGO = 1
+Add-Type -AssemblyName System.Drawing, System.Windows.Forms, UIAutomationClient, UIAutomationTypes; Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms; [Hands]::Sharp(); $n = 0; function shot($what) { $script:n++; [Hands]::Shot("$PWD\out\$('{0:00}' -f $script:n)-$what.png") }
+Add-Type 'using System; using System.Text; using System.Runtime.InteropServices; public static class T { [DllImport("user32")] static extern bool SetCursorPos(int x, int y); [DllImport("user32")] static extern void mouse_event(uint f, int x, int y, uint d, UIntPtr e); public static void Tap(int x, int y) { SetCursorPos(x, y); System.Threading.Thread.Sleep(100); mouse_event(2, 0, 0, 0, UIntPtr.Zero); System.Threading.Thread.Sleep(50); mouse_event(4, 0, 0, 0, UIntPtr.Zero); System.Threading.Thread.Sleep(300); } delegate bool E(IntPtr w, IntPtr a); [DllImport("user32")] static extern bool EnumWindows(E f, IntPtr a); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr w, StringBuilder s, int n); [DllImport("user32")] static extern bool IsWindowVisible(IntPtr w); public static string All() { string r = ""; EnumWindows((w, a) => { var t = new StringBuilder(300); GetWindowTextW(w, t, 300); if (IsWindowVisible(w) && t.Length > 0) r += t + " | "; return true; }, IntPtr.Zero); return r; } }'
+"$((Get-CimInstance Win32_OperatingSystem).Caption), dotnet $(dotnet --version)"
+$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; .\hemo.exe --version
+dotnet new web -o app --no-restore 2>&1 | Select-Object -First 2
+@'
+var builder = WebApplication.CreateBuilder(args); builder.Services.AddCors(); var app = builder.Build(); app.UseCors(x => x.AllowAnyOrigin());
+app.MapGet("/", (HttpContext c) => Results.Content($"<!doctype html><title>{c.Request.Scheme} opens</title><p id=o>nothing yet<script>fetch('https://localhost:5001/api').then(r => r.text()).then(t => o.textContent = document.title = 'fetched ' + t, e => o.textContent = document.title = 'NOT fetched: ' + e)</script>", "text/html"));
+app.MapGet("/api", () => "by https"); app.Run();
+'@ | Set-Content app\Program.cs
+dotnet dev-certs https --clean 2>&1 | Out-Null
+"--- before anybody trusts it"; dotnet dev-certs https 2>&1 | Select-Object -Last 1
+$mine = Get-ChildItem Cert:\CurrentUser\My | Where-Object { "$($_.Subject)" -eq 'CN=localhost' } | Select-Object -First 1; "the certificate: $([Convert]::ToBase64String($mine.RawData))"
+"--- dotnet dev-certs https --trust"; $job = Start-Process dotnet 'dev-certs https --trust' -PassThru -NoNewWindow -RedirectStandardOutput out\trust.txt
+$A = [System.Windows.Automation.AutomationElement]; foreach ($i in 1..40) { Start-Sleep -Milliseconds 500; $w = $A::RootElement.FindAll('Children', [System.Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.Name -match 'Security Warning' } | Select-Object -First 1; if ($w) { shot 'question'; $b = $w.FindFirst('Descendants', (New-Object System.Windows.Automation.PropertyCondition $A::NameProperty, 'Yes')); if ($b) { $r = $b.Current.BoundingRectangle; [T]::Tap([int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2)); "  somebody said Yes to: $($w.Current.Name), at $r"; break } }; if ($job.HasExited) { break } }
+$null = $job.WaitForExit(20000); Get-Content out\trust.txt | Select-Object -Last 2
+$all = @(Get-ChildItem Cert:\CurrentUser\Root, Cert:\LocalMachine\Root | Where-Object { $_.Subject -match 'localhost' }); "in the list of roots: $($all.Count): $(($all | ForEach-Object { $c = $_; "$($c.Subject), $($c.PSParentPath -replace '.*::'), CA $(($c.Extensions | Where-Object { $_.Oid.Value -eq '2.5.29.19' }).CertificateAuthority), names $(($c.DnsNameList | ForEach-Object Unicode) -join ' ')" }) -join '; ')"
+if (-not $all) { "  nobody asked; put there by certutil"; $c = Get-ChildItem Cert:\CurrentUser\My | Where-Object Subject -eq 'CN=localhost' | Select-Object -First 1; [IO.File]::WriteAllBytes("$PWD\out\dev.cer", $c.RawData); certutil -addstore -f Root out\dev.cer | Select-Object -Last 1 }
+$server = Start-Process dotnet 'run --project app --urls "https://localhost:5001;http://localhost:5000"' -PassThru -WindowStyle Hidden -RedirectStandardOutput out\server.txt; foreach ($i in 1..60) { Start-Sleep 1; if ((Get-Content out\server.txt -ErrorAction SilentlyContinue) -match 'started') { break } }; Get-Content out\server.txt | Select-String 'listening'
+"--- Windows' own curl: $(curl.exe -s -m 10 -w ' %{http_code} %{errormsg}' https://localhost:5001/api)"
+"--- ours, an agent"; foreach ($u in 'https://localhost:5001/api', 'http://localhost:5000/') { "  $u -> $(((.\hemo.exe open $u 2>&1 | Out-String).Trim() -replace '\s*\r?\n\s*', ' | '))"; Start-Sleep 1; "     then: $((.\hemo.exe eval document.title 2>&1 | Out-String).Trim())" }
+"--- ours, a window"; Start-Process .\hemo.exe 'https://localhost:5001/'; Start-Sleep 7; "  $([Hands]::Title())"; shot 'ours'
+Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force
+"--- Edge"; Start-Process "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe" "--user-data-dir=$env:TEMP\dn-edge", '--no-first-run', '--no-default-browser-check', 'https://localhost:5001/'; Start-Sleep 10; "  $([T]::All() -split ' \| ' | Where-Object { $_ -match 'Edge' })"; shot 'edge'
+Get-Process msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Get-Process app, dotnet -ErrorAction SilentlyContinue | Stop-Process -Force; exit 0

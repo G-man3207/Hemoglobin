@@ -233,10 +233,15 @@ One to use and to learn from is `plugin/examples/others`: copied there, or with 
 
 ## Build
 
-Needs [Blood](https://blood-lang.org) 0.0.26; `workspace.blood` picks the version. The build takes 14 GB of memory. A Mac also needs `xcode-select --install` once, and Windows Clang and the C++ workload of the Visual Studio Build Tools.
+You need Git. On Linux you also need `curl` and Clang 16 or newer. On a Mac run `xcode-select --install` once. Windows needs LLVM and the C++ desktop workload of Visual Studio Build Tools with a Windows SDK.
+
+[Install Blood](https://github.com/anomalyco/blood/blob/v0.0.26/README.md#get-started) and put `blood` on your `PATH`. On [Windows](https://github.com/anomalyco/blood/blob/v0.0.26/docs/windows-bootstrap.md#install-it) use PowerShell and `-Version 0.0.26`. On Linux and Mac `workspace.blood` picks that version. Clone this repository and run these lines in the folder with that file:
 
     blood pkg fetch
     blood build hemo.main --lto thin -o ./hemo
+    ./hemo --once open "data:text/html,Hello"
+
+The last line prints `Hello` and exits. Run `./hemo` by itself for a window. On 30 December 2026 the build took about 9 minutes and 14 GiB of memory on GitHub's Ubuntu 24.04 with four processors.
 
 `tools/pack.py` makes what others download, which also runs on older systems. GitHub does that for tags matching `v*`, and `gh attestation verify FILE -R G-man3207/Hemoglobin` shows that a file comes from there. `AGENTS.md` has the map of the code and the rules for changing it.
 

@@ -43,6 +43,7 @@ fn Reply.memory(move answer: Answer, move bytes: Vec<u8>, space: Space) -> Reply
 
 /// Does what `q` wants and tells the page.
 fn Net.load(n: Net, mut h: Hand, move q: Quest) needs { Outside } {
+    q.cut_short()
     // The page reads its own files, which is nothing for the log.
     if q.to.scheme == "blob" && !q.body.files.is_empty() { return if (try n.read_blob(mut h, q)) is .Err(.Failed(message)) { n.tell(mut h, .Failed { id: h.id, message: message.clone() }) ?? () } }
     loop {
@@ -57,6 +58,11 @@ fn Net.load(n: Net, mut h: Hand, move q: Quest) needs { Outside } {
         // Whoever hears the end finds it in the log.
         n.note(h.tab, e)
         let told = std.mem.replace(mut h.told, .None)
+        if again is .Err(.Failed(_)) && std.mem.replace(mut q.back, .None) is .Some(w) {
+            n.note_film(h.tab, q, true)
+            q.jump(w)
+            continue
+        }
         match again {
             .Ok(_) => if told is .Some(t) { let _ = try n.show(mut h, q, 0, .Ended(Told { decoded: e.size, ..t })) }
             .Err(_) => {
@@ -103,6 +109,12 @@ priv fn Net.hop(n: Net, mut h: Hand, mut q: Quest, mut e: Entry) -> bool needs {
     e.kind = short(kind_of(r.answer))
     e.is_cached = r.from_cache
     n.note(h.tab, e)
+    if r.answer.status < 400 { q.back = .None } else if q.back.is_some() { fail .Failed("What was here is gone") }
+    // Of a film of another website that isn't there, or ends there, only that counts: not what the server says to people, nor whether everybody may read it.
+    if q.purpose is .Media && !(q.seen_as is .Basic) && r.answer.status >= 400 {
+        n.tell(mut h, .Head(page.Head { id: h.id, url: q.first.clone(), redirected: false, status: if r.answer.status == 416 { 416 } else { 404 }, status_text: "", headers: [], visibility: q.seen_as }))?
+        return false
+    }
     if q.seen_as is .Cors { check_cors(q, r.answer)? }
     let next = header(r.answer.headers, "location")
     if http.is_redirect(r.answer.status) && (next.is_some() || !(q.redirect is .Follow)) {
@@ -155,7 +167,7 @@ fn Quest.follow(mut q: Quest, address: str, a: Answer) fails { Error } {
         q.led_by.push((q.to.origin(), header(a.headers, "timing-allow-origin") ?? "", if q.https_first { target_of(q.to) } else { "" }))
     } else if !may_time(q, a) { q.hides_time = true }
     let same = to.origin() == q.to.origin()
-    if !same { q.login = .None }
+    if !same { q.login = .None; q.crossed = true }
     if q.streams && a.status != 303 { fail .Failed("The server sends us elsewhere, but what a stream gave can't be sent again") }
     if q.from is .Some(from) && !(q.mode is .Navigate) {
         let named = !to.username.is_empty() || !to.password.is_empty()
@@ -254,7 +266,8 @@ priv fn Net.ask(n: Net, mut h: Hand, mut q: Quest, plain: Option<Relation> = .No
     let owner = from.owner(q.who.user)
     let says = if q.headers.find({ x => std.text.eq_ignore_ascii_case(x.0, "cache-control") }) is .Some(x) { x.1.clone() } else { "" }
     let forgets = directive_in(says, "no-store").is_some()
-    let bypass = q.cache is .NoStore || forgets
+    // Parts aren't in our cache. Others on the way may have the whole film in theirs, and `no-cache` would send each part to the server itself.
+    let bypass = q.cache is .NoStore || forgets || q.cache is .Default && q.sets("Range")
     let known: Option<Stored> = .None
     if q.method == "GET" && !bypass && !(q.cache is .Reload) && move n.stored(owner, address, sent) is .Some(s) {
         let good = q.is_past && s.is_recent(now) || match q.cache { .ForceCache | .OnlyIfCached => true, .Default => s.will_do(says, now, from.followed) || directive_in(says, "only-if-cached").is_some(), _ => false }
@@ -443,6 +456,12 @@ priv fn Net.get_consent(n: Net, mut h: Hand, q: Quest) needs { Outside } fails {
 /// A page or a resumed download can wait for a route. A player may give up on its own clock instead.
 fn Quest.may_redial(q: Quest) -> bool { q.purpose is .Document && q.method == "GET" && q.body.is_empty() }
 
+/// A little longer for a page (Chrome gave up after 40 s), two more turns for its files in a tunnel (`tools/slownet/rail`).
+fn Quest.connect_time(q: Quest) -> u64 {
+    if q.method != "GET" || !q.body.is_empty() || q.streams || q.prefetch || q.purpose is .Media { return CONNECT_TIME }
+    if q.purpose is .Document { 45 * SECOND } else { 3 * CONNECT_TIME }
+}
+
 /// So often a request goes out once more at the most.
 const MOST_TRIES: u32 = 3
 
@@ -478,7 +497,7 @@ priv fn Net.exchange(n: Net, mut h: Hand, q: Quest, from: Space, sent: [(str, st
                 .Some(c) => c
                 .None => {
                     h.spare_dial = !fresh && q.may_redial()
-                    let c = n.request_line(mut h, q.to, from)?
+                    let c = n.request_line(mut h, q.to, from, q.connect_time(), fresh)?
                     h.steps.linked = wall_ms()
                     c
                 }
@@ -732,17 +751,18 @@ priv fn Net.deliver(n: Net, mut h: Hand, q: Quest, mut r: Reply, mut e: Entry) n
         coding: if q.seen_as is .Opaque { "" } else { coding_name(header(a.headers, "content-encoding") ?? "") }, timed: q.timed(r, h.steps), referrer: if q.mode is .Navigate { .Some(q.referer()) } else { .None },
     }
     let ended = false
+    let is_later = q.purpose is .Media && a.status == 206 && !(head.part is .Some((0, _)))
     if q.seen_as is .Opaque {
         check_resource_policy(q, a)?
         if !q.integrity.is_empty() { fail .Failed("Only a CORS request can check the integrity of something from another origin") }
         // Where the redirects led to and what the server said is none of the page's business, except for the encoding of
-        // text that it gets, where the pictures of a camera end, and where addresses in a stylesheet start from.
+        // text that it gets, where the pictures of a camera end, where addresses in a stylesheet start from, and how long a film is.
         let good = a.status >= 200 && a.status < 300
-        let headers: Vec<(str, str)> = if q.purpose is .Script | .Style { [("content-type", header(a.headers, "content-type") ?? ""), ("referrer-policy", header(a.headers, "referrer-policy") ?? "")] } else if e.kind == page.MIXED { [("content-type", header(a.headers, "content-type") ?? "")] } else { [] }
+        let headers: Vec<(str, str)> = if q.purpose is .Script | .Style { [("content-type", header(a.headers, "content-type") ?? ""), ("referrer-policy", header(a.headers, "referrer-policy") ?? "")] } else if e.kind == page.MIXED { [("content-type", header(a.headers, "content-type") ?? "")] } else if q.purpose is .Media { [x.clone() for x in a.headers if x.0 is "content-length" | "content-encoding"] } else { [] }
         head = page.Head { url: if q.purpose is .Style { head.url } else { q.first.clone() }, redirected: false, status: if good { 200 } else { 404 }, status_text: "", headers, ..head }
         if q.purpose is .Fetch | .Other {
             // Scripts can't read a byte of it.
-            if q.passes_on { n.keep_unseen(mut h, mut r)? }
+            if q.passes_on || q.prefetch { n.keep_unseen(mut h, mut r, q.passes_on)? }
             n.tell(mut h, .Head(page.Head { status: 0, ..head }))?
             return
         }
@@ -752,13 +772,12 @@ priv fn Net.deliver(n: Net, mut h: Hand, q: Quest, mut r: Reply, mut e: Entry) n
             start.push_bytes(piece)
         }
         // How a later part of a film begins says nothing: what was before it does.
-        let is_later = q.purpose is .Media && a.status == 206 && !(head.part is .Some((0, _)))
         let address = q.to.without_fragment()
-        let is_known = is_later && q.from is .Some(d) && d.films.contains(address)
+        let is_known = is_later && q.from is .Some(d) && d.films.any({ f => f.to.without_fragment() == address })
         let begins: Vec<u8> = if is_later { [0] } else { start.clone() }
         if !is_known && is_data(a, begins, q.purpose) { fail .Failed("This is data of ${q.to.origin()}, not ${article(q.purpose)}") }
-        if q.purpose is .Media && !is_later { n.note_given(h.tab, address, true) }
     }
+    if q.purpose is .Media && a.status is 200 | 206 && !is_later && (q.hops > 0 || q.seen_as is .Opaque) { n.note_film(h.tab, q) }
     if !q.integrity.is_empty() {
         while !ended {
             let piece = r.next(n, mut h)?
@@ -774,6 +793,18 @@ priv fn Net.deliver(n: Net, mut h: Hand, q: Quest, mut r: Reply, mut e: Entry) n
         n.is_lasting(h.key)
     }
     if q.mode is .Navigate {
+        if is_network(q.to) && kind_by_start(a, [0]).is_some() {
+            // The first piece that says something decides. A page that comes bit by bit shows like that, too.
+            while !ended && start.all({ x => std.text.is_ascii_space(x) }) {
+                let piece = r.next(n, mut h)?
+                ended = piece.is_empty()
+                start.push_bytes(piece)
+            }
+            if kind_by_start(a, start) is .Some(kind) {
+                head.headers.retain({ x => x.0 != "content-type" })
+                head.headers.push(("content-type", move kind))
+            }
+        }
         if q.frame is .Some(f) && !f.lets_show(q.to, a.headers) { fail .Failed("${q.to.origin()} doesn't let other websites show this page") }
         let space = if q.from is .Some(d) && !is_network(q.to) && q.to.scheme != "data" { d.space } else { r.space }
         let d = Document.of(q.to, space)
@@ -783,7 +814,7 @@ priv fn Net.deliver(n: Net, mut h: Hand, q: Quest, mut r: Reply, mut e: Entry) n
         n.set_document(h.tab, d)
     }
     if q.is_worker && q.from is .Some(d) { n.set_document(h.tab, Document { url: q.to.clone(), first: .None, policy: policy_of(a), ..d.clone() }) }
-    if q.purpose is .Style || q.purpose is .Script && q.mode is .Cors { n.note_given(h.tab, head.url, false) }
+    if q.purpose is .Style || q.purpose is .Script && q.mode is .Cors { n.note_given(h.tab, head.url) }
     n.tell(mut h, .Head(move head))?
     let kept: Vec<u8> = []
     // For the log: what scripts got, and why something failed.

@@ -3,7 +3,7 @@
 Both run on any Linux with glibc 2.34, from 2021, or later, and are for the processor that this runs on: x86-64 or arm64. On a Mac it makes
 Hemoglobin.app in a zip, for that version of macOS and later, and on Windows a zip with hemo.exe, for x86-64 or with --arm for ARM.
 
-    tools/pack.py [FOLDER] [--arm]
+    tools/pack.py [FOLDER] [--arm] [--without-profile]
 
 Needs blood, clang, and on Linux mksquashfs from the package squashfs-tools. The part of the AppImage that mounts the file and starts what
 is in it is the runtime of the AppImage project; it is downloaded, and only taken with the checksum below.
@@ -34,13 +34,13 @@ SHA256 = {'x86_64': '2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47e
 OLDEST = {'x86_64': (b'GLIBC_2.2.5\0', 0x09691A75), 'aarch64': (b'GLIBC_2.17\0', 0x06969197)}.get(CPU)
 # What tools/train.py found out about the program, so that clang can put what runs all the time together. An older clang than this can't read it, and Apple counts its own.
 CLANG = 17 if MAC else 20
-PROFILE = 'https://github.com/G-man3207/Hemoglobin/releases/download/profile-15/'
+PROFILE = 'https://github.com/G-man3207/Hemoglobin/releases/download/profile-16/'
 PROFILES = {
-    'hemo-linux-x86_64.profdata.xz': '1062ae0c14018361d256494255d0e550a4f602807b7a755b8c4f3165bc673133',
-    'hemo-linux-x86_64.order.xz': '58aef8f3158be652ff3d7c239c346d2b2f854f095a4e6a11f164f1e51eca5803',
-    'hemo-linux-aarch64.profdata.xz': '06086827ddba71543eb1357121033272db97a93694cea5eedaf22c28c3cc77e4',
-    'hemo-linux-aarch64.order.xz': '9eb6c7176322c910474d1836b6c29748ea6b89dbc330ff723cbe1838b4c7d7d5',
-    'hemo-darwin-arm64.profdata.xz': 'a29fe2176c25a149f8f331b406cd4e3f0493b4e09b7bf0298e4cd3a689230081',
+    'hemo-linux-x86_64.profdata.xz': '7a27700cfde9d78428fe118f04383eab11dcff270f0568c92f5fa881ba82fe13',
+    'hemo-linux-x86_64.order.xz': '55a086aea3acc67106a0bbd3b59b96eeddbcb515a7dda311e516f278a7016655',
+    'hemo-linux-aarch64.profdata.xz': '8dd93b8e49bec1ed752f547819c6f0e161282a56c1eb6af9569c98155044530c',
+    'hemo-linux-aarch64.order.xz': '87af7063dfa488f3bfbed497b2b6a5c9bcd27b6eed2ba601ebee411a233b52d4',
+    'hemo-darwin-arm64.profdata.xz': 'd1320e0d4d8c315ada64fdfd83d2a9173064f01d58c7ef8eee775e76e0f91aee',
 }
 HERE = pathlib.Path(__file__).resolve().parent.parent
 SHARE = pathlib.Path('usr/share')
@@ -55,29 +55,33 @@ def runtime():
 
 
 def trained(folder, cpu):
-    """The options for a build with a profile. Without one the program does the same, only slower."""
+    """The options for a build with a profile."""
     # What runs all the time on Windows is what does so on Linux.
-    name = f'hemo-{"linux" if WINDOWS else platform.system()}-{cpu}.profdata.xz'.lower()
+    if not fetched(f'hemo-{"linux" if WINDOWS else platform.system()}-{cpu}.profdata.xz'.lower(), folder / 'profile'):
+        return []
     here = int(re.search(r'version (\d+)', subprocess.run(['clang', '--version'], check=True, capture_output=True, text=True).stdout)[1])
     if here < CLANG:
-        print(f'Building without a profile: that takes clang {CLANG}, and this is {here}')
-        return []
-    return ['--pgo', f'use={folder / "profile"}'] if fetched(name, folder / 'profile') else []
+        stop(f'the profile takes clang {CLANG} and this is {here}')
+    return ['--pgo', f'use={folder / "profile"}']
 
 
 def fetched(name, to):
-    """Puts there what tools/train.py made, if it can be had."""
-    if not PROFILES.get(name):
+    """Puts there what tools/train.py made, unless somebody asked for a build without that."""
+    if not PROFILES:
         return False
     try:
         data = urllib.request.urlopen(PROFILE + name).read()
     except OSError as error:
-        print(f'Building without {PROFILE}{name}: {error}')
-        return False
+        stop(f'{PROFILE}{name} can\'t be fetched ({error})')
     if hashlib.sha256(data).hexdigest() != PROFILES[name]:
         sys.exit(f'{PROFILE}{name} is not the file it was')
     to.write_bytes(lzma.decompress(data))
     return True
+
+
+def stop(why):
+    """Without its profile the program does the same, only slower. Nobody would notice, so nobody gets that who didn't ask for it."""
+    sys.exit(f'::error::Nothing is built, as {why}: without its profile the program is slower, and only --without-profile makes such a one')
 
 
 def built(folder, cpu=CPU):
@@ -271,17 +275,32 @@ def mac_app(folder, hemo):
         'LSMinimumSystemVersion': platform.mac_ver()[0].split('.')[0] + '.0', 'NSHighResolutionCapable': True, 'NSRequiresAquaSystemAppearance': False,
         'NSLocalNetworkUsageDescription': 'Without it no website on your own network opens, such as that of your router.',
         'NSDownloadsFolderUsageDescription': 'Files that you download are kept there.',
-        # macOS shows these when it asks. Without them it ends whoever wants to see or hear something.
-        'NSCameraUsageDescription': 'It goes to websites that you let use your camera, and to no others.',
-        'NSMicrophoneUsageDescription': 'It goes to websites that you let use your microphone, and to no others.',
+        # macOS shows it when it asks.
         'NSLocationUsageDescription': 'It goes to websites that you let know it, and to no others.',
         'CFBundleURLTypes': [{'CFBundleURLName': 'Website', 'CFBundleTypeRole': 'Viewer', 'CFBundleURLSchemes': ['http', 'https']}],
         'CFBundleDocumentTypes': [{'CFBundleTypeName': name, 'CFBundleTypeRole': 'Viewer', 'LSHandlerRank': rank, 'LSItemContentTypes': types} for name, rank, types in kinds],
     }))
-    # Without these macOS doesn't even ask the user.
-    rights = folder / 'rights.plist'
-    rights.write_bytes(plistlib.dumps({'com.apple.security.device.camera': True, 'com.apple.security.device.audio-input': True, 'com.apple.security.personal-information.location': True}))
-    subprocess.run(['codesign', '--force', '--sign', '-', '--options', 'runtime', '--entitlements', rights, app], check=True)
+    # The small app that sees and hears for calls: system/senses.blood. macOS asks the user again whenever anything in it changes, so nothing in here is of this version of the
+    # browser, and its icon isn't drawn by it either.
+    # shortcut: another Blood changes it as well, so keep one as a file of a release once that annoys people
+    calls = app / 'Contents/Resources/calls/Hemoglobin.app'
+    for path in calls / 'Contents/MacOS', calls / 'Contents/Resources':
+        path.mkdir(parents=True)
+    subprocess.run(['blood', 'build', 'calls.main', '--lto', 'thin', '-o', calls / 'Contents/MacOS/calls'], check=True, cwd=HERE)
+    icon, of_512 = (HERE / 'brand/icon.png').read_bytes(), b'ic09'
+    (calls / 'Contents/Resources/Hemoglobin.icns').write_bytes(struct.pack('>4sI4sI', b'icns', len(icon) + 16, of_512, len(icon) + 8) + icon)
+    (calls / 'Contents/Info.plist').write_bytes(plistlib.dumps({
+        'CFBundleExecutable': 'calls', 'CFBundleIconFile': 'Hemoglobin', 'CFBundleIdentifier': 'io.hemoglobin.hemo.calls', 'CFBundleInfoDictionaryVersion': '6.0',
+        'CFBundleName': 'Hemoglobin', 'CFBundlePackageType': 'APPL', 'CFBundleShortVersionString': '1', 'CFBundleVersion': '1', 'LSUIElement': True,
+        # macOS shows these when it asks. Without them it ends whoever wants to see or hear something.
+        'NSCameraUsageDescription': 'It goes to websites that you let use your camera, and to no others.',
+        'NSMicrophoneUsageDescription': 'It goes to websites that you let use your microphone, and to no others.',
+    }))
+    # Without its rights macOS doesn't even ask the user. The big app vouches for the small one, so that comes first.
+    for what, may in (calls, ('device.camera', 'device.audio-input')), (app, ('personal-information.location',)):
+        rights = folder / 'rights.plist'
+        rights.write_bytes(plistlib.dumps({f'com.apple.security.{right}': True for right in may}))
+        subprocess.run(['codesign', '--force', '--sign', '-', '--options', 'runtime', '--entitlements', rights, what], check=True)
     return app
 
 
@@ -354,7 +373,10 @@ def main():
     options = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     options.add_argument('folder', nargs='?', default='.')
     options.add_argument('--arm', action='store_true', help='the program for Windows on ARM; that for x86-64 lies in FOLDER already')
+    options.add_argument('--without-profile', action='store_true', help='a slower program, for a trial where the profile or a clang for it is missing')
     asked = options.parse_args()
+    if asked.without_profile:
+        PROFILES.clear()
     out = pathlib.Path(asked.folder).resolve()
     out.mkdir(parents=True, exist_ok=True)
     if MAC:

@@ -4,7 +4,7 @@ public static class Rt {
   [DllImport("ws2_32", SetLastError = true)] static extern int getsockopt(IntPtr s, int level, int name, out int value, ref int size); [DllImport("ws2_32", SetLastError = true)] static extern int setsockopt(IntPtr s, int level, int name, ref int value, int size);
   static int Get(Socket s) { int v = -999, n = 4; return getsockopt(s.Handle, 6, 5, out v, ref n) == 0 ? v : -10000 - Marshal.GetLastWin32Error(); }
   static string Set(Socket s, int v) { return setsockopt(s.Handle, 6, 5, ref v, 4) == 0 ? "" : "refused " + Marshal.GetLastWin32Error(); }
-  public static string New() { using (var s = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)) { int a = Get(s); string r = "a new socket says " + a; foreach (var v in new[] { 15, 0, 6, 0, -1 }) r += "; set " + v + Set(s, v) + " it says " + Get(s); return r; } }
+  public static string Fresh() { using (var s = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)) { int a = Get(s); string r = "a new socket says " + a; foreach (var v in new[] { 15, 0, 6, -1, 30 }) r += "; set " + v + Set(s, v) + " it says " + Get(s); return r; } }
   static TcpListener listener; static TcpClient client; static Socket server; static ManualResetEvent go; static long came; static string end; static Stopwatch clock;
   /// Connects, sets the option to each of these in turns, and reads the first 2 MiB. Answers the client's port.
   public static int Begin(int[] ways) { listener = new TcpListener(IPAddress.Loopback, 0); listener.Start(); go = new ManualResetEvent(false); came = 0; end = null;

@@ -1,17 +1,20 @@
-# `hemo mcp` on Windows from the folder where the installer puts it, with real clients: the Inspector of the protocol's own authors, their kit for Python, and the lines that docs/agents.md has for Claude Code, Codex and Gemini, whose lists of servers start ours and ask it. With RUN: its build in the place of the released one.
-$ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null; $ProgressPreference = 'SilentlyContinue'; [Console]::OutputEncoding = [Text.Encoding]::UTF8; $env:PYTHONIOENCODING = 'utf-8'; $env:PYTHONUTF8 = 1; $env:NO_COLOR = 1
-"$((Get-CimInstance Win32_OperatingSystem).Caption), Node $(node --version), $(python --version)"
-Invoke-RestMethod https://raw.githubusercontent.com/G-man3207/Hemoglobin/main/install.ps1 -OutFile install.ps1; Get-Content install.ps1 -Raw | Invoke-Expression 2>&1 | Select-Object -First 2
-$to = "$env:LOCALAPPDATA\Programs\Hemoglobin"; $env:Path = "$([Environment]::GetEnvironmentVariable('Path', 'Machine'));$([Environment]::GetEnvironmentVariable('Path', 'User'))"
-$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if ($zip) { & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C $to }
-"by its name: $((Get-Command hemo).Source), $(hemo --version)"
-function left { Start-Sleep 2; "  left of it: $(@(Get-Process hemo, Hemoglobin -ErrorAction SilentlyContinue).Count)" }
-'--- the Inspector'; $c = [Diagnostics.Stopwatch]::StartNew(); $all = npx.cmd -y '@modelcontextprotocol/inspector' --cli hemo mcp --method tools/list 2>&1 | Out-String; try { "  tools: $((($all.Substring($all.IndexOf('{')) | ConvertFrom-Json).tools | ForEach-Object name) -join ', ') ($([int]$c.Elapsed.TotalSeconds) s with fetching it)" } catch { "  $($all.Trim())" }
-$c.Restart(); $o = npx.cmd -y '@modelcontextprotocol/inspector' --cli hemo mcp --method tools/call --tool-name open --tool-arg 'url=data:text/html,Hello' 2>&1 | Out-String; "  open: $(($o -replace '\s+', ' ').Trim()) ($([int]$c.Elapsed.TotalMilliseconds) ms)"; left
-'--- the kit for Python'; python -m pip install -q mcp 2>&1 | Select-Object -Last 1; python .github\probe\client.py "$to\hemo.exe" 2>&1 | ForEach-Object { "$_" }; left
-'--- agents, by the lines of the guide'; npm.cmd install -g --silent '@anthropic-ai/claude-code' '@openai/codex' '@google/gemini-cli' 2>&1 | Select-Object -Last 2 | ForEach-Object { "  $_" }
-$text = { param($x) ($x | Out-String).Trim() -replace '\s*\r?\n\s*', ' | ' }
-"  Claude Code $(& $text (claude --version 2>&1)): $(& $text (claude mcp add --scope user hemo -- hemo mcp 2>&1))"; "    its list: $(& $text (claude mcp list 2>&1))"; left
-"  Codex $(& $text (codex --version 2>&1)): $(& $text (codex mcp add hemo -- hemo mcp 2>&1))"; "    its list: $(& $text (codex mcp list 2>&1))"
-"  Gemini $(& $text (gemini --version 2>&1)): $(& $text (gemini mcp add --scope user hemo hemo mcp 2>&1))"; "    its list: $(& $text (gemini mcp list 2>&1))"; left
-exit 0
+# How long after a key, a click or a turn of the wheel does one see what came of it? The old build (old/), the new one (next/) and Edge, on screens that pretend (Windows 2022), quiet and while another program spins on twice as many threads as there are processors. ONLY='x 1920x1080@60,1920x1080@144'.
+$env:ONLY = 'x 1920x1080@60'
+$s = Get-Content .github\probe\roll.ps1 -Raw; Invoke-Expression $s.Substring(0, $s.IndexOf('foreach ($size in $sizes) {'))
+$vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && cl /nologo /O2 .\.github\probe\felt.c /Fefelt.exe" | Select-String 'error|warning'
+Add-Type -OutputType ConsoleApplication -OutputAssembly "$PWD\spin.exe" 'using System.Threading; public static class P { static double x; public static void Main(string[] a) { for (int i = 0; i < int.Parse(a[0]); i++) new Thread(() => { double y = 1; while (true) { for (int k = 0; k < 1000000; k++) y = y * 1.0000001 + 0.5; x = y; } }).Start(); } }'
+$log = "$PWD\out\felt.txt"; '' | Set-Content $log; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2; (Get-Process -Id $PID).PriorityClass = 'High'
+$whats = @(@('key', 40, 100, 160), @('click', 40, 700, 160), @('wheel', 20, 500, 600)); if ($env:ONLY -match 'justwheel') { $whats = @(, @('wheel', 60, 500, 600)) }
+foreach ($size in $sizes) {
+  $part, $rate = $size -split '@'; $wide, $high = $part -split 'x' | ForEach-Object { [int]$_ }; if ($rate -and -not $has_one) { $has_one = $true; pretended }; "=== $size`: $(suit $wide $high $rate), now $([Roll]::Devices())"; Start-Sleep 3
+  foreach ($x in $(if ($env:ONLY -match 'justwheel') { 'one', 'two', 'two', 'one' } else { 'one', 'two', 'Edge' })) { $page = 'http://127.0.0.1:8765/felt.html'
+    if ($x -eq 'Edge') { Start-Process 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' "--user-data-dir=$env:TEMP\felt-edge", '--no-first-run', '--no-default-browser-check', '--start-maximized', $page; Start-Sleep 9; $w = [Roll]::Find('Chrome_WidgetWin_1') }
+    else { if (-not (Test-Path ".\$x\hemo.exe")) { continue }; $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\felt-$(Get-Random)"; mkdir $env:LOCALAPPDATA | Out-Null; Start-Process ".\$x\hemo.exe" $page; $env:LOCALAPPDATA = $was; Start-Sleep 6; [Hands]::Restore(); $w = [Roll]::Find('Hemoglobin') }
+    $null = [Roll]::ShowWindow($w, 3); Start-Sleep 2; [Hands]::Shot("$PWD\out\$x-$($size -replace '\W', '-').png")
+    foreach ($load in $(if ($env:ONLY -match 'justwheel') { , 0 } else { 0, 2 })) { $spin = if ($load) { Start-Process .\spin.exe "$($load * [Environment]::ProcessorCount)" -PassThru -WindowStyle Hidden }; Start-Sleep 1
+      foreach ($what in $whats) { "$x, $(if ($load) { 'full load' } else { 'quiet' }), $(& .\felt.exe @what)" }
+      if ($spin) { Stop-Process $spin -Force } }
+    [Hands]::Shot("$PWD\out\$x-$($size -replace '\W', '-')-end.png"); Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 }
+}
+Stop-Process $server -Force; exit 0

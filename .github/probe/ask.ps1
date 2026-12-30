@@ -34,6 +34,8 @@ $text = [Text.Encoding]::UTF8; [Console]::OutputEncoding = $text
 foreach ($who in 'ours', 'chrome') { $url = "http://127.0.0.1:8765/site.html?who=$who"; "=== $who"
   if ($who -eq 'ours') { $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$PWD\d"; mkdir d -Force | Out-Null; Start-Process .\hemo.exe $url; $env:LOCALAPPDATA = $was } else { Start-Process "$env:ProgramFiles\Google\Chrome\Application\chrome.exe" "--user-data-dir=$env:TEMP\ime-chrome", '--no-first-run', '--no-default-browser-check', '--window-position=0,0', '--window-size=1300,900', $url }
   Start-Sleep 8; $s = [Windows.Forms.Screen]::PrimaryScreen.Bounds; $p = $null; foreach ($i in 0..5) { [T]::Move([int]($s.Width / 2) + $i * 7, [int]($s.Height / 2) + $i * 5); Start-Sleep -Milliseconds 400; $p = said $who 'places'; if ($p) { break } }; "in front: $([Hands]::Front()); places: $p"; if (-not $p) { shot "$who-no-places"; continue }; $p = $p | ConvertFrom-Json
+  # Ours tells no page where its window is: the page lies at the right and the lower edge of that.
+  if ($who -eq 'ours') { $r = [Hands]::Place(); $p.dx = $r.Right - $p.w; $p.dy = $r.Bottom - $p.h; "  the window: $r, the page from $($p.dx),$($p.dy)" }
   function tap($id) { [T]::Tap($p.dx + $p.$id[0], $p.dy + $p.$id[1]) }
   tap 'chat'; "  the method: $([T]::On($code, $method, $profile)), now $([T]::Now())"; Start-Sleep 1
   if ($lang -eq 'ko') { [Hands]::Do(@('key', '#15')) }; if ($lang -eq 'ja') { [Hands]::Do(@('key', '#F2')) }; Start-Sleep -Milliseconds 500; shot "$who-method"

@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-# table.py BUILD [states=a,b] [ends=x,y] [out=DIR] [from=N] [scale=1.25] [wild=SEED,DEEDS]: STATES times ENDINGS in a real window of GNOME (a shell with --unsafe-mode, input by g.py).
+# table.py BUILD [states=a,b] [ends=x,y] [out=DIR] [from=N] [scale=1.25] [wild=SEED,DEEDS] [hasty=SEED,DEEDS]: STATES times ENDINGS in a real window of GNOME (a shell with --unsafe-mode, input by g.py).
 # A page is brought into a state by a real hand (scrolled in a box, still gliding, a button held, a menu open, a film over the full screen ...), and then something takes it away
 # (reload, another page, Back, another tab, closing, its process killed, another size or scale ...). After each pair: does the browser live, does the page answer, and does the window
 # look the same after a change of tab and back? In the session of its user: box.sh as trixie day python3 /exp/tools/fresh-table/table.py /exp/hemo-X out=/out/table
@@ -147,7 +147,7 @@ def s_types(): click('ed'); [g.key(c) for c in 'some']
 def s_half(): global count; count += 1; run.page_old = run.page; lines[run.page].put([0, f"location.href = '/half?{count}'"]); run.page = str(count); came(str(count), 2); nap(0.2); x, y, _ = spot('box'); to(x, y); wheel(5)
 def s_pdf(): lines[run.page].put([0, "location.href = '/doc.pdf'"]); nap(1.0); over_page(); wheel(5); nap(0.2)
 def s_side_tabs(): g.key('C-S-s'); nap(0.4); s_box_glides(); after.append(lambda: g.key('C-S-s'))
-def s_tools(): g.key('f12'); nap(0.8); s_box_glides(); after.append(lambda: g.key('f12'))
+def s_tools(): g.key('58'); nap(0.8); s_box_glides(); after.append(lambda: g.key('58'))  # F12
 
 def e_reload(): global slow; slow = 0.5; g.key('f5'); nap(1.1)
 def e_reload_all(): global slow; slow = 0.5; g.key('C-S-r'); nap(1.1)
@@ -165,7 +165,7 @@ def e_tab(): g.key('C-tab'); nap(0.25); g.key('C-tab'); nap(0.3)
 def e_new_tab(): g.key('C-t'); nap(0.35); g.key('C-w'); nap(0.35)
 def e_close(): g.key('C-w'); nap(0.35); g.key('C-S-t'); nap(1.0)
 def e_kill():
-    sp.run(['powershell', '-NoProfile', '-Command', "Get-CimInstance Win32_Process -Filter \"Name='hemo.exe'\" | Where-Object { $_.CommandLine -match '--page' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"])
+    for p in g.pages(browser.pid): g.kill(p)
     nap(0.5); g.key('f5'); nap(0.8)
 def e_small(): js('w.minimize()'); nap(0.45); js('w.unminimize(); w.activate(global.get_current_time())'); nap(0.5)
 def e_large(): js('w.maximize(3)'); nap(0.5); js('w.unmaximize(3)'); nap(0.5)
@@ -175,11 +175,14 @@ def e_scale(): g.scales([1.5 if BASE != 1.5 else 1.25, BASE]); nap(0.5); g.scale
 ODD = 1.7 if BASE != 1.7 else 1.5
 def e_tab_scale(): g.key('C-tab'); g.scales([ODD, BASE]); nap(0.4); g.key('C-tab'); g.scales([BASE, BASE]); nap(0.5); js('w.move_resize_frame(true, 100, 100, 1200, 900)'); nap(0.2)
 def e_new_tab_scale(): g.key('C-t'); g.scales([ODD, BASE]); nap(0.4); g.key('C-w'); g.scales([BASE, BASE]); nap(0.5); js('w.move_resize_frame(true, 100, 100, 1200, 900)'); nap(0.2)
-def e_odd_monitor(): g.scales([BASE, ODD]); nap(0.3); js('w.move_to_monitor(1)'); nap(0.5); g.key('f5'); nap(0.4); js('w.move_to_monitor(0); w.move_resize_frame(true, 100, 100, 1200, 900)'); nap(0.4); g.scales([BASE, BASE]); nap(0.4); js('w.move_resize_frame(true, 100, 100, 1200, 900)'); nap(0.2)
 def e_size(): js('w.move_resize_frame(true, 100, 100, 1031, 737)'); nap(0.3); js('w.move_resize_frame(true, 100, 100, 1200, 900)'); nap(0.4)
 def e_space(): g.ev('global.workspace_manager.get_workspace_by_index(1).activate(global.get_current_time())'); nap(0.5); g.ev('global.workspace_manager.get_workspace_by_index(0).activate(global.get_current_time())'); nap(0.5)
 def e_new_window(): g.key('C-n'); nap(0.6); g.key('C-S-w'); nap(0.4); js('w.activate(global.get_current_time())'); nap(0.1)
-def e_print(): g.key('C-p'); nap(0.9); g.key('esc'); nap(0.3)
+def e_print():
+    was = g.title(); g.key('C-p')
+    for _ in range(50):
+        nap(0.1)
+        if g.title() != was: nap(0.3); g.key('C-w'); nap(0.4); return
 def e_settings(): g.key('C-,'); nap(0.5); g.key('C-w'); nap(0.35)
 def e_larger(): g.key('C-='); nap(0.3); g.key('C-0'); nap(0.3)
 def e_esc(): g.key('esc'); nap(0.3)
@@ -205,6 +208,77 @@ def unlike(a, b):
     if not a or not b or a[:4] != b[:4]: return 'sizes'
     rows = [y for y in range(a[1]) if a[4][y * a[2]:y * a[2] + a[0] * a[3]] != b[4][y * b[2]:y * b[2] + b[0] * b[3]]]
     return f'{len(rows)} rows {rows[0]}-{rows[-1]}' if rows else ''
+def compare(name, trouble):
+    """Does the window look the same after a change of tab and back? Notices go, and the side slides away: only what differs again once all of that has come to rest counts."""
+    nap(0.15); a = picture('a'); g.key('C-tab'); nap(0.2); g.key('C-tab'); nap(0.35); b = picture('b')
+    if not unlike(a, b): return
+    nap(6); where = '[scrollY, document.hidden, getSelection().toString().length]'; y1 = run(where); a = picture('a'); g.key('C-tab'); nap(0.3); g.key('C-tab'); nap(1.5); b = picture('c'); d = unlike(a, b)
+    if not a or not b: trouble.append(f'NO WINDOW, code {browser.poll()} {said()[-900:]}'); return
+    if d: shutil.copy(a[5], f'{OUT}/{name}-before.png'); shutil.copy(b[5], f'{OUT}/{name}-after.png'); trouble.append('LOOKS OTHERWISE after a change of tab: ' + d + f' (the page says {y1} and then {run(where)})')
+KEYS = 'f5 f5 f5 C-S-r C-t C-t C-t C-w C-w C-w C-w C-tab C-tab C-tab C-S-tab C-S-t A-left A-left A-right C-S-b C-S-b C-S-s C-S-s 58 58 C-p C-f C-, C-j C-S-o C-h C-d C-l C-= C-- C-0 f11 f11 esc esc esc pgdn pgdn pgup end home space tab enter S-tab C-a C-n Super-left Super-right Super-up Super-down'.split()
+ASKS = ["location.href = '/short'", "location.href = '/half?h'", "location.href = '/doc.pdf'", 'history.back()', 'history.forward()', 'location.reload()', 'scrollTo(0, 5000)', 'box.scrollTop = 3000', 'box.remove()', 'box.style.height = "500px"', 'f.remove()', 'rows.remove()',
+    'document.body.innerHTML = ""', 'document.title = "x".repeat(300)', 'setTimeout(() => alert("question"), 1)', 'spin()', 'an.className = "go"', 'v.play(), 1', 'v.scrollIntoView()', 'document.body.style.zoom = 1.3', 'history.pushState(1, "", "/page?pushed")', 'side.scrollLeft = 900', 'document.body.style.background = "#ddd"', 'rows.style.columnCount = 3']
+def hasty():
+    """hasty=SEED,DEEDS: single strokes of a hasty hand, 0 to 500 ms apart, on pages whose server answers after 0 to 600 ms, twelve in a row. The same number gives the same strokes."""
+    import random
+    global slow
+    seed, n = (int(x) for x in opt['hasty'].split(',')); r = random.Random(seed); bad = ended = 0; t0 = time.time(); print(f'{n} strokes, seed {seed}, {BUILD}', flush=True); row = []
+    def there(): w = window() or [100, 100, 1200, 900, False]; return w[0] + r.randint(5, max(6, w[2] - 5)), w[1] + r.randint(90, max(91, w[3] - 5)), w
+    def mouse(k):
+        x, y, w = there()
+        if k == 'wheel': to(x, y); wheel(r.choice((-9, -3, -1, 1, 2, 5, 12)))
+        elif k == 'fingers': to(x, y); [g.ev(f'desk.finger({r.choice((-30, 25, 40))},0)') for _ in range(r.randint(2, 9))]; r.random() < 0.8 and g.ev('desk.finger(0,1)')
+        elif k == 'click': to(x, y); button(1, 1); button(1, 0)
+        elif k == 'menu': to(x, y); button(3, 1); button(3, 0)
+        elif k == 'middle': to(x, y); button(2, 1); button(2, 0)
+        elif k == 'drag': to(x, y); button(1, 1); glide(x, y, r.randint(-300, 300), r.randint(-300, 300), 5); lift.append('button'); r.random() < 0.6 and let_go()
+        elif k == 'tab': to(w[0] + r.randint(10, 600), w[1] + 22); button(1, 1); button(1, 0)
+        elif k == 'pull': x = w[0] + r.randint(10, 400); to(x, w[1] + 22); button(1, 1); glide(x, w[1] + 22, r.randint(-150, 500), r.choice((0, 0, 5, 200)), 6); button(1, 0)
+        elif k == 'touch': g.ev(f'desk.touch(0,{x},{y})'); [g.ev(f'desk.t.notify_touch_motion(GLib.get_monotonic_time(),0,{x},{y - i * 25})') for i in range(6)]; lift.append('touch'); r.random() < 0.7 and let_go()
+    def frame(k):
+        if k == 'small': js('w.minimize()'); nap(r.choice(GAPS)); js('w.unminimize(); w.activate(global.get_current_time())')
+        elif k == 'large': js('w.is_maximized && w.is_maximized() ? w.unmaximize(3) : w.maximize(3)')
+        elif k == 'size': js(f'w.move_resize_frame(true, {r.randint(0, 900)}, {r.randint(0, 400)}, {r.randint(380, 1600)}, {r.randint(260, 1000)})')
+        elif k == 'monitor': js(f'w.move_to_monitor({r.randint(0, 1)})')
+        elif k == 'scale': g.scales([r.choice((1, 1.25, 1.5, 1.7, 2)), r.choice((1, 1.25, 1.5, 2))])
+        elif k == 'space': g.ev('global.workspace_manager.get_workspace_by_index(1).activate(global.get_current_time())'); nap(r.choice(GAPS)); g.ev('global.workspace_manager.get_workspace_by_index(0).activate(global.get_current_time())')
+        elif k == 'kill': pages = g.pages(browser.pid); pages and g.kill(r.choice(pages))
+    for i in range(n):
+        slow = r.choice((0, 0, 0.05, 0.15, 0.3, 0.6)); s = r.random(); gap = r.choice(GAPS); trouble = []
+        if s < 0.5: kind, what = g.key, r.choice(KEYS)
+        elif s < 0.72: kind, what = mouse, r.choice('wheel wheel wheel fingers fingers click click menu middle drag tab tab pull touch'.split())
+        elif s < 0.87: kind, what = (lambda c: lines.get(run.page) and lines[run.page].put([0, c])), r.choice(ASKS)
+        elif s < 0.91: kind, what = type_address, r.choice((f'{AT}/short', 'about:blank', f'{AT}/page?99', '127.0.0.1:9'))
+        else: kind, what = frame, r.choice('small large large size size scale scale space kill kill'.split())
+        row.append(f'{what} {gap * 1000:.0f}')
+        try: kind(what)
+        except Exception as x: trouble.append(f'the table itself: {type(x).__name__} {x}'[:160])
+        nap(gap)
+        while not hello.empty(): p = hello.get(); run.page = p if p in lines else run.page
+        if alive() and i % 12 != 11 and not trouble: continue
+        slow = 0; let_go(); words = said()
+        if not alive():
+            if browser.returncode or words: trouble.append(f'THE BROWSER IS GONE, code {browser.returncode}')
+            else: ended += 1
+            begin(f'http://{AT}/short'); g.key('C-t'); nap(0.3)
+        if words: trouble.append('said: ' + words[-900:])
+        g.ev(f'global.get_window_actors().map(a => a.meta_window).filter(w => w.get_pid() === {browser.pid} && !w.skip_taskbar).slice(1).forEach(w => w.delete(global.get_current_time())); 1')
+        for _ in range(3): g.key('esc'); nap(0.05)
+        g.scales([BASE, BASE]); js('w.is_fullscreen() && w.unmake_fullscreen(); w.unminimize(); w.unmaximize(3); w.move_resize_frame(true, 100, 100, 1200, 900); w.activate(global.get_current_time())'); nap(0.4); hangs = window()
+        if not fresh():
+            g.key('esc'); g.key('esc')
+            if not fresh():
+                try: picture(f'stuck-{seed}-{i}')
+                except Exception: pass
+                trouble.append('no page comes any more'); browser.kill(); browser.wait(); begin(f'http://{AT}/short'); g.key('C-t'); nap(0.3); fresh()
+        elif run('quiet()', 0.8) is not None: compare(f'hasty-{seed}-{i}', trouble)
+        else: trouble.append('a fresh page does not answer')
+        if not alive(): begin(f'http://{AT}/short'); g.key('C-t'); nap(0.3); fresh()
+        if trouble: bad += 1; print(f'!! {i} {" > ".join(row)}: ' + ' | '.join(trouble), flush=True)
+        row = []
+        if i % 240 == 239: print(f'{i + 1} done, {bad} with trouble, {ended} times all closed, {time.time() - t0:.0f} s', flush=True)
+    print(f'DONE {n} strokes, seed {seed}, {bad} with trouble, {ended} times all closed, {time.time() - t0:.0f} s', flush=True)
+GAPS = (0, 0, 0.01, 0.03, 0.06, 0.1, 0.2, 0.5)
 STATES = {k[2:]: v for k, v in list(globals().items()) if k.startswith('s_')}; ENDS = {k[2:]: v for k, v in list(globals().items()) if k.startswith('e_')}
 def wild(states, ends):
     """wild=SEED,DEEDS: deeds of both lists by chance, eight in a row on the same page. What went before a fault is in the line, and the same number gives the same walk."""
@@ -240,6 +314,7 @@ def main():
     begin(f'http://{AT}/short'); type_address(f'{AT}/short?second'); nap(0.3); g.key('C-t'); nap(0.3)
     if not fresh(): print('the first page never came', said(), window(), flush=True); return
     if 'wild' in opt: return wild(states, ends)
+    if 'hasty' in opt: return hasty()
     pairs = [(s, e) for e in ends for s in states]; bad = 0; t0 = time.time(); print(len(pairs), 'pairs', BUILD, flush=True)
     for i, (s, e) in enumerate(pairs):
         if i < int(opt.get('from', 0)): continue
@@ -250,11 +325,7 @@ def main():
                 g.key('esc'); nap(0.1)
                 for f in after: f()
                 after.clear()
-                if s not in ('film_full', 'pdf', 'half') and e not in ('address', 'short', 'kill', 'quit') and run('quiet()', 0.8) is not None:
-                    nap(0.15); y1 = run('[scrollY, document.hidden, getSelection().toString().length]'); a = picture('a'); g.key('C-tab'); nap(0.2); g.key('C-tab'); nap(0.35); b = picture('b'); d = unlike(a, b)
-                    if d:
-                        nap(0.4); a2 = picture('c'); d2 = unlike(a, a2)
-                        if d2: n = what.replace(' x ', '-'); shutil.copy(a[5], f'{OUT}/{n}-before.png'); shutil.copy(a2[5], f'{OUT}/{n}-after.png'); trouble.append('LOOKS OTHERWISE after a change of tab: ' + d2 + f' (the page says {y1} and then ' + str(run('[scrollY, document.hidden, getSelection().toString().length]')) + ')')
+                if s not in ('film_full', 'pdf', 'half') and e not in ('address', 'short', 'kill', 'quit') and run('quiet()', 0.8) is not None: compare(what.replace(' x ', '-'), trouble)
         except Exception as x: trouble.append(f'the table itself: {type(x).__name__} {x}'[:200])
         let_go(); after.clear()
         if not alive(): trouble.append(f'THE BROWSER IS GONE, code {browser.returncode}'); begin(f'http://{AT}/short'); g.key('C-t'); nap(0.3)

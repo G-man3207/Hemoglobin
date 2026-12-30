@@ -165,7 +165,10 @@ def e_tab(): g.key('C-tab'); nap(0.25); g.key('C-tab'); nap(0.3)
 def e_new_tab(): g.key('C-t'); nap(0.35); g.key('C-w'); nap(0.35)
 def shot(name):
     w = window(); w and 'shots' in opt and g.picture(w[0], w[1], w[2], w[3], f'{OUT}/shot-{count}-{name}.png')
-def e_close(): shot('1-before'); g.key('C-w'); nap(0.35); shot('2-closed'); g.key('C-S-t'); nap(1.0); shot('3-again')
+def e_close():
+    shot('1-before'); g.key('C-w'); t0 = time.time()
+    for k in range(8 if 'film' in opt else 0): shot(f'2-after-{(time.time() - t0) * 1000:.0f}')
+    nap(max(0, 0.35 - (time.time() - t0))); shot('2-closed'); print('  after Ctrl+W:', 'the browser lives' if alive() else f'GONE, code {browser.returncode}', '|', g.title(), '|', g.who(), flush=True); g.key('C-S-t'); nap(1.0); shot('3-again')
 def e_kill():
     for p in g.pages(browser.pid): g.kill(p)
     nap(0.5); g.key('f5'); nap(0.8)

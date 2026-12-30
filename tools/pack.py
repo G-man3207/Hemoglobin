@@ -92,7 +92,7 @@ def built(folder, cpu=CPU):
     clang = clang_for_windows(folder) if WINDOWS else clang_for_all(folder)
     for_arm = ['--target', 'aarch64-pc-windows-msvc'] if WINDOWS and cpu == 'aarch64' else []
     with scripts_compiled(HERE):
-        build = subprocess.Popen(['blood', 'build', 'hemo.main', *for_arm, '--lto', 'thin', *trained(folder, cpu), '-o', hemo], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=HERE, env={**os.environ, 'BLOOD_CC': str(clang)})
+        build = subprocess.Popen(['blood', 'build', 'hemo.main', *for_arm, '--lto', 'thin', '--symbols', *trained(folder, cpu), '-o', hemo], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=HERE, env={**os.environ, 'BLOOD_CC': str(clang)})
         said = b''
         for line in build.stdout:
             sys.stdout.buffer.write(line)
@@ -394,6 +394,7 @@ def main():
             # What is for ARM doesn't run here, so the other one draws its icon.
             other = zipfile.ZipFile(out / 'hemoglobin-windows-x86_64.zip').extract('hemo.exe', pathlib.Path(folder, 'x86_64')) if asked.arm else None
             hemo = built(pathlib.Path(folder), cpu)
+            for x in pathlib.Path(folder).glob('*.pdb'): shutil.copy(x, out / 'hemo.pdb'); print('names:', x, x.stat().st_size)
             dress(hemo, other or hemo)
             for file in hemo, HERE / 'packaging/remove.ps1', *(HERE / name for _, name in LICENCES):
                 packed.writestr(zipfile.ZipInfo(file.name), file.read_bytes(), zipfile.ZIP_DEFLATED, 9)

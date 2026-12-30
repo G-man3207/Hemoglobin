@@ -1,19 +1,11 @@
-# How long after a key, a click or a turn of the wheel does one see what came of it? The old build (old/), the new one (next/) and Edge, on screens that pretend (Windows 2022), quiet and while another program spins on twice as many threads as there are processors. ONLY='x 1920x1080@60,1920x1080@144'.
-$env:ONLY = 'justwheel 1920x1080@144'
-$s = Get-Content .github\probe\roll.ps1 -Raw; Invoke-Expression $s.Substring(0, $s.IndexOf('foreach ($size in $sizes) {'))
-$vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
-cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && cl /nologo /O2 .\.github\probe\felt.c /Fefelt.exe" | Select-String 'error|warning'
-Add-Type -OutputType ConsoleApplication -OutputAssembly "$PWD\spin.exe" 'using System.Threading; public static class P { static double x; public static void Main(string[] a) { for (int i = 0; i < int.Parse(a[0]); i++) new Thread(() => { double y = 1; while (true) { for (int k = 0; k < 1000000; k++) y = y * 1.0000001 + 0.5; x = y; } }).Start(); } }'
-$log = "$PWD\out\felt.txt"; '' | Set-Content $log; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2; (Get-Process -Id $PID).PriorityClass = 'High'
-foreach ($size in $sizes) {
-  $part, $rate = $size -split '@'; $wide, $high = $part -split 'x' | ForEach-Object { [int]$_ }; if ($rate -and -not $has_one) { $has_one = $true; pretended }; "=== $size`: $([Roll]::Put([Roll]::First(), 0, 0, $wide, $high, [int]$rate, $false)), now $([Roll]::Devices())"; Start-Sleep 3
-  foreach ($x in $(if ($env:ONLY -match 'justwheel') { 'one', 'two', 'two', 'one' } else { 'one', 'two', 'Edge' })) { $page = 'http://127.0.0.1:8765/felt.html'
-    if ($x -eq 'Edge') { Start-Process 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' "--user-data-dir=$env:TEMP\felt-edge", '--no-first-run', '--no-default-browser-check', '--start-maximized', $page; Start-Sleep 9; $w = [Roll]::Find('Chrome_WidgetWin_1') }
-    else { if (-not (Test-Path ".\$x\hemo.exe")) { continue }; $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\felt-$(Get-Random)"; mkdir $env:LOCALAPPDATA | Out-Null; Start-Process ".\$x\hemo.exe" $page; $env:LOCALAPPDATA = $was; Start-Sleep 6; [Hands]::Restore(); $w = [Roll]::Find('Hemoglobin') }
-    $null = [Roll]::ShowWindow($w, 3); Start-Sleep 2; [Hands]::Shot("$PWD\out\$x-$($size -replace '\W', '-').png")
-    foreach ($load in $(if ($env:ONLY -match 'justwheel') { , 0 } else { 0, 2 })) { $spin = if ($load) { Start-Process .\spin.exe "$($load * [Environment]::ProcessorCount)" -PassThru -WindowStyle Hidden }; Start-Sleep 1
-      foreach ($what in $(if ($env:ONLY -match 'justwheel') { @(, @('wheel', 60, 500, 600)) } else { @('key', 40, 100, 160), @('click', 40, 700, 160), @('wheel', 20, 500, 600) })) { "$x, $(if ($load) { 'full load' } else { 'quiet' }), $(& .\felt.exe @what)" }
-      if ($spin) { Stop-Process $spin -Force } }
-    [Hands]::Shot("$PWD\out\$x-$($size -replace '\W', '-')-end.png"); Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 }
-}
-Stop-Process $server -Force; exit 0
+# Who closes the tab of what they print while its sheets are still on their way: how many come out, and what does the window say? next/, and old/ if it is there. A printer of Windows that writes into a file.
+mkdir out -Force | Out-Null; Add-Type -AssemblyName System.Drawing, System.Windows.Forms; Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms; [Hands]::Sharp()
+function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }
+$server = Start-Process python ".github\probe\serve.py `"$PWD\out\said.txt`"" -PassThru -WindowStyle Hidden; $printed = 'C:\Users\Public\printed.pdf'; Add-PrinterPort $printed; Add-Printer 'Into a file' -DriverName 'Microsoft Print To PDF' -PortName $printed; (New-Object -ComObject WScript.Network).SetDefaultPrinter('Into a file'); Start-Sleep 2
+foreach ($x in 'old', 'next') { $zip = Get-ChildItem $x -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if (-not $zip) { continue }; mkdir "p-$x" -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C "p-$x"; "=== ${x}: $(& "p-$x\hemo.exe" --version)"
+  foreach ($way in 'whole', 'closed') { Remove-Item $printed -ErrorAction SilentlyContinue; Start-Process "p-$x\hemo.exe" 'http://127.0.0.1:8765/long.html'; Start-Sleep 6; hands key ctrl+p wait 4000; [Hands]::Shot("$PWD\out\$x-$way-1.png"); $c = [Diagnostics.Stopwatch]::StartNew(); hands key enter wait 900; [Hands]::Shot("$PWD\out\$x-$way-2.png")
+    if ($way -eq 'closed') { hands key ctrl+w wait 500 } else { hands wait 500 }; [Hands]::Shot("$PWD\out\$x-$way-3.png"); hands wait 1200; [Hands]::Shot("$PWD\out\$x-$way-4.png"); hands wait 9000; [Hands]::Shot("$PWD\out\$x-$way-5.png")
+    # The file is whole once nobody writes to it any more.
+    $data = $null; while ($c.Elapsed.TotalSeconds -lt 75) { try { $data = [IO.File]::ReadAllBytes($printed); if ($data.Length) { break } } catch {}; Start-Sleep -Milliseconds 300 }; $b = if ($data) { [Text.Encoding]::GetEncoding(28591).GetString($data) } else { '' }
+    "  ${way}: whole after $([Math]::Round($c.Elapsed.TotalSeconds, 1)) s, $($b.Length) bytes, $([regex]::Matches($b, '/Type\s*/Page[^s]').Count) sheets"; if ($data) { [IO.File]::WriteAllBytes("$PWD\out\$x-$way.pdf", $data) }; [Hands]::Shot("$PWD\out\$x-$way-6.png"); Get-Process hemo, Hemoglobin -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 } }
+Stop-Process $server -Force -ErrorAction SilentlyContinue; exit 0

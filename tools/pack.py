@@ -275,17 +275,32 @@ def mac_app(folder, hemo):
         'LSMinimumSystemVersion': platform.mac_ver()[0].split('.')[0] + '.0', 'NSHighResolutionCapable': True, 'NSRequiresAquaSystemAppearance': False,
         'NSLocalNetworkUsageDescription': 'Without it no website on your own network opens, such as that of your router.',
         'NSDownloadsFolderUsageDescription': 'Files that you download are kept there.',
-        # macOS shows these when it asks. Without them it ends whoever wants to see or hear something.
-        'NSCameraUsageDescription': 'It goes to websites that you let use your camera, and to no others.',
-        'NSMicrophoneUsageDescription': 'It goes to websites that you let use your microphone, and to no others.',
+        # macOS shows it when it asks.
         'NSLocationUsageDescription': 'It goes to websites that you let know it, and to no others.',
         'CFBundleURLTypes': [{'CFBundleURLName': 'Website', 'CFBundleTypeRole': 'Viewer', 'CFBundleURLSchemes': ['http', 'https']}],
         'CFBundleDocumentTypes': [{'CFBundleTypeName': name, 'CFBundleTypeRole': 'Viewer', 'LSHandlerRank': rank, 'LSItemContentTypes': types} for name, rank, types in kinds],
     }))
-    # Without these macOS doesn't even ask the user.
-    rights = folder / 'rights.plist'
-    rights.write_bytes(plistlib.dumps({'com.apple.security.device.camera': True, 'com.apple.security.device.audio-input': True, 'com.apple.security.personal-information.location': True}))
-    subprocess.run(['codesign', '--force', '--sign', '-', '--options', 'runtime', '--entitlements', rights, app], check=True)
+    # The small app that sees and hears for calls: system/senses.blood. macOS asks the user again whenever anything in it changes, so nothing in here is of this version of the
+    # browser, and its icon isn't drawn by it either.
+    # shortcut: another Blood changes it as well, so keep one as a file of a release once that annoys people
+    calls = app / 'Contents/Resources/calls/Hemoglobin.app'
+    for path in calls / 'Contents/MacOS', calls / 'Contents/Resources':
+        path.mkdir(parents=True)
+    subprocess.run(['blood', 'build', 'calls.main', '--lto', 'thin', '-o', calls / 'Contents/MacOS/calls'], check=True, cwd=HERE)
+    icon, of_512 = (HERE / 'brand/icon.png').read_bytes(), b'ic09'
+    (calls / 'Contents/Resources/Hemoglobin.icns').write_bytes(struct.pack('>4sI4sI', b'icns', len(icon) + 16, of_512, len(icon) + 8) + icon)
+    (calls / 'Contents/Info.plist').write_bytes(plistlib.dumps({
+        'CFBundleExecutable': 'calls', 'CFBundleIconFile': 'Hemoglobin', 'CFBundleIdentifier': 'io.hemoglobin.hemo.calls', 'CFBundleInfoDictionaryVersion': '6.0',
+        'CFBundleName': 'Hemoglobin', 'CFBundlePackageType': 'APPL', 'CFBundleShortVersionString': '1', 'CFBundleVersion': '1', 'LSUIElement': True,
+        # macOS shows these when it asks. Without them it ends whoever wants to see or hear something.
+        'NSCameraUsageDescription': 'It goes to websites that you let use your camera, and to no others.',
+        'NSMicrophoneUsageDescription': 'It goes to websites that you let use your microphone, and to no others.',
+    }))
+    # Without its rights macOS doesn't even ask the user. The big app vouches for the small one, so that comes first.
+    for what, may in (calls, ('device.camera', 'device.audio-input')), (app, ('personal-information.location',)):
+        rights = folder / 'rights.plist'
+        rights.write_bytes(plistlib.dumps({f'com.apple.security.{right}': True for right in may}))
+        subprocess.run(['codesign', '--force', '--sign', '-', '--options', 'runtime', '--entitlements', rights, what], check=True)
     return app
 
 

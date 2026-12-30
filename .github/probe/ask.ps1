@@ -51,7 +51,7 @@ if ($Readers -match 'NVDA') {
     $by = if ($env:GH_TOKEN) { @{ Authorization = "Bearer $env:GH_TOKEN" } } else { @{} }
     Invoke-WebRequest (((Invoke-RestMethod https://api.github.com/repos/nvaccess/nvda/releases/latest -Headers $by).assets | Where-Object name -like 'nvda_*.exe' | Select-Object -First 1).browser_download_url) -OutFile C:\nvda.exe -UseBasicParsing
     Start-Process C:\nvda.exe '--create-portable-silent --portable-path=C:\nvda --minimal' -Wait
-    mkdir C:\nvda\userConfig -Force | Out-Null; "[general]`n`tshowWelcomeDialogAtStartup = False$(if ($Words) { "`n[keyboard]`n`tspeakTypedCharacters = False`n`tspeakTypedWords = True" })`n[update]`n`tautoCheck = False`n`taskedAllowUsageStats = True$(if ($Readers -match 'Debug') { "`n[debugLog]`n`tUIA = True`n`tevents = True" })" | Set-Content C:\nvda\userConfig\nvda.ini -Encoding ascii
+    mkdir C:\nvda\userConfig -Force | Out-Null; "[general]`n`tshowWelcomeDialogAtStartup = False$(if ($Words) { "`n[keyboard]`n`tspeakTypedCharacters = False`n`tspeakTypedWords = True" })`n[update]`n`tautoCheck = False`n`taskedAllowUsageStats = True$(if ($Readers -match 'Uia') { "`n[UIA]`n`tallowInChromium = 2" })$(if ($Readers -match 'Debug') { "`n[debugLog]`n`tUIA = True`n`tevents = True" })" | Set-Content C:\nvda\userConfig\nvda.ini -Encoding ascii
     $quoted = '''((?:[^''\\]|\\.)*)''|"((?:[^"\\]|\\.)*)"'
     function says($what) {
         hands wait 1100; $all = @(Get-Content C:\nvda.log -Encoding utf8); $new = @($all | Select-Object -Skip $script:read); $script:read = $all.Count

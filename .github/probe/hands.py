@@ -1,7 +1,7 @@
 # hands.py: what g.py is for GNOME, for Windows: a person's hands, and eyes that see the screen. table.py (fresh's, made for Windows by take-table.py) asks for the same words. Python 3 as it is, no packages.
 import ctypes as c, re, struct, time, zlib
 from ctypes import wintypes as wt
-u, gd, dwm = c.WinDLL('user32', use_last_error=True), c.WinDLL('gdi32'), c.WinDLL('dwmapi')
+u, gd, dwm = c.WinDLL('user32', use_last_error=True), c.WinDLL('gdi32'), c.WinDLL('dwmapi'); u.GetForegroundWindow.restype = c.c_void_p
 u.SetProcessDpiAwarenessContext.argtypes = [c.c_void_p]; u.SetProcessDpiAwarenessContext(c.c_void_p(-4))
 for f, r, a in (('GetDC', c.c_void_p, [c.c_void_p]), ('ReleaseDC', c.c_int, [c.c_void_p, c.c_void_p]), ('SetWindowPos', c.c_int, [c.c_void_p, c.c_void_p, c.c_int, c.c_int, c.c_int, c.c_int, c.c_uint]), ('ShowWindow', c.c_int, [c.c_void_p, c.c_int]),
                 ('SetForegroundWindow', c.c_int, [c.c_void_p]), ('GetWindowRect', c.c_int, [c.c_void_p, c.c_void_p]), ('IsWindowVisible', c.c_int, [c.c_void_p]), ('GetClassNameW', c.c_int, [c.c_void_p, c.c_wchar_p, c.c_int]), ('GetWindowTextW', c.c_int, [c.c_void_p, c.c_wchar_p, c.c_int]), ('IsZoomed', c.c_int, [c.c_void_p])):
@@ -79,10 +79,17 @@ def js(code, pid=0):
         elif part.startswith('w.is_maximized &&'): u.ShowWindow(w, 9 if u.IsZoomed(w) else 3)
         elif part.startswith('w.is_fullscreen() &&'):
             if tuple(r) == (0, 0, *SCREEN()): key('f11'); time.sleep(0.4)
-        elif part.startswith('w.activate'): press(0x12, 1); u.SetForegroundWindow(w); press(0x12, 0)
+        elif part.startswith('w.activate'): bring(w)
         elif part in ('w.minimize()', 'w.unminimize()', 'w.maximize(3)', 'w.unmaximize(3)'): u.ShowWindow(w, {'w.minimize()': 6, 'w.maximize(3)': 3}.get(part, 9))
     is_full = tuple(r) == (0, 0, *SCREEN())
     return is_full if 'return w.is_fullscreen()' in code else [*r, is_full] if 'get_frame_rect' in code else 1
+def who():
+    w = u.GetForegroundWindow(); k, t = c.create_unicode_buffer(80), c.create_unicode_buffer(80); w and (u.GetClassNameW(w, k, 80), u.GetWindowTextW(w, t, 80)); return f'{k.value} "{t.value}"'
+def bring(w):
+    """To the front, by a click on its own bar if Windows doesn't let us."""
+    press(0x12, 1); u.SetForegroundWindow(w); press(0x12, 0); time.sleep(0.05)
+    if u.GetForegroundWindow() != w:
+        was, r = who(), frame(w); u.SetCursorPos(r[0] + r[2] - 220, r[1] + 14); u.mouse_event(2, 0, 0, 0, 0); u.mouse_event(4, 0, 0, 0, 0); time.sleep(0.1); print(f'  (in front was {was}, now {who()})', flush=True)
 def scales(want): u.SystemParametersInfoW(0x9F, {1: 0, 1.25: 1, 1.5: 2, 1.7: 3, 2: 4}[want[0]], None, 1)
 
 class Entry(c.Structure): _fields_ = [('size', wt.DWORD), ('usage', wt.DWORD), ('pid', wt.DWORD), ('heap', c.c_void_p), ('module', wt.DWORD), ('threads', wt.DWORD), ('parent', wt.DWORD), ('priority', wt.LONG), ('flags', wt.DWORD), ('name', wt.WCHAR * 260)]

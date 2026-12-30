@@ -1,0 +1,1 @@
+onmessage = e => { const { one, at, n } = e.data, t = new Int32Array(one, at, 4); for (let i = 0; i < n; i++) { while (Atomics.load(t, 0) !== 2 * i) Atomics.wait(t, 0, 2 * i - 1, 2000); Atomics.store(t, 0, 2 * i + 1); Atomics.notify(t, 0) } }

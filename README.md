@@ -200,9 +200,11 @@ Commands answer with what an agent, or a person at a terminal, wants to know nex
 
 ## Plugins
 
-A plugin is a folder in `~/.config/hemo/plugins`, on Windows in `%LOCALAPPDATA%\Hemoglobin\plugins`, with a `plugin.json` that says which pages and requests it is about. `page.js` runs in those pages. `main.js` runs on its own and gets `hemo`: `hemo.command(name, help, f)` adds a command to the command line and to MCP, and `hemo.on('request', f)` can block or redirect requests. `plugin/plugins.blood` has the details.
+[Write a plugin in ten minutes](docs/plugins.md): a style, a key or a command, in up to three small files, that others add by its address. Before that they read what it may do, which stands in its `plugin.json`.
 
-One to use and to learn from is `plugin/examples/others`: copied there, or with `--plugin`, it adds `hemo others`, which says whom pages asked besides their own website.
+[Five to use and to learn from](plugin/examples): the text of Wikipedia as wide as the window, keys for the speed of a film, letters that click links, words explained by a language model on your own computer, and a list of whom pages asked besides their own website. Each has a link there that adds it.
+
+**One that only you use** can do everything that you can. It is a folder in `~/.config/hemo/plugins`, on Windows in `%LOCALAPPDATA%\Hemoglobin\plugins`, whose `plugin.json` has no `"api"` and says which `pages` and `requests` it is about. There `page.js` runs in the pages themselves, and `main.js` has `hemo.run` for every command of the browser. `plugin/plugins.blood` has the details.
 
 ## How it is built
 

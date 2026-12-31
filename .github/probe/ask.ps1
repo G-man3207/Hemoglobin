@@ -1,4 +1,4 @@
-# PAYING WITH PAYPAL ON WINDOWS (pay.py): does its window show its page, and does the shop hear when somebody closes it? old/ (if it is there), next/ and Edge. ONLY=next,edge: who.
+# Signing in and paying in another window, 24 ways (fresh's, signin.py by take-signin.py): what the shop heard, which windows are left and which is in front (*). old/ (if it is there), next/ and Edge. ONLY='next,edge firebase,given up': who and which ways.
 $ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null; $ProgressPreference = 'SilentlyContinue'
 Add-Type @"
 using System; using System.Runtime.InteropServices;
@@ -8,6 +8,6 @@ public static class Glass { [StructLayout(LayoutKind.Sequential, CharSet = CharS
 "@
 "$((Get-CimInstance Win32_OperatingSystem).Caption), the screen: $([Glass]::Set(1920, 1080))"; Get-Process WWAHost, CloudExperienceHost*, UserOOBEBroker -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2
 $who, $ways = $env:ONLY -split ' ', 2; $who = if ($who) { $who -split ',' } else { 'old', 'next', 'edge' }; if ($ways) { $env:KINDS = $ways }; $all = @()
-foreach ($x in $who) { if ($x -eq 'edge') { $all += "`"${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe`""; continue }; if ($x -eq 'chrome') { $all += "`"$env:ProgramFiles\Google\Chrome\Application\chrome.exe`""; continue }; $zip = Get-ChildItem $x -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if (-not $zip) { continue }; mkdir "p\$x" -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C "p\$x"; "${x}: $(& "p\$x\hemo.exe" --version)"; $all += "`"$PWD\p\$x\hemo.exe`"" }
-$python = Start-Process python "-u .github\probe\pay.py out $($all -join ' ')" -NoNewWindow -PassThru; $null = $python.Handle; if (-not $python.WaitForExit(600000)) { 'STOPPED AFTER 10 MINUTES'; taskkill /T /F /PID $python.Id }
-Get-Process hemo, msedge, chrome -ErrorAction SilentlyContinue | Stop-Process -Force; exit 0
+foreach ($x in $who) { if ($x -eq 'edge') { $all += "`"${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe`""; continue }; $zip = Get-ChildItem $x -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if (-not $zip) { continue }; mkdir "p\$x" -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C "p\$x"; "${x}: $(& "p\$x\hemo.exe" --version)"; $all += "`"$PWD\p\$x\hemo.exe`"" }
+$python = Start-Process python "-u .github\probe\signin.py out $($all -join ' ')" -NoNewWindow -PassThru; $null = $python.Handle; if (-not $python.WaitForExit(1500000)) { 'STOPPED AFTER 25 MINUTES'; taskkill /T /F /PID $python.Id }
+Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; exit 0

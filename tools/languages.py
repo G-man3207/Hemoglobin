@@ -37,8 +37,7 @@ MONEY = 'AUD CAD CHF CNY DKK EUR GBP JPY NOK PLN SEK USD'.split()
 LONG_UNITS = '''acre byte celsius centimeter degree fahrenheit foot gigabyte gram hectare inch kilobyte kilogram kilometer kilometer-per-hour liter megabyte
 meter meter-per-second mile mile-per-hour milliliter millimeter ounce percent pound terabyte'''.split()
 SHORT_UNITS = LONG_UNITS + 'bit fluid-ounce gallon gigabit kilobit megabit petabyte stone terabit yard'.split()
-# Those that every language has a name for here, beside the ones of its own places.
-LONG_ZONES = 'Europe_Central Europe_Eastern Europe_Western GMT America_Eastern America_Central America_Mountain America_Pacific'.split()
+LONG_ZONES = {'Europe_Central': 'Central European', 'Europe_Eastern': 'Eastern European', 'Europe_Western': 'Western European', 'GMT': 'Greenwich Mean Time'}
 PLURALS = {'zero': 'z', 'one': 'o', 'two': 't', 'few': 'f', 'many': 'm', '1': '1', 'other': ''}
 
 def load(path):
@@ -333,19 +332,6 @@ def regions():
 
 def forms_of(entry, start): return {k[len(start):]: v for k, v in entry.items() if k.startswith(start) and '-case-' not in k}
 
-def zone_labels(homes):
-    """CLDR's names for the zones of some places and for `LONG_ZONES`, and how `engine/js/zone.blood` calls them."""
-    kinds = {}
-    def walk(entry, name):
-        if isinstance(entry, list): kinds[name] = entry[-1]['usesMetazone']['_mzone']
-        else: [walk(x, f'{name}/{k}'.strip('/')) for k, x in entry.items()]
-    walk(supplement('metaZones')['metaZones']['metazoneInfo']['timezone'], '')
-    known = load('cldr-bcp47/bcp47/timezone.json')['keyword']['u']['tz']
-    here = {kinds.get(name) for code, x in known.items() if isinstance(x, dict) and code.replace('jeruslm', 'il')[:2].upper() in homes for name in x.get('_alias', '').split()}
-    english = main('en', 'dates', 'timeZoneNames')['timeZoneNames']['metazone']
-    names = {k: x['long'] for k, x in english.items() if 'long' in x}
-    return {k: names[k]['standard'].removesuffix(' Standard Time') if 'daylight' in names[k] else names[k]['standard'] for k in [*LONG_ZONES, *sorted(here - {None, *LONG_ZONES})] if k in names}
-
 def called(tag):
     """Names by what they are for, see `language.blood`."""
     out, places = {}, main(tag, 'localenames', 'territories')['territories']
@@ -360,7 +346,7 @@ def called(tag):
     out['()'] = re.sub('[{}]', '', shape['localePattern']) + ';' + shape['localeSeparator'][3:-3]
     # Of the place that the tag names, or of all where the language is at home.
     paid = supplement('currencyData')['currencyData']['region']
-    homes = {tag.split('-')[-1]} if tag.split('-')[-1] in paid else {t.split('-')[-1] for t in [*tags, likely[tag.split('-')[0]], likely.get(tag, tag)] if t.split('-')[0] == tag.split('-')[0]}
+    homes = {tag.split('-')[-1]} if tag.split('-')[-1] in paid else {t.split('-')[-1] for t in [*tags, likely[tag.split('-')[0]]] if t.split('-')[0] == tag.split('-')[0]}
     here = {code for t in homes for entry in paid.get(t, []) for code, x in entry.items() if '_to' not in x and '_tender' not in x}
     money = main(tag, 'numbers', 'currencies')['currencies']
     for c in sorted({*MONEY, *here}):
@@ -378,12 +364,9 @@ def called(tag):
         for u in names:
             if i == 0 or u != 'percent': out[f'{i}{u}'] = ','.join(shortest({k: v.replace('{0}', '0') for k, v in forms_of(entries[u], 'unitPattern-count-').items()}))
     zones = main(tag, 'dates', 'timeZoneNames')['timeZoneNames']
-    for k, name in zone_labels(homes).items():
+    for k, name in LONG_ZONES.items():
         long = zones.get('metazone', {}).get(k, {}).get('long')
         if long: out[name] = ';'.join((long['standard'], long['daylight'], long.get('generic', long['standard']))) if 'daylight' in long else long['standard']
-    # Only the summer there has a name of its own.
-    summer = zones['zone'].get('Europe', {}).get('London', {}).get('long', {}).get('daylight')
-    if summer: out['British'] = f';{summer}'
     utc = zones['zone']['Etc'].get('UTC', {}).get('long', {}).get('standard')
     if utc: out['Coordinated Universal Time'] = utc
     return out

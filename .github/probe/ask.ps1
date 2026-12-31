@@ -6,7 +6,7 @@ public class Veil : Form { static int more; protected override CreateParams Crea
   public Veil() { FormBorderStyle = FormBorderStyle.None; BackColor = Color.Blue; Opacity = 0.4; ShowInTaskbar = false; StartPosition = FormStartPosition.Manual; TopMost = true; }
   [DllImport("user32")] static extern void mouse_event(uint f, int x, int y, int d, UIntPtr e); [DllImport("user32")] static extern IntPtr GetForegroundWindow(); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr w, StringBuilder t, int n);
   public static string Title() { var t = new StringBuilder(400); GetWindowTextW(GetForegroundWindow(), t, 400); return t.ToString(); }
-  public static void Click() { mouse_event(2, 0, 0, 0, UIntPtr.Zero); Rest(40); mouse_event(4, 0, 0, 0, UIntPtr.Zero); }
+  public static void Hit() { mouse_event(2, 0, 0, 0, UIntPtr.Zero); Rest(40); mouse_event(4, 0, 0, 0, UIntPtr.Zero); }
   public static void Wheel(int by) { mouse_event(0x800, 0, 0, by, UIntPtr.Zero); }
   public static void Rest(int ms) { var until = DateTime.Now.AddMilliseconds(ms); do { Application.DoEvents(); System.Threading.Thread.Sleep(5); } while (DateTime.Now < until); }
   public static void To(int x, int y) { var b = Screen.PrimaryScreen.Bounds; mouse_event(0x8001, (int)((x * 65536L + b.Width - 1) / b.Width), (int)((y * 65536L + b.Height - 1) / b.Height), 0, UIntPtr.Zero); Rest(60); }
@@ -37,7 +37,7 @@ if ($env:ONLY -eq 'links') {
   $at = 'http://127.0.0.1:8765/link.html'
   foreach ($who in 'old', 'next', 'edge', 'chrome') {
     $none = $false; start_it $who; if ($none) { continue }; [Veil]::To($x0 + 300, $y0 + 210); [Veil]::Rest(700); "  at first: $([Veil]::Title())"
-    foreach ($i in 1..5) { [Veil]::Click(); [Veil]::Rest(2000); "  after click $i`: $([Veil]::Title())" }
+    foreach ($i in 1..5) { [Veil]::Hit(); [Veil]::Rest(2000); "  after click $i`: $([Veil]::Title())" }
     keys 'f5'; [Veil]::Rest(2000); "  after F5: $([Veil]::Title())"; keys 'alt+left'; [Veil]::Rest(2000); "  after Alt+Left: $([Veil]::Title())"; keys 'ctrl+t'; [Veil]::Rest(1200); keys 'ctrl+w'; [Veil]::Rest(1500); "  a new tab, and that closed: $([Veil]::Title())"
     [Hands]::Shot("$PWD\out\$who-links.png"); stopped }
   Stop-Process $server -Force -ErrorAction SilentlyContinue; exit 0 }

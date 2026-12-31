@@ -1,39 +1,16 @@
-# Which process of ours grows, by what, and how often: the old build (old/) and the new one (next/) in turns, some 20 short rounds of each with the page of the window script: private MB of the page processes in the order they began
-# (the interface, the page, the one in reserve), and for one of more than 60 MB what lies in its pieces of memory.
-mkdir out, one, two -Force | Out-Null
-Add-Type -AssemblyName System.Drawing, System.Windows.Forms
-Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
-Add-Type @"
-using System; using System.Collections.Generic; using System.Linq; using System.Runtime.InteropServices; using System.Text;
-public static class M {
-  [DllImport("kernel32")] static extern IntPtr OpenProcess(uint access, bool inherits, int id); [DllImport("kernel32")] static extern bool CloseHandle(IntPtr h);
-  [StructLayout(LayoutKind.Sequential)] struct Info { public IntPtr at, whole; public uint rights; public ushort part, zero; public IntPtr size; public uint state, now, kind, more; }
-  [DllImport("kernel32")] static extern IntPtr VirtualQueryEx(IntPtr p, IntPtr at, out Info i, IntPtr n);
-  [DllImport("kernel32")] static extern bool ReadProcessMemory(IntPtr p, IntPtr at, byte[] into, IntPtr n, out IntPtr got);
-  static string Say(byte[] b, int n) { var s = new StringBuilder(); for (int i = 0; i < n; i++) s.Append(b[i] >= 32 && b[i] < 127 ? (char)b[i] : '.'); return s.ToString(); }
-  class Piece { public long at, size, first, room; public uint kind, rights; public int parts; }
-  /// All committed memory by its kind, and the largest reservations: MB, how many parts, and what stands at four places in it.
-  public static string Pieces(int id, int most) { var p = OpenProcess(0x400 | 0x10, false, id); var all = new Dictionary<long, Piece>(); Info i; long at = 0;
-    while (VirtualQueryEx(p, (IntPtr)at, out i, (IntPtr)Marshal.SizeOf(typeof(Info))) != IntPtr.Zero) { if (i.state != 0x10000) { long k = (long)i.whole; Piece x; if (!all.TryGetValue(k, out x)) { x = new Piece { at = k, kind = i.kind }; all[k] = x; } x.room += (long)i.size; if (i.state == 0x1000) { if (x.parts++ == 0) { x.first = (long)i.at; x.rights = i.now; } x.size += (long)i.size; } } at = (long)i.at + (long)i.size; if (at <= 0) break; }
-    var s = new StringBuilder(); foreach (var g in all.Values.GroupBy(y => y.kind)) s.AppendFormat("        kind {0:X}: {1:0.0} MB in {2}\r\n", g.Key, g.Sum(y => y.size) / 1048576.0, g.Count());
-    s.AppendLine("        private sizes: " + string.Join(" ", all.Values.Where(y => y.kind == 0x20000 && y.size > 200000).OrderByDescending(y => y.size).Select(y => (y.size / 1048576.0).ToString("0.0"))));
-    foreach (var x in all.Values.Where(y => y.kind != 0x1000000).OrderByDescending(y => y.size).Take(most)) { s.AppendFormat("        {0,7:0.0} MB of {1:0.0} kind {2:X} rights {3:X} in {4} at {5:X}:", x.size / 1048576.0, x.room / 1048576.0, x.kind, x.rights, x.parts, x.at); foreach (var off in new long[] { 0, x.size / 4, x.size / 2, x.size * 3 / 4 }) { var b = new byte[40]; IntPtr got; bool ok = ReadProcessMemory(p, (IntPtr)(x.first + (off & ~4095L) + (off > 0 ? 512 : 0)), b, (IntPtr)40, out got); s.Append(" |" + (ok ? BitConverter.ToString(b, 0, 12).Replace("-", "") + " " + Say(b, 40) : "?")); } s.AppendLine(); }
-    CloseHandle(p); return s.ToString(); }
-  [DllImport("user32", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(string k, string t); [DllImport("user32")] static extern bool ShowWindow(IntPtr w, int how);
-  public static void Hide() { foreach (var k in new[] { "CASCADIA_HOSTING_WINDOW_CLASS", "ConsoleWindowClass" }) { var t = FindWindowW(k, null); if (t != IntPtr.Zero) ShowWindow(t, 6); } }
-}
-"@
-[Hands]::Sharp(); function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }
-$log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding utf8; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2; [M]::Hide()
-foreach ($x in @('old', 'one'), @('next', 'two')) { $zip = Get-ChildItem $x[0] -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if ($zip) { & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C $x[1] hemo.exe } }
-$told = @{ one = 0; two = 0 }; $large = @{ one = 0; two = 0 }; $rounds = @{ one = 0; two = 0 }
-function look($x) { $o = @(); foreach ($q in (Get-CimInstance Win32_Process -Filter "Name='hemo.exe'" | Where-Object { $_.CommandLine -match '--page' } | Sort-Object CreationDate)) { $mb = [int]($q.PrivatePageCount / 1MB); $o += $mb; if ($mb -gt 60) { $script:big = $true; if ($script:told[$x] -lt 5) { $script:told[$x]++; $script:more += "      number $($o.Count), $mb MB, working $([int]($q.WorkingSetSize / 1MB)), $($q.ThreadCount) threads:`r`n" + [M]::Pieces($q.ProcessId, 24) } } }; $o -join ' ' }
-$was = $env:LOCALAPPDATA; foreach ($x in 'one', 'two') { mkdir "$env:TEMP\grows-$x" -Force | Out-Null }
-$from = Get-Date
-while (((Get-Date) - $from).TotalSeconds -lt 420) { foreach ($x in 'one', 'two') { if (-not (Test-Path ".\$x\hemo.exe")) { continue }
-  $env:LOCALAPPDATA = "$env:TEMP\grows-$x"; $more = @(); $big = $false; Start-Process ".\$x\hemo.exe" 'http://127.0.0.1:8765/index.html'; $env:LOCALAPPDATA = $was; Start-Sleep -Milliseconds 3500
-  $a = look $x; hands move 500 500 by 1 1 key f9 wait 700 wheel 0 -120 wait 600 wheel 0 360 wait 600; $b = look $x; hands key ctrl+t wait 800 key ctrl+w wait 900; $c = look $x; Start-Sleep 1; $d = look $x
-  $rounds[$x]++; if ($big) { $large[$x]++ }; "$x`: $a | $b | $c | $d$(if ($big) { '   <--' })"; $more
-  Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep -Milliseconds 400 } }
-"more than 60 MB: one $($large.one) of $($rounds.one), two $($large.two) of $($rounds.two)"
-Stop-Process $server -Force; exit 0
+# PAGES FROM THE DISK ON WINDOWS, old/, next/ and Chrome: what somebody's notes.html keeps (localStorage, IndexedDB, caches), whether it is there after a new start, whether another file in the folder has its own, and whether the same file by another spelling of its path (c:\users, as VS Code writes it, a file: address, the short name of a folder, a share) still finds it; an invoice in a window that it writes itself.
+$ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null; $ProgressPreference = 'SilentlyContinue'; Add-Type -AssemblyName System.Drawing, System.Windows.Forms; Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms; [Hands]::Sharp()
+$log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding ascii; $server = Start-Process python ".github\probe\day.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2; "$((Get-CimInstance Win32_OperatingSystem).Caption)"
+$dir = "$env:USERPROFILE\Documents\Meine $([char]0xC4)rger & Co 100%"; mkdir $dir -Force | Out-Null; $html = [IO.File]::ReadAllText("$PWD\.github\probe\notes.html"); foreach ($t in 'Notes', 'Other') { [IO.File]::WriteAllText("$dir\$t.html", $html.Replace('TITLE', $t)) }
+$file = "$dir\Notes.html"; $short = (New-Object -ComObject Scripting.FileSystemObject).GetFile($file).ShortPath; $address = ([Uri]$file).AbsoluteUri; $lower = $file.Substring(0, 1).ToLower() + $file.Substring(1); $share = "\\$env:COMPUTERNAME\$($file[0])`$" + $file.Substring(2)
+$ways = [ordered]@{ 'by its path' = $file; 'another file beside it' = "$dir\Other.html"; 'the first one again, after a new start' = $file; 'with a small drive letter' = $lower; 'all in small letters' = $file.ToLower(); 'by its address' = $address; 'by the short name' = $short; 'by the share' = $share; 'the first one at the end' = $file }
+foreach ($x in 'old', 'next') { $zip = Get-ChildItem $x -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if ($zip) { mkdir "p-$x", "d-$x" -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C "p-$x" } }
+foreach ($who in 'old', 'next', 'chrome') { if ($who -ne 'chrome' -and -not (Test-Path "p-$who")) { continue }; $was = $env:LOCALAPPDATA; $exe = if ($who -eq 'chrome') { "$env:ProgramFiles\Google\Chrome\Application\chrome.exe" } else { "$PWD\p-$who\hemo.exe" }
+  "=== ${who}: $(if ($who -eq 'chrome') { (Get-Item $exe).VersionInfo.ProductVersion } else { & $exe --version })"; if ($who -ne 'chrome') { $env:LOCALAPPDATA = "$PWD\d-$who" }
+  foreach ($way in $ways.Keys) { $mark = @(Get-Content $log).Count; $a = @("`"$($ways[$way])`""); if ($who -eq 'chrome') { $a = @("--user-data-dir=$PWD\d-chrome", '--no-first-run', '--no-default-browser-check') + $a }; Start-Process $exe $a; Start-Sleep $(if ($who -eq 'chrome' -and $way -eq 'by its path') { 12 } else { 5 }); if ($who -eq 'chrome') { $w = Get-Process chrome -ErrorAction SilentlyContinue | Where-Object MainWindowTitle | Select-Object -First 1; if ($w) { $null = (New-Object -ComObject WScript.Shell).AppActivate($w.Id) } } else { [Hands]::Restore() }; Start-Sleep -Milliseconds 300
+    if ($way -eq 'by the share') { [Hands]::Shot("$PWD\out\$who-share.png") }
+    if ($way -eq 'by its path') { [Hands]::Shot("$PWD\out\$who-1.png"); try { [Hands]::Do(@('key', 'enter', 'wait', '500')); [Hands]::Shot("$PWD\out\$who-2-invoice.png"); [Hands]::Do(@('wait', '1500')) } catch { "    $($_.Exception.InnerException.Message)" } }
+    "  ${way}:"; @(Get-Content $log | Select-Object -Skip $mark | Where-Object { $_ -match '^GET /say\?(\S+)' } | ForEach-Object { [Uri]::UnescapeDataString(($_ -replace '^GET /say\?(\S+).*', '$1')) }) | Where-Object { $way -eq 'by its path' -or $_ -match '^(localStorage|IndexedDB|caches|\w+: )' -and $_ -notmatch '^(storage|locks|replaceState|blob)' } | ForEach-Object { "    $_" }
+    if ($who -eq 'chrome') { Get-Process chrome -ErrorAction SilentlyContinue | ForEach-Object { $null = $_.CloseMainWindow() }; Start-Sleep 2; Get-Process chrome -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue } else { $c = [Diagnostics.Stopwatch]::StartNew(); Get-Process hemo -ErrorAction SilentlyContinue | Where-Object MainWindowHandle -ne 0 | ForEach-Object { $null = $_.CloseMainWindow() }; while ((Get-Process hemo -ErrorAction SilentlyContinue) -and $c.ElapsedMilliseconds -lt 9000) { Start-Sleep -Milliseconds 50 }; if ($c.ElapsedMilliseconds -gt 900 -or $way -eq 'by its path') { "    (closed, all of it gone after $($c.ElapsedMilliseconds) ms)" }; Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force }; Start-Sleep 1 }
+  $env:LOCALAPPDATA = $was }
+Stop-Process $server -Force -ErrorAction SilentlyContinue; exit 0

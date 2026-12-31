@@ -22,6 +22,8 @@ FIELDS = 'GyMEdBhHmsv'
 STYLES = 'full long medium short'.split()
 WIDTHS = 'wide abbreviated narrow'.split()
 UNITS = 'year quarter month week day hour minute second'.split()
+# How scripts call the parts of a date, and CLDR.
+PARTS = {**{u: u for u in 'era year quarter month weekday day hour minute second'.split()}, 'weekOfYear': 'week', 'dayPeriod': 'dayperiod', 'timeZoneName': 'zone'}
 COUNTED = 'year month week day hour minute second millisecond microsecond nanosecond'.split()
 # How `engine/js/zone.blood` calls the zones that have short names, and the usual ones of those in Europe.
 ZONES = {'Europe_Central': 'Central European', 'Europe_Eastern': 'Eastern European', 'Europe_Western': 'Western European', 'America_Eastern': 'Eastern',
@@ -386,6 +388,11 @@ def called(tag):
     if summer: out['British'] = f';{summer}'
     utc = zones['zone']['Etc'].get('UTC', {}).get('long', {}).get('standard')
     if utc: out['Coordinated Universal Time'] = utc
+    fields = main(tag, 'dates', 'dateFields')['fields']
+    for name, field in PARTS.items():
+        wide = [fields[field + width]['displayName'] for width in ('', '-short', '-narrow')]
+        while len(wide) > 1 and wide[-1] == wide[-2]: wide.pop()
+        out['-' + name] = ';'.join(wide)
     return out
 
 # --- Leaving out what is already there -------------------------------------------------------------

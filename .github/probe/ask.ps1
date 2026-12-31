@@ -1,17 +1,13 @@
-# HOW LATE A SHORT TIMER OF A PAGE COMES AFTER A MOMENT OF REST (issue 41, 30 December 2026): 1, 5 and 16 ms after 100 ms of nothing, 120 times each, for versions as they were published, the build in next/ and Edge.
-$env:ONLY = '0.7.5,next,next-arm,Edge 2'
-# ONLY='0.6.7,0.7.3,0.7.4,0.7.4-arm,next,Edge 2' ON=windows-11-arm: "-arm" is the one made for that processor; the number says how many rounds; 'film41' after it: how even a film of 60 pictures a second goes. Windows Server doesn't show what Windows 11 does: see probe-ticks41.
-$names, $rounds, $which = $env:ONLY -split ' '; if (-not $which) { $which = 'waits41' }; $names = $names -split ','; $rounds = if ($rounds) { [int]$rounds } else { 1 }; $ProgressPreference = 'SilentlyContinue'
-Add-Type -AssemblyName System.Windows.Forms; $asks = @(Get-Process WWAHost, CloudExperienceHost*, UserOOBEBroker -ErrorAction SilentlyContinue); if ($asks) { $asks | Stop-Process -Force; Start-Sleep 4; [System.Windows.Forms.SendKeys]::SendWait('{ESC}'); Start-Sleep 1 }
-mkdir out -Force | Out-Null; $log = "$PWD\out\waits41.txt"; '' | Set-Content $log; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2
-foreach ($x in $names) { mkdir "p-$x" -Force | Out-Null; if ($x -match '^\d') { $cpu = if ($x -match '-arm$') { 'aarch64' } else { 'x86_64' }; Invoke-WebRequest "https://github.com/G-man3207/Hemoglobin/releases/download/v$($x -replace '-arm')/hemoglobin-windows-$cpu.zip" -OutFile "p-$x.zip" -UseBasicParsing; & "$env:SystemRoot\System32\tar.exe" -xf "p-$x.zip" -C "p-$x" }
-  elseif ($x -match '^next') { $cpu = if ($x -match '-arm$') { 'aarch64' } else { 'x86_64' }; $zip = Get-ChildItem next -Recurse -Filter "hemoglobin-windows-$cpu.zip" | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C "p-$x" } }
-"$((Get-CimInstance Win32_OperatingSystem).Caption), $((Get-CimInstance Win32_Processor | Select-Object -First 1).Name)"
-foreach ($k in 1..$rounds) { "=== round $k"; $order = if ($k % 2) { $names } else { $names[($names.Count - 1)..0] }
-  foreach ($x in $order) { $from = @(Get-Content $log).Count; $page = "http://127.0.0.1:8765/$which.html"
-    if ($x -eq 'Edge') { Start-Process 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' "--user-data-dir=$env:TEMP\w41-edge", '--no-first-run', '--no-default-browser-check', $page }
-    else { $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\w41-$(Get-Random)"; mkdir $env:LOCALAPPDATA | Out-Null; Start-Process ".\p-$x\hemo.exe" $page; $env:LOCALAPPDATA = $was }
-    foreach ($i in 1..180) { if (@(Get-Content $log | Select-Object -Skip $from | Where-Object { $_ -match '"late"' })) { break }; Start-Sleep -Milliseconds 500 }
-    $o = Get-Content $log | Select-Object -Skip $from | Where-Object { $_ -match '^\{.*"late"' } | Select-Object -Last 1; "  $($x.PadRight(10)) $(if ($o) { ($o | ConvertFrom-Json).late } else { 'said nothing' })"
-    Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 } }
-Stop-Process $server -Force; exit 0
+# Signing in and paying in another window, 24 ways (fresh's, signin.py by take-signin.py): what the shop heard, which windows are left and which is in front (*). old/ (if it is there), next/ and Edge. ONLY='next,edge firebase,given up': who and which ways.
+$ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null; $ProgressPreference = 'SilentlyContinue'
+Add-Type @"
+using System; using System.Runtime.InteropServices;
+public static class Glass { [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] public struct Mode { [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string name; public short version, driver, size, extra; public int fields, x, y, turned, fixedOut; public short color, duplex, yres, tt, collate; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string form; public short dpi; public int bits, width, height, flags, rate; public int a, b, c, d, e, f, g, h; }
+  [DllImport("user32", CharSet = CharSet.Unicode)] static extern bool EnumDisplaySettingsW(string device, int which, ref Mode m); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int ChangeDisplaySettingsW(ref Mode m, int how);
+  public static int Set(int w, int h) { var m = new Mode { size = (short)Marshal.SizeOf(typeof(Mode)) }; for (int i = 0; EnumDisplaySettingsW(null, i, ref m); i++) if (m.width == w && m.height == h) return ChangeDisplaySettingsW(ref m, 0); return -9; } }
+"@
+"$((Get-CimInstance Win32_OperatingSystem).Caption), the screen: $([Glass]::Set(1920, 1080))"; Get-Process WWAHost, CloudExperienceHost*, UserOOBEBroker -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2
+$who, $ways = $env:ONLY -split ' ', 2; $who = if ($who) { $who -split ',' } else { 'old', 'next', 'edge' }; if ($ways) { $env:KINDS = $ways }; $all = @()
+foreach ($x in $who) { if ($x -eq 'edge') { $all += "`"${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe`""; continue }; $zip = Get-ChildItem $x -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if (-not $zip) { continue }; mkdir "p\$x" -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C "p\$x"; "${x}: $(& "p\$x\hemo.exe" --version)"; $all += "`"$PWD\p\$x\hemo.exe`"" }
+$python = Start-Process python "-u .github\probe\signin.py out $($all -join ' ')" -NoNewWindow -PassThru; $null = $python.Handle; if (-not $python.WaitForExit(1500000)) { 'STOPPED AFTER 25 MINUTES'; taskkill /T /F /PID $python.Id }
+Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; exit 0

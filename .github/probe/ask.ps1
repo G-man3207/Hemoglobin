@@ -1,5 +1,4 @@
-# DOES A ROW STAY THAT IS NOT WHAT THE PAGE PAINTS? truth.py: somebody scrolls through websites, also while a script hangs, and rests; the screen beside the same page painted afresh. ONLY='SEED SCALE URL,URL': on Windows 2025 the seed is one higher.
-$env:ONLY = '11 1.5 https://www.youtube.com/@BlenderOfficial/videos,https://www.ikea.com/us/en/,https://www.apple.com,https://stripe.com,https://www.spiegel.de,https://www.tagesschau.de,https://www.microsoft.com/en-us,https://www.nasa.gov,https://www.w3.org/TR/css-position-3/,https://doc.rust-lang.org/book/ch04-01-what-is-ownership.html,https://www.msn.com/en-us,https://www.shopify.com,https://edition.cnn.com,https://www.lemonde.fr'
+# Signing in and paying in another window, 24 ways (fresh's, signin.py by take-signin.py): what the shop heard, which windows are left and which is in front (*). old/ (if it is there), next/ and Edge. ONLY='next,edge firebase,given up': who and which ways.
 $ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null; $ProgressPreference = 'SilentlyContinue'
 Add-Type @"
 using System; using System.Runtime.InteropServices;
@@ -8,6 +7,7 @@ public static class Glass { [StructLayout(LayoutKind.Sequential, CharSet = CharS
   public static int Set(int w, int h) { var m = new Mode { size = (short)Marshal.SizeOf(typeof(Mode)) }; for (int i = 0; EnumDisplaySettingsW(null, i, ref m); i++) if (m.width == w && m.height == h) return ChangeDisplaySettingsW(ref m, 0); return -9; } }
 "@
 "$((Get-CimInstance Win32_OperatingSystem).Caption), the screen: $([Glass]::Set(1920, 1080))"; Get-Process WWAHost, CloudExperienceHost*, UserOOBEBroker -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2
-$seed, $scale, $urls = $env:ONLY -split ' ', 3; if ((Get-CimInstance Win32_OperatingSystem).Caption -match '2025') { $seed = [int]$seed + 1 }; $zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; mkdir p -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C p; "next: $(& p\hemo.exe --version)"
-$python = Start-Process python "-u .github\probe\truth.py out $seed 8 $scale `"$PWD\p\hemo.exe`" $($urls -replace ',', ' ')" -NoNewWindow -PassThru; $null = $python.Handle; if (-not $python.WaitForExit(1620000)) { 'STOPPED AFTER 27 MINUTES'; taskkill /T /F /PID $python.Id }
-Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; exit 0
+$who, $ways = $env:ONLY -split ' ', 2; $who = if ($who) { $who -split ',' } else { 'old', 'next', 'edge' }; if ($ways) { $env:KINDS = $ways }; $all = @()
+foreach ($x in $who) { if ($x -eq 'edge') { $all += "`"${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe`""; continue }; $zip = Get-ChildItem $x -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if (-not $zip) { continue }; mkdir "p\$x" -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C "p\$x"; "${x}: $(& "p\$x\hemo.exe" --version)"; $all += "`"$PWD\p\$x\hemo.exe`"" }
+$python = Start-Process python "-u .github\probe\signin.py out $($all -join ' ')" -NoNewWindow -PassThru; $null = $python.Handle; if (-not $python.WaitForExit(1500000)) { 'STOPPED AFTER 25 MINUTES'; taskkill /T /F /PID $python.Id }
+Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; exit 0

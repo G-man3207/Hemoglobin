@@ -1,57 +1,77 @@
-# WHERE THE NEXT FILE GOES, AND WHAT THE NOTICE OF A SAVED FILE LEADS TO (issues 59 and 60): "Ask where to save each file" begins in the folder of the last one, also in the root of a drive, after a new start, and in Downloads once that folder is gone or a server isn't there; the notice after a picture, a PDF and a download has "Open" and "Show in folder", and both do that, in our tab and in Explorer. next/ alone.
-$ErrorActionPreference = 'Continue'; mkdir out, 'C:\Hier speichern' -Force | Out-Null
-Add-Type -AssemblyName System.Drawing, System.Windows.Forms, UIAutomationClient, UIAutomationTypes
-Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
-Add-Type @"
-using System; using System.Runtime.InteropServices; using System.Text;
-public static class D { [DllImport("user32", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowW(string k, string t); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr w, StringBuilder s, int n); [DllImport("user32")] static extern bool ShowWindow(IntPtr w, int how);
-  delegate bool Each(IntPtr w, IntPtr m); [DllImport("user32")] static extern bool EnumWindows(Each f, IntPtr m); [DllImport("user32")] static extern bool IsWindowVisible(IntPtr w); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr w, StringBuilder t, int n);
-  /// The question that shows, or none. The Windows of 2025 at GitHub has one of its own open all the time.
-  public static IntPtr Asked() { var o = IntPtr.Zero; EnumWindows((w, m) => { var t = new StringBuilder(300); GetClassNameW(w, t, 300); if (t.ToString() != "#32770" || !IsWindowVisible(w)) return true; GetWindowTextW(w, t, 300); if (t.ToString() == "System Properties") return true; o = w; return false; }, IntPtr.Zero); return o; }
-  [DllImport("user32")] static extern bool EnumChildWindows(IntPtr w, Each f, IntPtr m); [DllImport("user32", CharSet = CharSet.Unicode)] static extern IntPtr SendMessageTimeoutW(IntPtr w, uint m, IntPtr a, StringBuilder b, uint how, uint ms, out IntPtr r);
-  /// What stands in the line with the folder, `Address: C:\\Users\\...`.
-  public static string Address() { var o = ""; EnumChildWindows(Asked(), (w, m) => { var t = new StringBuilder(600); GetClassNameW(w, t, 300); if (t.ToString() != "ToolbarWindow32") return true; IntPtr r; t.Clear(); SendMessageTimeoutW(w, 0xD, (IntPtr)600, t, 2, 1000, out r); if (t.ToString().Contains(":")) { o = t.ToString(); return false; } return true; }, IntPtr.Zero); return o; }
-  public static void Hide() { foreach (var k in new[] { "CASCADIA_HOSTING_WINDOW_CLASS", "ConsoleWindowClass" }) { var t = FindWindowW(k, null); if (t != IntPtr.Zero) ShowWindow(t, 6); } } }
-"@
-[Hands]::Sharp(); # The machines with Windows 11 open a terminal of their own about a minute after the start, and it takes the keys.
-function hands { $k = @($args | ForEach-Object { $_ }); try { [Hands]::Do($k) } catch { [D]::Hide(); [Hands]::Restore(); Start-Sleep 1; [Hands]::Do($k) } }; $A = [System.Windows.Automation.AutomationElement]; $any = [System.Windows.Automation.Condition]::TrueCondition
-$server = Start-Process python '.github\probe\files.py' -PassThru -WindowStyle Hidden; Start-Sleep 2; Get-Process WWAHost, CloudExperienceHost*, UserOOBEBroker -ErrorAction SilentlyContinue | Stop-Process -Force; [D]::Hide()
-"$((Get-CimInstance Win32_OperatingSystem).Caption)"; $folders = "$env:USERPROFILE\Downloads", [Environment]::GetFolderPath('MyPictures'), $env:USERPROFILE, 'C:\Hier speichern'; $folders | ForEach-Object { mkdir $_ -Force | Out-Null }; $home0 = @(Get-ChildItem $env:USERPROFILE -File | ForEach-Object { $_.Name })
-function ours { $A::RootElement.FindFirst('Children', (New-Object System.Windows.Automation.PropertyCondition $A::ClassNameProperty, 'Hemoglobin')) }
-function texts($like) { $w = ours; if (-not $w) { return 'no window' }; @($w.FindAll('Descendants', $any) | ForEach-Object { try { $_.Current.Name } catch { } } | Where-Object { $_ -match $like } | Select-Object -Unique) -join ' | ' }
-function press($name) { foreach ($i in 1..30) { $w = ours; if ($w) { foreach ($e in $w.FindAll('Descendants', (New-Object System.Windows.Automation.PropertyCondition $A::NameProperty, $name))) { try { $e.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); return } catch { } } }; Start-Sleep -Milliseconds 300 }; "    no '$name' to press" }
-function look { $h = [D]::Asked(); if ($h -eq [IntPtr]::Zero) { return 'NO QUESTION' }; $w = $A::FromHandle($h)
-  $all = @("'$($w.Current.Name)'"); foreach ($e in $w.FindAll('Descendants', (New-Object System.Windows.Automation.PropertyCondition $A::ControlTypeProperty, ([System.Windows.Automation.ControlType]::ComboBox)))) { $v = ''; try { $v = $e.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value } catch { }; if ($e.Current.Name -match 'name|type') { $all += "$($e.Current.Name)$(if ($v) { "=$v" })" } }
-  $f = @($w.FindAll('Descendants', (New-Object System.Windows.Automation.PropertyCondition $A::ControlTypeProperty, ([System.Windows.Automation.ControlType]::ToolBar))) | ForEach-Object { $_.Current.Name } | Where-Object { $_ -match '^Address' }); ($all + $f) -join ' | ' }
-function keys($k) { [System.Windows.Forms.SendKeys]::SendWait($k); Start-Sleep -Milliseconds 700 }
-# What each file is, by its first bytes, and whether Windows takes it for one from the web.
-function kind($f) { $b = [IO.File]::ReadAllBytes($f.FullName); $k = if ($b.Length -gt 24 -and $b[1] -eq 0x50 -and $b[2] -eq 0x4E) { "PNG $($b[16] * 16777216 + $b[17] * 65536 + $b[18] * 256 + $b[19])x$($b[20] * 16777216 + $b[21] * 65536 + $b[22] * 256 + $b[23])" } elseif ($b.Length -gt 4 -and $b[0] -eq 0x25 -and $b[1] -eq 0x50) { "PDF $([regex]::Matches([Text.Encoding]::GetEncoding(28591).GetString($b), '/Type\s*/Page[^s]').Count) sheets" } else { "$($b.Length) bytes of something" }; "$($f.Name) ($k$(if (Get-Item $f.FullName -Stream Zone.Identifier -ErrorAction SilentlyContinue) { ', from the web' }))" }
-function disk { foreach ($d in $folders) { $all = @(Get-ChildItem $d -File | Where-Object { $_.Name -ne 'desktop.ini' -and ($d -ne $env:USERPROFILE -or $home0 -notcontains $_.Name) } | Sort-Object LastWriteTime | ForEach-Object { kind $_ }); if ($all) { "    ${d}: $($all -join ', ')" } } }
-function clear_disk { foreach ($d in $folders) { Get-ChildItem $d -File | Where-Object { $_.Extension -match '\.(png|pdf|part)$' } | Remove-Item -Force } }
-$n = 0; function shot($what) { $script:n++; [Hands]::Shot("$PWD\out\$('{0:00}' -f $script:n)-$what.png") }
-function comes($what) { foreach ($i in 1..25) { Start-Sleep -Milliseconds 300; if ([D]::Asked() -ne [IntPtr]::Zero) { break } }; Start-Sleep 1; shot $what; "  $what`: $(look)" }
-function folder { if ([D]::Asked() -eq [IntPtr]::Zero) { return 'NO QUESTION' }; [D]::Address() }
-# Which folder Explorer shows, and what is chosen there.
-function explorer { foreach ($i in 1..20) { $all = @(try { (New-Object -ComObject Shell.Application).Windows() | ForEach-Object { "$($_.Document.Folder.Self.Path) with $(@($_.Document.SelectedItems() | ForEach-Object { $_.Name }) -join ', ') chosen" } } catch { }); if ($all) { return $all -join ' | ' }; Start-Sleep -Milliseconds 400 }; 'no window of Explorer' }
-function no_explorer { try { (New-Object -ComObject Shell.Application).Windows() | ForEach-Object { $_.Quit() } } catch { }; Start-Sleep -Milliseconds 700 }
-function begin($name, $page = '') { Get-Process msedge, wsl, StartMenuExperienceHost -ErrorAction SilentlyContinue | Stop-Process -Force; $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\s-$name"; $script:own = "$env:LOCALAPPDATA\Hemoglobin\Profiles\default"; mkdir $script:own -Force | Out-Null; if ($name -match 'ask') { [IO.File]::WriteAllText("$script:own\ask-save", "on`n") }; if ($page) { [IO.File]::WriteAllText("$script:own\saves-in", $page) }; Start-Process ".\p-next\hemo.exe" 'http://127.0.0.1:8765/'; $env:LOCALAPPDATA = $was; Start-Sleep 6; [Hands]::Restore(); Start-Sleep 1 }
-function stop { hands key ctrl+shift+q wait 2500; Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 }
-function kept { if (Test-Path "$script:own\saves-in") { "'$([IO.File]::ReadAllText("$script:own\saves-in"))'" } else { 'nothing' } }
-$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; mkdir p-next -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C p-next; "=== $(& p-next\hemo.exe --version)"; clear_disk; $root = if (Test-Path 'D:\') { 'D:\' } else { 'C:\' }; Remove-Item "$root*.png" -Force -ErrorAction SilentlyContinue
-'--- where the question begins'; begin 'ask'
-hands key ctrl+alt+s; comes 'the first one'; "    folder: $(folder)"; keys '^a'; keys 'C:\Hier speichern\eins'; keys '{ENTER}'; Start-Sleep 2; "    the profile has $(kept)"; disk
-hands key ctrl+alt+s; comes 'the next'; "    folder: $(folder)"; keys '^a'; keys 'zwei'; keys '{ENTER}'; Start-Sleep 2; disk
-hands key ctrl+alt+s; comes 'not wanted'; keys '{ESC}'; Start-Sleep 1; "    the profile has $(kept)"
-hands key ctrl+alt+s; comes 'into the root of a drive'; keys '^a'; keys "${root}drei"; keys '{ENTER}'; Start-Sleep 2; "    there: $(Test-Path "${root}drei.png"), the profile has $(kept)"
-hands key ctrl+alt+s; comes 'after the root of a drive'; "    folder: $(folder)"; keys '^a'; keys 'vier'; keys '{ENTER}'; Start-Sleep 2; "    vier.png in $root`: $(Test-Path "${root}vier.png")"; disk
-stop; begin 'ask'; hands key ctrl+alt+s; comes 'after a new start'; "    folder: $(folder)"; keys '^a'; mkdir 'C:\Hier speichern\weg' -Force | Out-Null; keys 'C:\Hier speichern\weg\acht'; keys '{ENTER}'; Start-Sleep 2; "    the profile has $(kept)"; Remove-Item 'C:\Hier speichern\weg' -Recurse -Force
-hands key ctrl+alt+s; comes 'once that folder is gone'; "    folder: $(folder)"; keys '{ESC}'; Start-Sleep 1; stop
-# A server that isn't there: how long does the question take, and does the page go on meanwhile?
-begin 'ask-far' '//10.255.255.1/share'; foreach ($which in 'the question', 'the next one, five seconds later,', 'the third, 40 seconds later,') { $c = [Diagnostics.Stopwatch]::StartNew(); hands key ctrl+alt+s; foreach ($i in 1..800) { if ([D]::Asked() -ne [IntPtr]::Zero) { break }; Start-Sleep -Milliseconds 50 }; "  the last folder was on a server that is not there: $which comes after $([Math]::Round($c.Elapsed.TotalSeconds, 1)) s"; Start-Sleep 1; shot "far"; "    folder: $(folder)"; keys '{ESC}'; Start-Sleep $(if ($which -match '^the q') { 4 } else { 40 }) }
-"    the notice after them: $(texts 'Saved |not saved')"; hands key ctrl+alt+s; Start-Sleep 2; keys '{ESC}'; $c = [Diagnostics.Stopwatch]::StartNew(); hands key ctrl+shift+q; foreach ($i in 1..600) { if (-not (Get-Process hemo -ErrorAction SilentlyContinue)) { break }; Start-Sleep -Milliseconds 50 }; "    quit while it still looks: gone after $([Math]::Round($c.Elapsed.TotalSeconds, 1)) s"; stop
-'--- the notice'; begin 'plain'; no_explorer
-hands key ctrl+alt+s wait 2500; shot 'notice-picture'; "  a picture: $(texts 'Saved |^Open$|^Show in folder$')"; $said = press 'Show in folder'; Start-Sleep 2; "    Show in folder:$said $(explorer)"; shot 'explorer'; no_explorer; [Hands]::Restore(); Start-Sleep 1
-hands key ctrl+alt+s wait 2500; $said = press 'Open'; Start-Sleep 2; "    Open:$said $([Hands]::Title())"; shot 'opened'; hands key ctrl+w wait 900
-hands key ctrl+p wait 3000; press 'Save as PDF'; Start-Sleep 2; shot 'notice-pdf'; "  a PDF: $(texts 'Saved |^Open$|^Show in folder$')"; $said = press 'Open'; Start-Sleep 2; "    Open:$said $([Hands]::Title())"; shot 'opened-pdf'; hands key ctrl+w wait 900
-hands key ctrl+l wait 300; hands text 'http://127.0.0.1:8765/named' key enter wait 3000; shot 'notice-zip'; "  a download: $(texts 'Saved |^Open$|^Show in folder$|Birnen')"; $said = press 'Show in folder'; Start-Sleep 2; "    Show in folder:$said $(explorer)"; no_explorer; [Hands]::Restore()
-"  tabs at the end, in front: $([Hands]::Title())"; stop; Stop-Process $server -Force; exit 0
+# DOES A MOUSE THAT RESTS "MOVE" when another window comes, goes or slides above it, as the blue frame of Narrator does at each key? What a page hears of that (mousemove at the same place, mouseleave), and whether the arrows still go through the menu of the right button while the mouse rests over it. old/, next/, Edge and Chrome; at the end with the real Narrator.
+$ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null; $ProgressPreference = 'SilentlyContinue'; Add-Type -AssemblyName System.Drawing, System.Windows.Forms, UIAutomationClient, UIAutomationTypes; Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms; [Hands]::Sharp()
+Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing 'using System; using System.Drawing; using System.Runtime.InteropServices; using System.Text; using System.Windows.Forms;
+public class Veil : Form { static int more; protected override CreateParams CreateParams { get { var p = base.CreateParams; p.ExStyle |= 0x80000 | 8 | 0x8000000 | 0x80 | more; return p; } } protected override bool ShowWithoutActivation { get { return true; } }
+  public Veil() { FormBorderStyle = FormBorderStyle.None; BackColor = Color.Blue; Opacity = 0.4; ShowInTaskbar = false; StartPosition = FormStartPosition.Manual; TopMost = true; }
+  [DllImport("user32")] static extern void mouse_event(uint f, int x, int y, int d, UIntPtr e); [DllImport("user32")] static extern IntPtr GetForegroundWindow(); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr w, StringBuilder t, int n);
+  public static string Title() { var t = new StringBuilder(400); GetWindowTextW(GetForegroundWindow(), t, 400); return t.ToString(); }
+  public static void Hit() { mouse_event(2, 0, 0, 0, UIntPtr.Zero); Rest(40); mouse_event(4, 0, 0, 0, UIntPtr.Zero); }
+  public static void Wheel(int by) { mouse_event(0x800, 0, 0, by, UIntPtr.Zero); }
+  public static void Rest(int ms) { var until = DateTime.Now.AddMilliseconds(ms); do { Application.DoEvents(); System.Threading.Thread.Sleep(5); } while (DateTime.Now < until); }
+  public static void To(int x, int y) { var b = Screen.PrimaryScreen.Bounds; mouse_event(0x8001, (int)((x * 65536L + b.Width - 1) / b.Width), (int)((y * 65536L + b.Height - 1) / b.Height), 0, UIntPtr.Zero); Rest(60); }
+  static Veil one;
+  static Veil New(bool through) { more = through ? 0x20 : 0; return new Veil(); }
+  // It comes and goes so many times.
+  public static void Flicker(int x, int y, int w, int h, int times, bool through) { for (int i = 0; i < times; i++) { using (var v = New(through)) { v.Bounds = new Rectangle(x, y, w, h); v.Show(); v.Bounds = new Rectangle(x, y, w, h); Rest(100); } Rest(100); } }
+  // One frame that goes from place to place, as that of a reader. Without a width it goes away.
+  public static void Slide(int x, int y, int w, int h) { if (w == 0) { if (one != null) one.Dispose(); one = null; return; } if (one == null) { one = New(true); one.Show(); } one.Bounds = new Rectangle(x, y, w, h); Rest(100); } }'
+$server = Start-Process python '.github\probe\still.py' -PassThru -WindowStyle Hidden; $at = 'http://127.0.0.1:8765/still.html'; foreach ($i in 1..60) { & "$env:SystemRoot\System32\curl.exe" -s -o NUL $at; if ($LASTEXITCODE -eq 0) { break }; Start-Sleep -Milliseconds 500 }
+"$((Get-CimInstance Win32_OperatingSystem).Caption)"; $asks = @(Get-Process WWAHost, CloudExperienceHost*, UserOOBEBroker -ErrorAction SilentlyContinue); if ($asks) { $asks | Stop-Process -Force; Start-Sleep 4; [System.Windows.Forms.SendKeys]::SendWait('{ESC}'); Start-Sleep 1 }
+function focus { try { $e = [System.Windows.Automation.AutomationElement]::FocusedElement; "$($e.Current.Name)" } catch { '?' } }
+function counts { if ([Veil]::Title() -match 'moves (\d+) same (\d+) left (\d+)') { [int]$Matches[1], [int]$Matches[2], [int]$Matches[3] } else { 0, 0, 0 } }
+function heard($what, $do) { $a = counts; & $do; [Veil]::Rest(300); $b = counts; "  $what`: $($b[0] - $a[0]) moves, $($b[1] - $a[1]) of them at the same place, left $($b[2] - $a[2]) times" }
+function keys($k) { [Hands]::Do(@('key', $k)); [Veil]::Rest(250) }
+# The menu of the right button by the keyboard, with the mouse over where it comes.
+function menu($what, $veil) { [Veil]::To($x0 + 560, $y0 + 330); keys 'f5'; [Veil]::Rest(1500); keys 'tab'; [Veil]::To($x0 + 130, $y0 + 150); keys 'shift+f10'; [Veil]::Rest(400); $all = @(); foreach ($i in 1..5) { if ($veil) { [Veil]::Slide($x0 + 20, $y0 + 60 + 25 * $i, 200, 28) }; keys 'down'; if ($veil) { [Veil]::Slide($x0 + 20, $y0 + 62 + 25 * $i, 200, 28) }; [Veil]::Rest(250); $all += "$(focus)" }; [Hands]::Shot("$PWD\out\$who-$what.png"); if ($veil) { [Veil]::Slide(0, 0, 0, 0) }; keys 'escape'; keys 'escape'; "  $what, five times Down: $($all -join ' | ')" }
+function start_it($who) {
+  if ($who -in 'edge', 'chrome') { $exe = if ($who -eq 'edge') { "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe" } else { 'C:\Program Files\Google\Chrome\Application\chrome.exe' }; Start-Process $exe "--user-data-dir=$PWD\d-$who-$(Get-Random)", '--no-first-run', '--no-default-browser-check', '--window-position=20,20', '--window-size=980,640', $at; Start-Sleep 9; $w = Get-Process msedge, chrome -ErrorAction SilentlyContinue | Where-Object MainWindowTitle | Select-Object -First 1; if ($w) { $null = (New-Object -ComObject WScript.Shell).AppActivate($w.Id) }; "=== $who" }
+  else { $zip = Get-ChildItem $who -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if (-not $zip) { $script:none = $true; return }; mkdir "p-$who" -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C "p-$who"; "=== ${who}: $(& "p-$who\hemo.exe" --version)"; $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$PWD\d-$who-$(Get-Random)"; mkdir $env:LOCALAPPDATA -Force | Out-Null; Start-Process "p-$who\hemo.exe" $at; $env:LOCALAPPDATA = $was; Start-Sleep 6; [Hands]::Restore(); Start-Sleep 1 }
+  [Veil]::To(500, 400); [Veil]::To(505, 405); [Veil]::Rest(300); if ([Veil]::Title() -match 'off (-?\d+),(-?\d+)') { $script:x0 = [int]$Matches[1]; $script:y0 = [int]$Matches[2] } else { "  nothing heard of the mouse: $([Veil]::Title())"; $script:x0 = 60; $script:y0 = 160 } }
+# ONLY=rows: the other side of it: is the row under a mouse that rests lit after the wheel, after a change of the page, when the window comes back to the front, and so on?
+function row($what) { foreach ($i in 1..12) { [Veil]::Rest(150); $t = [Veil]::Title(); if ($t -match 'lit (\S+) under (\S+) moves (\d+) overs (\d+)') { $lit, $under, $moves = $Matches[1], $Matches[2], $Matches[3]; if ($lit -eq $under -and $i -gt 5) { break } } else { $lit = $under = $moves = '?' } }; "  $what`: $(if ($lit -eq $under -and $lit -notin 'none', '?') { "row $lit is lit" } else { "NOT RIGHT: lit $lit, under the mouse $under ($t)" }), $moves moves" }
+function front { $n = if ($who -in 'edge', 'chrome') { 'msedge', 'chrome' } else { 'hemo' }; $w = Get-Process $n -ErrorAction SilentlyContinue | Where-Object MainWindowTitle | Select-Object -First 1; if ($w) { $null = (New-Object -ComObject WScript.Shell).AppActivate($w.Id) } else { [Hands]::Restore() } }
+function stopped { Get-Process hemo, msedge, chrome -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep 2 }
+# ONLY=links: a click leads to a page that has a link at the same place: is that lit while the mouse rests, and how soon? Also after F5 and Alt+Left.
+if ($env:ONLY -eq 'links') {
+  $at = 'http://127.0.0.1:8765/link.html'
+  foreach ($who in 'old', 'next', 'edge', 'chrome') {
+    $none = $false; start_it $who; if ($none) { continue }; [Veil]::To($x0 + 300, $y0 + 210); [Veil]::Rest(700); "  at first: $([Veil]::Title())"
+    foreach ($i in 1..5) { [Veil]::Hit(); [Veil]::Rest(2000); "  after click $i`: $([Veil]::Title())" }
+    keys 'f5'; [Veil]::Rest(2000); "  after F5: $([Veil]::Title())"; keys 'alt+left'; [Veil]::Rest(2000); "  after Alt+Left: $([Veil]::Title())"; keys 'ctrl+t'; [Veil]::Rest(1200); keys 'ctrl+w'; [Veil]::Rest(1500); "  a new tab, and that closed: $([Veil]::Title())"
+    [Hands]::Shot("$PWD\out\$who-links.png"); stopped }
+  Stop-Process $server -Force -ErrorAction SilentlyContinue; exit 0 }
+if ($env:ONLY -eq 'rows') {
+  $at = 'http://127.0.0.1:8765/rows.html'
+  foreach ($who in 'old', 'next', 'edge') {
+    $none = $false; start_it $who; if ($none) { continue }; [Veil]::To($x0 + 300, $y0 + 210); [Veil]::Rest(500); row 'the mouse came and rests'
+    foreach ($i in 1..3) { [Veil]::Wheel(-120); [Veil]::Rest(120) }; [Veil]::Rest(900); row 'three notches of the wheel'
+    [Veil]::Wheel(120); [Veil]::Rest(900); row 'one back'
+    keys 'a'; row 'the page puts 100 pixels above'
+    keys 'b'; row 'and takes them away'
+    keys 'pagedown'; [Veil]::Rest(700); row 'Page Down'
+    $note = Start-Process notepad -PassThru; Start-Sleep 2; [System.Windows.Forms.SendKeys]::SendWait('% x'); [Veil]::Rest(900); front; [Veil]::Rest(700); row 'another window lay over it, and it comes to the front'
+    keys 'alt+tab'; [Veil]::Rest(900); keys 'alt+tab'; [Veil]::Rest(700); row 'Alt+Tab away and back'
+    keys 'win+d'; [Veil]::Rest(900); keys 'win+d'; [Veil]::Rest(900); front; [Veil]::Rest(500); row 'the desktop showed, and it comes back'; Stop-Process $note -Force -ErrorAction SilentlyContinue; [Veil]::Rest(400); front
+    keys 'f5'; [Veil]::Rest(1500); row 'loaded again'
+    keys 'ctrl+t'; [Veil]::Rest(900); keys 'ctrl+w'; [Veil]::Rest(900); row 'a new tab, and that closed'
+    keys 'shift+f10'; [Veil]::Rest(500); keys 'escape'; [Veil]::Rest(500); row 'a menu, and Escape'
+    [Veil]::Flicker($x0 + 240, $y0 + 170, 200, 100, 3, $false); row 'a window that takes the mouse came and went three times'
+    [Veil]::Slide($x0 + 240, $y0 + 170, 200, 100); [Veil]::Slide(0, 0, 0, 0); row 'a frame came and went'
+    [Hands]::Shot("$PWD\out\$who-rows.png"); stopped }
+  Stop-Process $server -Force -ErrorAction SilentlyContinue; exit 0 }
+foreach ($who in 'old', 'next', 'edge', 'chrome') {
+  $none = $false; start_it $who; if ($none) { continue }; $x = $x0 + 400; $y = $y0 + 250; [Veil]::To($x, $y); [Veil]::Rest(700)
+  heard 'nothing happens for two seconds' { [Veil]::Rest(2000) }
+  heard 'a frame that clicks go through comes and goes above it, 10 times' { [Veil]::Flicker($x - 60, $y - 40, 200, 100, 10, $true) }
+  heard 'the same beside it, 10 times' { [Veil]::Flicker($x + 100, $y - 40, 100, 100, 10, $true) }
+  heard 'such a frame slides 20 times' { foreach ($i in 1..20) { [Veil]::Slide($x - 150 + 10 * $i, $y - 20, 100, 40) }; [Veil]::Slide(0, 0, 0, 0) }
+  heard 'a window that takes the mouse comes and goes above it, 10 times' { [Veil]::Flicker($x - 60, $y - 40, 200, 100, 10, $false) }
+  heard 'Tab, 6 times' { foreach ($i in 1..6) { keys 'tab' } }
+  menu 'menu' $false; menu 'menu under a frame' $true; stopped }
+# The real one. The first time it has a window of its own to show, somewhere in between.
+Start-Process narrator; [Veil]::Rest(25000); [System.Windows.Forms.SendKeys]::SendWait('{ENTER}'); [Veil]::Rest(1000); Get-Process Narrator, *narrator* -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1
+foreach ($who in 'old', 'next', 'edge') {
+  $none = $false; start_it $who; if ($none) { continue }; Start-Process narrator; [Veil]::Rest(9000); Get-Process *narratorhome* -ErrorAction SilentlyContinue | Stop-Process; if ($who -ne 'edge') { [Hands]::Restore() } else { $w = Get-Process msedge -ErrorAction SilentlyContinue | Where-Object MainWindowTitle | Select-Object -First 1; if ($w) { $null = (New-Object -ComObject WScript.Shell).AppActivate($w.Id) } }; [Veil]::Rest(1500); '  with Narrator:'
+  [Veil]::To($x0 + 400, $y0 + 250); [Veil]::Rest(700); heard 'nothing happens for two seconds' { [Veil]::Rest(2000) }; heard 'Tab, 6 times' { foreach ($i in 1..6) { keys 'tab'; [Veil]::Rest(400) } }; menu 'menu with Narrator' $false
+  Get-Process Narrator, *narrator* -ErrorAction SilentlyContinue | Stop-Process -Force; stopped }
+Stop-Process $server -Force -ErrorAction SilentlyContinue; exit 0

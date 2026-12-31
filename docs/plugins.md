@@ -149,5 +149,5 @@ And a page:
 ## While you write
 
 - `hemo --plugin DIR` starts Hemoglobin with it, and [`plugin/examples`](../plugin/examples) has five to learn from, and to copy.
-- What goes wrong in `main.js` stands in Settings, below the plugin's name, but not "The page is gone": that comes when somebody leaves a page while you ask something of it.
+- What goes wrong in `main.js` stands in Settings, below the plugin's name.
 - **A folder without `"api": 1` is one of your own** and may do everything that you may, with `hemo.run` for every command of the browser. It can't be added from an address.

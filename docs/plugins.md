@@ -91,7 +91,7 @@ Whoever only knows its name writes `you/shout`, or that address, in Settings, "P
 
     hemo plugin add you/shout
 
-To see the question before anybody else does, run `python3 -m http.server --bind 127.0.0.1` in the folder `shout` and open `http://localhost:8000/plugin.json`.
+To see the question before anybody else does, run `python3 -m http.server --bind 127.0.0.1` in the folder `shout` and open `http://localhost:8000/plugin.json`. On macOS 26 the system first asks whether Python may find devices on local networks: the page comes once you have answered, and either answer will do.
 
 Whoever adds it gets a copy of the files as they are at that moment. Change them, and nothing changes for anybody at first: once a day the browser looks for newer files, and offers "Update…" in Settings, "Plugins", behind "Change", which shows what is new. Whoever doesn't want to wait opens the address of `plugin.json` again. "Turn off" and "Remove" are behind "Change", too.
 

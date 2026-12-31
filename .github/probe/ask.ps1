@@ -1,5 +1,5 @@
 # ISSUE 61: THE FIRST GO TO A WEBSITE LEAVES THE PAGE EMPTY NOW AND THEN, the second one works. An empty tab, a pause, then a website by its address or by a click on its bookmark, over and over for MINUTES in one window that stays open, on a screen of 2560x1440 at 240 Hz that pretends. By the screen itself: after how long is something new there that has more than a few colours, and does it come at all within 12 s? If not: a picture, the same address once more, and how long that takes.
-$env:ONLY = 'next 26'
+$env:ONLY = 'Chrome 26'
 # ONLY='next 22 plain': who (next, a public version as 0.7.0, or Chrome), minutes, and plain for the machine's own screen.
 $ErrorActionPreference = 'Continue'; $ProgressPreference = 'SilentlyContinue'; $who, $minutes, $plain = $env:ONLY -split ' '; if (-not $who) { $who = 'next' }; if (-not $minutes) { $minutes = 22 }
 $env:ONLY = 'x 2560x1440@240'; $s = Get-Content .github\probe\roll.ps1 -Raw; Invoke-Expression $s.Substring(0, $s.IndexOf('foreach ($size in $sizes) {')); Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes; $UI = [System.Windows.Automation.AutomationElement]

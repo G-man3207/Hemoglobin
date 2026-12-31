@@ -33,8 +33,10 @@ def wheel(by): g.u.mouse_event(0x800, 0, 0, by, 0)
 def go():
     """One way that somebody goes."""
     said = []; g.u.SetCursorPos(int(X + dice.uniform(0.15, 0.85) * WIDTH), int(Y + TOP + dice.uniform(0.15, 0.9) * (END - TOP))); g.u.mouse_event(1, 0, 0, 0, 0); nap(dice.choice([0.05, 0.4, 1.2]))
-    for _ in range(dice.randint(1, 4)):
-        what = dice.choice(['wheel', 'wheel', 'wheel', 'pad', 'key', 'hang']); down = dice.random() < 0.7
+    # On a page of our own a script takes all of the time exactly while the wheel turns, each time.
+    fixed = [('hang', 0), ('wheel', 0), ('wheel', 0)] if url.startswith('file:') else []
+    for step in fixed or range(dice.randint(1, 4)):
+        what = step[0] if fixed else dice.choice(['wheel', 'wheel', 'wheel', 'pad', 'key', 'hang']); down = dice.random() < 0.7
         if what == 'wheel':
             n, every = dice.randint(1, 14), dice.choice([15, 30, 60, 110]); said.append(f'{n if down else -n}x{every}')
             for _ in range(n): wheel(-120 if down else 120); nap(every / 1000)
@@ -42,8 +44,11 @@ def go():
             n = dice.randint(10, 60); by = dice.randint(3, 40) * (-1 if down else 1); said.append(f'pad{n}x{by}')
             for _ in range(n): wheel(by); nap(0.008)
         elif what == 'key': k = dice.choice(['pgdn', 'pgdn', 'pgup', 'end', 'home', 'down', 'space']); said.append(k); g.key(k)
-        else: ms = dice.choice([200, 500, 900]); said.append(f'hang{ms}'); hemo('eval', f'void setTimeout(() => {{ const t = Date.now(); while (Date.now() - t < {ms}); }}, {dice.randint(1, 400)})')
-        nap(dice.choice([0, 0.05, 0.3]))
+        else:
+            ms, late = dice.choice([200, 500, 900]), dice.randint(1, 400)
+            if fixed: ms, late = 900, 60
+            said.append(f'hang{ms}'); hemo('eval', f'void setTimeout(() => {{ const t = Date.now(); while (Date.now() - t < {ms}); }}, {late})')
+        nap(0.03 if fixed else dice.choice([0, 0.05, 0.3]))
     return ' '.join(said)
 until = time.time() + float(os.environ.get('MINUTES', '20')) * 60
 for url in URLS:

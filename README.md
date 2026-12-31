@@ -123,7 +123,7 @@ Two, three or four pages can stand side by side in one window. Drag a tab to the
 
 Your spaces, favourites, pinned tabs and folders from Arc can come along. An empty tab can offer that where Arc has them, and so does "Import" in the list of bookmarks. On another computer choose "Import", then "From a file" if asked, and give it `StorableSidebar.json` from `~/Library/Application Support/Arc` on your Mac. A new space from a separate profile keeps its sign-ins to itself here, too, but you sign in anew.
 
-`Ctrl+Shift+B` shows a bar of bookmarks below the address, as long as your tabs are above the page, and hides it again. Drag the button in front of an address there, or a link from a page. Folders open as menus, what doesn't fit is behind the `»` at the end, and the right button opens in a new tab, renames, deletes and makes folders. With "Import" in the list of bookmarks the bar of your other browser comes along, with its folders. It is the folder "Bookmark bar" of your bookmarks.
+`Ctrl+Shift+B` shows a bar of bookmarks below the address, as long as your tabs are above the page, and hides it again. Drag the button in front of an address there, or a link from a page. Folders open as menus, what doesn't fit is behind the `»` at the end, and the right button opens in a new tab, renames, deletes and makes folders. With "Import" in the list of bookmarks the bar of your other browser comes along, with its folders. It is the folder "Bookmark bar" of your bookmarks. What wasn't on that bar comes with its folders into "Other bookmarks" at the end of ours.
 
 The star or `Ctrl+D` bookmarks the page at once. Press it again to change the name, choose a folder or remove the bookmark. `Escape` leaves it as it was.
 

@@ -1,17 +1,20 @@
-# HOW LATE A SHORT TIMER OF A PAGE COMES AFTER A MOMENT OF REST (issue 41, 30 December 2026): 1, 5 and 16 ms after 100 ms of nothing, 120 times each, for versions as they were published, the build in next/ and Edge.
-$env:ONLY = '0.7.5,next,next-arm,Edge 2'
-# ONLY='0.6.7,0.7.3,0.7.4,0.7.4-arm,next,Edge 2' ON=windows-11-arm: "-arm" is the one made for that processor; the number says how many rounds; 'film41' after it: how even a film of 60 pictures a second goes. Windows Server doesn't show what Windows 11 does: see probe-ticks41.
-$names, $rounds, $which = $env:ONLY -split ' '; if (-not $which) { $which = 'waits41' }; $names = $names -split ','; $rounds = if ($rounds) { [int]$rounds } else { 1 }; $ProgressPreference = 'SilentlyContinue'
-Add-Type -AssemblyName System.Windows.Forms; $asks = @(Get-Process WWAHost, CloudExperienceHost*, UserOOBEBroker -ErrorAction SilentlyContinue); if ($asks) { $asks | Stop-Process -Force; Start-Sleep 4; [System.Windows.Forms.SendKeys]::SendWait('{ESC}'); Start-Sleep 1 }
-mkdir out -Force | Out-Null; $log = "$PWD\out\waits41.txt"; '' | Set-Content $log; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2
-foreach ($x in $names) { mkdir "p-$x" -Force | Out-Null; if ($x -match '^\d') { $cpu = if ($x -match '-arm$') { 'aarch64' } else { 'x86_64' }; Invoke-WebRequest "https://github.com/G-man3207/Hemoglobin/releases/download/v$($x -replace '-arm')/hemoglobin-windows-$cpu.zip" -OutFile "p-$x.zip" -UseBasicParsing; & "$env:SystemRoot\System32\tar.exe" -xf "p-$x.zip" -C "p-$x" }
-  elseif ($x -match '^next') { $cpu = if ($x -match '-arm$') { 'aarch64' } else { 'x86_64' }; $zip = Get-ChildItem next -Recurse -Filter "hemoglobin-windows-$cpu.zip" | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C "p-$x" } }
-"$((Get-CimInstance Win32_OperatingSystem).Caption), $((Get-CimInstance Win32_Processor | Select-Object -First 1).Name)"
-foreach ($k in 1..$rounds) { "=== round $k"; $order = if ($k % 2) { $names } else { $names[($names.Count - 1)..0] }
-  foreach ($x in $order) { $from = @(Get-Content $log).Count; $page = "http://127.0.0.1:8765/$which.html"
-    if ($x -eq 'Edge') { Start-Process 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' "--user-data-dir=$env:TEMP\w41-edge", '--no-first-run', '--no-default-browser-check', $page }
-    else { $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\w41-$(Get-Random)"; mkdir $env:LOCALAPPDATA | Out-Null; Start-Process ".\p-$x\hemo.exe" $page; $env:LOCALAPPDATA = $was }
-    foreach ($i in 1..180) { if (@(Get-Content $log | Select-Object -Skip $from | Where-Object { $_ -match '"late"' })) { break }; Start-Sleep -Milliseconds 500 }
-    $o = Get-Content $log | Select-Object -Skip $from | Where-Object { $_ -match '^\{.*"late"' } | Select-Object -Last 1; "  $($x.PadRight(10)) $(if ($o) { ($o | ConvertFrom-Json).late } else { 'said nothing' })"
-    Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 } }
+# How long after a key, a click or a turn of the wheel does one see what came of it? The old build (old/), the new one (next/) and Edge, on screens that pretend (Windows 2022), quiet and while another program spins on twice as many threads as there are processors. ONLY='x 1920x1080@60,1920x1080@144'. 'x 1920x1080@280 justtab': Ctrl+Tab between two plain pages.
+$env:ONLY = 'x 1920x1080@280,1920x1080@60'
+$s = Get-Content .github\probe\roll.ps1 -Raw; $rates = (($env:ONLY -split ' ')[1] -split ',' | ForEach-Object { "<g_refresh_rate>$(($_ -split '@')[1])</g_refresh_rate>" } | Sort-Object -Unique) -join ''; $s = $s.Replace('Set-Content C:\Virtual', '$xml = $xml.Replace("</global>", "$rates</global>"); Set-Content C:\Virtual'); Invoke-Expression $s.Substring(0, $s.IndexOf('foreach ($size in $sizes) {'))
+$vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+cmd /c "`"$vs\VC\Auxiliary\Build\$(if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'vcvarsarm64' } else { 'vcvars64' }).bat`" >nul && cl /nologo /O2 .\.github\probe\felt.c /Fefelt.exe" | Select-String 'error|warning'
+Add-Type -OutputType ConsoleApplication -OutputAssembly "$PWD\spin.exe" 'using System.Threading; public static class P { static double x; public static void Main(string[] a) { for (int i = 0; i < int.Parse(a[0]); i++) new Thread(() => { double y = 1; while (true) { for (int k = 0; k < 1000000; k++) y = y * 1.0000001 + 0.5; x = y; } }).Start(); } }'
+$log = "$PWD\out\felt.txt"; '' | Set-Content $log; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2; (Get-Process -Id $PID).PriorityClass = 'High'
+$whats = @(@('key', 40, 100, 160), @('click', 40, 700, 160), @('wheel', 20, 500, 600)); if ($env:ONLY -match 'justwheel') { $whats = @(, @('wheel', 60, 500, 600)) } elseif ($env:ONLY -match 'justtab') { $whats = @(, @('tab', 30, 500, 600)) }
+foreach ($size in $sizes) {
+  $part, $rate = $size -split '@'; $wide, $high = $part -split 'x' | ForEach-Object { [int]$_ }; if ($rate -and -not $has_one) { $has_one = $true; pretended }; "=== $size`: $(suit $wide $high $rate), now $([Roll]::Devices())"; Start-Sleep 3
+  foreach ($x in $(if ($env:ONLY -match 'justwheel') { 'one', 'two', 'two', 'one' } else { 'one', 'two', 'Edge' })) { $page = if ($env:ONLY -match 'justtab') { 'http://127.0.0.1:8765/felt.html?tab=a', 'http://127.0.0.1:8765/felt.html?tab=b' } else { 'http://127.0.0.1:8765/felt.html' }
+    if ($x -eq 'Edge') { Start-Process 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' (@("--user-data-dir=$env:TEMP\felt-edge", '--no-first-run', '--no-default-browser-check', '--start-maximized') + $page); Start-Sleep 9; $w = [Roll]::Find('Chrome_WidgetWin_1') }
+    else { if (-not (Test-Path ".\$x\hemo.exe")) { continue }; $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\felt-$(Get-Random)"; mkdir $env:LOCALAPPDATA | Out-Null; Start-Process ".\$x\hemo.exe" $page; $env:LOCALAPPDATA = $was; Start-Sleep 6; [Hands]::Restore(); $w = [Roll]::Find('Hemoglobin') }
+    $null = [Roll]::ShowWindow($w, 3); Start-Sleep 2; [Hands]::Shot("$PWD\out\$x-$($size -replace '\W', '-').png")
+    foreach ($load in $(if ($env:ONLY -match 'justwheel|justtab') { , 0 } else { 0, 2 })) { $spin = if ($load) { Start-Process .\spin.exe "$($load * [Environment]::ProcessorCount)" -PassThru -WindowStyle Hidden }; Start-Sleep 1
+      foreach ($what in $whats) { "$x, $(if ($load) { 'full load' } else { 'quiet' }), $(& .\felt.exe @what)" }
+      if ($spin) { Stop-Process $spin -Force } }
+    [Hands]::Shot("$PWD\out\$x-$($size -replace '\W', '-')-end.png"); Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 }
+}
 Stop-Process $server -Force; exit 0

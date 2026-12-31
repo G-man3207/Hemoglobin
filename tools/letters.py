@@ -5,11 +5,15 @@ letters.py gtk [dark]    the lines of letters.html as GTK 4 draws them, in a win
 letters.py qt [dark]     as Qt 6 does
 letters.py NATIVE.png OURS.png [SCALE]    two pictures of these windows at the same place of the screen, ours with its bar, line by line
 
-Ubuntu 26.04 with "Subpixel" and Plasma 6.7, 31 December 2026: ink of ours for 100 of theirs, and how sharp both are from left to right.
+Ubuntu 26.04 with "Subpixel", Plasma 6.7 and macOS 26, 31 December 2026: ink of ours for 100 of theirs, and how sharp both are from left to right.
                           with the letters of pages            with its own
-GNOME 50.1, light, 1      104.7, 0.83 for 1.00                 99.0, 1.00 for 1.00
-GNOME 50.1, dark, 1       114.3, 0.79 for 1.00
-Plasma 6.7, dark, 1       106.1, 0.88 for 0.93
+GNOME 50.1, light, 1      104.7, 0.83 for 1.00                 100.4, 1.00 for 1.00
+GNOME 50.1, dark, 1       114.3, 0.79 for 1.00                 100.4, 1.00 for 1.00
+Plasma 6.7, light, 1      99.1, 0.93 for 0.93                  100.3, 0.93 for 0.93
+Plasma 6.7, dark, 1       106.1, 0.88 for 0.93                 100.3, 0.93 for 0.93
+macOS 26, light and dark  98.3 and 100.3, the same             the same letters
+Windows 11, light, 1      in Segoe UI, with colour             101.5, 0.97 for 0.99 ("Home" in Settings of both)
+Lines are as wide as theirs to 2 px, but Qt writes in whole pixels: 11 points are 15 px, and the 10 of Plasma 13. In GTK 4 11 points are 14.67 px.
 """
 import re, sys
 PAGE = open(__file__.replace('.py', '.html')).read()

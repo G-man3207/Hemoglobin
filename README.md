@@ -8,7 +8,7 @@ You are on a page, and something about it is wrong. Tell Claude Code or Codex to
 
 Without a window the same program works for agents and scripts alone. It tests web apps, runs Playwright and Puppeteer suites, and reads websites. Pages come as short text, and each click or edit says what it changed.
 
-Nothing in it comes from another browser. The HTML and CSS engines, layout, fonts, painting, JavaScript, WebAssembly, the software video decoders, the network code and the window are our own, in one program. On Linux for x86-64 it takes 41 MB and links only to glibc.
+Nothing in it comes from another browser. The HTML and CSS engines, layout, fonts, painting, JavaScript, WebAssembly, the software video decoders, the network code and the window are our own, in one program. On Linux for x86-64 it takes 42 MB and links only to glibc.
 
 **It is young.** Many sites work, some don't, and nobody has audited its security. Don't do your banking in it yet.
 
@@ -68,14 +68,14 @@ Say "Fill in that form behind my window, and show it to me when I have to sign."
 
 | | Hemoglobin | Chrome 158 |
 |---|---:|---:|
-| The program on the disk | 41 MB | 481 MB |
-| Start, read a page, end | 81 ms | 334 ms |
-| Memory with one page open | 44 MiB | 347 MiB |
-| Read a website of 597 pages in 4 tabs | 8.7 s | 25.5 s |
-| Most memory for that | 580 MiB | 1,849 MiB |
-| Speedometer 3.1, more is better | 21.1 | 28.3 |
+| The program on the disk | 42 MB | 481 MB |
+| Start, read a page, end | 72 ms | 313 ms |
+| Memory with one page open | 43 MiB | 348 MiB |
+| Read a website of 597 pages in 4 tabs | 8.3 s | 22.5 s |
+| Most memory for that | 566 MiB | 1,690 MiB |
+| Speedometer 3.1, more is better | 22.6 | 30.9 |
 
-On 31 December 2026 Hemoglobin 0.8.0 and Chrome ran without a window, driven by Puppeteer, one after the other on the same machine of GitHub, with an AMD EPYC 9V45. Each number is the middle of three runs. Those machines differ, so compare the columns and not one version with another. `bench/browsers.mjs` does the same on yours. Chrome is ahead where scripts compute for long, since we have no JIT. On all 597 pages of the Python documentation the titles, numbers of links and lengths of the texts agreed.
+On 31 December 2026 Hemoglobin 0.8.1 and Chrome ran without a window, driven by Puppeteer, one after the other on the same machine of GitHub, with an AMD EPYC 9V45. Each number is the middle of three runs. Those machines differ, so compare the columns and not one version with another. `bench/browsers.mjs` does the same on yours. Chrome is ahead where scripts compute for long, since we have no JIT. On all 597 pages of the Python documentation the titles, numbers of links and lengths of the texts agreed.
 
 | For agents | `hemo mcp` | Playwright MCP |
 |---|---:|---:|
@@ -212,7 +212,7 @@ Commands answer with what an agent, or a person at a terminal, wants to know nex
 
 A plugin with a panel gets a button beside the menu, or at the side if your tabs are there. If there isn't room, look in the menu itself. When you open the panel, the plugin learns the address of the website in front of you. `Escape` closes it.
 
-Right-click a button and choose "Hide the button". You can still type the plugin's name in the address bar and choose, for example, "Open Notes". To bring the button back, go to Settings, Plugins, "Change" and tick "Button in the window".
+Right-click a button and choose "Hide the button". "Open Notes", for example, is then in the menu, and in the address bar when you type the plugin's name. To bring the button back, go to Settings, Plugins, "Change" and tick "Button in the window".
 
 <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/link-keys-dark.webp">
@@ -266,11 +266,11 @@ The last line prints `Hello` and exits. Run `./hemo` by itself for a window. On 
 
 `tools/pack.py` makes what others download. That also runs on older systems, and it is quicker: it brings its built-in scripts compiled, which each page of the build above does for itself, and it was built with a profile of what runs most. GitHub does that for tags matching `v*`, and `gh attestation verify FILE -R G-man3207/Hemoglobin` shows that a file comes from there. `AGENTS.md` has the map of the code and the rules for changing it.
 
-A release for Linux can be built again, to the byte, so you can check that ours came from this source. In a container (`docker run -it -e HOME=/home/runner ubuntu:24.04`) with Blood and Ubuntu's `curl git python3 clang-20 lld-20 libgcc-14-dev squashfs-tools`, these lines build version 0.8.0 and compare it with the list that we published:
+A release for Linux can be built again, to the byte, so you can check that ours came from this source. In a container (`docker run -it -e HOME=/home/runner ubuntu:24.04`) with Blood and Ubuntu's `curl git python3 clang-20 lld-20 libgcc-14-dev squashfs-tools`, these lines build version 0.8.1 and compare it with the list that we published:
 
-    git clone -b v0.8.0 https://github.com/G-man3207/Hemoglobin && cd Hemoglobin && blood pkg fetch
+    git clone -b v0.8.1 https://github.com/G-man3207/Hemoglobin && cd Hemoglobin && blood pkg fetch
     PATH=/usr/lib/llvm-20/bin:$PATH tools/pack.py out && cd out
-    curl -fsSL https://github.com/G-man3207/Hemoglobin/releases/download/v0.8.0/SHA256SUMS | sha256sum -c --ignore-missing
+    curl -fsSL https://github.com/G-man3207/Hemoglobin/releases/download/v0.8.1/SHA256SUMS | sha256sum -c --ignore-missing
 
 They end with `OK` for the archive and the AppImage of your processor. The packages have to be those of the day of the release: once Ubuntu has newer ones, take an older image and `apt-get --snapshot`.
 

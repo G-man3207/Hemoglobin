@@ -1,7 +1,15 @@
-# serve.py LOG: the page beside this file, and all that it says goes into LOG.
-import http.server, os, sys, urllib.parse
-D = os.path.dirname(os.path.abspath(__file__)); LOG = open(sys.argv[1], 'a', encoding='utf-8', buffering=1)
+# serve.py LOG: as that of probe-looks, and /slow, which is there at once three times, so that the history knows it, and from then on only after four seconds.
+import http.server, os, sys, time, urllib.parse
+D = os.path.dirname(os.path.abspath(__file__)); LOG = open(sys.argv[1], 'a', encoding='utf-8', buffering=1); asked = {}
 class H(http.server.SimpleHTTPRequestHandler):
+    def do_GET(s):
+        if not s.path.startswith('/slow'):
+            try: return super().do_GET()
+            except OSError: return
+        n = asked[s.path] = asked.get(s.path, 0) + 1; LOG.write('GET %s %d\n' % (s.path, n)); time.sleep(4 if n > 3 else 0)
+        b = b'<!doctype html><meta charset=utf-8><title>Slow page</title><h1>Slow page</h1>'
+        try: s.send_response(200); s.send_header('content-type', 'text/html'); s.send_header('cache-control', 'no-store'); s.send_header('content-length', str(len(b))); s.end_headers(); s.wfile.write(b)
+        except OSError: pass
     def do_POST(s):
         body = s.rfile.read(int(s.headers.get('content-length') or 0)).decode()
         LOG.write('### ' + urllib.parse.unquote_plus(s.path) + '\n' + body + '\n'); s.send_response(204); s.end_headers()

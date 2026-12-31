@@ -23,13 +23,14 @@ Make a folder `wide-wikipedia`, and in it `plugin.json`:
 
 and `page.css`. What the page says itself is stronger, so add `!important`:
 
-    .mw-page-container, .mw-content-container { max-width: none !important }
+    .mw-page-container { max-width: none !important }
+    .mw-body { grid-template-columns: minmax(0, 1fr) min-content !important }
 
 Close Hemoglobin and start it with the plugin, from the folder that contains `wide-wikipedia`:
 
     hemo --plugin ./wide-wikipedia https://en.wikipedia.org/wiki/Blood
 
-It is there until you close that window. After a change, start it again. To keep your own window open meanwhile, start a browser of its own for it:
+The larger the window, the more you see of it. It is there until you close that window. After a change, start it again. To keep your own window open meanwhile, start a browser of its own for it:
 
     hemo --session try --plugin ./wide-wikipedia https://en.wikipedia.org/wiki/Blood
 

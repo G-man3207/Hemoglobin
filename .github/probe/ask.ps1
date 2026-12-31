@@ -1,5 +1,5 @@
 # How long after a key, a click or a turn of the wheel does one see what came of it? The old build (old/), the new one (next/) and Edge, on screens that pretend (Windows 2022), quiet and while another program spins on twice as many threads as there are processors. ONLY='x 1920x1080@60,1920x1080@144'. 'x 1920x1080@280 justtab': Ctrl+Tab between two plain pages.
-$env:ONLY = 'x 1920x1080@280,1920x1080@60'
+$env:ONLY = 'x 1920x1080@144'
 $s = Get-Content .github\probe\roll.ps1 -Raw; $rates = (($env:ONLY -split ' ')[1] -split ',' | ForEach-Object { "<g_refresh_rate>$(($_ -split '@')[1])</g_refresh_rate>" } | Sort-Object -Unique) -join ''; $s = $s.Replace('Set-Content C:\Virtual', '$xml = $xml.Replace("</global>", "$rates</global>"); Set-Content C:\Virtual'); Invoke-Expression $s.Substring(0, $s.IndexOf('foreach ($size in $sizes) {'))
 $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
 cmd /c "`"$vs\VC\Auxiliary\Build\$(if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'vcvarsarm64' } else { 'vcvars64' }).bat`" >nul && cl /nologo /O2 .\.github\probe\felt.c /Fefelt.exe" | Select-String 'error|warning'

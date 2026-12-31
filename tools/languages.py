@@ -95,8 +95,9 @@ def names(words, calendar):
 
 def clock(words, tag, calendar):
     periods = calendar['dayPeriods']['format']
-    # The short ones for Korean are English, and nobody shows those.
-    words['a'] = plain(','.join(periods['wide' if tag.startswith('ko') else 'abbreviated'][k] for k in ('am', 'pm')))
+    # The short ones in these places only come from a larger one, and nobody shows those.
+    wide = tag.startswith(('ko', 'en-IE', 'fr-MA'))
+    words['a'] = plain(','.join(periods['wide' if wide else 'abbreviated'][k] for k in ('am', 'pm')))
     rules = day_periods.get(tag) or day_periods[tag.split('-')[0]]
     starts = sorted((int(v['_from'][:2]), k) for k, v in rules.items() if '_from' in v)
     if starts[0][0]: starts.insert(0, (0, starts[-1][1]))
@@ -314,6 +315,8 @@ def read(tag, own_calendar):
     clock(words, tag, gregorian)
     patterns(words, shapes, calendar, gregorian)
     relative(words, main(tag, 'dates', 'dateFields')['fields'])
+    # The rest of English is in the code.
+    if language == 'en': return shapes, {k: v for k, v in words.items() if not re.match('near|in|ago', k)}
     lists(words, tag)
     counted(words, tag)
     zones(words, tag)
@@ -371,6 +374,8 @@ def called(tag):
 # --- Leaving out what is already there -------------------------------------------------------------
 known = load('cldr-core/availableLocales.json')['availableLocales']['full']
 tags = [t for t in known if t.split('-')[0] in LANGUAGES and t not in LEFT_OUT]
+# Only dates and times: names, numbers and all else are in the code.
+ENGLISH = [t for t in known if re.fullmatch(r'en(-[A-Z]{2}|-\d+)?', t)]
 def usual(tag): return tag.replace('sr-Cyrl', 'sr').replace('zh-Hans', 'zh')
 def parent(tag): return usual(parents.get(tag, tag.rpartition('-')[0]).replace('und', ''))
 def line(tag): return [parent(tag)] + (line(parent(tag)) if parent(tag) else [])
@@ -430,9 +435,9 @@ def variants(key):
     either = [f for f in other if f in had]
     return [had] + [{**had, **dict(zip(either, w))} for w in itertools.product(*(other[f] for f in either))]
 
-full = {usual(t): read(t, True) for t in tags}
+full = {usual(t): read(t, True) for t in [*tags, *ENGLISH]}
 for t in CALENDARS: full[t + '-gregory'] = read(t, False)
-tops = [t for t in full if not parent(t)]
+tops = [t for t in full if not parent(t) and t != 'en']
 def common(part):
     """What most languages say, for those things that all of them say and that nothing else can stand for."""
     root = {}
@@ -449,7 +454,7 @@ def row(chain, shapes, words):
     """What a language says itself that goes on with those in `chain`."""
     given, above, own, n = shapes, {k: v for c in reversed(chain) for k, v in rows[c][0].items()}, {}, -1
     # What only the parent has would show here too, so it gets what this one shows without it.
-    for key in set(above) - set(shapes): shapes = {**shapes, key: fitted(given, widths(key)) or above[key]}
+    for key in sorted(set(above) - set(shapes)): shapes = {**shapes, key: fitted(given, widths(key)) or above[key]}
     want = {key: [fitted(given, w) for w in variants(key)] for key in shapes}
     while n < len(own):
         # What is put in can change what others get.
@@ -458,7 +463,7 @@ def row(chain, shapes, words):
             if [fitted({**above, **own}, w) for w in variants(key)] != want[key]: own[key] = shapes[key]
     return own, pruned(words, [rows[c][1] for c in chain])
 
-for t in sorted(full, key=lambda t: (len(line(t)), t)):
+for t in sorted(full, key=lambda t: (t in ENGLISH, len(line(t)), t)):
     chain = line(t)
     rows[t] = row(chain, *full[t])
     said = dict(all_names['en'])

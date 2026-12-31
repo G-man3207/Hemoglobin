@@ -78,17 +78,17 @@ It is a command at a terminal as well, `hemo --plugin ./shout shout`, and `hemo 
 
 ## Minute 9: give it to others
 
-Put the folder on GitHub, or on any `https:` server. People open the file `plugin.json` itself in Hemoglobin, on GitHub that is what "Raw" leads to. So this is the link for your readers:
+Put the folder on GitHub, or on any `https:` server. One link in your README is all that people need. On GitHub it leads to the file itself, behind "Raw":
 
-    https://raw.githubusercontent.com/you/plugins/main/shout/plugin.json
-    https://example.com/shout/plugin.json
+    [Add to Hemoglobin](https://raw.githubusercontent.com/you/shout/HEAD/plugin.json)
+    [Add to Hemoglobin](https://raw.githubusercontent.com/you/plugins/HEAD/shout/plugin.json)
+    [Add to Hemoglobin](https://example.com/shout/plugin.json)
 
-Below the address bar it says "This is a plugin for Hemoglobin." "What it may do" shows that, and its files, and "Add" adds it. At a terminal it is one line, and the question comes in the window that is open:
+The first is for a repository that is the plugin, the second for one with a folder for each. Below the address bar it then says "This is a plugin for Hemoglobin." "What it may do" shows that and its files, and "Add" adds it.
+
+Whoever only knows its name writes `you/shout`, or that address, in Settings, "Plugins", and presses "Look at it". At a terminal it is one line, and the question comes in the window that is open:
 
     hemo plugin add you/shout
-    hemo plugin add https://github.com/you/plugins/tree/main/shout
-
-The first is for a repository that is the plugin.
 
 To see the question before anybody else does, run `python3 -m http.server --bind 127.0.0.1` in the folder `shout` and open `http://localhost:8000/plugin.json`.
 
@@ -127,6 +127,7 @@ And a page:
     p.read(selector, ...what)                   [{ el, .. }] with `text`, `html`, `value`, `box`, `seen` or any attribute
     p.put(html, { after: el })                  shows something of yours there, or `before` or `inside` an element, or over the page
     p.on('click', selector, f)                  what people do. Also 'key' with the name of a key, and 'appears' with a selector
+    p.on(what, name, f, { stops: true })        the same, and the page doesn't hear of it. Each `on` gives a function that ends it
     p.click(el), p.fill(el, text)               as a person does it
     p.film(), p.film({ rate, time, paused })    the film or song that somebody means
 

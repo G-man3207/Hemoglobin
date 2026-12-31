@@ -1,15 +1,17 @@
-# Issue #46: ONE start on a computer that has never had a browser of ours, as after installing it, Microsoft Defender on, with 22.5 % of four processors on two of them (a small laptop): from the start with an address until its window, its first words, and until five sixths of the page look as at the end. $env:WHO: the folder of the build, $env:SITE: the page. win-firsts.sh has one machine for each.
-$ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null; $ProgressPreference = 'SilentlyContinue'; Add-Type -AssemblyName System.Drawing, System.Windows.Forms; Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms; Add-Type -Path .github\probe\first.cs -ReferencedAssemblies System.Drawing, System.Core; [Hands]::Sharp()
-Add-Type @"
-using System; using System.Runtime.InteropServices;
-public static class Z { [DllImport("user32", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowW(string k, string t); [DllImport("user32")] static extern bool ShowWindow(IntPtr w, int how);
-  public static void Hide() { foreach (var k in new[] { "CASCADIA_HOSTING_WINDOW_CLASS", "ConsoleWindowClass" }) { var t = FindWindowW(k, null); if (t != IntPtr.Zero) ShowWindow(t, 6); } } }
-"@
-$zip = Get-ChildItem $env:WHO -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; mkdir p -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C p
-Remove-Item 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender' -Recurse -Force -ErrorAction SilentlyContinue; Set-MpPreference -DisableRealtimeMonitoring $false -DisableBehaviorMonitoring $false -DisableIOAVProtection $false -MAPSReporting Advanced -SubmitSamplesConsent NeverSend; foreach ($x in 'C:\', 'D:\') { Remove-MpPreference -ExclusionPath $x -ErrorAction SilentlyContinue }; foreach ($k in 1..20) { Start-Sleep 1; if ((Get-MpComputerStatus).RealTimeProtectionEnabled) { break } }; Start-Sleep 3
-$server = Start-Process python ".github\probe\serve.py `"$PWD\out\said.txt`"" -PassThru -WindowStyle Hidden; Start-Sleep 2; [Z]::Hide(); [Windows.Forms.Cursor]::Position = New-Object Drawing.Point 5, 5; Start-Sleep 1
-$site = @{ here = 'http://127.0.0.1:8765/fonts.html'; wolf = 'https://en.wikipedia.org/wiki/Wolf'; bbc = 'https://www.bbc.com/news'; guardian = 'https://www.theguardian.com/international' }[$env:SITE]
-$data = "$PWD\d"; mkdir $data -Force | Out-Null; $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = $data; $began = Get-Date; $said = [First]::Run("`"$PWD\p\hemo.exe`" $site", 2250, 20000, "$PWD\out\$env:SITE-$env:WHO"); $env:LOCALAPPDATA = $was
-$f = Get-ChildItem $data -Recurse -Filter fonts -ErrorAction SilentlyContinue | Where-Object { -not $_.PSIsContainer } | Select-Object -First 1; [Hands]::Shot("$PWD\out\end.png")
-"ONE $env:SITE $env:WHO ($(& p\hemo.exe --version)), $((Get-CimInstance Win32_OperatingSystem).Caption -replace 'Microsoft Windows Server | Datacenter'), $((Get-CimInstance Win32_Processor | Select-Object -First 1).Name.Trim()), up for $([int]($began - (Get-CimInstance Win32_OperatingSystem).LastBootUpTime).TotalSeconds) s, Defender $((Get-MpComputerStatus).RealTimeProtectionEnabled): $said, all fonts known $(if ($f) { [int]($f.LastWriteTime - $began).TotalMilliseconds } else { 'never' })"
-Get-Process hemo, Hemoglobin -ErrorAction SilentlyContinue | Stop-Process -Force; Stop-Process $server -Force -ErrorAction SilentlyContinue; exit 0
+# HOW LATE A SHORT TIMER OF A PAGE COMES AFTER A MOMENT OF REST (issue 41, 30 December 2026): 1, 5 and 16 ms after 100 ms of nothing, 120 times each, for versions as they were published, the build in next/ and Edge.
+$env:ONLY = '0.7.4,next,next-arm,Edge 2'
+# ONLY='0.6.7,0.7.3,0.7.4,0.7.4-arm,next,Edge 2' ON=windows-11-arm: "-arm" is the one made for that processor; the number says how many rounds; 'film41' after it: how even a film of 60 pictures a second goes. Windows Server doesn't show what Windows 11 does: see probe-ticks41.
+$names, $rounds, $which = $env:ONLY -split ' '; if (-not $which) { $which = 'waits41' }; $names = $names -split ','; $rounds = if ($rounds) { [int]$rounds } else { 1 }; $ProgressPreference = 'SilentlyContinue'
+Add-Type -AssemblyName System.Windows.Forms; $asks = @(Get-Process WWAHost, CloudExperienceHost*, UserOOBEBroker -ErrorAction SilentlyContinue); if ($asks) { $asks | Stop-Process -Force; Start-Sleep 4; [System.Windows.Forms.SendKeys]::SendWait('{ESC}'); Start-Sleep 1 }
+mkdir out -Force | Out-Null; $log = "$PWD\out\waits41.txt"; '' | Set-Content $log; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2
+foreach ($x in $names) { mkdir "p-$x" -Force | Out-Null; if ($x -match '^\d') { $cpu = if ($x -match '-arm$') { 'aarch64' } else { 'x86_64' }; Invoke-WebRequest "https://github.com/G-man3207/Hemoglobin/releases/download/v$($x -replace '-arm')/hemoglobin-windows-$cpu.zip" -OutFile "p-$x.zip" -UseBasicParsing; & "$env:SystemRoot\System32\tar.exe" -xf "p-$x.zip" -C "p-$x" }
+  elseif ($x -match '^next') { $cpu = if ($x -match '-arm$') { 'aarch64' } else { 'x86_64' }; $zip = Get-ChildItem next -Recurse -Filter "hemoglobin-windows-$cpu.zip" | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C "p-$x" } }
+"$((Get-CimInstance Win32_OperatingSystem).Caption), $((Get-CimInstance Win32_Processor | Select-Object -First 1).Name)"
+foreach ($k in 1..$rounds) { "=== round $k"; $order = if ($k % 2) { $names } else { $names[($names.Count - 1)..0] }
+  foreach ($x in $order) { $from = @(Get-Content $log).Count; $page = "http://127.0.0.1:8765/$which.html"
+    if ($x -eq 'Edge') { Start-Process 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' "--user-data-dir=$env:TEMP\w41-edge", '--no-first-run', '--no-default-browser-check', $page }
+    else { $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\w41-$(Get-Random)"; mkdir $env:LOCALAPPDATA | Out-Null; Start-Process ".\p-$x\hemo.exe" $page; $env:LOCALAPPDATA = $was }
+    foreach ($i in 1..180) { if (@(Get-Content $log | Select-Object -Skip $from | Where-Object { $_ -match '"late"' })) { break }; Start-Sleep -Milliseconds 500 }
+    $o = Get-Content $log | Select-Object -Skip $from | Where-Object { $_ -match '^\{.*"late"' } | Select-Object -Last 1; "  $($x.PadRight(10)) $(if ($o) { ($o | ConvertFrom-Json).late } else { 'said nothing' })"
+    Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 } }
+Stop-Process $server -Force; exit 0

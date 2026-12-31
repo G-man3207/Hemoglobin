@@ -1,22 +1,18 @@
-# ISSUE 41, THE PAGE AT ITS TOP: one small square that fades, and nothing else, in a window that fills the screen: how many calls of requestAnimationFrame in each of 14 seconds? Screens that pretend.
-$env:ONLY = '0.8.0,next,Edge 2560x1440@280 3'
-# Since 21:30 on 30 December the page also says how far apart the calls were.
-# ONLY='0.6.7,0.7.3,0.7.4,next,Edge 2560x1440@280,2560x1440@60 2': versions as they were published, the build in next/, and Edge; the screens; and how many rounds, each in another order.
-$names, $screens, $rounds = $env:ONLY -split ' '; $names = $names -split ','; $rounds = if ($rounds) { [int]$rounds } else { 1 }
-$rates = ($screens -split ',' | ForEach-Object { "<g_refresh_rate>$(($_ -split '@')[1])</g_refresh_rate>" } | Sort-Object -Unique) -join ''
-$s = (Get-Content .github\probe\roll.ps1 -Raw).Replace('Set-Content C:\Virtual', '$xml = $xml.Replace("</global>", "$rates</global>"); Set-Content C:\Virtual')
-Invoke-Expression $s.Substring(0, $s.IndexOf('foreach ($size in $sizes) {')); $ProgressPreference = 'SilentlyContinue'
-$log = "$PWD\out\beat41.txt"; '' | Set-Content $log; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2
-foreach ($x in $names) { if ($x -match '^\d') { mkdir "p-$x" -Force | Out-Null; Invoke-WebRequest "https://github.com/G-man3207/Hemoglobin/releases/download/v$x/hemoglobin-windows-x86_64.zip" -OutFile "p-$x.zip" -UseBasicParsing; & "$env:SystemRoot\System32\tar.exe" -xf "p-$x.zip" -C "p-$x" } elseif ($x -ne 'Edge') { $zip = Get-ChildItem $x -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; mkdir "p-$x" -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C "p-$x" } }
-"$((Get-CimInstance Win32_OperatingSystem).Caption), $((Get-CimInstance Win32_Processor | Select-Object -First 1).Name)"
-foreach ($size in $screens -split ',') {
-  $part, $rate = $size -split '@'; $wide, $high = $part -split 'x' | ForEach-Object { [int]$_ }; if (-not $has_one) { $has_one = $true; pretended }; "=== $size`: $(suit $wide $high $rate), now $([Roll]::Devices())"; Start-Sleep 3; "a beat of the compositor: $([Math]::Round([Roll]::Beat(), 2)) ms"
-  foreach ($k in 1..$rounds) { $order = if ($k % 2) { $names } else { $names[($names.Count - 1)..0] }
-    foreach ($x in $order) { $from = @(Get-Content $log).Count; $page = "http://127.0.0.1:8765/beat41.html?hz=$rate"
-      if ($x -eq 'Edge') { Start-Process 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' "--user-data-dir=$env:TEMP\b41-edge", '--no-first-run', '--no-default-browser-check', '--start-maximized', $page; Start-Sleep 3; $w = [Roll]::Find('Chrome_WidgetWin_1') }
-      else { $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\b41-$(Get-Random)"; mkdir $env:LOCALAPPDATA | Out-Null; Start-Process ".\p-$x\hemo.exe" $page; $env:LOCALAPPDATA = $was; Start-Sleep 3; $w = [Roll]::Find('Hemoglobin') }
-      $null = [Roll]::ShowWindow($w, 3); foreach ($i in 1..60) { if (@(Get-Content $log | Select-Object -Skip $from | Where-Object { $_ -match '"all"' })) { break }; Start-Sleep -Milliseconds 500 }
-      $o = Get-Content $log | Select-Object -Skip $from | Where-Object { $_ -match '^\{.*"all"' } | Select-Object -Last 1; $o = if ($o) { $o | ConvertFrom-Json }; "  $($x.PadRight(6)) $(if ($o) { "$($o.all)  ($($o.size)); $($o.gaps)" } else { 'said nothing' })"
-      if ($k -eq 1) { [Hands]::Shot("$PWD\out\$x-$rate.png") }; Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 } }
-}
-Stop-Process $server -Force; exit 0
+# WHERE A TORN-OFF TAB GETS ITS WINDOW (for 0.9): let go over the page of its own window, beside it, on a second screen of 150 %, and from there on the first one. next/ and Chrome. The hand should be on the tab of the new window; says where it is in it, in points of that window.
+$ErrorActionPreference = 'Continue'; $ProgressPreference = 'SilentlyContinue'; $s = (Get-Content .github\probe\screens.ps1 -Raw).Replace("`r", ''); Invoke-Expression $s.Substring(0, $s.IndexOf("`n`$page = "))
+Get-Process WWAHost, CloudExperienceHost*, UserOOBEBroker -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2
+$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; mkdir p -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C p; "$(& .\p\hemo.exe --version)"
+$chrome = @("$env:ProgramFiles\Google\Chrome\Application\chrome.exe", "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1; $at = 'http://127.0.0.1:8765/torn.html'
+function rows { @([S]::Windows() -split "`n" | ForEach-Object { if ($_ -match 'at (-?\d+),(-?\d+) (\d+)x(\d+) dpi (\d+): (.*)$') { [pscustomobject]@{ x = [int]$Matches[1]; y = [int]$Matches[2]; w = [int]$Matches[3]; h = [int]$Matches[4]; dpi = [int]$Matches[5]; name = $Matches[6] } } }) }
+# From where (x, y, wide, high in pixels), and where the hand lets go on the screen.
+$cases = @(@('over its own page', 20, 20, 800, 560, 520, 400), @('beside its window', 20, 20, 600, 380, 860, 620), @('on the second screen', 20, 20, 800, 560, 1900, 500), @('from the second to the first', 1200, 60, 1200, 800, 500, 400), @('over its own page on the second', 1200, 60, 1400, 900, 2000, 600))
+foreach ($who in 'next', 'Chrome') { [S]::Kind = if ($who -eq 'Chrome') { 'Chrome_WidgetWin_1' } else { 'Hemoglobin' }; "=== $who"
+  foreach ($c in $cases) { $name, $x, $y, $w, $h, $toX, $toY = $c; $was = $env:LOCALAPPDATA; $own = "$env:TEMP\tp-$(Get-Random)"; mkdir $own | Out-Null; if ($who -eq 'next') { $env:LOCALAPPDATA = $own }
+    $exe, $how = if ($who -eq 'Chrome') { $chrome, @("--user-data-dir=$own", '--no-first-run', '--no-default-browser-check') } else { "$PWD\p\hemo.exe", @() }
+    Start-Process $exe ($how + "$at`?A"); Start-Sleep 4; Start-Process $exe ($how + "$at`?B"); Start-Sleep 3; $env:LOCALAPPDATA = $was
+    try { [S]::Move($x, $y, $w, $h); hands wait 300 key ctrl+1 wait 700; $r = [Hands]::Place(); $k = if ($x -ge 1024) { 1.5 } else { 1.0 }; $tab = if ($who -eq 'Chrome') { 380 } else { 320 }
+      hands down ([int]($tab * $k)) ([int](18 * $k)) wait 100 drag ($toX - $r.X) ($toY - $r.Y) wait 500 up 0 0 wait 1500; $all = rows; $new = $all | Where-Object name -match '^Birch' | Select-Object -First 1; $old = $all | Where-Object name -match '^Alder' | Select-Object -First 1
+      if ($new -and $old) { $g = $new.dpi / 96.0; "  $name`: let go at $toX,$toY; its window $($new.x),$($new.y) $($new.w)x$($new.h) at $([int]($g * 100)) %, the hand is at $([int](($toX - $new.x) / $g)),$([int](($toY - $new.y) / $g)) in it; the one before $($old.x),$($old.y) $($old.w)x$($old.h)" } else { "  $name`: no window of its own: $(($all | ForEach-Object name) -join ' | ')" }
+      shot "$who-$($name -replace ' ', '-')" } catch { "  $name`: $_" }
+    Get-Process hemo, chrome -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1 } }
+Stop-Process $server -Force -ErrorAction SilentlyContinue; exit 0

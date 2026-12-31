@@ -1,27 +1,22 @@
-# A build of a release as people get it: install.ps1 with its own list of sums, Microsoft Defender on, started from the start menu, and then twelve everyday websites with real keys: a new tab, the address typed, Enter, the wheel, Page Down, a word looked for, back and forward, a link in a new tab; at the end a start with all tabs again. next/ is the build, .github/probe/install.ps1 its script. Pictures of each.
-$ErrorActionPreference = 'Continue'; mkdir out, web -Force | Out-Null; $ProgressPreference = 'SilentlyContinue'; Add-Type -AssemblyName System.Drawing, System.Windows.Forms; Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms; Add-Type -Path .github\probe\eye.cs -ReferencedAssemblies System.Drawing, System.Core; [Hands]::Sharp()
-Add-Type @"
-using System; using System.Runtime.InteropServices;
-public static class Z { [DllImport("user32", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowW(string k, string t); [DllImport("user32")] static extern bool ShowWindow(IntPtr w, int how);
-  public static void Hide() { foreach (var k in new[] { "CASCADIA_HOSTING_WINDOW_CLASS", "ConsoleWindowClass" }) { var t = FindWindowW(k, null); if (t != IntPtr.Zero) ShowWindow(t, 6); } } }
-"@
-function hands { $a = @($args | ForEach-Object { $_ }); try { [Hands]::Do($a) } catch { "    ($_)"; [Z]::Hide(); [Hands]::Restore(); Start-Sleep 1; [Hands]::Do($a) } }
-$n = 0; function shot($name) { $script:n++; [Hands]::Shot("$PWD\out\$('{0:00}' -f $script:n)-$name.png") }
-"$((Get-CimInstance Win32_OperatingSystem).Caption), $((Get-CimInstance Win32_Processor | Select-Object -First 1).Name.Trim()); the screen: $([Eye]::Screen(1600, 900))"
-Remove-Item 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender' -Recurse -Force -ErrorAction SilentlyContinue; Set-MpPreference -DisableRealtimeMonitoring $false -DisableBehaviorMonitoring $false -DisableIOAVProtection $false -DisableScriptScanning $false -MAPSReporting Advanced -SubmitSamplesConsent NeverSend; foreach ($x in 'C:\', 'D:\') { Remove-MpPreference -ExclusionPath $x -ErrorAction SilentlyContinue }; foreach ($k in 1..20) { Start-Sleep 1; if ((Get-MpComputerStatus).RealTimeProtectionEnabled) { break } }; Start-Sleep 3; "Defender live: $((Get-MpComputerStatus).RealTimeProtectionEnabled)"
-$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; Copy-Item $zip.FullName web; "$((Get-FileHash web\hemoglobin-windows-x86_64.zip).Hash.ToLower())  hemoglobin-windows-x86_64.zip" | Set-Content web\SHA256SUMS -Encoding ascii; Get-Content web\SHA256SUMS
-(Get-Content .github\probe\install.ps1 -Raw).Replace('https://github.com/G-man3207/Hemoglobin/releases/latest/download', 'http://127.0.0.1:8766') | Set-Content web\install.ps1
-$server = Start-Process python '-m http.server 8766 --bind 127.0.0.1 --directory web' -PassThru -WindowStyle Hidden; foreach ($k in 1..150) { try { $null = Invoke-WebRequest http://127.0.0.1:8766/SHA256SUMS -UseBasicParsing -TimeoutSec 2; break } catch { Start-Sleep -Milliseconds 200 } }; [Z]::Hide()
-$t = Get-Date; powershell -NoProfile -Command 'irm http://127.0.0.1:8766/install.ps1 | iex'; "installed after $([int]((Get-Date) - $t).TotalSeconds) s"
-$link = "$([Environment]::GetFolderPath('Programs'))\Hemoglobin.lnk"; Start-Process $link; "from the start menu, its first window after $([Eye]::Comes('Hemoglobin', 60000)) ms"; Start-Sleep 4; shot first; [Eye]::Put([Eye]::Find('Hemoglobin')); Start-Sleep 1
-$sites = @('wikipedia', 'en.wikipedia.org/wiki/Wolf', 'wolves'), @('bbc', 'www.bbc.com/news', 'news'), @('guardian', 'www.theguardian.com/international', 'opinion'), @('github', 'github.com/torvalds/linux', 'kernel'), @('youtube', 'www.youtube.com/watch?v=aqz-KE-bpKQ', 'bunny'), @('stackoverflow', 'stackoverflow.com/questions/11227809', 'branch'), @('mdn', 'developer.mozilla.org/en-US/docs/Web/CSS/grid', 'grid'), @('hackernews', 'news.ycombinator.com', 'comments'), @('apple', 'www.apple.com/iphone/', 'iphone'), @('spiegel', 'www.spiegel.de', 'spiegel'), @('duckduckgo', 'duckduckgo.com/?q=how+to+repot+an+orchid', 'orchid'), @('excalidraw', 'excalidraw.com', '')
-$i = 0; foreach ($s in $sites) { $i++; if ($i -gt 1) { hands key ctrl+t wait 500 } else { hands key ctrl+l wait 300 }; hands type $s[1]; Start-Sleep -Milliseconds 300; [Eye]::Note(); $said = [Eye]::Go(9000, @(13)); shot "$($s[0])-1"; $title = [Hands]::Title()
-  hands move 800 500 wheel 0 -360 wait 900 key pagedown wait 900; shot "$($s[0])-2"
-  if ($s[2]) { hands key ctrl+f wait 400 type $s[2] wait 900; shot "$($s[0])-3"; hands key escape wait 300 }
-  "  {0,-14} {1}; '{2}'" -f $s[0], $said, $title }
-'--- a link with the wheel button, back and forward'; hands key ctrl+t wait 400 type 'news.ycombinator.com/newest' key enter wait 4000; $a = [Hands]::Title(); hands key ctrl+l type 'example.com' key enter wait 2500; $b = [Hands]::Title(); hands key alt+left wait 2500; $c = [Hands]::Title(); hands key alt+right wait 2000; "  '$a', '$b', back '$c', forward '$([Hands]::Title())'"
-$p = Get-Process Hemoglobin, hemo -ErrorAction SilentlyContinue; "--- at the end: $(@($p).Count) processes, $([int](($p | Measure-Object PrivateMemorySize64 -Sum).Sum / 1MB)) MB"
-'--- closed and started again'; $r = [Hands]::Place(); hands key alt+f4 wait 3000; "  left after that: $(@(Get-Process Hemoglobin, hemo -ErrorAction SilentlyContinue).Count)"; Start-Process $link; "  its window after $([Eye]::Comes('Hemoglobin', 60000)) ms"; Start-Sleep 6; shot again; "  in front: $([Hands]::Title())"
-$e = Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Application Error' } -MaxEvents 8 -ErrorAction SilentlyContinue | Where-Object { $_.Message -match 'hemo' } | ForEach-Object { ($_.Message -split "`n" | Select-Object -First 5) -join ' | ' }; "--- what ended by itself: $(if ($e) { $e } else { 'nothing' }); what Defender found: $(@(Get-MpThreatDetection -ErrorAction SilentlyContinue).Count)"
-Get-Process Hemoglobin, hemo -ErrorAction SilentlyContinue | Stop-Process -Force; $remove = (Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Hemoglobin).UninstallString; cmd /c $remove; "removed: $(-not (Test-Path $env:LOCALAPPDATA\Programs\Hemoglobin)) $(-not (Test-Path $link))"
-Stop-Process $server -Force -ErrorAction SilentlyContinue; exit 0
+# ISSUE 41, THE PAGE AT ITS TOP: one small square that fades, and nothing else, in a window that fills the screen: how many calls of requestAnimationFrame in each of 14 seconds? Screens that pretend.
+$env:ONLY = '0.7.5,next,Edge 2560x1440@280 3'
+# Since 21:30 on 30 December the page also says how far apart the calls were.
+# ONLY='0.6.7,0.7.3,0.7.4,next,Edge 2560x1440@280,2560x1440@60 2': versions as they were published, the build in next/, and Edge; the screens; and how many rounds, each in another order.
+$names, $screens, $rounds = $env:ONLY -split ' '; $names = $names -split ','; $rounds = if ($rounds) { [int]$rounds } else { 1 }
+$rates = ($screens -split ',' | ForEach-Object { "<g_refresh_rate>$(($_ -split '@')[1])</g_refresh_rate>" } | Sort-Object -Unique) -join ''
+$s = (Get-Content .github\probe\roll.ps1 -Raw).Replace('Set-Content C:\Virtual', '$xml = $xml.Replace("</global>", "$rates</global>"); Set-Content C:\Virtual')
+Invoke-Expression $s.Substring(0, $s.IndexOf('foreach ($size in $sizes) {')); $ProgressPreference = 'SilentlyContinue'
+$log = "$PWD\out\beat41.txt"; '' | Set-Content $log; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2
+foreach ($x in $names) { if ($x -match '^\d') { mkdir "p-$x" -Force | Out-Null; Invoke-WebRequest "https://github.com/G-man3207/Hemoglobin/releases/download/v$x/hemoglobin-windows-x86_64.zip" -OutFile "p-$x.zip" -UseBasicParsing; & "$env:SystemRoot\System32\tar.exe" -xf "p-$x.zip" -C "p-$x" } elseif ($x -ne 'Edge') { $zip = Get-ChildItem $x -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; mkdir "p-$x" -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C "p-$x" } }
+"$((Get-CimInstance Win32_OperatingSystem).Caption), $((Get-CimInstance Win32_Processor | Select-Object -First 1).Name)"
+foreach ($size in $screens -split ',') {
+  $part, $rate = $size -split '@'; $wide, $high = $part -split 'x' | ForEach-Object { [int]$_ }; if (-not $has_one) { $has_one = $true; pretended }; "=== $size`: $(suit $wide $high $rate), now $([Roll]::Devices())"; Start-Sleep 3; "a beat of the compositor: $([Math]::Round([Roll]::Beat(), 2)) ms"
+  foreach ($k in 1..$rounds) { $order = if ($k % 2) { $names } else { $names[($names.Count - 1)..0] }
+    foreach ($x in $order) { $from = @(Get-Content $log).Count; $page = "http://127.0.0.1:8765/beat41.html?hz=$rate"
+      if ($x -eq 'Edge') { Start-Process 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' "--user-data-dir=$env:TEMP\b41-edge", '--no-first-run', '--no-default-browser-check', '--start-maximized', $page; Start-Sleep 3; $w = [Roll]::Find('Chrome_WidgetWin_1') }
+      else { $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\b41-$(Get-Random)"; mkdir $env:LOCALAPPDATA | Out-Null; Start-Process ".\p-$x\hemo.exe" $page; $env:LOCALAPPDATA = $was; Start-Sleep 3; $w = [Roll]::Find('Hemoglobin') }
+      $null = [Roll]::ShowWindow($w, 3); foreach ($i in 1..60) { if (@(Get-Content $log | Select-Object -Skip $from | Where-Object { $_ -match '"all"' })) { break }; Start-Sleep -Milliseconds 500 }
+      $o = Get-Content $log | Select-Object -Skip $from | Where-Object { $_ -match '^\{.*"all"' } | Select-Object -Last 1; $o = if ($o) { $o | ConvertFrom-Json }; "  $($x.PadRight(6)) $(if ($o) { "$($o.all)  ($($o.size)); $($o.gaps)" } else { 'said nothing' })"
+      if ($k -eq 1) { [Hands]::Shot("$PWD\out\$x-$rate.png") }; Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 } }
+}
+Stop-Process $server -Force; exit 0

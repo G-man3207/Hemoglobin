@@ -5,7 +5,8 @@ makes a list of the functions that a start with a window runs and, below an empt
 
     tools/train.py [FOLDER]
 
-Needs blood, clang, llvm-profdata of the same version, the network, and on Linux a desktop: `xvfb-run tools/train.py` where there is none. A function that
+Needs blood, clang, llvm-profdata of the same version, the network, and on Linux an X11 and a Wayland desktop, as a window has functions of its own for each.
+Where there are none: `weston --backend=headless --socket=wayland-9 &` and then `WAYLAND_DISPLAY=wayland-9 xvfb-run tools/train.py`. A function that
 changed later is built as if there were no profile, so a new one is the last thing before a release: with one of its very source 0.7.3 was 1 % quicker in
 Speedometer than with that of an hour before. A compiler of another version may not know what to do with it.
 """
@@ -52,8 +53,9 @@ def main():
     options.add_argument('folder', nargs='?', default='.')
     out = pathlib.Path(options.parse_args().folder).resolve() / f'hemo-{platform.system()}-{platform.machine()}.profdata.xz'.lower()
     out.parent.mkdir(parents=True, exist_ok=True)
-    if platform.system() == 'Linux' and not (os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY')):
-        sys.exit('There is no desktop for a window: xvfb-run tools/train.py')
+    desks = ['DISPLAY', 'WAYLAND_DISPLAY'] if platform.system() == 'Linux' else []
+    if not all(map(os.environ.get, desks)):
+        sys.exit('A window needs both an X11 and a Wayland desktop: tools/train.py --help')
     beside = pathlib.Path(shutil.which('clang')).resolve().parent / 'llvm-profdata'
     merge = beside if beside.exists() else shutil.which('llvm-profdata') or sys.exit(f'There is no llvm-profdata, neither {beside} nor in the PATH')
     with tempfile.TemporaryDirectory() as folder:
@@ -66,7 +68,7 @@ def main():
             (source / name).write_text(text.replace(old, new))
         with pack.scripts_compiled(source):
             subprocess.run(['blood', 'build', 'hemo.main', '--lto', 'thin', '--pgo', f'generate={counts}', '-o', hemo], check=True, cwd=source)
-        names = in_window(hemo, counts, merge) if platform.system() == 'Linux' else []
+        names = [name for desk in desks for name in in_window(hemo, counts, merge, desk)]
 
         def train(url, *then, seconds):
             """Answers what the browser said"""
@@ -125,11 +127,12 @@ def ran(merge, profile):
     return [name.split(';')[-1] for name in re.findall(r'^  (\S.*):$', said, re.M)]
 
 
-def in_window(hemo, counts, merge):
-    """The functions that a start with a window runs, which the websites go without. Their counts stay out of the profile, or clang would make them small,
-    as if they ran seldom."""
+def in_window(hemo, counts, merge, desk):
+    """The functions that a start with a window on this desktop runs, which the websites go without. Their counts stay out of the profile, or clang would
+    make them small, as if they ran seldom."""
+    alone = {name: value for name, value in os.environ.items() if name == desk or not name.endswith('DISPLAY')}
     for _ in range(3):
-        window = subprocess.Popen([hemo, '--session', 'window', f'https://{WEBSITES[0]}'], restore_signals=False)
+        window = subprocess.Popen([hemo, '--session', 'window', f'https://{WEBSITES[0]}'], restore_signals=False, env=alone)
         time.sleep(20)
         # Whoever asks a browser that isn't there gets one without a window.
         if window.poll() is not None:

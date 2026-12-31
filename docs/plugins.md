@@ -99,7 +99,7 @@ Give your repository the topic `hemoglobin-plugin`, so that others find it.
 
 ## What it may do
 
-It may do what stands in `plugin.json`, and nothing else. Each key is a sentence in the question that people read before they say yes.
+It may do what stands in `plugin.json`, and nothing else. Each key is a sentence in the question that people read before they say yes, such as "Read and change pages on example.com and do anything you can do there".
 
 | Key | |
 |---|---|

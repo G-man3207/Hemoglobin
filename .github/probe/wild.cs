@@ -31,6 +31,15 @@ public static class Wild {
     if (Front() == IntPtr.Zero) { var w = all[0]; if (IsIconic(w)) ShowWindow(w, 9); keybd_event(18, 0, 0, UIntPtr.Zero); keybd_event(18, 0, 2, UIntPtr.Zero); SetForegroundWindow(w); Rest(150); Key(0x1B); if (Front() == IntPtr.Zero) { var o = GetForegroundWindow(); if (o != IntPtr.Zero && Kind(o) != "Shell_TrayWnd" && Kind(o) != "Progman") { acts.WriteLine("    in front: " + Kind(o) + " '" + Title(o) + "'"); ShowWindow(o, 6); SetForegroundWindow(w); Rest(150); } } }
     return true; }
   static byte[] K(params byte[] all) { return all; }
+  /// Again and again: a new window (or tab), the mouse pressed, moved and let go in its list of pages, and at once Escape, Ctrl+T, an address and Enter, as the walk does it. Does the address open? `how`: window or tab; `away`: the side is put away.
+  public static string Picked(int seed, int times, string how, bool drags, string at, string log, string into) {
+    r = new Random(seed); folder = into; acts = new StreamWriter(into + "\\picked-" + how + (drags ? "-drags" : "-clicks") + ".txt"); var o = new StringBuilder(); int lost = 0;
+    for (int i = 1; i <= times; i++) { var tag = seed + "-" + how + (drags ? "d" : "c") + i; if (how == "window") Key(0x11, 0x4E); else Key(0x11, 0x54); Rest(600 + r.Next(300)); var w = Front(); if (w == IntPtr.Zero) { Look(); w = Front(); } Box b; GetWindowRect(w, out b); var before = Title(w); int x = r.Next(b.l + (b.r - b.l) / 3, b.l + (b.r - b.l) * 2 / 3), y = r.Next(b.t + 130, Math.Min(b.b - 60, b.t + 480));
+      Move(x, y); Down(false); if (drags) for (int k = 0; k < 10; k++) { Move(r.Next(b.l + 30, b.r - 40), r.Next(b.t + 130, b.b - 30)); Rest(12); } else Rest(40); Up(false); int gap = r.Next(0, 180); Rest(gap); Key(0x1B); Open(at + "/site/alive.html?" + tag, true);
+      bool ok = Heard("/alive/" + tag, 6000, log); var f = Front(); acts.WriteLine(tag + (ok ? " opened" : " LOST") + ", mouse at " + (x - b.l) + "," + (y - b.t) + ", " + gap + " ms later, in front '" + Title(f) + "'"); acts.Flush();
+      if (!ok) { lost++; if (lost < 5) Shot("lost-" + tag); o.AppendLine("    " + tag + ": LOST, mouse at " + (x - b.l) + "," + (y - b.t) + " of " + (b.r - b.l) + "x" + (b.b - b.t) + ", " + gap + " ms later, in front '" + Title(f) + "'"); Key(0x1B); Rest(300); }
+      if (how == "window") { Key(0x11, 0x10, 0x57); Rest(300); } else { Key(0x11, 0x57); Rest(120); Key(0x11, 0x57); Rest(120); } Look(); }
+    acts.Close(); return lost + " of " + times + " lost\n" + o; }
   public static string Walk(int seed, int seconds, string[] sites, string[] local, string at, string log, string into) {
     r = new Random(seed); folder = into; acts = new StreamWriter(into + "\\acts.txt"); int n = 0, lost = 0; string[] words = { "the", "and", "a", "News", "\u00e5r", "zzz", "2026" };
     var keys = new Dictionary<string, byte[]> { { "page down", K(0x22) }, { "page up", K(0x21) }, { "end", K(0x23) }, { "home", K(0x24) }, { "space", K(0x20) }, { "down", K(0x28) }, { "up", K(0x26) }, { "tab", K(9) }, { "shift+tab", K(0x10, 9) }, { "escape", K(0x1B) } };

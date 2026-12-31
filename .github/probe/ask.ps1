@@ -1,4 +1,4 @@
-# WHERE THE NEXT FILE GOES, AND WHAT THE NOTICE OF A SAVED FILE LEADS TO (issues 59 and 60): "Ask where to save each file" begins in the folder of the last one, also in the root of a drive, after a new start, and in Downloads once that folder is gone or a server isn't there; the notice after a picture, a PDF and a download has "Open" and "Show in folder", and both do that, in our tab and in Explorer. next/ alone.
+# A picture of a page (Ctrl+Alt+S) and "Save as PDF" out of the sheets of Ctrl+P: where they go, twice each, without and with "Ask where to save each file" (then in Windows' own window: Enter, another name, another folder, Escape), what the window says and what stands in its list. old/ (if it is there) beside next/.
 mkdir out, 'C:\Hier speichern' -Force | Out-Null
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms, UIAutomationClient, UIAutomationTypes
 Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
@@ -26,27 +26,21 @@ function disk { foreach ($d in $folders) { $all = @(Get-ChildItem $d -File | Whe
 function clear_disk { foreach ($d in $folders) { Get-ChildItem $d -File | Where-Object { $_.Extension -match '\.(png|pdf|part)$' } | Remove-Item -Force } }
 $n = 0; function shot($what) { $script:n++; [Hands]::Shot("$PWD\out\$('{0:00}' -f $script:n)-$what.png") }
 function comes($what) { foreach ($i in 1..25) { Start-Sleep -Milliseconds 300; if ([D]::Asked() -ne [IntPtr]::Zero) { break } }; Start-Sleep 1; shot $what; "  $what`: $(look)" }
-function folder { $h = [D]::Asked(); if ($h -eq [IntPtr]::Zero) { return 'NO QUESTION' }; (look) -replace '^.*(Address: .*)$', '$1' }
-# Which folder Explorer shows, and what is chosen there.
-function explorer { foreach ($i in 1..20) { $all = @(try { (New-Object -ComObject Shell.Application).Windows() | ForEach-Object { "$($_.Document.Folder.Self.Path) with $(@($_.Document.SelectedItems() | ForEach-Object { $_.Name }) -join ', ') chosen" } } catch { }); if ($all) { return $all -join ' | ' }; Start-Sleep -Milliseconds 400 }; 'no window of Explorer' }
-function no_explorer { try { (New-Object -ComObject Shell.Application).Windows() | ForEach-Object { $_.Quit() } } catch { }; Start-Sleep -Milliseconds 700 }
-function begin($name, $page = '') { $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\s-$name"; $script:own = "$env:LOCALAPPDATA\Hemoglobin\Profiles\default"; mkdir $script:own -Force | Out-Null; if ($name -match 'ask') { [IO.File]::WriteAllText("$script:own\ask-save", "on`n") }; if ($page) { [IO.File]::WriteAllText("$script:own\saves-in", $page) }; Start-Process ".\p-next\hemo.exe" 'http://127.0.0.1:8765/'; $env:LOCALAPPDATA = $was; Start-Sleep 6; [Hands]::Restore(); Start-Sleep 1 }
-function stop { hands key ctrl+shift+q wait 2500; Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 }
-function kept { if (Test-Path "$script:own\saves-in") { "'$([IO.File]::ReadAllText("$script:own\saves-in"))'" } else { 'nothing' } }
-$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; mkdir p-next -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C p-next; "=== $(& p-next\hemo.exe --version)"; clear_disk; $root = if (Test-Path 'D:\') { 'D:\' } else { 'C:\' }; Remove-Item "$root*.png" -Force -ErrorAction SilentlyContinue
-'--- where the question begins'; begin 'ask'
-hands key ctrl+alt+s; comes 'the first one'; "    folder: $(folder)"; keys '^a'; keys 'C:\Hier speichern\eins'; keys '{ENTER}'; Start-Sleep 2; "    the profile has $(kept)"; disk
-hands key ctrl+alt+s; comes 'the next'; "    folder: $(folder)"; keys '^a'; keys 'zwei'; keys '{ENTER}'; Start-Sleep 2; disk
-hands key ctrl+alt+s; comes 'not wanted'; keys '{ESC}'; Start-Sleep 1; "    the profile has $(kept)"
-hands key ctrl+alt+s; comes "into the root of $root"; keys '^a'; keys "${root}drei"; keys '{ENTER}'; Start-Sleep 2; "    there: $(Test-Path "${root}drei.png"), the profile has $(kept)"
-hands key ctrl+alt+s; comes 'after the root of a drive'; "    folder: $(folder)"; keys '^a'; keys 'vier'; keys '{ENTER}'; Start-Sleep 2; "    vier.png in $root`: $(Test-Path "${root}vier.png")"; disk
-stop; begin 'ask'; hands key ctrl+alt+s; comes 'after a new start'; "    folder: $(folder)"; keys '^a'; mkdir 'C:\Hier speichern\weg' -Force | Out-Null; keys 'C:\Hier speichern\weg\acht'; keys '{ENTER}'; Start-Sleep 2; "    the profile has $(kept)"; Remove-Item 'C:\Hier speichern\weg' -Recurse -Force
-hands key ctrl+alt+s; comes 'once that folder is gone'; "    folder: $(folder)"; keys '{ESC}'; Start-Sleep 1; stop
-# A server that isn't there: how long does the question take, and does the page go on meanwhile?
-begin 'ask-far' '//10.255.255.1/share'; $c = [Diagnostics.Stopwatch]::StartNew(); hands key ctrl+alt+s; foreach ($i in 1..400) { if ([D]::Asked() -ne [IntPtr]::Zero) { break }; Start-Sleep -Milliseconds 200 }; "  the last folder was on a server that is not there: the question comes after $([Math]::Round($c.Elapsed.TotalSeconds, 1)) s"; Start-Sleep 1; shot 'far'; "    folder: $(folder)"; keys '{ESC}'; Start-Sleep 1; stop
-'--- the notice'; begin 'plain'; no_explorer
-hands key ctrl+alt+s wait 2500; shot 'notice-picture'; "  a picture: $(texts 'Saved |^Open$|^Show in folder$')"; $said = press 'Show in folder'; Start-Sleep 2; "    Show in folder:$said $(explorer)"; shot 'explorer'; no_explorer; [Hands]::Restore(); Start-Sleep 1
-hands key ctrl+alt+s wait 2500; $said = press 'Open'; Start-Sleep 2; "    Open:$said $([Hands]::Title())"; shot 'opened'; hands key ctrl+w wait 900
-hands key ctrl+p wait 3000; press 'Save as PDF'; Start-Sleep 2; shot 'notice-pdf'; "  a PDF: $(texts 'Saved |^Open$|^Show in folder$')"; $said = press 'Open'; Start-Sleep 2; "    Open:$said $([Hands]::Title())"; shot 'opened-pdf'; hands key ctrl+w wait 900
-hands key ctrl+l wait 300; hands text 'http://127.0.0.1:8765/named' key enter wait 3000; shot 'notice-zip'; "  a download: $(texts 'Saved |^Open$|^Show in folder$|Birnen')"; $said = press 'Show in folder'; Start-Sleep 2; "    Show in folder:$said $(explorer)"; no_explorer; [Hands]::Restore()
-"  tabs at the end, in front: $([Hands]::Title())"; stop; Stop-Process $server -Force; exit 0
+foreach ($x in 'old', 'next') {
+  $zip = Get-ChildItem $x -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if (-not $zip) { continue }; mkdir "p-$x" -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C "p-$x"
+  foreach ($asks in $false, $true) { "=== ${x}: $(& "p-$x\hemo.exe" --version), $(if ($asks) { 'and it asks where to save' } else { 'as it comes' })"; clear_disk
+    $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\k-$x-$asks"; $own = "$env:LOCALAPPDATA\Hemoglobin\Profiles\default"; mkdir $own -Force | Out-Null; if ($asks) { [IO.File]::WriteAllText("$own\ask-save", "on`n") }; Start-Process ".\p-$x\hemo.exe" 'http://127.0.0.1:8765/'; $env:LOCALAPPDATA = $was; Start-Sleep 6; [Hands]::Restore(); Start-Sleep 1
+    if (-not $asks) {
+      foreach ($k in 1, 2) { hands key ctrl+alt+s wait 2500; "  a picture: $(texts 'Saved |could not')"; if ($k -eq 1) { shot "$x-picture" } }; disk
+      foreach ($k in 1, 2) { hands key ctrl+p wait 3000; press 'Save as PDF'; Start-Sleep 2; "  a PDF: $(texts 'Saved |could not')"; if ($k -eq 1) { shot "$x-pdf" } }; disk
+    } else {
+      hands key ctrl+alt+s; comes 'a picture'; keys '{ENTER}'; Start-Sleep 2; "    then: $(texts 'Saved |could not')"; disk
+      hands key ctrl+alt+s; comes 'another name'; keys '^a'; keys 'mein bild'; keys '{ENTER}'; Start-Sleep 2; disk
+      hands key ctrl+alt+s; comes 'not wanted'; keys '{ESC}'; Start-Sleep 2; "    then: $(texts 'Saved |could not')"; disk
+      hands key ctrl+p wait 3000; press 'Save as PDF'; comes 'a PDF'; keys '{ENTER}'; Start-Sleep 2; "    then: $(texts 'Saved |could not')"; disk
+      hands key ctrl+p wait 3000; press 'Save as PDF'; comes 'another folder'; keys '^a'; keys 'C:\Hier speichern\blatt'; keys '{ENTER}'; Start-Sleep 2; disk
+      hands key ctrl+p wait 3000; press 'Save as PDF'; comes 'a PDF not wanted'; keys '{ESC}'; Start-Sleep 2; "    then: $(texts 'Saved |could not')"; disk
+    }
+    hands key ctrl+j wait 1500; shot "$x-$asks-list"; "  in its list: $(texts '\.(png|pdf)')"; hands key escape; "  tabs at the end: $(@($(ours).FindAll('Descendants', (New-Object System.Windows.Automation.PropertyCondition $A::ControlTypeProperty, ([System.Windows.Automation.ControlType]::TabItem))) | ForEach-Object { $_.Current.Name }) -join ' | '); it still answers: $([Hands]::Title())"
+    Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 } }
+Stop-Process $server -Force; exit 0

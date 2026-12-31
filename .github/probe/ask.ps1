@@ -1,5 +1,5 @@
 # PLUGINS ON WINDOWS, by docs/plugins.md word for word (take-plugins.py REF takes its folders out of the docs), with real keys and a real mouse: a command at a terminal, by an agent, in the menu and in the address bar; a key for films, also with AltGr; adding one from an address with No, its files, Add; an update, off, on, off here, remove; what is left on the disk; a start later, a private window, a folder of one's own, one behind a junction, files as Notepad and PowerShell write them; the five examples at once and what they weigh; a plugin whose process ends. ONLY='1 2 5': only these parts.
-$env:ONLY = '1 2 3'
+$env:ONLY = '4'
 $ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null; $ProgressPreference = 'SilentlyContinue'; Add-Type -AssemblyName System.Drawing, System.Windows.Forms, UIAutomationClient, UIAutomationTypes; Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms; [Hands]::Sharp(); [Console]::OutputEncoding = [Text.Encoding]::UTF8
 $A = [System.Windows.Automation.AutomationElement]; $all = [System.Windows.Automation.Condition]::TrueCondition; $kind = New-Object System.Windows.Automation.PropertyCondition $A::ClassNameProperty, 'Hemoglobin'
 function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }

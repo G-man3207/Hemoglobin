@@ -93,7 +93,7 @@ Whoever only knows its name writes `you/shout`, or that address, in Settings, "P
 
 To see the question before anybody else does, run `python3 -m http.server --bind 127.0.0.1` in the folder `shout` and open `http://localhost:8000/plugin.json`.
 
-Whoever adds it gets a copy of the files as they are at that moment. Change them, and nothing changes for anybody at first: once a day the browser looks for newer files, and offers "Update…" in Settings, "Plugins", which shows what is new. Whoever doesn't want to wait opens the address of `plugin.json` again. "Turn off" and "Remove" are in Settings, "Plugins", too.
+Whoever adds it gets a copy of the files as they are at that moment. Change them, and nothing changes for anybody at first: once a day the browser looks for newer files, and offers "Update…" in Settings, "Plugins", behind "Change", which shows what is new. Whoever doesn't want to wait opens the address of `plugin.json` again. "Turn off" and "Remove" are behind "Change", too.
 
 Give your repository the topic `hemoglobin-plugin`, so that others find it.
 
@@ -103,7 +103,7 @@ It may do what stands in `plugin.json`, and nothing else. Each key is a sentence
 
 | Key | |
 |---|---|
-| `pages` | Hosts whose pages it may read and change: `example.com`, `*.example.com`, or `*` for all |
+| `pages` | Hosts whose pages it may read and change: `example.com`, `*.example.com`, or `*` for all. One with a port needs that: `localhost:8000` |
 | `commands` | Commands by their names, each with a line that says what it does |
 | `talks_to` | Hosts that its `fetch` and `hemo.open` reach. Without this they reach nobody |
 | `requests` | Hosts whose requests it hears of, and may stop. Never together with `pages` or `talks_to` |

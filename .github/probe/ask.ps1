@@ -1,14 +1,31 @@
-# THE OPEN LIST OF A SELECT ON WINDOWS beside Edge (lists.py), seven kinds. old/ (if it is there), next/ and Edge. ONLY=next,edge: who.
-$env:ONLY = 'chrome,edge'
-$ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null; $ProgressPreference = 'SilentlyContinue'
-Add-Type @"
-using System; using System.Runtime.InteropServices;
-public static class Glass { [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] public struct Mode { [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string name; public short version, driver, size, extra; public int fields, x, y, turned, fixedOut; public short color, duplex, yres, tt, collate; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string form; public short dpi; public int bits, width, height, flags, rate; public int a, b, c, d, e, f, g, h; }
-  [DllImport("user32", CharSet = CharSet.Unicode)] static extern bool EnumDisplaySettingsW(string device, int which, ref Mode m); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int ChangeDisplaySettingsW(ref Mode m, int how);
-  public static int Set(int w, int h) { var m = new Mode { size = (short)Marshal.SizeOf(typeof(Mode)) }; for (int i = 0; EnumDisplaySettingsW(null, i, ref m); i++) if (m.width == w && m.height == h) return ChangeDisplaySettingsW(ref m, 0); return -9; } }
-"@
-"$((Get-CimInstance Win32_OperatingSystem).Caption), the screen: $([Glass]::Set(1920, 1080))"; Get-Process WWAHost, CloudExperienceHost*, UserOOBEBroker -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2
-$who, $ways = $env:ONLY -split ' ', 2; $who = if ($who) { $who -split ',' } else { 'old', 'next', 'edge' }; if ($ways) { $env:KINDS = $ways }; $all = @()
-foreach ($x in $who) { if ($x -eq 'edge') { $all += "`"${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe`""; continue }; if ($x -eq 'chrome') { $all += "`"$env:ProgramFiles\Google\Chrome\Application\chrome.exe`""; continue }; $zip = Get-ChildItem $x -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if (-not $zip) { continue }; mkdir "p\$x" -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C "p\$x"; "${x}: $(& "p\$x\hemo.exe" --version)"; $all += "`"$PWD\p\$x\hemo.exe`"" }
-$python = Start-Process python "-u .github\probe\lists.py out $($all -join ' ')" -NoNewWindow -PassThru; $null = $python.Handle; if (-not $python.WaitForExit(600000)) { 'STOPPED AFTER 10 MINUTES'; taskkill /T /F /PID $python.Id }
-Get-Process hemo, msedge, chrome -ErrorAction SilentlyContinue | Stop-Process -Force; exit 0
+# The newest release as people get it: the public line, the start menu, a link, and away again.
+mkdir out -Force | Out-Null
+Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
+[Hands]::Sharp()
+# Windows 11 on ARM asks for its privacy settings there, over the whole screen.
+Get-Process WWAHost, CloudExperienceHost*, UserOOBEBroker -ErrorAction SilentlyContinue | Stop-Process -Force
+$n = 0
+function shot($name) { $script:n++; [Hands]::Shot("$PWD\out\$('{0:00}' -f $script:n)-$name.png") }
+function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }
+irm https://raw.githubusercontent.com/G-man3207/Hemoglobin/main/install.ps1 | iex
+"--- by its name: $(hemo --version)"
+Get-ChildItem $env:LOCALAPPDATA\Programs\Hemoglobin | Format-Table Name, Length | Out-String
+$link = "$([Environment]::GetFolderPath('Programs'))\Hemoglobin.lnk"
+"in the start menu: $(Test-Path $link)"
+$from = Get-Date; Start-Process $link
+foreach ($i in 1..1000) { if ([Hands]::Find('Hemoglobin')) { break }; Start-Sleep -Milliseconds 10 }
+"its window came after $([int]((Get-Date) - $from).TotalMilliseconds) ms"
+foreach ($ms in 500, 1500, 5000) { Start-Sleep -Milliseconds ([Math]::Max(1, $ms - ((Get-Date) - $from).TotalMilliseconds)); shot "start-$ms" }
+hands by 1 1 type 'en.wikipedia.org/wiki/Hemoglobin' key enter wait 7000; shot wikipedia; "title: $([Hands]::Title())"
+# As Windows opens a link once somebody has picked it for that.
+$class = (Get-ItemProperty "HKCU:\$((Get-ItemProperty HKCU:\Software\RegisteredApplications).Hemoglobin)\URLAssociations").https
+$command = (Get-Item "HKCU:\Software\Classes\$class\shell\open\command").GetValue(''); "links: $command"
+cmd /c ($command -replace '%1', 'https://example.com/'); hands wait 3000; shot link; "title: $([Hands]::Title())"
+Get-Process Hemoglobin, hemo -ErrorAction SilentlyContinue | Format-Table Name, Id, @{n='MB';e={[int]($_.PrivateMemorySize64/1MB)}} | Out-String
+hemo --once open https://example.com/ | Select-Object -First 1
+$r = [Hands]::Place(); hands click ($r.Width - 23) 18 wait 3000; shot closed; "left after its button: $((Get-Process Hemoglobin -ErrorAction SilentlyContinue | Measure-Object).Count)"
+$remove = (Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Hemoglobin).UninstallString; "remove: $remove"
+cmd /c $remove
+"gone: $(-not (Test-Path $env:LOCALAPPDATA\Programs\Hemoglobin)) $(-not (Test-Path $link))"
+exit 0

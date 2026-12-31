@@ -1,5 +1,5 @@
 # DOES A ROW STAY THAT IS NOT WHAT THE PAGE PAINTS? truth.py: somebody scrolls through websites, also while a script hangs, and rests; the screen beside the same page painted afresh. ONLY='SEED SCALE[xLOOKS] URL,URL': on Windows 2025 the seed is one higher.
-$env:ONLY = '41 1 https://www.msn.com/en-us,https://www.shopify.com,https://www.youtube.com/@BlenderOfficial/videos,https://www.bbc.com,https://edition.cnn.com,https://www.theverge.com,https://www.ikea.com/us/en/,https://www.apple.com,https://stripe.com,https://www.spiegel.de,https://www.dropbox.com,https://www.svt.se,https://react.dev,https://www.nytimes.com'
+$env:ONLY = '51 1.5 https://www.msn.com/en-us,https://www.shopify.com,https://github.com/torvalds/linux,https://en.wikipedia.org/wiki/Cat,https://developer.mozilla.org/en-US/docs/Web/CSS/position,https://www.theguardian.com/international,https://www.gov.uk,https://vercel.com,https://www.tagesschau.de,https://www.lemonde.fr,https://www.microsoft.com/en-us,https://www.nasa.gov,https://www.imdb.com,https://trello.com'
 $ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null; $ProgressPreference = 'SilentlyContinue'
 Add-Type @"
 using System; using System.Runtime.InteropServices;

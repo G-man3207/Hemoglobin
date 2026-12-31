@@ -92,7 +92,7 @@ The same at a terminal, and with the tools of `hemo mcp`:
 
 `No page is open` refers to the agent's own browser. To ask for the tab in front of the user, use `hemo --window snapshot`, over MCP `look {"what": "snapshot", "window": "front"}`. Once they agree you stay with that tab if they switch tabs. Keep `--window` or `"window": "front"` on each call.
 
-`No window of Hemoglobin is open`? Open a page in Hemoglobin on the same computer, as the same user. A blank tab has no website to share. On Linux the agent and the window need the same `XDG_RUNTIME_DIR` if set.
+`No regular window of Hemoglobin is open without a profile`? A private window doesn't count. Open a page in Hemoglobin on the same computer, as the same user. A blank tab has no website to share. On Linux the agent and the window need the same `XDG_RUNTIME_DIR` if set.
 
 `--behind`, over MCP `window: "behind"`, gives you tabs behind their window: `hemo --behind open localhost:3000`.
 

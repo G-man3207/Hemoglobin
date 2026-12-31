@@ -109,7 +109,7 @@ The window puts the plugin's name above the panel. With `--plugin` the note last
 
 In `note.on('input', 'input', …)` the first `input` is the event and the second says which fields to listen to. [Notes](../plugin/examples/notes/main.js) keeps more than one note, lists those for the current website first and searches as you type.
 
-To try the button at the side too, quit and start `hemo --plugin ./little-note` without `--session`. Then press `Ctrl+Shift+S`.
+To try the panel with tabs at the side, quit and start `hemo --plugin ./little-note` without `--session`. In a wide window press `Ctrl+Shift+S` (`Shift+Command+S` on a Mac). Look for the L at the side or "Open Little note" in the menu.
 
 ## Minute 9: give it to others
 

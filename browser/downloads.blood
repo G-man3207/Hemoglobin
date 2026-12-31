@@ -43,6 +43,8 @@ pub struct Download {
     pub had: u64 = 0
     /// How much of `got` isn't on the disk yet.
     waits: u64 = 0
+    /// Only these bytes may count after a power cut.
+    synced: u64 = 0
     /// Only a file for which the user wanted to choose a place. It has a `.part`, but no empty file under the name we suggest.
     target: Option<SaveAs> = .None
     pub ready: bool = false
@@ -271,18 +273,22 @@ struct Writer {
 }
 
 enum Writing {
-    /// More of download `id`, from there on. With the end of it the file gets its name, and a word about where it is from: `mark_foreign`.
-    More { id: u32, path: str, at: u64, data: Vec<u8>, done: bool, from: str }
+    /// With the last piece, sync and give it its name. Without `from`, Save as will name it later.
+    More { id: u32, path: str, at: u64, data: Vec<u8>, done: bool, from: Option<str> }
     Gone(str)
     GonePart(str)
-    /// The last piece is on disk. Only once we have both this and the answer may we give the file its name.
-    Ready(u32)
     Move { id: u32, path: str, to: str, from: str }
 }
 
 priv const SMALL_FILE: u64 = 8 * 1024 * 1024
 /// With so much on the way to the disk the network waits.
 priv const MOST_IN_LINE: u64 = 32 * 1024 * 1024
+
+/// Keep the first piece, then one count for every 32 MiB, even when a piece straddles the boundary.
+priv fn sync_piece(at: u64, size: u64) -> bool {
+    let step = 32u64 * 1024 * 1024
+    at == 0 || at / step != at.saturating_add(size) / step
+}
 
 fn Writer.new() -> Writer { Writer { jobs: std.sync.Channel.new(0), done: std.sync.Channel.new(0) } }
 
@@ -292,7 +298,6 @@ fn Writer.write_next(w: Writer) -> bool needs { Paper, std.sys.Clock, std.sys.Fs
     match move x {
         .Gone(path) => remove_file(path)
         .GonePart(path) => std.sys.Fs.remove(path) ?? ()
-        .Ready(id) => { let _ = w.done.send((id, 0, 0, true, "")) }
         .Move { id, path, to, from } => {
             let r = try place_download(path, to, from)
             let _ = w.done.send((id, 0, 0, true, if r is .Err(e) { trouble(e.kind) } else { "" }))
@@ -304,9 +309,9 @@ fn Writer.write_next(w: Writer) -> bool needs { Paper, std.sys.Clock, std.sys.Fs
                 // Behind a piece that didn't work, or in a file that somebody took away, there would be a hole.
                 if from < at { fail std.sys.io(.UnexpectedEof, part) }
                 if at == 0 { write_file(part, 0, .None)? }
-                write_file(part, at, .Some(move data))?
-                if done {
-                    mark_foreign(part, source)
+                write_file(part, at, .Some(move data), done || sync_piece(at, size))?
+                if done && source is .Some(address) {
+                    mark_foreign(part, address)
                     std.sys.Fs.rename(part, path)?
                 }
             }
@@ -316,19 +321,38 @@ fn Writer.write_next(w: Writer) -> bool needs { Paper, std.sys.Clock, std.sys.Fs
     true
 }
 
-/// The desktop asked before replacing a file. Without a desktop, never replace one. `copy_file_with` copies beside the target and renames at the end.
+/// The last piece is already synced. Without a desktop to ask before replacing, reserve the name first.
 priv fn place_download(path: str, to: str, from: str) needs { Paper, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
     let part = part_of(path)
-    if to != "" {
-        mark_foreign(part, from)
-        match try std.sys.Fs.rename(part, to) {
-            .Ok(_) => return
-            .Err(e) => if !(e.kind is .Other { code } && code == std.os.EXDEV) { fail e.clone() }
-        }
+    mark_foreign(part, from)
+    if to == "" {
+        let fd = std.sys.Fs.open(path, .CreateNew)?
+        std.sys.Fs.close_quiet(move fd)
+        let r = try std.sys.Fs.rename(part, path)
+        if r is .Err(_) { std.sys.Fs.remove(path) ?? () }
+        return r?
     }
-    let target = if to == "" { path.clone() } else { to.clone() }
-    let _ = std.sys.Fs.copy_file_with(part, target, std.sys.CopyOptions { overwrite: if to == "" { .FailIfExists } else { .Replace } })?
-    mark_foreign(target, from)
+    match try std.sys.Fs.rename(part, to) {
+        .Ok(_) => return
+        .Err(e) => if !(e.kind is .Other { code } && code == std.os.EXDEV) { fail e.clone() }
+    }
+    copy_download(part, to, from)?
+}
+
+/// On another disk the copy too must be safe before it takes the old file's place.
+priv fn copy_download(part: str, to: str, from: str) needs { Paper, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let next = "${std.path.parent(to) ?? "."}/.hemo-${std.sys.Clock.now()}.part"
+    let _ = std.sys.Fs.copy_file_with(part, next, std.sys.CopyOptions { overwrite: .FailIfExists })?
+    let r = try {
+        let fd = std.sys.Fs.open(next, .ReadWriteNoFollow)?
+        let synced = try std.sys.Fs.sync(fd, .Stable)
+        std.sys.Fs.close(move fd)?
+        synced?
+        mark_foreign(next, from)
+        std.sys.Fs.rename(next, to)?
+    }
+    if r is .Err(_) { std.sys.Fs.remove(next) ?? () }
+    r?
     std.sys.Fs.remove(part) ?? ()
 }
 
@@ -337,7 +361,10 @@ fn Browser.hear_written(mut b: Browser) needs { Machine } {
     while move b.writer.done.try_recv() is .Ok((id, at, size, done, why)) {
         let k = b.downloads.find_index({ d => d.id == id }) ?? continue
         b.downloads[k].waits = b.downloads[k].waits.saturating_sub(size)
-        if at == 0 && size != 0 && !done && why == "" && b.keeps_download(b.downloads[k]) { b.save_downloads() }
+        if why == "" && (at != 0 || size != 0) && (done || sync_piece(at, size)) {
+            b.downloads[k].synced = at + size
+            if !done && b.keeps_download(b.downloads[k]) { b.save_downloads() }
+        }
         if !b.downloads[k].is_running() { continue }
         // Only up to there somebody can go on with it.
         if why != "" { b.downloads[k].got = at }
@@ -547,6 +574,7 @@ fn Browser.hear_download(mut b: Browser, number: u32, move m: page.In) needs { M
                 }
                 if h.status == 206 { return }
                 b.downloads[k].got = 0
+                b.downloads[k].synced = 0
                 b.downloads[k].had = 0
                 b.downloads[k].mark = ""
                 return
@@ -576,12 +604,11 @@ fn Browser.hear_download(mut b: Browser, number: u32, move m: page.In) needs { M
 
 priv fn Browser.write_piece(mut b: Browser, k: u64, move data: Vec<u8>, done: bool) {
     let d = b.downloads[k]
-    let (id, path, at, waits) = (d.id, d.path.clone(), d.got, done && d.target.is_some())
-    let from = if done && !waits { source_of(b, d.url) } else { "" }
+    let (id, path, at) = (d.id, d.path.clone(), d.got)
+    let from: Option<str> = if done && d.target.is_none() { .Some(source_of(b, d.url)) } else { .None }
     b.downloads[k].got += data.len()
     b.downloads[k].waits += data.len()
-    let _ = b.writer.jobs.send(.More { id, path, at, data: move data, done: done && !waits, from })
-    if waits { let _ = b.writer.jobs.send(.Ready(id)) }
+    let _ = b.writer.jobs.send(.More { id, path, at, data: move data, done, from })
     b.tell_downloads()
 }
 

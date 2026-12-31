@@ -1,10 +1,16 @@
-# DOES THE PAGE HAVE THE KEYBOARD EACH TIME A LINK OF ANOTHER PROGRAM STARTS THE BROWSER? old/ and next/ in turns, 40 cold starts of each: as soon as the page has run, somebody presses a letter, without a click. mac6 saw one start in ten on macOS that left it with the bar (branch mac6-given).
-$ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null; $ProgressPreference = 'SilentlyContinue'; Add-Type -AssemblyName System.Drawing, System.Windows.Forms; Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms; [Hands]::Sharp()
-$log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding ascii; $server = Start-Process python ".github\probe\day.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2; "$((Get-CimInstance Win32_OperatingSystem).Caption)"
-$real = $env:LOCALAPPDATA; $has = @(); foreach ($x in 'old', 'next') { $zip = Get-ChildItem $x -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if ($zip) { $has += $x; mkdir "p-$x", "d-$x" -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C "p-$x"; "  ${x}: $(& "p-$x\hemo.exe" --version)" } }
-function heard($what, $ms) { $c = [Diagnostics.Stopwatch]::StartNew(); while ($c.ElapsedMilliseconds -lt $ms) { $l = @(Get-Content $log -Encoding utf8 | Where-Object { $_ -match $what }); if ($l) { return $l[-1] }; Start-Sleep -Milliseconds 40 }; '' }
-$right = @{}; $left = @{}; foreach ($x in $has) { $right[$x] = 0; $left[$x] = @() }
-foreach ($k in 1..40) { foreach ($x in $has) { $env:LOCALAPPDATA = "$PWD\d-$x"; Start-Process "p-$x\hemo.exe" "http://127.0.0.1:8765/given.html?n=$x$k"; $r = heard "^given $x$k ready" 9000; Start-Sleep -Milliseconds $(if ($k % 2) { 150 } else { 600 }); [Hands]::Restore(); Start-Sleep -Milliseconds 120
-  $why = ''; try { [Hands]::Do(@('key', 'a')) } catch { $why = " ($($_.Exception.InnerException.Message))" }; if (heard "^given $x$k heard a" 900) { $right[$x]++ } else { $left[$x] += "$k$why"; if ($left[$x].Count -lt 4) { [Hands]::Shot("$PWD\out\$x-$k.png") } }
-  $null = & "p-$x\hemo.exe" quit 2>&1; foreach ($i in 1..40) { if (-not (Get-Process hemo -ErrorAction SilentlyContinue)) { break }; Start-Sleep -Milliseconds 100 }; Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force } }
-foreach ($x in $has) { "  ${x}: the page heard the letter in $($right[$x]) of 40 starts$(if ($left[$x]) { ", not in: $($left[$x] -join ', ')" })" }; Stop-Process $server -Force -ErrorAction SilentlyContinue; exit 0
+# HOW EVENLY A PAGE GOES BY, AS THE COMPOSITOR OF WINDOWS SHOWS IT (Desktop Duplication, so any way to the screen counts, a chain of pictures as well): old/, next/ and Edge, on screens that pretend. ONLY='x 1920x1080@60,1920x1080@144'. notch: single turns of the wheel; wheel: one each 60 ms; pad: a small step each 8 ms; self: the page moves itself by 7 pixels with each picture.
+$env:ONLY = 'x 1024x768,1920x1080@60'
+$s = Get-Content .github\probe\roll.ps1 -Raw; Invoke-Expression $s.Substring(0, $s.IndexOf('foreach ($size in $sizes) {'))
+$vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+cmd /c "`"$vs\VC\Auxiliary\Build\$(if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'vcvarsarm64' } else { 'vcvars64' }).bat`" >nul && cl /nologo /O2 .\.github\probe\glide.c /Feglide.exe" | Select-String 'error|warning'; python .github\probe\ruler.py .github\probe\ruler.png
+$log = "$PWD\out\glide.txt"; '' | Set-Content $log; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2; (Get-Process -Id $PID).PriorityClass = 'High'
+foreach ($size in $sizes) {
+  $part, $rate = $size -split '@'; $wide, $high = $part -split 'x' | ForEach-Object { [int]$_ }; if ($rate -and -not $has_one) { $has_one = $true; pretended }; "=== $size`: $(suit $wide $high $rate), now $([Roll]::Devices())"; Start-Sleep 3
+  foreach ($x in 'one', 'two', 'Edge', 'two', 'one') { $page = 'http://127.0.0.1:8765/glide.html'
+    if ($x -eq 'Edge') { Start-Process 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' "--user-data-dir=$env:TEMP\glide-edge", '--no-first-run', '--no-default-browser-check', '--start-maximized', $page; Start-Sleep 9; $w = [Roll]::Find('Chrome_WidgetWin_1') }
+    else { if (-not (Test-Path ".\$x\hemo.exe")) { continue }; $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\glide-$(Get-Random)"; mkdir $env:LOCALAPPDATA | Out-Null; Start-Process ".\$x\hemo.exe" $page; $env:LOCALAPPDATA = $was; Start-Sleep 6; [Hands]::Restore(); $w = [Roll]::Find('Hemoglobin') }
+    $null = [Roll]::ShowWindow($w, 3); Start-Sleep 2; [Hands]::Do(@('click', 700, 640)); Start-Sleep 1; [Hands]::Shot("$PWD\out\$x-$($size -replace '\W', '-').png"); $script:round++
+    foreach ($how in 'notch', 'wheel', 'pad', 'self') { "$x, $(& .\glide.exe $how 60 600 $(1000.0 / [double]$rate) "out\$x-$rate-$how-$script:round.txt")" }
+    Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 }
+}
+Stop-Process $server -Force; exit 0

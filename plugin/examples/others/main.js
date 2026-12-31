@@ -6,7 +6,7 @@ hemo.on('request', ({ url, page }) => {
     const { host } = new URL(url)
     if (host === new URL(page).host) return
     asked.set(host, (asked.get(host) ?? 0) + 1)
-    // `return { block: true }` would keep it from going out, and `{ redirect: url }` sends it elsewhere.
+    // `return { block: true }` would keep it from going out, and `{ redirect: url }` asks for the same address without some parts of what is behind its `?`.
 })
 
 hemo.command('others', 'Whom pages asked besides their own website, most first', () =>

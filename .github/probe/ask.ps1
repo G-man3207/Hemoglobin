@@ -1,7 +1,6 @@
 # What people hear on Windows: the pages of tools/access-day with real screen readers. NVDA with ours (next/) and Chrome, each word that it says, and Narrator with both.
 # With 'Debug' among the Readers NVDA writes down each event of UI Automation and what it makes of that: out/nvda-*.log.
 param([string]$Who = 'ours Chrome', [string]$Readers = 'NVDA Narrator', [string]$Pages = 'book live values', [string]$Words = '')
-$env:AS = 'firefox'
 $both = $Who -split ' '; mkdir out, site -Force | Out-Null
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms, UIAutomationClient, UIAutomationTypes, WindowsBase
 Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
@@ -53,6 +52,8 @@ $steps = @{
     scan = @(@('it came'), @('Down', 'key', 'down'), @('Down again', 'key', 'down'), @('Down, 3', 'key', 'down'), @('H, a heading', 'type', 'h'), @('B, a button', 'type', 'b'), @('F, a field', 'type', 'f'), @('the address', 'key', 'ctrl+l', 'wait', '700'), @('ab there', 'type', 'ab'), @('Escape, twice', 'key', 'escape', 'wait', '300', 'key', 'escape'), @('F6', 'key', 'f6', 'wait', '700'))
     # PAGES='scankeep scan scan': does it remember that somebody turned that on in ours, and after a new start of both?
     scankeep = @(@('it came'), @('Down', 'key', 'down'), @('Caps+Space', 'key', 'caps+space', 'wait', '1200'), @('Down', 'key', 'down'), @('Down again', 'key', 'down'), @('Down, 3', 'key', 'down'))
+    # F alone, the next field of any kind, from the top of the page and from its first field.
+    fields = @(@('it came'), @('to the top', 'key', 'ctrl+home', 'wait', '600')) + @(1..5 | ForEach-Object { , @("F, $_", 'type', 'f') }) + @(@('the top again', 'key', 'ctrl+home', 'wait', '600'), @('Down', 'key', 'down'), @('Down again', 'key', 'down'), @('F after that', 'type', 'f'), @('F once more', 'type', 'f'), @('H', 'type', 'h'))
     # The reader's own keys: C to the next combo box, E to the next field to write in, F to the next of any kind (Narrator needs its scan mode for that: Caps Lock and Space).
     finds = @(@('it came'), @('C, 1', 'type', 'c'), @('C, 2', 'type', 'c'), @('C, 3', 'type', 'c'), @('C, 4', 'type', 'c'), @('C, 5', 'type', 'c'), @('to the top', 'key', 'ctrl+home'), @('E, 1', 'type', 'e'), @('E, 2', 'type', 'e'), @('E, 3', 'type', 'e'), @('E, 4', 'type', 'e'), @('E, 5', 'type', 'e'), @('E, 6', 'type', 'e'), @('E, 7', 'type', 'e'), @('E, 8', 'type', 'e'), @('to the top again', 'key', 'ctrl+home'), @('F, 1', 'type', 'f'), @('F, 2', 'type', 'f'), @('F, 3', 'type', 'f'), @('F, 4', 'type', 'f'), @('F, 5', 'type', 'f'), @('F, 6', 'type', 'f'), @('F, 7', 'type', 'f'), @('Enter there', 'key', 'enter'), @('ab', 'type', 'ab'))
     typed = @(@('it came'), @('Tab to the name', 'key', 'tab'), @('hello', 'type', 'hello'), @('Space', 'key', 'space'), @('world', 'type', 'world'), @('Tab to the number', 'key', 'tab'), @('42', 'type', '42'), @('Tab to the text', 'key', 'tab'), @('one two', 'type', 'one two'), @('Enter', 'key', 'enter'), @('three.', 'type', 'three.'), @('Backspace, Backspace', 'key', 'backspace', 'wait', '300', 'key', 'backspace'), @('Space there', 'key', 'space'), @('Tab to the editor', 'key', 'tab'), @('alpha beta', 'type', 'alpha beta'), @('Enter there', 'key', 'enter'), @('gamma', 'type', 'gamma'), @('Tab to the button', 'key', 'tab'))
@@ -98,7 +99,7 @@ if ($Readers -match 'Narrator') {
     # The first time it has a window of its own to show, somewhere in between.
     Start-Process narrator; hands wait 25000 key enter wait 1000; Get-Process Narrator, *narrator* -ErrorAction SilentlyContinue | Stop-Process -Force; hands wait 1000
     foreach ($who in $both) { foreach ($page in $Pages -split ' ') {
-        "=== Narrator, $who, $page"; opens $who $page; Start-Process narrator; hands wait 9000; Get-Process *narratorhome* -ErrorAction SilentlyContinue | Stop-Process; [W]::ShowWindow($script:w, 9) | Out-Null; [W]::SetForegroundWindow($script:w) | Out-Null; hands wait 2500; if ($page -eq 'finds' -and $who -eq 'ours' -and -not $env:AS) { hands key caps+space wait 1500 }
+        "=== Narrator, $who, $page"; opens $who $page; Start-Process narrator; hands wait 9000; Get-Process *narratorhome* -ErrorAction SilentlyContinue | Stop-Process; [W]::ShowWindow($script:w, 9) | Out-Null; [W]::SetForegroundWindow($script:w) | Out-Null; hands wait 2500; if ($page -match '^(finds|fields)$' -and $who -eq 'ours' -and -not $env:AS) { hands key caps+space wait 1500 }
         foreach ($s in $steps[$page]) { if ($s.Count -gt 1) { hands $s[1..($s.Count - 1)] }; hands wait 1700; Set-Clipboard '-'; hands key caps+ctrl+x wait 400; "    $($s[0]): $(Get-Clipboard)" }
         shot "narrator-$who-$($page -replace '#', '-')"; $all = recap; if ($all) { "    ALL THAT IT SAID:"; $all | ForEach-Object { $_ -split "`n" } | Where-Object { $_.Trim() } | Select-Object -Last 160 | ForEach-Object { "      $($_.Trim())" } } else { '    (it has no list of what it said here)' }
         Get-Process Narrator, *narrator* -ErrorAction SilentlyContinue | Stop-Process -Force; ends

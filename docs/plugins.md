@@ -73,7 +73,7 @@ and `main.js`:
 
     hemo.command('shout', 'The words that you selected, louder', ({ selection }) => selection.toUpperCase())
 
-Start `hemo --plugin ./shout https://example.com`, select some words there, and choose "The words that you selected, louder" in the menu of the right mouse button. Or type `louder` in the address bar and choose it below. A command gets the selected words without any `pages`. What it answers is shown to the user, who can copy it.
+Start `hemo --plugin ./shout https://example.com`, select some words there, and choose "The words that you selected, louder" in the menu of the right mouse button. Or type `louder` in the address bar and choose it below. A command gets the selected words without any `pages`. What it answers is shown to the user, who can copy it. It has two minutes for that, and 30 seconds when an agent calls it.
 
 It is a command at a terminal as well, `hemo --plugin ./shout shout`, and `hemo --plugin ./shout mcp` gives it to an agent as a tool.
 

@@ -1,22 +1,20 @@
-# ISSUE 41, THE PAGE AT ITS TOP: one small square that fades, and nothing else, in a window that fills the screen: how many calls of requestAnimationFrame in each of 14 seconds? Screens that pretend.
-$env:ONLY = '0.8.0,next,Edge 2560x1440@280 3'
-# Since 21:30 on 30 December the page also says how far apart the calls were.
-# ONLY='0.6.7,0.7.3,0.7.4,next,Edge 2560x1440@280,2560x1440@60 2': versions as they were published, the build in next/, and Edge; the screens; and how many rounds, each in another order.
-$names, $screens, $rounds = $env:ONLY -split ' '; $names = $names -split ','; $rounds = if ($rounds) { [int]$rounds } else { 1 }
-$rates = ($screens -split ',' | ForEach-Object { "<g_refresh_rate>$(($_ -split '@')[1])</g_refresh_rate>" } | Sort-Object -Unique) -join ''
-$s = (Get-Content .github\probe\roll.ps1 -Raw).Replace('Set-Content C:\Virtual', '$xml = $xml.Replace("</global>", "$rates</global>"); Set-Content C:\Virtual')
-Invoke-Expression $s.Substring(0, $s.IndexOf('foreach ($size in $sizes) {')); $ProgressPreference = 'SilentlyContinue'
-$log = "$PWD\out\beat41.txt"; '' | Set-Content $log; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2
-foreach ($x in $names) { if ($x -match '^\d') { mkdir "p-$x" -Force | Out-Null; Invoke-WebRequest "https://github.com/G-man3207/Hemoglobin/releases/download/v$x/hemoglobin-windows-x86_64.zip" -OutFile "p-$x.zip" -UseBasicParsing; & "$env:SystemRoot\System32\tar.exe" -xf "p-$x.zip" -C "p-$x" } elseif ($x -ne 'Edge') { $zip = Get-ChildItem $x -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; mkdir "p-$x" -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C "p-$x" } }
-"$((Get-CimInstance Win32_OperatingSystem).Caption), $((Get-CimInstance Win32_Processor | Select-Object -First 1).Name)"
-foreach ($size in $screens -split ',') {
-  $part, $rate = $size -split '@'; $wide, $high = $part -split 'x' | ForEach-Object { [int]$_ }; if (-not $has_one) { $has_one = $true; pretended }; "=== $size`: $(suit $wide $high $rate), now $([Roll]::Devices())"; Start-Sleep 3; "a beat of the compositor: $([Math]::Round([Roll]::Beat(), 2)) ms"
-  foreach ($k in 1..$rounds) { $order = if ($k % 2) { $names } else { $names[($names.Count - 1)..0] }
-    foreach ($x in $order) { $from = @(Get-Content $log).Count; $page = "http://127.0.0.1:8765/beat41.html?hz=$rate"
-      if ($x -eq 'Edge') { Start-Process 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' "--user-data-dir=$env:TEMP\b41-edge", '--no-first-run', '--no-default-browser-check', '--start-maximized', $page; Start-Sleep 3; $w = [Roll]::Find('Chrome_WidgetWin_1') }
-      else { $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\b41-$(Get-Random)"; mkdir $env:LOCALAPPDATA | Out-Null; Start-Process ".\p-$x\hemo.exe" $page; $env:LOCALAPPDATA = $was; Start-Sleep 3; $w = [Roll]::Find('Hemoglobin') }
-      $null = [Roll]::ShowWindow($w, 3); foreach ($i in 1..60) { if (@(Get-Content $log | Select-Object -Skip $from | Where-Object { $_ -match '"all"' })) { break }; Start-Sleep -Milliseconds 500 }
-      $o = Get-Content $log | Select-Object -Skip $from | Where-Object { $_ -match '^\{.*"all"' } | Select-Object -Last 1; $o = if ($o) { $o | ConvertFrom-Json }; "  $($x.PadRight(6)) $(if ($o) { "$($o.all)  ($($o.size)); $($o.gaps)" } else { 'said nothing' })"
-      if ($k -eq 1) { [Hands]::Shot("$PWD\out\$x-$rate.png") }; Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 } }
-}
-Stop-Process $server -Force; exit 0
+# THE DRIVER OF THE GRAPHICS CARD STARTS ANEW WHILE THE BROWSER IS OPEN, as with each update of it, and the compositor (dwm.exe) ends and comes back, as after a crash of a driver: does the window still show what is new after that? A film and a text field, looked at on the screen itself. old/, next/ and Edge.
+$ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null; $ProgressPreference = 'SilentlyContinue'; Add-Type -AssemblyName System.Drawing, System.Windows.Forms; Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms; [Hands]::Sharp(); $n = 0
+Add-Type -ReferencedAssemblies System.Drawing 'using System; using System.Drawing; using System.Drawing.Imaging; using System.Runtime.InteropServices; public static class Look { public static int[] At(int x, int y, int w, int h) { using (var b = new Bitmap(w, h, PixelFormat.Format32bppRgb)) { using (var g = Graphics.FromImage(b)) g.CopyFromScreen(x, y, 0, 0, b.Size); var d = b.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb); var p = new int[w * h]; Marshal.Copy(d.Scan0, p, 0, p.Length); b.UnlockBits(d); return p; } } public static int Differ(int[] a, int[] b) { int n = 0; for (int i = 0; i < a.Length; i++) if (((a[i] ^ b[i]) & 0xFFFFFF) != 0) n++; return n; } }'
+$log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding ascii; $server = Start-Process python ".github\probe\day.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2; "$((Get-CimInstance Win32_OperatingSystem).Caption)"
+$screens = @(Get-PnpDevice -Class Display -Status OK -ErrorAction SilentlyContinue); "graphics: $(($screens | ForEach-Object { $_.FriendlyName }) -join ', '); dwm $(@(Get-Process dwm).Id -join ' ')"
+foreach ($x in 'old', 'next') { $zip = Get-ChildItem $x -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if ($zip) { mkdir "p-$x", "d-$x" -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C "p-$x" } }
+function shot($what) { $script:n++; try { [Hands]::Shot("$PWD\out\$('{0:00}' -f $script:n)-$what.png") } catch { "    no picture: $($_.Exception.InnerException.Message)" } }
+function check($who, $what) {
+  try { $a = [Look]::At($r.X + 60, $r.Y + 130, 400, 160); Start-Sleep -Milliseconds 700; $b = [Look]::At($r.X + 60, $r.Y + 130, 400, 160); $film = [Look]::Differ($a, $b)
+    $a = [Look]::At($r.X + 40, $r.Y + 395, 400, 110); [Hands]::Do(@('type', 'word ', 'wait', '700')); $b = [Look]::At($r.X + 40, $r.Y + 395, 400, 110); $words = [Look]::Differ($a, $b)
+    "  ${what}: the film changed $film of 64000 points in 0.7 s, five letters $words of 44000; in front: $([Hands]::Front()); $(@(Get-Content $log | Where-Object { $_ -match "^driver $who " })[-1])" } catch { "  ${what}: $($_.Exception.Message)" }; $tag = $what -replace '\W+', '-'; shot "$who-$($tag.Substring(0, [Math]::Min(30, $tag.Length)))" }
+$most = 25; foreach ($who in 'old', 'next', 'edge') { if ($who -ne 'edge' -and -not (Test-Path "p-$who")) { continue }; $was = $env:LOCALAPPDATA; $url = "http://127.0.0.1:8765/driver.html?$who"; "=== $who"
+  if ($who -eq 'edge') { Start-Process "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe" "--user-data-dir=$PWD\d-edge", '--no-first-run', '--no-default-browser-check', '--window-position=20,20', '--window-size=960,680', $url; Start-Sleep 9; $w = Get-Process msedge | Where-Object MainWindowTitle | Select-Object -First 1; if ($w) { $null = (New-Object -ComObject WScript.Shell).AppActivate($w.Id) } }
+  else { $env:LOCALAPPDATA = "$PWD\d-$who"; Start-Process "p-$who\hemo.exe" $url; $env:LOCALAPPDATA = $was; Start-Sleep 6; [Hands]::Restore() }
+  Start-Sleep 1; $r = if ($who -eq 'edge') { New-Object Drawing.Rectangle 20, 20, 960, 680 } else { [Hands]::Place() }; "  the window: $($r.X),$($r.Y) $($r.Width)x$($r.Height)"; $front = @(Get-Process hemo -ErrorAction SilentlyContinue).Count; check $who 'before'
+  $o = @($screens | ForEach-Object { pnputil /restart-device "$($_.InstanceId)" 2>&1 | Where-Object { "$_".Trim() } | Select-Object -Last 2 }); Start-Sleep 5; if ($who -ne 'edge') { [Hands]::Restore() }; Start-Sleep 1; check $who "after the driver began anew ($($o -join '; '))"
+  $was_dwm = @(Get-Process dwm).Id; Stop-Process -Name dwm -Force -ErrorAction SilentlyContinue; Start-Sleep 7; if ($who -ne 'edge') { [Hands]::Restore() }; Start-Sleep 1; check $who "after the compositor came back ($($was_dwm -join ' ') then $(@(Get-Process dwm -ErrorAction SilentlyContinue).Id -join ' '))"
+  Start-Sleep 5; check $who 'five seconds later'; "  our processes: $front, now $(@(Get-Process hemo -ErrorAction SilentlyContinue).Count)"
+  Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep 2 }
+Stop-Process $server -Force -ErrorAction SilentlyContinue; exit 0

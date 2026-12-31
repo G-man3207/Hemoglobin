@@ -1,5 +1,5 @@
 # A PAGE THAT ENDS BY ITSELF, WHILE A HASTY HAND GOES OVER REAL WEBSITES (hunt.py). ONLY='SEED MINUTES SITE,SITE': on Windows 2025 the seed is 100 higher. The build in next/.
-$env:ONLY = '5502 20 www.notion.com,www.tv.nu,www.svtplay.se,www.sas.se,vimeo.com/watch,www.expressen.se,www.blocket.se,www.figma.com/community,www.notion.com'
+$env:ONLY = '5702 20 www.notion.com,www.tv.nu,www.svtplay.se,www.sas.se,vimeo.com/watch,www.expressen.se,www.blocket.se,www.figma.com/community,www.notion.com'
 $ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null; $ProgressPreference = 'SilentlyContinue'
 Add-Type @"
 using System; using System.Runtime.InteropServices;

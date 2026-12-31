@@ -202,7 +202,7 @@ Commands answer with what an agent, or a person at a terminal, wants to know nex
 
 [Write a plugin in ten minutes](docs/plugins.md): a style, a key or a command, in up to three small files, that others add by its address. Before that they read what it may do, which stands in its `plugin.json`.
 
-`plugin/examples` has five to use and to learn from: the text of Wikipedia as wide as the window, keys for the speed of a film, letters that click links, words explained by a language model on your own computer, and `hemo others`, which says whom pages asked besides their own website. Try one with `hemo --plugin plugin/examples/film-speed`.
+`plugin/examples` has five to use and to learn from: the text of Wikipedia as wide as the window, keys for the speed of a film, letters that click links, words explained by a language model on your own computer, and a list of whom pages asked besides their own website. Try one with `hemo --plugin plugin/examples/film-speed`.
 
 **One that only you use** can do everything that you can. It is a folder in `~/.config/hemo/plugins`, on Windows in `%LOCALAPPDATA%\Hemoglobin\plugins`, whose `plugin.json` has no `"api"` and says which `pages` and `requests` it is about. There `page.js` runs in the pages themselves, and `main.js` has `hemo.run` for every command of the browser. `plugin/plugins.blood` has the details.
 

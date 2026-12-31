@@ -212,7 +212,7 @@ Commands answer with what an agent, or a person at a terminal, wants to know nex
 
 A plugin with a panel gets a button beside the menu, or at the side if your tabs are there. If there isn't room, look in the menu itself. When you open the panel, the plugin learns the address of the website in front of you. `Escape` closes it.
 
-Right-click a button and choose "Hide the button". "Open Notes", for example, is then in the menu, and in the address bar when you type the plugin's name. To bring the button back, go to Settings, Plugins, "Change" and tick "Button in the window".
+Right-click a button and choose "Hide the button". "Open Notes", for example, is then in the menu, and in the address bar when you type the plugin's name. To bring the button back, go to Settings, Plugins. Open the menu beside the plugin's name ("Change" or "Update…") and tick "Button in the window".
 
 <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/link-keys-dark.webp">

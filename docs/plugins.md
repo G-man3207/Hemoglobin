@@ -75,7 +75,7 @@ and `main.js`:
 
 Start `hemo --plugin ./shout https://example.com`, select some words there, and choose "The words that you selected, louder" in the menu of the right mouse button. Or type `louder` in the address bar and choose it below. A command gets the selected words without any `pages`. What it answers is shown to the user, who can copy it. It has two minutes for that, and 30 seconds when an agent calls it.
 
-It is a command at a terminal as well. Nothing is selected there, and the words behind it come as `args`: `hemo --plugin ./shout shout hello` answers "HELLO". And `hemo --plugin ./shout mcp` gives it to an agent as a tool.
+It is a command at a terminal as well. Nothing is selected there, and the words behind it come as `args`: `hemo --plugin ./shout shout hello` answers "HELLO". With `hemo --plugin ./shout mcp` an agent finds it among its `commands`, and calls `["shout", "hello"]`.
 
 ## Minute 9: give it to others
 

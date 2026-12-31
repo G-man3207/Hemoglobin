@@ -1,4 +1,5 @@
 # LETTERS OF OUR WINDOW BESIDE WINDOWS' OWN, pictures for pixels (#15383, #15470 of the board): Explorer, the menu of a folder there, Settings at System > About, the lines of px-native.html as Windows draws them (native.cpp, new and old), and ours: the same page, its menu, Settings. At 100, 125, 150 and 200 %, dark at 100 and 150 too. A window has 1200 x 800 points at 100,60. ONLY='100 125 150 200': other scales.
+$env:ONLY = '100'
 $ErrorActionPreference = 'Continue'; $ProgressPreference = 'SilentlyContinue'; $s = Get-Content .github\probe\roll.ps1 -Raw; Invoke-Expression $s.Substring(0, $s.IndexOf('foreach ($size in $sizes) {'))
 $t = (Get-Content .github\probe\screens.ps1 -Raw).Replace("`r", ''); $i = $t.IndexOf('Add-Type @"'); $j = $t.IndexOf("`n`"@", $i); Invoke-Expression $t.Substring($i, $j - $i + 3); Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 Add-Type -ReferencedAssemblies System.Drawing 'using System; using System.Drawing; using System.Drawing.Imaging; using System.Runtime.InteropServices; using System.Text;
@@ -18,6 +19,8 @@ $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
 pretended; "the screen: $(suit 3840 2160 60), $([Roll]::Devices())"; Start-Sleep 3
 foreach ($d in 'Documents', 'Reports', 'Letters', 'Pictures', 'Downloads', 'Music') { mkdir "C:\Home\$d" -Force | Out-Null }; 'a' | Set-Content 'C:\Home\Hyra 2026.txt'; 'b' | Set-Content 'C:\Home\Properties.txt'
 $look = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'; $A = [System.Windows.Automation.AutomationElement]; $page = 'file:///' + ("$PWD\.github\probe\px-native.html" -replace '\\', '/')
+# A terminal of the machine comes to the front now and then. Never end it: the job runs in it.
+function hands { $k = @($args | ForEach-Object { $_ }); try { [Hands]::Do($k) } catch { foreach ($t in 'CASCADIA_HOSTING_WINDOW_CLASS', 'ConsoleWindowClass') { $w = [Snap]::Find($t, ''); if ($w -ne [IntPtr]::Zero) { $null = [Roll]::ShowWindow($w, 6) } }; Start-Sleep 1; $null = [Snap]::SetForegroundWindow($e); Start-Sleep 1; [Hands]::Do($k) } }
 function until($kind, $title, $s = 20) { foreach ($i in 1..($s * 5)) { $w = [Snap]::Find($kind, $title); if ($w -ne [IntPtr]::Zero) { return $w }; Start-Sleep -Milliseconds 200 }; [IntPtr]::Zero }
 foreach ($k in $(if ($env:ONLY) { $env:ONLY -split ' ' } else { 100, 125, 150, 200 })) { $k = [int]$k; "=== $k %: $([S]::Scale([Roll]::First(), $k)), $([S]::Screens())"; Start-Sleep 4; $g = $k / 100
   $x, $y, $w0, $h0 = [int](100 * $g), [int](60 * $g), [int](1200 * $g), [int](800 * $g)
@@ -29,5 +32,5 @@ foreach ($k in $(if ($env:ONLY) { $env:ONLY -split ' ' } else { 100, 125, 150, 2
       if ($i) { $r = $i.Current.BoundingRectangle; [Snap]::Hand([int]($r.X + 60 * $g), [int]($r.Y + $r.Height / 2), $true); Start-Sleep 3; snap 'explorer-menu' 200; [System.Windows.Forms.SendKeys]::SendWait('{ESC}{ESC}') } else { '    no folder found there' }; Start-Sleep 1; [Snap]::Close($e) } else { '  no Explorer' }
     Start-Process 'ms-settings:about'; $e = until 'ApplicationFrameWindow' 'Settings'; if ($e -ne [IntPtr]::Zero) { Start-Sleep 5; "  Settings $([Snap]::Fit($e, $x, $y, $w0, $h0))"; [Snap]::Hand($x + $w0 - 40, $y + $h0 - 60, $false); Start-Sleep 2; snap 'settings'; Get-Process SystemSettings -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1 } else { '  no Settings'; [Hands]::Shot("$PWD\out\$n-no-settings.png") }
     $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\n-$(Get-Random)"; mkdir $env:LOCALAPPDATA | Out-Null; Start-Process .\two\hemo.exe $page; $env:LOCALAPPDATA = $was; $e = until 'Hemoglobin' 'words of the system'; Start-Sleep 2; "  ours $([Snap]::Fit($e, $x, $y, $w0, $h0))"; [Snap]::Hand($x + $w0 - 40, $y + $h0 - 60, $false); Start-Sleep 2; snap 'hemo'
-    try { [Hands]::Do(@('key', 'alt+f', 'wait', 1200)); snap 'hemo-menu'; [Hands]::Do(@('key', 'escape', 'wait', 400, 'key', 'ctrl+,', 'wait', 2500)); snap 'hemo-settings' } catch { "    $_" }; Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1 } }
+    try { hands key alt+f wait 1200; snap 'hemo-menu'; hands key escape wait 400 key 'ctrl+,' wait 2500; snap 'hemo-settings' } catch { "    $_" }; Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1 } }
 exit 0

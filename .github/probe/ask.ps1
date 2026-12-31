@@ -1,20 +1,29 @@
-# `hemo mcp` on Windows from the folder where the installer puts it, with real clients: the Inspector of the protocol's own authors, their kit for Python, and the lines that docs/agents.md has for Claude Code, Codex and Gemini, whose lists of servers start ours and ask it. With RUN: its build in the place of the released one.
-$ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null; $ProgressPreference = 'SilentlyContinue'; [Console]::OutputEncoding = [Text.Encoding]::UTF8; $env:PYTHONIOENCODING = 'utf-8'; $env:PYTHONUTF8 = 1; $env:NO_COLOR = 1
-"$((Get-CimInstance Win32_OperatingSystem).Caption), Node $(node --version), $(python --version)"
-Invoke-RestMethod https://raw.githubusercontent.com/G-man3207/Hemoglobin/main/install.ps1 -OutFile install.ps1; Get-Content install.ps1 -Raw | Invoke-Expression 2>&1 | Select-Object -First 2
-$to = "$env:LOCALAPPDATA\Programs\Hemoglobin"; $env:Path = "$([Environment]::GetEnvironmentVariable('Path', 'Machine'));$([Environment]::GetEnvironmentVariable('Path', 'User'))"
-$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if ($zip) { & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C $to }
-"by its name: $((Get-Command hemo).Source), $(hemo --version)"
-function left { Start-Sleep 2; "  left of it: $(@(Get-Process hemo, Hemoglobin -ErrorAction SilentlyContinue).Count)" }
-'--- the Inspector'; $c = [Diagnostics.Stopwatch]::StartNew(); $all = npx.cmd -y '@modelcontextprotocol/inspector' --cli hemo mcp --method tools/list 2>&1 | Out-String; try { "  tools: $((($all.Substring($all.IndexOf('{')) | ConvertFrom-Json).tools | ForEach-Object name) -join ', ') ($([int]$c.Elapsed.TotalSeconds) s with fetching it)" } catch { "  $($all.Trim())" }
-$c.Restart(); $o = npx.cmd -y '@modelcontextprotocol/inspector' --cli hemo mcp --method tools/call --tool-name open --tool-arg 'url=data:text/html,Hello' 2>&1 | Out-String; "  open: $(($o -replace '\s+', ' ').Trim()) ($([int]$c.Elapsed.TotalMilliseconds) ms)"; left
-'--- the kit for Python'; python -m pip install -q mcp 2>&1 | Select-Object -Last 1; python .github\probe\client.py "$to\hemo.exe" 2>&1 | ForEach-Object { "$_" }; left
-'--- agents, by the lines of the guide'; npm.cmd install -g --silent '@anthropic-ai/claude-code' '@openai/codex' '@google/gemini-cli' 2>&1 | Select-Object -Last 2 | ForEach-Object { "  $_" }
-$text = { param($x) ($x | Out-String).Trim() -replace '\s*\r?\n\s*', ' | ' }
-"  Claude Code $(& $text (claude --version 2>&1)): $(& $text (claude mcp add --scope user hemo -- hemo mcp 2>&1))"; # It only starts servers in a folder that somebody trusts.
-$f = "$env:USERPROFILE\.claude.json"; $j = Get-Content $f -Raw | ConvertFrom-Json; $here = @{}; foreach ($p in "$PWD", ("$PWD" -replace '\\', '/')) { $here[$p] = @{ hasTrustDialogAccepted = $true } }; $j | Add-Member -NotePropertyName projects -NotePropertyValue $here -Force; [IO.File]::WriteAllText($f, ($j | ConvertTo-Json -Depth 20))
-"    its list: $(& $text (claude mcp list 2>&1))"; left
-"  Codex $(& $text (codex --version 2>&1)): $(& $text (codex mcp add hemo -- hemo mcp 2>&1))"; "    its list: $(& $text (codex mcp list 2>&1))"
-"  Gemini $(& $text (gemini --version 2>&1)): $(& $text (gemini mcp add --scope user hemo hemo mcp 2>&1))"; [IO.File]::WriteAllText("$env:USERPROFILE\.gemini\trustedFolders.json", (@{ "$PWD" = 'TRUST_FOLDER' } | ConvertTo-Json)); $env:GEMINI_CLI_TRUST_WORKSPACE = 'true'
-"    its list: $(& $text (gemini mcp list 2>&1))"; left
-exit 0
+# OUR OWN PARTS OF THE WINDOW AT 100, 125 AND 150 %, old/ beside next/, each in a new profile: the empty tab, the menu, all bookmarks, the history, downloads, the bar of bookmarks, tabs at the side, find, the box of a bookmark, about this site, and the settings from top to bottom. Only our window is photographed: out/PERCENT-old/NN-name.png and out/PERCENT-next/NN-name.png, for `python3 -I window-diff.py out/125-old out/125-next sheet.png`.
+$ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null; $ProgressPreference = 'SilentlyContinue'; Add-Type -AssemblyName System.Drawing, System.Windows.Forms; Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms; [Hands]::Sharp()
+Add-Type @"
+using System; using System.Runtime.InteropServices;
+public static class Glass {
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] public struct Mode {
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string name; public short version, driver, size, extra; public int fields, x, y, turned, fixedOut; public short color, duplex, yres, tt, collate;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string form; public short logPixels; public int bits, width, height, flags, rate, a, b, c, d, e, f, g, h; }
+  [DllImport("user32", CharSet = CharSet.Unicode)] static extern bool EnumDisplaySettingsW(string device, int which, ref Mode m); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int ChangeDisplaySettingsW(ref Mode m, int how);
+  public static int Set(int w, int h) { var m = new Mode { size = (short)Marshal.SizeOf(typeof(Mode)) }; for (int i = 0; EnumDisplaySettingsW(null, i, ref m); i++) if (m.width == w && m.height == h) return ChangeDisplaySettingsW(ref m, 0); return -9; }
+}
+"@
+function hands { try { [Hands]::Do(@($args | ForEach-Object { $_ })) } catch { "    ($($_.Exception.InnerException.Message): $args)" } }
+$server = Start-Process python ".github\probe\day.py `"$PWD\out\said.txt`"" -PassThru -WindowStyle Hidden; Start-Sleep 2; $at = 'http://127.0.0.1:8765'
+"$((Get-CimInstance Win32_OperatingSystem).Caption), the screen: $([Glass]::Set(1920, 1080))"; Start-Sleep 2; $real = $env:LOCALAPPDATA
+foreach ($percent in 100, 125, 150) { [Hands]::Scale((100, 125, 150).IndexOf($percent)); Start-Sleep 3
+  foreach ($x in 'old', 'next') { $zip = Get-ChildItem $x -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if (-not $zip) { continue }; if (-not (Test-Path "p-$x")) { mkdir "p-$x" | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C "p-$x" }
+    $to = "$PWD\out\$percent-$x"; mkdir $to -Force | Out-Null; $env:LOCALAPPDATA = "$PWD\d-$percent-$x"; mkdir $env:LOCALAPPDATA -Force | Out-Null; $script:n = 0
+    function shot($name) { $script:n++; $r = [Hands]::Place(); if ($r.Width -lt 9) { "    ($($name): no window)"; return }; $b = New-Object Drawing.Bitmap $r.Width, $r.Height; $g = [Drawing.Graphics]::FromImage($b); $g.CopyFromScreen($r.X, $r.Y, 0, 0, $b.Size); $b.Save(('{0}\{1:00}-{2}.png' -f $to, $script:n, $name)); $g.Dispose(); $b.Dispose() }
+    function away { [System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point 1910, 1070 }
+    Start-Process "p-$x\hemo.exe" "$at/a.html"; Start-Sleep 6; [Hands]::Restore(); away; $r = [Hands]::Place(); "$percent %, ${x}: $(& "p-$x\hemo.exe" --version), the window $($r.X),$($r.Y) $($r.Width)x$($r.Height)"; shot 'page'
+    hands key ctrl+d wait 1200; shot 'bookmark'; hands key enter wait 900 key ctrl+l wait 300 text "$at/b.html" key enter wait 1500 key ctrl+d wait 900 key enter wait 900 key ctrl+shift+b wait 900; shot 'bar'; hands key ctrl+f wait 500 type 'other' wait 900; shot 'find'; hands key escape wait 400
+    hands key ctrl+t wait 1500; shot 'empty'; hands type 'pag' wait 900; shot 'typed'; hands key escape wait 300 key escape wait 300 key ctrl+w wait 700
+    hands key alt+f wait 900; shot 'menu'; hands key escape wait 400 key ctrl+j wait 900; shot 'downloads'; hands key escape wait 400
+    hands key ctrl+shift+o wait 1500; shot 'bookmarks'; hands key escape wait 700 key ctrl+h wait 1500; shot 'history'; hands key escape wait 700 key ctrl+shift+delete wait 1500; shot 'clear'; hands key escape wait 400
+    hands key ctrl+shift+s wait 1500; shot 'side'; hands key ctrl+shift+s wait 1200
+    hands key 'ctrl+#BC' wait 1800; shot 'settings'; foreach ($i in 1..3) { hands key pagedown wait 700; shot "settings-$i" }
+    "  $($script:n) pictures, $((Get-Process hemo -ErrorAction SilentlyContinue).Count) processes, in front $([Hands]::Title())"; Get-Process hemo, Hemoglobin -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 } }
+[Hands]::Scale(0); Stop-Process $server -Force -ErrorAction SilentlyContinue; exit 0

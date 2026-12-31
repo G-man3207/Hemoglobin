@@ -1,5 +1,5 @@
 # THE OPEN LIST OF A SELECT ON WINDOWS beside Edge (lists.py), seven kinds. old/ (if it is there), next/ and Edge. ONLY=next,edge: who.
-$env:ONLY = 'next,chrome ip2'
+$env:ONLY = 'next,chrome,edge ip3'
 $ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null; $ProgressPreference = 'SilentlyContinue'
 Add-Type @"
 using System; using System.Runtime.InteropServices;

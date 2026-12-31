@@ -8,7 +8,7 @@ PAGE = '''<!doctype html><meta charset=utf-8><title>shop</title><style>body { ma
 <select class=s style="left:680px;top:20px"><optgroup label="Fruit"><option>Apple<option>Pear</optgroup><optgroup label="Trees" disabled><option>Oak<option>Fir</optgroup></select>
 <select class=s style="left:850px;top:20px;width:70px"><option>A<option>A much longer one than the field is wide<option style="background:#c33;color:#fff">Red<option style="background:#383;color:#fff">Green</select>
 <select class=s style="left:20px;top:420px"></select><select class=s style="left:260px;top:420px;zoom:.8"><option>Zoomed<option>Two<option>Three</select>
-<script>for (let i = 1; i < 41; i++) document.querySelectorAll('select')[5].append(new Option('Row ' + i)); const say = () => fetch('/say?inner%20' + innerWidth + '%20' + innerHeight); say(); addEventListener('resize', say)</script>'''
+<script>for (let i = 1; i < 41; i++) document.querySelectorAll('select')[5].append(new Option('Row ' + i)); const say = () => fetch('/say?inner%20' + innerWidth + '%20' + innerHeight); say(); addEventListener('resize', say); fetch('/say?colours%20' + encodeURIComponent([...document.querySelectorAll('select')].slice(0, 2).map(e => ['backgroundColor', 'color', 'borderTopColor'].map(k => getComputedStyle(e)[k]).join(' ')).join(' | ') + ' | Field ' + ['Field', 'ButtonFace', 'Canvas'].map(c => { document.body.style.color = c; return getComputedStyle(document.body).color }).join(' '))); document.body.style.color = ''</script>'''
 SPOTS = [(60, 31), (300, 38), (530, 36), (715, 31), (870, 31), (55, 431), (290, 430)]
 class Web(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -40,7 +40,7 @@ for prog in sys.argv[2:]:
         if any(w[0].startswith('shop') for w in wins()): break
     nap(1.5); shop = next((w for w in wins() if w[0].startswith('shop')), None)
     if not shop: print(f'{who}: NO PAGE: {wins()}', flush=True); p.kill(); continue
-    lay(shop[6], 60, 40, 1100, 900); g.bring(shop[6]); nap(1); x0, y0, w0, h0 = g.frame(shop[6]); size = [x for x in heard() if x.startswith('inner')]
+    lay(shop[6], 60, 40, 1100, 900); g.bring(shop[6]); nap(1); x0, y0, w0, h0 = g.frame(shop[6]); all = heard(); size = [x for x in all if x.startswith('inner')]; print(who, [x for x in all if x.startswith('colours')], flush=True)
     wide, high = (int(x) for x in size[-1].split()[1:]) if size else (1084, 761); edge = (w0 - wide) // 2; left, top = x0 + edge, y0 + h0 - high - edge
     for i, (x, y) in enumerate(SPOTS):
         hit(left + x, top + y); nap(0.8); g.u.SetCursorPos(left + 5, top + 380); g.u.mouse_event(1, 0, 0, 0, 0); nap(0.4); g.picture(left + max(0, x - 70), top + (0 if y < 300 else y - 420), 330, 420, f'{out}/{who}-{i + 1}.png')

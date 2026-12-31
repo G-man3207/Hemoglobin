@@ -101,6 +101,11 @@ Give your repository the topic `hemoglobin-plugin`, so that others find it.
 
 It may do what stands in `plugin.json`, and nothing else. Each key is a sentence in the question that people read before they say yes, such as "Read and change pages on example.com and do anything you can do there".
 
+<picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/add-dark.webp">
+    <img src="assets/add-light.webp" alt="Before adding Link keys, Hemoglobin asks whether to let it read and change pages on all websites. You can read its files first.">
+</picture>
+
 | Key | |
 |---|---|
 | `pages` | Hosts whose pages it may read and change: `example.com`, `*.example.com`, or `*` for all. One with a port needs that: `localhost:8000` |

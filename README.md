@@ -8,7 +8,7 @@ You are on a page, and something about it is wrong. Tell Claude Code or Codex to
 
 Without a window the same program works for agents and scripts alone. It tests web apps, runs Playwright and Puppeteer suites, and reads websites. Pages come as short text, and each click or edit says what it changed.
 
-Nothing in it comes from another browser. The HTML and CSS engines, layout, fonts, painting, JavaScript, WebAssembly, the software video decoders, the network code and the window are our own, in one program. On Linux for x86-64 it takes 39 MB and links only to glibc.
+Nothing in it comes from another browser. The HTML and CSS engines, layout, fonts, painting, JavaScript, WebAssembly, the software video decoders, the network code and the window are our own, in one program. On Linux for x86-64 it takes 41 MB and links only to glibc.
 
 **It is young.** Many sites work, some don't, and nobody has audited its security. Don't do your banking in it yet.
 
@@ -68,14 +68,14 @@ Say "Fill in that form behind my window, and show it to me when I have to sign."
 
 | | Hemoglobin | Chrome 158 |
 |---|---:|---:|
-| The program on the disk | 39 MB | 481 MB |
-| Start, read a page, end | 70 ms | 306 ms |
-| Memory with one page open | 43 MiB | 348 MiB |
-| Read a website of 597 pages in 4 tabs | 9.1 s | 22.5 s |
-| Most memory for that | 596 MiB | 1,664 MiB |
-| Speedometer 3.1, more is better | 22.5 | 30.3 |
+| The program on the disk | 41 MB | 481 MB |
+| Start, read a page, end | 76 ms | 336 ms |
+| Memory with one page open | 44 MiB | 345 MiB |
+| Read a website of 597 pages in 4 tabs | 8.4 s | 25.1 s |
+| Most memory for that | 566 MiB | 1,757 MiB |
+| Speedometer 3.1, more is better | 21.7 | 29.1 |
 
-On 30 December 2026 Hemoglobin 0.7.4 and Chrome ran without a window, driven by Puppeteer, one after the other on the same machine of GitHub, with an AMD EPYC 9V45. Each number is the middle of three runs. Those machines differ, so compare the columns and not one version with another. `bench/browsers.mjs` does the same on yours. Chrome is ahead where scripts compute for long, since we have no JIT. On all 597 pages of the Python documentation the titles, numbers of links and lengths of the texts agreed.
+On 31 December 2026 Hemoglobin 0.7.5 and Chrome ran without a window, driven by Puppeteer, one after the other on the same machine of GitHub, with an AMD EPYC 9V45. Each number is the middle of three runs. Those machines differ, so compare the columns and not one version with another. `bench/browsers.mjs` does the same on yours. Chrome is ahead where scripts compute for long, since we have no JIT. On all 597 pages of the Python documentation the titles, numbers of links and lengths of the texts agreed.
 
 | For agents | `hemo mcp` | Playwright MCP |
 |---|---:|---:|
@@ -129,7 +129,9 @@ The star or `Ctrl+D` bookmarks the page at once. Press it again to change the na
 
 With `Tab` you reach this bar just after the menu button, even when it is empty. `Shift+F10` lets you make a folder or bookmark the page there. Move along the bar with the arrows and open a bookmark or folder with `Enter`. Rest the mouse on a folder marked `›` to open it beside the menu, or click or press `→` to open it at once. `←` takes you back one folder.
 
-Drag a bookmark or folder between two rows, onto a folder or back to the bar. Hold it over a folder to open it, also with the tabs at the side. Or press `Shift+F10` on a row in the menu and choose "Move up" or "Move down".
+Drag a bookmark or folder between two rows, onto a folder or back to the bar. Hold it over a folder to open it, also with the tabs at the side. Or press `Shift+F10` on a row in the menu and choose "Move up", "Move down" or "Move to".
+
+Click a folder with the middle button, or with `Ctrl` held down, to open its bookmarks in tabs behind this one. This leaves out the folders in it. For more than 15 tabs Hemoglobin asks first.
 
 The window is dark or light as your system is, or as you choose in the settings, and so are websites that have both looks. With "Dark for websites without such a look, too" all others get a dark one as well when the window is dark: light grounds turn dark and text light, blue stays blue, and photos, films and what a website draws itself stay as they are. The button at the front of the address says for a single website that it is always dark, or always light. Websites don't notice, and what you print and what agents see is the page as it was made.
 
@@ -154,7 +156,11 @@ On GNOME, turn on Zoom in Accessibility. The magnifier follows `Tab` from one pl
 
 `F6` takes you from the page to its address, on to the tabs if they are visible, and back. On a Mac hold `fn` as you press it. While a website waits for an answer, such as whether it may know where you are, or the browser asks to save a password, it leads to the question first. The page goes on meanwhile. Move between the tabs with the left and right arrows, or up and down at the side. `Enter` goes to one, `Shift+F10` opens its menu, and `Escape` goes back.
 
+In Settings under Look, turn on “Home button” and choose an address for `Alt+Home` (`⇧⌘H` on a Mac), or leave it empty for a new tab.
+
 `Ctrl+L` address, `Ctrl+T` new tab, `Ctrl+W` close, `Ctrl+Shift+T` open it again, `Ctrl+N` new window, `Ctrl+Shift+N` private window, `Ctrl+F` find, `Ctrl+D` bookmark, `Ctrl+Shift+O` all bookmarks, `Ctrl+Shift+B` a bar of them, `Ctrl` with `+` and `-` zoom, `Alt+Left` back, `F5` reload, `F11` full screen, `Ctrl+P` print, `Ctrl+S` save, `Ctrl+Alt+S` a picture of the page, `Ctrl+Shift+S` tabs at the side, `Ctrl+O` open a file, `Ctrl+H` history, `Ctrl+J` downloads, `Ctrl+Shift+Delete` clear history and data, `Ctrl+,` settings, `F12` developer tools.
+
+`Ctrl+J` opens Downloads. Use the up and down arrows to choose a file. `Enter` opens a finished file or shows it in its folder. Right-click or press `Shift+F10` to copy its web address or remove it from the list. Removing a finished file from the list leaves it on the disk.
 
 `F12` opens developer tools beside the page or below it: its elements with the CSS rules behind each, a console, and its requests with what went out and came back. "Inspect" in the menu of the right button goes to one element, and `Ctrl+Shift+C` picks one. An agent in the same tab knows what you picked: "make this one wider" is enough.
 
@@ -256,11 +262,11 @@ The last line prints `Hello` and exits. Run `./hemo` by itself for a window. On 
 
 `tools/pack.py` makes what others download. That also runs on older systems, and it is quicker: it brings its built-in scripts compiled, which each page of the build above does for itself, and it was built with a profile of what runs most. GitHub does that for tags matching `v*`, and `gh attestation verify FILE -R G-man3207/Hemoglobin` shows that a file comes from there. `AGENTS.md` has the map of the code and the rules for changing it.
 
-A release for Linux can be built again, to the byte, so you can check that ours came from this source. In a container (`docker run -it -e HOME=/home/runner ubuntu:24.04`) with Blood and Ubuntu's `curl git python3 clang-20 lld-20 libgcc-14-dev squashfs-tools`, these lines build version 0.7.4 and compare it with the list that we published:
+A release for Linux can be built again, to the byte, so you can check that ours came from this source. In a container (`docker run -it -e HOME=/home/runner ubuntu:24.04`) with Blood and Ubuntu's `curl git python3 clang-20 lld-20 libgcc-14-dev squashfs-tools`, these lines build version 0.7.5 and compare it with the list that we published:
 
-    git clone -b v0.7.4 https://github.com/G-man3207/Hemoglobin && cd Hemoglobin && blood pkg fetch
+    git clone -b v0.7.5 https://github.com/G-man3207/Hemoglobin && cd Hemoglobin && blood pkg fetch
     PATH=/usr/lib/llvm-20/bin:$PATH tools/pack.py out && cd out
-    curl -fsSL https://github.com/G-man3207/Hemoglobin/releases/download/v0.7.4/SHA256SUMS | sha256sum -c --ignore-missing
+    curl -fsSL https://github.com/G-man3207/Hemoglobin/releases/download/v0.7.5/SHA256SUMS | sha256sum -c --ignore-missing
 
 They end with `OK` for the archive and the AppImage of your processor. The packages have to be those of the day of the release: once Ubuntu has newer ones, take an older image and `apt-get --snapshot`.
 

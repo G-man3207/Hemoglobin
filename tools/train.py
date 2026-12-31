@@ -42,7 +42,9 @@ store.steampowered.com docs.python.org/3/library/functions.html'''.split()
 
 # These paint and unpack all the time beside a page, some of it more often than anything else runs. What they counted is divided by so much, or clang
 # would take what scripts, styles and layout do for something that hardly happens, and make it small instead of quick.
-LESS = {'engine_gl': 20, 'engine_media': 5, 'engine_wasm': 5}
+LESS = {'engine_gl': 20, 'engine_media': 5}
+# Of the many steps of its loop websites take a few, and clang moves the others away. Without a word about them programs run 6 to 25 % quicker on x86-64, and 2 to 3 % slower on ARM.
+UNSAID = 'engine_wasm'
 
 
 def main():
@@ -91,19 +93,21 @@ def main():
             sys.exit(f'What Speedometer did is not in the profile: {said}')
         for site in WEBSITES:
             train(f'https://{site}', *'then wait 4000 then scroll down then scroll down then screenshot'.split(), f'{folder}/page.png', seconds=60)
-        thin(merge, merged())
-        out.write_bytes(lzma.compress(pathlib.Path(folder, 'profile').read_bytes(), preset=9))
+        profile = merged()
+        ever = {*ran(merge, profile)}
+        thin(merge, profile)
+        out.write_bytes(lzma.compress(profile.read_bytes(), preset=9))
         if platform.system() == 'Linux':
-            order = '\n'.join([*sorted({*names}), '', *sorted({*ran(merge, f'{folder}/profile')} - {*names}), ''])
+            order = '\n'.join([*sorted({*names}), '', *sorted(ever - {*names}), ''])
             out.with_name(out.name.replace('.profdata.', '.order.')).write_bytes(lzma.compress(order.encode(), preset=9))
     print(f'{out}: {out.stat().st_size / 1e6:.1f} MB')
 
 
 def thin(merge, profile):
-    """Divides the counts of `LESS`. What ran once stays something that ran."""
+    """Divides the counts of `LESS`, where what ran once stays something that ran, and leaves out `UNSAID`."""
     text = profile.with_name('text')
     subprocess.run([merge, 'merge', '--text', '-o', text, profile], check=True)
-    functions = text.read_text(errors='surrogateescape').split('\n\n')
+    functions = [x for x in text.read_text(errors='surrogateescape').split('\n\n') if f'${UNSAID}.' not in x.split('# Func Hash:')[0]]
     for i, function in enumerate(functions):
         by = next((by for part, by in LESS.items() if f'${part}.' in function.split('# Func Hash:')[0]), 1)
         less = lambda n: str(max(int(n[0]) // by, min(int(n[0]), 1)))

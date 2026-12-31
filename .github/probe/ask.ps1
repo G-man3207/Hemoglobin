@@ -1,13 +1,26 @@
-# STATES TIMES ENDINGS IN A REAL WINDOW (fresh's table, table.py by take-table.py): a page is brought into a state by hand (scrolled in a box, still gliding, a button held, a menu open, a film over the whole screen ...), then something takes it away (reload, another page, Back, a tab, closing, killed, another size or scale ...): does the browser live, does the page answer, does the window look the same after a change of tab? $env:ONLY: 'ends=reload,back states=box from=3'. The build in next/.
-$env:ONLY = 'ends=reload,kill,small,large,close'
-$ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null; $ProgressPreference = 'SilentlyContinue'
-Add-Type @"
-using System; using System.Runtime.InteropServices;
-public static class Glass { [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] public struct Mode { [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string name; public short version, driver, size, extra; public int fields, x, y, turned, fixedOut; public short color, duplex, yres, tt, collate; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string form; public short logPixels; public int bits, width, height, flags, rate, a, b, c, d, e, f, g, h; }
-  [DllImport("user32", CharSet = CharSet.Unicode)] static extern bool EnumDisplaySettingsW(string device, int which, ref Mode m); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int ChangeDisplaySettingsW(ref Mode m, int how);
-  public static int Set(int w, int h) { var m = new Mode { size = (short)Marshal.SizeOf(typeof(Mode)) }; for (int i = 0; EnumDisplaySettingsW(null, i, ref m); i++) if (m.width == w && m.height == h) return ChangeDisplaySettingsW(ref m, 0); return -9; } }
-"@
-"$((Get-CimInstance Win32_OperatingSystem).Caption), the screen: $([Glass]::Set(1920, 1080))"; Get-Process WWAHost, CloudExperienceHost*, UserOOBEBroker -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2
-$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; "ours: $(.\hemo.exe --version)"
-$more = "$env:ONLY"; $python = Start-Process python "-u .github\probe\table.py `"$PWD\hemo.exe`" out=out $more" -NoNewWindow -PassThru; $null = $python.Handle; if (-not $python.WaitForExit(720000)) { 'STOPPED AFTER TWELVE MINUTES'; taskkill /T /F /PID $python.Id | Out-Null }
-Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; Get-ChildItem out -Filter '?.png' | Remove-Item; exit 0
+# "OPEN MY LAST TABS" WITH TWO WINDOWS (0.8.1, fresh): the window that somebody was in when they quit, is it in front after the next start, and does its page have the keyboard? Ten rounds, the older and the newer window in turns, and three with three windows. next/, and old/ if it is there.
+$ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null; $ProgressPreference = 'SilentlyContinue'; Add-Type -AssemblyName System.Drawing, System.Windows.Forms; Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms; [Hands]::Sharp()
+Add-Type 'using System; using System.Collections.Generic; using System.Runtime.InteropServices; using System.Text;
+public static class Fronts { delegate bool Each(IntPtr w, IntPtr m); [DllImport("user32")] static extern bool EnumWindows(Each f, IntPtr m); [DllImport("user32")] static extern bool IsWindowVisible(IntPtr w); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr w, StringBuilder t, int n); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr w, StringBuilder t, int n); [DllImport("user32")] static extern IntPtr GetForegroundWindow();
+  static string Text(IntPtr w) { var t = new StringBuilder(300); GetWindowTextW(w, t, 300); return t.ToString(); }
+  public static string Front() { return Text(GetForegroundWindow()); }
+  // From the one in front to the one at the back.
+  public static string[] All() { var all = new List<string>(); EnumWindows((w, m) => { var k = new StringBuilder(100); GetClassNameW(w, k, 100); if (k.ToString() == "Hemoglobin" && IsWindowVisible(w)) all.Add(Text(w).Split((char)0x2014)[0].Trim()); return true; }, IntPtr.Zero); return all.ToArray(); } }'
+$log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding ascii; $server = Start-Process python ".github\probe\front.py `"$log`"" -PassThru -WindowStyle Hidden; $at = 'http://127.0.0.1:8765'; foreach ($i in 1..60) { & "$env:SystemRoot\System32\curl.exe" -s -o NUL "$at/Alder"; if ($LASTEXITCODE -eq 0) { break }; Start-Sleep -Milliseconds 500 }
+"$((Get-CimInstance Win32_OperatingSystem).Caption)"; Get-Process WWAHost, CloudExperienceHost*, UserOOBEBroker -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2; $shell = New-Object -ComObject WScript.Shell
+function until_there($n, $s) { foreach ($i in 1..($s * 10)) { if (@([Fronts]::All() | Where-Object { $_ -match '^(Alder|Birch|Cedar)' }).Count -ge $n) { return }; Start-Sleep -Milliseconds 100 } }
+function gone { foreach ($i in 1..150) { if (-not (Get-Process hemo -ErrorAction SilentlyContinue)) { return }; Start-Sleep -Milliseconds 100 }; '    it had to be ended'; Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1 }
+foreach ($who in 'old', 'next') {
+  $zip = Get-ChildItem $who -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if (-not $zip) { continue }; mkdir "p-$who" -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C "p-$who"; $exe = "$PWD\p-$who\hemo.exe"; "=== ${who}: $(& $exe --version)"
+  $env:LOCALAPPDATA = "$PWD\d-$who"; $own = "$env:LOCALAPPDATA\Hemoglobin\Profiles\default"; mkdir $own -Force | Out-Null; [IO.File]::WriteAllText("$own\reopens", "on`n")
+  foreach ($names in @('Alder', 'Birch'), @('Alder', 'Birch', 'Cedar')) {
+    if ($names.Count -eq 3) { Remove-Item "$env:LOCALAPPDATA\Hemoglobin" -Recurse -Force -ErrorAction SilentlyContinue; mkdir $own -Force | Out-Null; [IO.File]::WriteAllText("$own\reopens", "on`n") }
+    Start-Process $exe "$at/$($names[0])"; until_there 1 20; Start-Sleep 2; foreach ($x in $names | Select-Object -Skip 1) { Start-Process $exe "--new-window $at/$x"; Start-Sleep 3 }; "  $($names.Count) windows: $([Fronts]::All() -join ', ')"
+    $right = 0; $keys = 0; $rows = @(); $rounds = if ($names.Count -eq 2) { 10 } else { 6 }
+    foreach ($i in 1..$rounds) {
+      $want = $names[$i % $names.Count]; $null = $shell.AppActivate($want); Start-Sleep 1; $was = [Fronts]::Front(); if ($was -notmatch "^$want") { $rows += "$i`: could not bring $want to the front ($was)" }
+      [Hands]::Do(@('key', 'ctrl+shift+q')); gone; $c = [Diagnostics.Stopwatch]::StartNew(); Start-Process $exe; until_there $names.Count 20; $came = $c.ElapsedMilliseconds; Start-Sleep 3; $is = [Fronts]::Front(); $all = [Fronts]::All() -join ' > '
+      $mark = @(Get-Content $log).Count; try { [Hands]::Do(@('type', 'k')) } catch { }; Start-Sleep -Milliseconds 500; $heard = @(Get-Content $log | Select-Object -Skip $mark | Where-Object { $_ -match 'key k' }) -join ','
+      if ($is -match "^$want") { $right++ } ; if ($heard -match "^$want") { $keys++ }; if ($is -notmatch "^$want" -or $heard -notmatch "^$want") { $rows += "$i`: $want was in front, now '$is' ($all), the letter went to '$heard'" }; if ($i -eq 1) { $rows += "the first time both are there after $came ms: $all"; [Hands]::Shot("$PWD\out\$who-$($names.Count).png") } }
+    "  the same window in front $right of $rounds, its page has the keyboard $keys of $rounds"; $rows | ForEach-Object { "    $_" }; [Hands]::Do(@('key', 'ctrl+shift+q')); gone } }
+Stop-Process $server -Force -ErrorAction SilentlyContinue; exit 0

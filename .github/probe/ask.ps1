@@ -1,5 +1,5 @@
 # Two builds of ours in turns on the same computer, the one in old/ and that in next/: starts, Speedometer without a window, and what films cost on the whole screen of 1920x1080, in milliseconds of the processor by cycles. ONLY=films, starts, pictures or speed: that alone.
-$env:ONLY = 'starts'
+$env:ONLY = 'starts aarch64'
 mkdir out, .github\probe\films, one, two -Force | Out-Null
 $kind = 'x86_64'; if ($env:ONLY -match 'aarch64') { $kind = 'aarch64'; $env:ONLY = ($env:ONLY -replace 'aarch64', '').Trim(); Get-Process WWAHost, CloudExperienceHost*, UserOOBEBroker -ErrorAction SilentlyContinue | Stop-Process -Force } # ONLY='starts aarch64' with ON=windows-11-arm: the programs for ARM itself.
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms

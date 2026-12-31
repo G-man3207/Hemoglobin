@@ -1,18 +1,20 @@
-# WHERE A TORN-OFF TAB GETS ITS WINDOW (for 0.9): let go over the page of its own window, beside it, on a second screen of 150 %, and from there on the first one. next/ and Chrome. The hand should be on the tab of the new window; says where it is in it, in points of that window.
-$ErrorActionPreference = 'Continue'; $ProgressPreference = 'SilentlyContinue'; $s = (Get-Content .github\probe\screens.ps1 -Raw).Replace("`r", ''); Invoke-Expression $s.Substring(0, $s.IndexOf("`n`$page = "))
-Get-Process WWAHost, CloudExperienceHost*, UserOOBEBroker -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2
-$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; mkdir p -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C p; "$(& .\p\hemo.exe --version)"
-$chrome = @("$env:ProgramFiles\Google\Chrome\Application\chrome.exe", "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1; $at = 'http://127.0.0.1:8765/torn.html'
-function rows { @([S]::Windows() -split "`n" | ForEach-Object { if ($_ -match 'at (-?\d+),(-?\d+) (\d+)x(\d+) dpi (\d+): (.*)$') { [pscustomobject]@{ x = [int]$Matches[1]; y = [int]$Matches[2]; w = [int]$Matches[3]; h = [int]$Matches[4]; dpi = [int]$Matches[5]; name = $Matches[6] } } }) }
-# From where (x, y, wide, high in pixels), and where the hand lets go on the screen.
-$cases = @(@('over its own page', 20, 20, 800, 560, 520, 400), @('beside its window', 20, 20, 600, 380, 860, 620), @('on the second screen', 20, 20, 800, 560, 1900, 500), @('from the second to the first', 1200, 60, 1200, 800, 500, 400), @('over its own page on the second', 1200, 60, 1400, 900, 2000, 600))
-foreach ($who in 'next', 'Chrome') { [S]::Kind = if ($who -eq 'Chrome') { 'Chrome_WidgetWin_1' } else { 'Hemoglobin' }; "=== $who"
-  foreach ($c in $cases) { $name, $x, $y, $w, $h, $toX, $toY = $c; $was = $env:LOCALAPPDATA; $own = "$env:TEMP\tp-$(Get-Random)"; mkdir $own | Out-Null; if ($who -eq 'next') { $env:LOCALAPPDATA = $own }
-    $exe, $how = if ($who -eq 'Chrome') { $chrome, @("--user-data-dir=$own", '--no-first-run', '--no-default-browser-check') } else { "$PWD\p\hemo.exe", @() }
-    Start-Process $exe ($how + "$at`?A"); Start-Sleep 4; Start-Process $exe ($how + "$at`?B"); Start-Sleep 3; $env:LOCALAPPDATA = $was
-    try { [S]::Move($x, $y, $w, $h); hands wait 300 key ctrl+1 wait 700; $r = [Hands]::Place(); $k = if ($x -ge 1024) { 1.5 } else { 1.0 }; $tab = if ($who -eq 'Chrome') { 380 } else { 320 }
-      hands down ([int]($tab * $k)) ([int](18 * $k)) wait 100 drag ($toX - $r.X) ($toY - $r.Y) wait 500 up 0 0 wait 1500; $all = rows; $new = $all | Where-Object name -match '^Birch' | Select-Object -First 1; $old = $all | Where-Object name -match '^Alder' | Select-Object -First 1
-      if ($new -and $old) { $g = $new.dpi / 96.0; "  $name`: let go at $toX,$toY; its window $($new.x),$($new.y) $($new.w)x$($new.h) at $([int]($g * 100)) %, the hand is at $([int](($toX - $new.x) / $g)),$([int](($toY - $new.y) / $g)) in it; the one before $($old.x),$($old.y) $($old.w)x$($old.h)" } else { "  $name`: no window of its own: $(($all | ForEach-Object name) -join ' | ')" }
-      shot "$who-$($name -replace ' ', '-')" } catch { "  $name`: $_" }
-    Get-Process hemo, chrome -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1 } }
-Stop-Process $server -Force -ErrorAction SilentlyContinue; exit 0
+# How long after a key, a click or a turn of the wheel does one see what came of it? The old build (old/), the new one (next/) and Edge, on screens that pretend (Windows 2022), quiet and while another program spins on twice as many threads as there are processors. ONLY='x 1920x1080@60,1920x1080@144'. 'x 1920x1080@280 justtab': Ctrl+Tab between two plain pages.
+$env:ONLY = 'x 1920x1080@280,1920x1080@60'
+$s = Get-Content .github\probe\roll.ps1 -Raw; $rates = (($env:ONLY -split ' ')[1] -split ',' | ForEach-Object { "<g_refresh_rate>$(($_ -split '@')[1])</g_refresh_rate>" } | Sort-Object -Unique) -join ''; $s = $s.Replace('Set-Content C:\Virtual', '$xml = $xml.Replace("</global>", "$rates</global>"); Set-Content C:\Virtual'); Invoke-Expression $s.Substring(0, $s.IndexOf('foreach ($size in $sizes) {'))
+$vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+cmd /c "`"$vs\VC\Auxiliary\Build\$(if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'vcvarsarm64' } else { 'vcvars64' }).bat`" >nul && cl /nologo /O2 .\.github\probe\felt.c /Fefelt.exe" | Select-String 'error|warning'
+Add-Type -OutputType ConsoleApplication -OutputAssembly "$PWD\spin.exe" 'using System.Threading; public static class P { static double x; public static void Main(string[] a) { for (int i = 0; i < int.Parse(a[0]); i++) new Thread(() => { double y = 1; while (true) { for (int k = 0; k < 1000000; k++) y = y * 1.0000001 + 0.5; x = y; } }).Start(); } }'
+$log = "$PWD\out\felt.txt"; '' | Set-Content $log; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2; (Get-Process -Id $PID).PriorityClass = 'High'
+$whats = @(@('key', 40, 100, 160), @('click', 40, 700, 160), @('wheel', 20, 500, 600)); if ($env:ONLY -match 'justwheel') { $whats = @(, @('wheel', 60, 500, 600)) } elseif ($env:ONLY -match 'justtab') { $whats = @(, @('tab', 30, 500, 600)) }
+foreach ($size in $sizes) {
+  $part, $rate = $size -split '@'; $wide, $high = $part -split 'x' | ForEach-Object { [int]$_ }; if ($rate -and -not $has_one) { $has_one = $true; pretended }; "=== $size`: $(suit $wide $high $rate), now $([Roll]::Devices())"; Start-Sleep 3
+  foreach ($x in $(if ($env:ONLY -match 'justwheel') { 'one', 'two', 'two', 'one' } else { 'one', 'two', 'Edge' })) { $page = if ($env:ONLY -match 'justtab') { 'http://127.0.0.1:8765/felt.html?tab=a', 'http://127.0.0.1:8765/felt.html?tab=b' } else { 'http://127.0.0.1:8765/felt.html' }
+    if ($x -eq 'Edge') { Start-Process 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' (@("--user-data-dir=$env:TEMP\felt-edge", '--no-first-run', '--no-default-browser-check', '--start-maximized') + $page); Start-Sleep 9; $w = [Roll]::Find('Chrome_WidgetWin_1') }
+    else { if (-not (Test-Path ".\$x\hemo.exe")) { continue }; $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\felt-$(Get-Random)"; mkdir $env:LOCALAPPDATA | Out-Null; Start-Process ".\$x\hemo.exe" $page; $env:LOCALAPPDATA = $was; Start-Sleep 6; [Hands]::Restore(); $w = [Roll]::Find('Hemoglobin') }
+    $null = [Roll]::ShowWindow($w, 3); Start-Sleep 2; [Hands]::Shot("$PWD\out\$x-$($size -replace '\W', '-').png")
+    foreach ($load in $(if ($env:ONLY -match 'justwheel|justtab') { , 0 } else { 0, 2 })) { $spin = if ($load) { Start-Process .\spin.exe "$($load * [Environment]::ProcessorCount)" -PassThru -WindowStyle Hidden }; Start-Sleep 1
+      foreach ($what in $whats) { "$x, $(if ($load) { 'full load' } else { 'quiet' }), $(& .\felt.exe @what)" }
+      if ($spin) { Stop-Process $spin -Force } }
+    [Hands]::Shot("$PWD\out\$x-$($size -replace '\W', '-')-end.png"); Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 }
+}
+Stop-Process $server -Force; exit 0

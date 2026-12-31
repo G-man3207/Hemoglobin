@@ -1,20 +1,36 @@
-# THE DRIVER OF THE GRAPHICS CARD STARTS ANEW WHILE THE BROWSER IS OPEN, as with each update of it, and the compositor (dwm.exe) ends and comes back, as after a crash of a driver: does the window still show what is new after that? A film and a text field, looked at on the screen itself. old/, next/ and Edge.
-$ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null; $ProgressPreference = 'SilentlyContinue'; Add-Type -AssemblyName System.Drawing, System.Windows.Forms; Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms; [Hands]::Sharp(); $n = 0
-Add-Type -ReferencedAssemblies System.Drawing 'using System; using System.Drawing; using System.Drawing.Imaging; using System.Runtime.InteropServices; public static class Look { public static int[] At(int x, int y, int w, int h) { using (var b = new Bitmap(w, h, PixelFormat.Format32bppRgb)) { using (var g = Graphics.FromImage(b)) g.CopyFromScreen(x, y, 0, 0, b.Size); var d = b.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb); var p = new int[w * h]; Marshal.Copy(d.Scan0, p, 0, p.Length); b.UnlockBits(d); return p; } } public static int Differ(int[] a, int[] b) { int n = 0; for (int i = 0; i < a.Length; i++) if (((a[i] ^ b[i]) & 0xFFFFFF) != 0) n++; return n; } }'
-$log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding ascii; $server = Start-Process python ".github\probe\day.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2; "$((Get-CimInstance Win32_OperatingSystem).Caption)"
-$screens = @(Get-PnpDevice -Class Display -Status OK -ErrorAction SilentlyContinue); "graphics: $(($screens | ForEach-Object { $_.FriendlyName }) -join ', '); dwm $(@(Get-Process dwm).Id -join ' ')"
-foreach ($x in 'old', 'next') { $zip = Get-ChildItem $x -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if ($zip) { mkdir "p-$x", "d-$x" -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C "p-$x" } }
-function shot($what) { $script:n++; try { [Hands]::Shot("$PWD\out\$('{0:00}' -f $script:n)-$what.png") } catch { "    no picture: $($_.Exception.InnerException.Message)" } }
-function check($who, $what) {
-  try { $a = [Look]::At($r.X + 60, $r.Y + 130, 400, 160); Start-Sleep -Milliseconds 700; $b = [Look]::At($r.X + 60, $r.Y + 130, 400, 160); $film = [Look]::Differ($a, $b)
-    $a = [Look]::At($r.X + 40, $r.Y + 395, 400, 110); [Hands]::Do(@('type', 'word ', 'wait', '700')); $b = [Look]::At($r.X + 40, $r.Y + 395, 400, 110); $words = [Look]::Differ($a, $b)
-    "  ${what}: the film changed $film of 64000 points in 0.7 s, five letters $words of 44000; in front: $([Hands]::Front()); $(@(Get-Content $log | Where-Object { $_ -match "^driver $who " })[-1])" } catch { "  ${what}: $($_.Exception.Message)" }; $tag = $what -replace '\W+', '-'; shot "$who-$($tag.Substring(0, [Math]::Min(30, $tag.Length)))" }
-$most = 25; foreach ($who in 'old', 'next', 'edge') { if ($who -ne 'edge' -and -not (Test-Path "p-$who")) { continue }; $was = $env:LOCALAPPDATA; $url = "http://127.0.0.1:8765/driver.html?$who"; "=== $who"
-  if ($who -eq 'edge') { Start-Process "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe" "--user-data-dir=$PWD\d-edge", '--no-first-run', '--no-default-browser-check', '--window-position=20,20', '--window-size=960,680', $url; Start-Sleep 9; $w = Get-Process msedge | Where-Object MainWindowTitle | Select-Object -First 1; if ($w) { $null = (New-Object -ComObject WScript.Shell).AppActivate($w.Id) } }
-  else { $env:LOCALAPPDATA = "$PWD\d-$who"; Start-Process "p-$who\hemo.exe" $url; $env:LOCALAPPDATA = $was; Start-Sleep 6; [Hands]::Restore() }
-  Start-Sleep 1; $r = if ($who -eq 'edge') { New-Object Drawing.Rectangle 20, 20, 960, 680 } else { [Hands]::Place() }; "  the window: $($r.X),$($r.Y) $($r.Width)x$($r.Height)"; $front = @(Get-Process hemo -ErrorAction SilentlyContinue).Count; check $who 'before'
-  $o = @($screens | ForEach-Object { pnputil /restart-device "$($_.InstanceId)" 2>&1 | Where-Object { "$_".Trim() } | Select-Object -Last 2 }); Start-Sleep 5; if ($who -ne 'edge') { [Hands]::Restore() }; Start-Sleep 1; check $who "after the driver began anew ($($o -join '; '))"
-  $was_dwm = @(Get-Process dwm).Id; Stop-Process -Name dwm -Force -ErrorAction SilentlyContinue; Start-Sleep 7; if ($who -ne 'edge') { [Hands]::Restore() }; Start-Sleep 1; check $who "after the compositor came back ($($was_dwm -join ' ') then $(@(Get-Process dwm -ErrorAction SilentlyContinue).Id -join ' '))"
-  Start-Sleep 5; check $who 'five seconds later'; "  our processes: $front, now $(@(Get-Process hemo -ErrorAction SilentlyContinue).Count)"
-  Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep 2 }
-Stop-Process $server -Force -ErrorAction SilentlyContinue; exit 0
+# A film in a layer of its own below the window (user32/film.blood), in the real browser: colours, what lies over it, scrolling, the whole screen, the small window, tabs, two windows, a busy page, and what is left at the end.
+mkdir out -Force | Out-Null
+Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
+Add-Type -Path .github\probe\look.cs
+[Hands]::Sharp(); function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }; $n = 0; function shot($what) { $script:n++; [Hands]::Shot("$PWD\out\$('{0:00}' -f $script:n)-$what.png") }
+$server = Start-Process python ".github\probe\films.py `"$PWD\out\seen.txt`"" -PassThru -WindowStyle Hidden; Start-Sleep 2
+$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; & .\hemo.exe --version
+function desk { $p = Get-CimInstance Win32_Process -Filter "Name='hemo.exe'" | Where-Object CommandLine -match '--user32' | Select-Object -First 1; $q = Get-Process -Id $p.ProcessId; "$([int]($q.PrivateMemorySize64 / 1MB)) MB, $($q.HandleCount) handles, $($q.Threads.Count) threads, the card is $(if (($q.Modules | Where-Object ModuleName -match '^d3d11.dll$')) { 'there' } else { 'not there' })$(foreach ($c in Get-CimInstance Win32_Process -Filter "Name='hemo.exe'" | Where-Object CommandLine -match '--films') { $r = Get-Process -Id $c.ProcessId -ErrorAction SilentlyContinue; ", films by a process of $([int]($r.PrivateMemorySize64 / 1MB)) MB, $([Math]::Round($r.CPU, 2)) s so far" })" }
+$url = 'http://127.0.0.1:8767/under.html'
+Start-Process .\hemo.exe 'about:blank'; Start-Sleep 4; $w = [Look]::All()[0]; [Look]::MoveWindow($w, 10, 10, 960, 700, $true) | Out-Null; [Look]::SetForegroundWindow($w) | Out-Null; hands wait 1000
+"before: $(desk)"
+hands key ctrl+l wait 300 type $url key enter wait 3500; $t = [Hands]::Title(); $line = [Look]::Green($w, 700); "the page: $t, its line at $line; $(desk)"; shot 'window'
+"colours: $([Look]::Colours($w, 50, 800, $line + 100))"
+"it moves: $([Look]::Moves($w, 50, $line + 340, 800, 40, 3000))"
+hands move 300 400 wait 900; shot 'controls'; hands move 300 200 wait 200 key o wait 700; shot 'over'; hands key o wait 300 move 900 240 wait 3500
+[Look]::Watch($w, 580, 450); foreach ($i in 1..5) { hands wheel 0 -120 wait 400; hands wheel 0 120 wait 400 }; foreach ($i in 1..5) { hands wheel 0 -120 wait 60 wheel 0 120 wait 60 }; foreach ($i in 1..4) { hands key down wait 150 }; foreach ($i in 1..4) { hands key up wait 150 }; hands wait 800; "by the wheel: $([Look]::Stop())"; shot 'scrolled'
+[Look]::Watch($w, 580, 450); foreach ($i in 1..12) { [Look]::MoveWindow($w, 10, 10, 960 + 5 * $i, 700 - 4 * $i, $true) | Out-Null; Start-Sleep -Milliseconds 60 }; foreach ($i in 11..0) { [Look]::MoveWindow($w, 10, 10, 960 + 5 * $i, 700 - 4 * $i, $true) | Out-Null; Start-Sleep -Milliseconds 60 }; hands wait 600; "pulled smaller and larger: $([Look]::Stop())"; shot 'resized'
+hands key ctrl+'#BB' wait 900; shot 'larger'; hands key ctrl+0 wait 900; $line = [Look]::Green($w, 700); "back at 100%: line at $line, $([Look]::Colours($w, 50, 800, $line + 100))"
+hands key b wait 300; "while the page is busy: $([Look]::Moves($w, 50, $line + 340, 800, 40, 1600))"; hands wait 1500
+hands click 925 54 wait 900; shot 'menu'; hands key escape wait 400
+hands key f wait 1800; "whole screen: $([Hands]::Title()), $([Look]::Colours($w, 0, 1024, 300))"; shot 'whole'; hands key escape wait 1200; $line = [Look]::Green($w, 700); "back in the window: line at $line, $([Look]::Colours($w, 50, 800, $line + 100))"; shot 'back'
+hands key ctrl+t wait 1200; shot 'tab'; $line2 = [Look]::Green($w, 700); "another tab: the line is at $line2; $(desk)"; hands key ctrl+w wait 1500; "the tab again: $([Look]::Colours($w, 50, 800, $line + 100))"
+hands key p wait 2500; "small window: $([Hands]::Title()), windows $([Look]::All().Count)"; shot 'small'; $small = [Look]::All() | Where-Object { $_ -ne $w } | Select-Object -First 1; if ($small) { "in there: $([Look]::Moves($small, 0, 160, 380, 40, 1500))" }
+[Look]::SetForegroundWindow($w) | Out-Null; hands wait 400 key f5 wait 3500; "after a reload: windows $([Look]::All().Count), $([Look]::Colours($w, 50, 800, $line + 100))"
+hands key ctrl+n wait 2500 type $url key enter wait 3500; $all = [Look]::All(); "two windows: $($all.Count)"; [Look]::MoveWindow($all[0], 60, 60, 960, 700, $true) | Out-Null; hands wait 1500; shot 'two'; "the one in front: $([Look]::Colours($all[0], 50, 800, $line + 100)); $(desk)"; hands key ctrl+shift+w wait 1500; "one again: $([Look]::All().Count)"
+[Look]::SetForegroundWindow($w) | Out-Null; hands wait 400 click 500 200 wait 400; "put away and back: $([Look]::ShowWindow($w, 6) | Out-Null; Start-Sleep 1; [Look]::ShowWindow($w, 9) | Out-Null; [Look]::SetForegroundWindow($w) | Out-Null; Start-Sleep 2; $l = [Look]::Green($w, 700); "line at $l, $([Look]::Colours($w, 50, 800, $l + 100))")"; shot 'restored'
+hands click 500 200 wait 300 key ctrl+l wait 300 type 'about:blank' key enter wait 1500; shot 'gone'; "gone: $(desk)"; Start-Sleep 11; "11 s later: $(desk)"
+hands key ctrl+l wait 300 type $url key enter wait 3500; $l = [Look]::Green($w, 700); "again: line at $l, $([Look]::Colours($w, 50, 800, $l + 100)); $(desk)"; shot 'again'
+# Whoever puts all windows together ends, as with a new driver: what was with it is gone.
+$d = (Get-Process dwm | Select-Object -First 1).Id; taskkill /f /pid $d 2>&1 | Out-Null; Start-Sleep 5; "the desktop began anew ($d, now $((Get-Process dwm -ErrorAction SilentlyContinue | Select-Object -First 1).Id)): $([Look]::Colours($w, 50, 800, $l + 100)); $([Look]::Moves($w, 50, $l + 340, 800, 40, 2000)); $(desk)"; shot 'new-desktop'
+[Look]::SetForegroundWindow($w) | Out-Null; hands click 500 200 wait 300
+# Only a build that shall say so writes that.
+if (Test-Path C:\Users\Public\hemo-card.txt) { "the card: $((Get-Content C:\Users\Public\hemo-card.txt) -join '; ')" }
+$last = Get-Process hemo | Measure-Object; hands key alt+f4 wait 3000; "left at the end: $(@(Get-Process hemo -ErrorAction SilentlyContinue).Count) of $($last.Count)"
+Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; Stop-Process $server -Force; exit 0

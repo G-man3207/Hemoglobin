@@ -7,7 +7,7 @@ const STYLE = `<style>
     .note { flex: 1; min-width: 0; overflow-wrap: anywhere; text-align: start }
     small { display: block; opacity: 0.7 }
 </style>`
-const plain = text => text.replace(/[&<]/g, c => `&#${c.charCodeAt(0)};`)
+const plain = text => text.replace(/[&<"]/g, c => `&#${c.charCodeAt(0)};`)
 const notes = () => hemo.kept ?? []
 
 hemo.on('panel', async p => {
@@ -17,9 +17,12 @@ hemo.on('panel', async p => {
         if (!found.length) return `<p>${typed ? 'Enter keeps this as a note' : 'No notes yet'}</p>`
         // Those from the website in front come first.
         found.sort((a, b) => (b.site === site) - (a.site === site))
-        return `${STYLE}<ul>${found.map(({ id, text, site }) => `<li><button class=note value=${id}>${plain(text)}<small>${plain(site)}</small></button><button class=remove value=${id} aria-label="Remove this note">×</button>`).join('')}</ul>`
+        return `${STYLE}<ul>${found.map(({ id, text, site }) => `<li><button class=note value=${id}>${plain(text)}<small>${plain(site)}</small></button><button class=remove value=${id} aria-label="Remove “${plain(text)}”">×</button>`).join('')}</ul>`
     }
-    const field = await p.put('<input placeholder="Search, or write a note" aria-label="Search, or write a note" style="box-sizing: border-box; width: 100%; padding: 6px 8px; font: inherit">')
+    const field = await p.put(`<style>
+        input { box-sizing: border-box; width: 100%; padding: 6px 8px; font: inherit }
+        input::placeholder { color: color-mix(in srgb, FieldText 65%, Field) }
+    </style><input placeholder="Search, or write a note" aria-label="Search, or write a note">`)
     // It lies apart from the field, so that a new list leaves alone what somebody types.
     const shown = await p.put(list(''))
     const typed = async () => (await field.read('input', 'value'))[0].value

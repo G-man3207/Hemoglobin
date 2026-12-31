@@ -119,7 +119,7 @@ Put the folder on GitHub, or on any `https:` server. One link in your README is 
     [Add to Hemoglobin](https://raw.githubusercontent.com/you/plugins/HEAD/shout/plugin.json)
     [Add to Hemoglobin](https://example.com/shout/plugin.json)
 
-The first is for a repository that is the plugin, the second for one with a folder for each. Below the address bar it then says "This is a plugin for Hemoglobin." "What it may do" shows that and its files, and "Add" adds it.
+The first is for a repository that is the plugin, the second for one with a folder for each. Open the link in Hemoglobin and you'll see "This is a plugin for Hemoglobin." Choose "What it may do". You can then choose "Read its files" before you say "No" or "Add".
 
 Whoever only knows its name writes `you/shout`, or that address, in Settings, "Plugins", and presses "Look at it". At a terminal it is one line, and the question comes in the window that is open:
 
@@ -127,7 +127,9 @@ Whoever only knows its name writes `you/shout`, or that address, in Settings, "P
 
 To see the question before anybody else does, run `python3 -m http.server --bind 127.0.0.1` in the folder `shout` and open `http://localhost:8000/plugin.json`. On macOS 26 the system first asks whether Python may find devices on local networks: the page comes once you have answered, and either answer will do.
 
-Whoever adds it gets a copy of the files as they are at that moment. Change them, and nothing changes for anybody at first: once a day the browser looks for newer files, and offers "Update…" in Settings, "Plugins", behind "Change", which shows what is new. Whoever doesn't want to wait opens the address of `plugin.json` again. "Turn off" and "Remove" are behind "Change", too. "Remove" takes away what the plugin kept as well, and "Undo" brings all of it back as long as the browser says so.
+Whoever adds it gets a copy of the files as they are at that moment. Hemoglobin checks for newer files on its own at most once a day. To check now, open the address of `plugin.json` again and choose "Look for a newer one".
+
+In Settings, "Plugins", the button beside the name says "Update…" instead of "Change" when there's a newer copy. Open that menu and choose "Update…" to see what's new before you decide. The same menu has "Turn off" and "Remove, with what it kept". To bring the plugin and its data back, choose "Undo" while the notice is there.
 
 Give your repository the topic `hemoglobin-plugin`, so that others find it.
 

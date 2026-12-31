@@ -1,4 +1,4 @@
-# films.py LOG: films of 1080p and pages, with parts of files as films want them. What a page says by /seen?... goes into LOG with the time.
+# films.py LOG: this folder, with parts of files as films want them. What a page says by /seen?... goes into LOG with the time.
 import http.server, os, sys, time
 D = os.path.dirname(os.path.abspath(__file__)); LOG = open(sys.argv[1], 'a', encoding='ascii', buffering=1)
 class H(http.server.SimpleHTTPRequestHandler):

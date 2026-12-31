@@ -8,9 +8,11 @@ A plugin is a folder with up to three files. Nothing is built or packed, and nob
 | `page.css` | How pages look |
 | `main.js` | What it does |
 
+The next three are plugins of their own, each in a new folder.
+
 ## Minute 1: a style
 
-`wide-wikipedia/plugin.json`:
+Make a folder `wide-wikipedia`, and in it `plugin.json`:
 
     {
         "api": 1,
@@ -19,17 +21,30 @@ A plugin is a folder with up to three files. Nothing is built or packed, and nob
         "pages": ["*.wikipedia.org"]
     }
 
-`wide-wikipedia/page.css`, which is weaker than the page itself, so say `!important`:
+and `page.css`. What the page says itself is stronger, so add `!important`:
 
     .mw-page-container, .mw-content-container { max-width: none !important }
 
-Try it:
+Close Hemoglobin and start it with the plugin, from the folder that contains `wide-wikipedia`:
 
     hemo --plugin ./wide-wikipedia https://en.wikipedia.org/wiki/Blood
 
+It is there until you close that window. After a change, start it again. To keep your own window open meanwhile, start a browser of its own for it:
+
+    hemo --session try --plugin ./wide-wikipedia https://en.wikipedia.org/wiki/Blood
+
 ## Minute 3: a key
 
-`main.js` runs on its own, apart from all pages. It hears of each page that `pages` allows, and asks for what it wants to know or to do there. This one makes films faster with `]`:
+Make a folder `faster`, and in it `plugin.json`:
+
+    {
+        "api": 1,
+        "name": "Faster",
+        "about": "Press ] for a faster film",
+        "pages": ["*"]
+    }
+
+and `main.js`. It runs on its own, apart from all pages, hears of each page that `pages` allows, and asks for what it wants to know or to do there:
 
     hemo.on('page', p => {
         p.on('key', ']', async () => {
@@ -38,29 +53,48 @@ Try it:
         })
     })
 
-With `"pages": ["*"]` it does so on all websites. Name only those that you need: whoever adds your plugin reads that list.
+Start `hemo --plugin ./faster`, open a page with a film, start it and press `]`.
+
+`"*"` means all websites. Name only those that you need: whoever adds your plugin reads that list.
 
 ## Minute 6: a command
 
+Make a folder `shout`, and in it `plugin.json`:
+
+    {
+        "api": 1,
+        "name": "Shout",
+        "about": "Says it louder",
+        "commands": { "shout": "The words that you selected, louder" }
+    }
+
+and `main.js`:
+
     hemo.command('shout', 'The words that you selected, louder', ({ selection }) => selection.toUpperCase())
 
-and in `plugin.json`, instead of `pages`:
+Start `hemo --plugin ./shout https://example.com`, select some words there, and choose "The words that you selected, louder" in the menu of the right mouse button. Or type `louder` in the address bar and choose it below. A command gets the selected words without any `pages`. What it answers is shown to the user, who can copy it.
 
-    "commands": { "shout": "The words that you selected, louder" }
-
-That is one line in the menu of the right mouse button and an entry in the address bar. With `hemo --plugin ./shout shout` it is a command at a terminal as well, and `hemo --plugin ./shout mcp` gives it to an agent as a tool. A command gets the selected words without any `pages`. What it answers is shown to the user, who can copy it.
+It is a command at a terminal as well, `hemo --plugin ./shout shout`, and `hemo --plugin ./shout mcp` gives it to an agent as a tool.
 
 ## Minute 9: give it to others
 
-Put the folder on GitHub, or on any `https:` server. Whoever opens its `plugin.json` in Hemoglobin sees above the page that this is a plugin, and what it may do. At a terminal it is one line:
+Put the folder on GitHub, or on any `https:` server. People open the file `plugin.json` itself in Hemoglobin, on GitHub that is what "Raw" leads to. So this is the link for your readers:
 
-    hemo plugin add you/wide-wikipedia
-    hemo plugin add https://github.com/you/plugins/tree/main/wide-wikipedia
-    hemo plugin add https://example.com/wide-wikipedia/plugin.json
+    https://raw.githubusercontent.com/you/plugins/main/shout/plugin.json
+    https://example.com/shout/plugin.json
 
-This asks in the window that you have open. Only there can you say yes.
+Below the address bar it says "This is a plugin for Hemoglobin." "What it may do" shows that, and its files, and "Add" adds it. At a terminal it is one line, and the question comes in the window that is open:
 
-What they get is a copy of this very commit. You can't change it any more. Once a day the browser looks for a newer one, and Settings offer that, with what is different. Give your repository the topic `hemoglobin-plugin`, so that others find it.
+    hemo plugin add you/shout
+    hemo plugin add https://github.com/you/plugins/tree/main/shout
+
+The first is for a repository that is the plugin.
+
+To see the question before anybody else does, run `python3 -m http.server --bind 127.0.0.1` in the folder `shout` and open `http://localhost:8000/plugin.json`.
+
+Whoever adds it gets a copy of the files as they are at that moment. Change them, and nothing changes for anybody at first: once a day the browser looks for newer files, and offers "Update…" in Settings, "Plugins", which shows what is new. Whoever doesn't want to wait opens the address of `plugin.json` again. "Turn off" and "Remove" are in Settings, "Plugins", too.
+
+Give your repository the topic `hemoglobin-plugin`, so that others find it.
 
 ## What it may do
 

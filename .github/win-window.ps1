@@ -137,7 +137,7 @@ if (part Sound) {
     hands click $at.sound; "the loudest that came to the ears: $([Hands]::Peak(2500))"; title sound; shot sound; hands wait 2500
 }
 if (part Notices) {
-    hands click $at.tell wait 1000; shot 'may-it'; hands click 645 188 wait 2000; shot notice; title 'a notification'
+    hands click $at.tell wait 1000; shot 'may-it'; hands key f6 wait 400 key tab wait 200 key tab wait 200 key enter wait 2000; shot notice; title 'a notification'
 }
 if (part Touch) {
     hands fingers 1 400 500 400 300 wait 1000; title 'a finger scrolls'; hands fingers 1 400 300 400 500 wait 1000

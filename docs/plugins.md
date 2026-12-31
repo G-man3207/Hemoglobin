@@ -70,14 +70,14 @@ It may do what stands in `plugin.json`, and nothing else. Each key is a sentence
 |---|---|
 | `pages` | Hosts whose pages it may read and change: `example.com`, `*.example.com`, or `*` for all |
 | `commands` | Commands by their names, each with a line that says what it does |
-| `talks_to` | Hosts that its `fetch` reaches. Without this it can't send anything to anybody |
+| `talks_to` | Hosts that its `fetch` and `hemo.open` reach. Without this they reach nobody |
 | `requests` | Hosts whose requests it hears of, and may stop. Never together with `pages` or `talks_to` |
 
 ## All that `hemo` has
 
     hemo.on('page', p => ..)                    each page of `pages`, also those that are open already
     hemo.command(name, help, f)                 f({ selection, args }) gives the answer: text, or whatever JSON can hold
-    hemo.on('request', f)                       f({ url, method, kind, page }); { block: true } stops it, { redirect: url } leads it elsewhere at the same origin
+    hemo.on('request', f)                       f({ url, method, kind, page }); { block: true } stops it, { redirect: url } asks for the same address without some parts of its query
     hemo.kept, hemo.keep(value)                 one value that stays, up to 1 MB. With `--plugin` it goes with the browser
     fetch(url, { method, headers, body })       only to `talks_to`: GET or POST, with a `content-type` and no other header, and without cookies
 
@@ -107,6 +107,6 @@ And a page:
 
 ## While you write
 
-- `hemo --plugin DIR` starts Hemoglobin with it, and [`plugin/examples`](../plugin/examples) has some to learn from.
+- `hemo --plugin DIR` starts Hemoglobin with it, and [`plugin/examples`](../plugin/examples) has five to learn from, and to copy.
 - What goes wrong in `main.js` stands in Settings, below the plugin's name.
 - **A folder without `"api": 1` is one of your own** and may do everything that you may, with `hemo.run` for every command of the browser. It can't be added from an address.

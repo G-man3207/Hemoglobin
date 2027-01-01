@@ -16,6 +16,8 @@ public static class Seek {
   static string Kind(IntPtr w) { var t = new StringBuilder(200); GetClassNameW(w, t, 200); return t.ToString(); }
   public static IntPtr Seen() { IntPtr f = IntPtr.Zero; EnumWindows((w, p) => { if (!IsWindowVisible(w) || Kind(w) != "Hemoglobin") return true; f = w; return false; }, IntPtr.Zero); return f; }
   public static int Wait(int most) { timeBeginPeriod(1); var c = Stopwatch.StartNew(); while (c.ElapsedMilliseconds < most) { if (Seen() != IntPtr.Zero) return (int)c.ElapsedMilliseconds; Thread.Sleep(2); } return -1; }
+  /// From so many ms on nobody else gets a processor for so long.
+  public static void Hog(int from, int ms) { if (ms <= 0) return; Process.GetCurrentProcess().PriorityClass = ProcessPriorityClass.High; for (int k = 0; k < Environment.ProcessorCount; k++) { var t = new Thread(() => { Thread.Sleep(from); var c = Stopwatch.StartNew(); while (c.ElapsedMilliseconds < ms) { } }); t.Priority = ThreadPriority.Highest; t.IsBackground = true; t.Start(); } }
   public static void Close() { var w = Seen(); if (w != IntPtr.Zero) PostMessageW(w, 0x10, IntPtr.Zero, IntPtr.Zero); }
   static int Count() { int n = 0; foreach (var p in Process.GetProcessesByName("Hemoglobin")) { n++; p.Dispose(); } return n; }
   public static int Gone(int most) { var c = Stopwatch.StartNew(); while (c.ElapsedMilliseconds < most) { if (Count() == 0) return (int)c.ElapsedMilliseconds; Thread.Sleep(10); } return -1; }

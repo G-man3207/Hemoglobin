@@ -78,3 +78,4 @@ Before you call work done, run all three. Lint can exit with 1 for warnings. Tak
 - `if std.os.target() is .MacOs { .. }`, written out like that, keeps calls that only one system has out of builds for the others. `std.os.macos()` doesn't, and is for values.
 - A value is gone right after its last use, even while C still has its address. Pass C the value itself, or use it once more after the call: `at_words` in `system/win32.blood`.
 - Integer arithmetic traps on overflow, `a - b` on unsigned numbers included. Mark hashing and bit tricks `@overflow(wrap)`.
+- On Wayland, memory that a desktop has a buffer of stays as it is until that buffer is gone. Plasma since 6.7 holds on to the very pages of each one that begins at a whole page, so after `MADV_REMOVE` it shows the old ones for good. Take new memory and a new buffer.

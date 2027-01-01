@@ -22,13 +22,15 @@ pub struct Driver {
     devices: Map<u32, str>
     /// The last tick of actions in a tab, if its page went away before it answered.
     lost: Map<u32, str>
+    /// The page that took too long to load. Commands go on without it, and whoever gave them may stop it.
+    given_up: u32 = 0
     /// What a prompt gets when it is accepted.
     typed: Option<str> = .None
     /// The window as it is when it neither fills the screen nor is minimized, and how it is now.
     normal: page.View
     pose: hemo.Pose = .Normal
     talk: Talk
-    /// `Browser.all_shown`
+    /// Somebody started it as a browser: every tab is shown (`Browser.all_shown`), and it stays when a session ends.
     pub shows_all: bool = false
 }
 
@@ -104,7 +106,7 @@ pub fn run(program: str) -> u8 needs { hemo.ui.Desk, std.tasks.Tasks } {
     }
     d.job = .Some(Job { id: first.id, verb: .NewSession, path: first.path.clone(), params: std.json.Value.Null, begun: 0 })
     let (window, view) = (d.wants.window, d.wants.view)
-    let options = hemo.Options { program: program.clone(), view, window, driver: .Some(move d) }
+    let options = hemo.Options { program: program.clone(), view, window, profile: if first.folder == "" { "" } else { "\0${first.folder}" }, driver: .Some(move d) }
     let r = try {
         if window {
             let _ = hemo.ui.open(options, ["about:blank"], hemo.window.Wishes.open())?
@@ -132,6 +134,9 @@ priv fn refuse(first: Order, e: Failure) -> u8 needs { std.os.Libc } {
 fn answer(id: u32, status: u16, body: str, over: bool) needs { std.os.Libc } {
     hemo.write_block(1, hemo.pack(Answered { id, status, body: body.clone(), over })) ?? ()
 }
+
+/// The last answer of a session whose browser stays.
+fn rest(id: u32, body: str) needs { std.os.Libc } { hemo.write_block(1, hemo.pack(Answered { id, status: 0, body: body.clone(), over: false, rests: true })) ?? () }
 
 /// Reads what the front sent. Answers false when it is gone.
 priv fn Driver.hear(mut d: Driver) -> bool needs { std.os.Libc } {
@@ -180,6 +185,19 @@ fn Driver.end(mut d: Driver, mut b: hemo.Browser) {
 priv fn Driver.step(mut d: Driver, mut b: hemo.Browser) -> bool needs { hemo.Machine } {
     let .Some(j) = std.mem.replace(mut d.job, .None) else {
         let o = d.orders.pop_front() ?? return false
+        // The browser stayed, and somebody else connects: `puppeteer.connect`.
+        if o.method == "" {
+            let made = try read_wants(o.body, o.path[1], o.path[2], true)
+            match move made {
+                .Ok((wants, greeting)) => {
+                    d.wants = wants
+                    d.greeting = greeting
+                    d.job = .Some(Job { id: o.id, verb: .NewSession, path: o.path.clone(), params: std.json.Value.Null, begun: 0 })
+                }
+                .Err(e) => rest(o.id, refusal(o.path[0], e.code, e.message))
+            }
+            return true
+        }
         let made = try d.begin(o)
         match move made {
             .Ok(j) => d.job = .Some(j)
@@ -252,13 +270,13 @@ priv fn Driver.follow(mut d: Driver, mut b: hemo.Browser, mut j: Job, move next:
 }
 
 /// Goes on with a job, if it can.
-priv fn Driver.go_on(mut d: Driver, mut b: hemo.Browser, mut j: Job) -> Option<Next> needs { hemo.Machine } fails { Failure } {
+fn Driver.go_on(mut d: Driver, mut b: hemo.Browser, mut j: Job) -> Option<Next> needs { hemo.Machine } fails { Failure } {
     let now = std.sys.Clock.now()
     match j.stage {
         .Arriving => {
             if d.tab == 0 { d.tab = b.active() }
             if !(j.verb is .DeleteSession | .GetTimeouts | .SetTimeouts | .GetWindow | .GetWindows | .SwitchToWindow | .CloseWindow | .NavigateTo) && !d.has_arrived(b) {
-                if now >= j.due { fail Failure { code: "timeout", message: "The page took too long to load" } }
+                if now >= j.due { fail d.give_up(b) }
                 return .None
             }
             j.begun = now
@@ -287,7 +305,7 @@ priv fn Driver.go_on(mut d: Driver, mut b: hemo.Browser, mut j: Job) -> Option<N
             // Going back can bring frames something else, too.
             let is_back = j.verb is .Back | .Forward && b.tab(d.tab) is .Some(t) && !b.children_of(b.tabs[t].live).all({ n => b.page(n) is .Some(i) && (b.pages[i].kind is .Worker || b.pages[i].reached is .Some(.Loaded)) })
             if d.dialog(b).is_none() && (is_back || !d.has_arrived(b)) {
-                if now >= j.due { fail Failure { code: "timeout", message: "The page took too long to load" } }
+                if now >= j.due { fail d.give_up(b) }
                 return .None
             }
             .Some(d.arrived(mut b, mut j)?)
@@ -324,6 +342,18 @@ priv fn Driver.page_now(d: Driver, b: hemo.Browser) -> u32 fails { Failure } {
     b.pages[i].number
 }
 
+/// The page that is to show what commands are about.
+priv fn Driver.awaited(d: Driver, b: hemo.Browser) -> u32 {
+    let t = b.tab(d.tab) ?? return 0
+    if d.frames.is_empty() { return if b.tabs[t].going is .Some(g) { g.page } else { b.tabs[t].live } }
+    if frame_page(b, d.frames[d.frames.len() - 1]) is .Some(i) { b.pages[i].number } else { 0 }
+}
+
+priv fn Driver.give_up(mut d: Driver, b: hemo.Browser) -> Failure {
+    d.given_up = d.awaited(b)
+    Failure { code: "timeout", message: "Navigation timed out after ${d.wants.load ?? 0} ms: the page took too long to load" }
+}
+
 /// Whether the document that commands are about has come as far as they want.
 priv fn Driver.has_arrived(d: Driver, b: hemo.Browser) -> bool {
     let t = b.tab(d.tab) ?? return true
@@ -331,9 +361,12 @@ priv fn Driver.has_arrived(d: Driver, b: hemo.Browser) -> bool {
     // The first one of a tab has to be there anyway.
     if b.tabs[t].live == 0 { return b.tabs[t].going.is_none() && !b.is_setting_out(t) }
     if d.wants.strategy is .None { return true }
-    if b.is_setting_out(t) || d.frames.is_empty() && b.tabs[t].going.is_some() { return false }
+    if b.is_setting_out(t) { return false }
+    let is_late = d.given_up != 0 && d.given_up == d.awaited(b)
+    if d.frames.is_empty() && b.tabs[t].going.is_some() { return is_late }
     let i = if d.frames.is_empty() { b.page(b.tabs[t].live) } else { frame_page(b, d.frames[d.frames.len() - 1]) } ?? return true
     if !b.pages[i].is_open { return false }
+    if is_late { return true }
     match b.pages[i].reached { .Some(.Loaded) => true, .Some(.Parsed) => d.wants.strategy is .Eager, .None => false }
 }
 
@@ -398,7 +431,7 @@ fn Driver.start(mut d: Driver, mut b: hemo.Browser, mut j: Job) -> Next needs { 
         .GetWindows => return .Done(windows_text(b))
         .SwitchToWindow => {
             let handle = text_of(j, "handle")?
-            let t = b.tabs.find_index({ x => "w${x.id}" == handle }) ?? fail Failure { code: "no such window", message: "There is no window $handle" }
+            let t = b.tabs.find_index({ x => "w${x.id}" == handle }) ?? fail Failure { code: "no such window", message: "There is no such window: $handle" }
             d.tab = b.tabs[t].id
             d.frames = []
             b.select(d.tab)

@@ -121,7 +121,7 @@ Two, three or four pages can stand side by side in one window, with the tabs at 
 
 <img src="docs/assets/beside.webp" alt="The Hemoglobin window with two pages side by side: at the left a Field notes article about tide pools, at the right the checkout of a tea shop, which an agent has filled in. At the bottom of the side it asks: All filled in. Please check it, and pay.">
 
-With the tabs at the side `Ctrl+T` doesn't open an empty tab. It asks in the middle of the window where to go. As you type it finds open tabs, what is pinned, bookmarks and the history, and available commands by name: "Print", "Dark mode". `Ctrl+L` is the same for the address of the tab that you are in. `Enter` opens what is chosen, which is a search for your words at first: `↓` and then `Enter` takes what stands below, as the keys at its end say. `Escape` leaves everything as it was.
+With the tabs at the side `Ctrl+T` doesn't open an empty tab. It asks in the middle of the window where to go. As you type it finds open tabs, what is pinned, bookmarks and the history, and available commands by name: "Print", "Dark mode". `Ctrl+L` is the same for the address of the tab that you are in. `Enter` opens what is chosen, which is a search for your words at first: `↓` and then `Enter` takes what stands below. `Escape` leaves everything as it was.
 
 Your spaces, favourites, pinned tabs and folders from Arc can come along. An empty tab can offer that where Arc has them, and so does "Import" in the list of bookmarks. On another computer choose "Import", then "From a file" if asked, and give it `StorableSidebar.json` from `~/Library/Application Support/Arc` on your Mac. A new space from a separate profile keeps its sign-ins to itself here, too, but you sign in anew.
 
@@ -248,7 +248,7 @@ Right-click a button and choose "Hide the button". "Open Notes", for example, is
 
 - Extensions of other browsers.
 - WebGL on the graphics card of a Mac or a Windows computer: the page process draws it on the CPU.
-- Films and WebGL on the graphics card of a Linux computer, unless you turn that on in the settings: it is new there.
+- Films and WebGL on the graphics card by default on Linux. To try it, turn on "Use the graphics card for films and 3D" in Settings. The switch appears only when your screen is on a card of NVIDIA, AMD or Intel.
 - Films with copy protection.
 - Websites that open a folder of yours or write into your files (`showDirectoryPicker`, `showSaveFilePicker`). A page could do too much with that, so Firefox and Safari leave it out, too. You can choose files and folders for a page to read, and what it makes is a download.
 - In calls: the sound of what you show, AV1, and pictures of you in anything but VP8 and H.264.

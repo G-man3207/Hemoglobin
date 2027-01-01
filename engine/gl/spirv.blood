@@ -1,0 +1,807 @@
+/// Turns what a shader says into SPIR-V, the words that the driver of a graphics card takes: https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html
+///
+/// They are written out of our own tree, so nothing of a website gets there as it came. No index goes past an end, no whole number is divided by zero, every loop comes to an end, and nothing is read
+/// before it is written. Statements and expressions are in `weave.blood`; here is what they are made of, and what is around them.
+///
+/// All uniforms lie in one buffer of words, as in `Seen.words`, and that is bound first. Textures come after it, by the number of their slot. Each draw pushes two words: how often all loops go around for one corner or
+/// pixel, before they end, and its number among those of one call. What a card does otherwise than WebGL is mended here: the depth of a corner, which
+/// goes from 0 to 1 there, and which way points count their rows. A picture has its lowest row first, as WebGL counts, so whoever draws has to turn front and back around.
+namespace gl
+
+// Where variables are: the storage classes.
+const TEXTURES: u32 = 0
+const INPUT: u32 = 1
+const SMALL_WORDS: u32 = 2
+const OUTPUT: u32 = 3
+const OWN: u32 = 6
+const LOCAL: u32 = 7
+const PUSHED: u32 = 9
+const MANY_WORDS: u32 = 12
+
+priv const BUILT_IN: u32 = 11
+priv const FLAT: u32 = 14
+priv const CENTROID: u32 = 16
+priv const INVARIANT: u32 = 18
+priv const LOCATION: u32 = 30
+
+/// The numbers of GLSL.std.450 come on top of this, to tell them from those of instructions.
+const MATHS: u32 = 1000
+
+/// A shader that becomes more than so many words is left to our own painter.
+priv const MOST_WORDS: u64 = 1 << 19
+/// How many words every card takes as uniforms, which it reads the fastest.
+pub const MANY_UNIFORMS: u32 = 4096
+
+/// Where something with a name is: nowhere, in a variable of a storage class, or in the words of the uniforms.
+@derive(Copy)
+enum Den { Nowhere, Var(u32, u32), Words(Spot) }
+
+/// A place that can be read, and written unless it is in the words of the uniforms.
+struct Site {
+    /// Where in those. `Spot.by` is the number of a value here.
+    spot: Option<Spot>
+    /// Or the variable, its storage class, and the way to the place in there.
+    root: u32
+    class: u32
+    chain: Vec<u32>
+    /// Only these numbers of a vector there, each named by two bits as in `Node.Pick`, and what that vector is.
+    picks: Option<(u8, Type)>
+}
+
+fn Site.new(root: u32, class: u32) -> Site { Site { spot: .None, root, class, chain: [], picks: .None } }
+
+/// A function for samplers that are known in there. `Spot.by` is `NONE`, or 0 when it comes along as a number.
+struct Version { function: u32, given: Vec<Option<Spot>>, id: u32 }
+
+/// Four numbers that go from corners to pixels together.
+@derive(Copy, Eq)
+struct Lane { is_flat: bool, is_centroid: bool }
+
+/// What comes in and goes out, by the places of the symbols.
+struct Fittings {
+    /// Where uniforms lie, among so many words.
+    homes: Vec<Home>
+    words: u32
+    slots: Vec<Slot>
+    /// Of a vertex shader: the location of each attribute.
+    attributes: Vec<(u32, u32)>
+    /// What goes from corners to pixels: its first number in the lanes, whose locations count from 0.
+    varyings: Vec<(u32, u32)>
+    lanes: Vec<Lane>
+    /// How many colours `gl_FragColor` goes to.
+    colors: u32
+}
+
+struct Weaver {
+    next: u32
+    /// Decorations; types, constants and variables of the module; and functions that are done.
+    marks: Vec<u32>
+    kinds: Vec<u32>
+    bodies: Vec<u32>
+    /// The types and constants that are there already, by the words that made them.
+    made: std.Map<Vec<u32>, u32>
+    /// The variables that the entry point has to name.
+    interface: Vec<u32>
+    // Of the function at work: its variables, all else, the block that is being written, whether that has come to its end, and where `break` and `continue` go.
+    locals: Vec<u32>
+    code: Vec<u32>
+    block: u32
+    is_over: bool
+    exits: Vec<u32>
+    rounds: Vec<u32>
+    /// How often loops that count their rounds go around what is being written, and whether it is called in a loop, or calls one.
+    times: u64
+    calls_loops: bool
+    dens: Vec<Den>
+    versions: Vec<Version>
+    slots: Vec<Slot>
+    textures: std.Map<u32, u32>
+    /// Arrays that never change, by their place in `Shader.numbers`.
+    tables: std.Map<u32, u32>
+    maths: u32
+    words: u32
+    words_class: u32
+    fuel: u32
+    pushes: u32
+    asks_sizes: bool
+    depth: u32
+    line: u32
+}
+
+// --- Words --------------------------------------------------------------------------------------
+
+fn put(mut out: Vec<u32>, op: u32, words: Vec<u32>) {
+    out.push((words.len().to_u32() + 1) << 16 | op)
+    out.append_copy(words)
+}
+
+/// A name as words, with a zero at its end.
+priv fn text_words(s: str) -> Vec<u32> {
+    let b: [u8] = s
+    let out: Vec<u32> = []
+    for i in 0..b.len / 4 + 1 {
+        let w = 0u32
+        for k in 0..4u64 { if i * 4 + k < b.len { w = w | b[i * 4 + k].to_u32() << (k * 8).to_u32() } }
+        out.push(w)
+    }
+    out
+}
+
+fn Weaver.id(mut w: Weaver) -> u32 {
+    w.next += 1
+    w.next - 1
+}
+
+fn Weaver.too_much(w: Weaver) -> Wrong { wrong(w.line, "'' : the shader is too complex for a graphics card") }
+
+/// One step further down in an expression or statement.
+fn Weaver.deeper(mut w: Weaver) fails { Wrong } {
+    w.depth += 1
+    // A word of a header counts up to 65,535.
+    if w.depth > 1500 || w.code.len() + w.kinds.len() > MOST_WORDS || w.next > 1 << 22 { fail w.too_much() }
+}
+
+/// An instruction that gives a value, by the number of its type.
+fn Weaver.raw(mut w: Weaver, op: u32, kind: u32, args: Vec<u32>) -> u32 {
+    let id = w.id()
+    w.code.push((args.len().to_u32() + 3) << 16 | op)
+    w.code.append_copy([kind, id])
+    w.code.append_copy(args)
+    id
+}
+
+/// The same for a number, a vector or a matrix. From `MATHS` on it is one of the functions of GLSL.std.450.
+@inline(never)
+fn Weaver.ins(mut w: Weaver, op: u32, t: Type, args: Vec<u32>) -> u32 {
+    let kind = w.plain(t)
+    if op < MATHS { return w.raw(op, kind, args) }
+    let all: Vec<u32> = [w.maths, op - MATHS]
+    all.append_copy(args)
+    w.raw(12, kind, all) // ExtInst
+}
+
+/// Begins the next block.
+fn Weaver.label(mut w: Weaver, id: u32) {
+    put(mut w.code, 248, [id]) // Label
+    w.block = id
+    w.is_over = false
+}
+
+/// The last instruction of a block, if that isn't over yet.
+fn Weaver.end(mut w: Weaver, op: u32, args: Vec<u32>) {
+    if !w.is_over { put(mut w.code, op, args) }
+    w.is_over = true
+}
+
+fn Weaver.go(mut w: Weaver, to: u32) { w.end(249, [to]) } // Branch
+
+/// Goes one way or the other, and both come together at `join`.
+fn Weaver.fork_at(mut w: Weaver, c: u32, yes: u32, no: u32, join: u32) {
+    put(mut w.code, 247, [join, 0]) // SelectionMerge
+    w.end(250, [c, yes, no]) // BranchConditional
+}
+
+// --- Types and constants ------------------------------------------------------------------------
+
+/// A type, or a constant of a type, that may only be there once.
+fn Weaver.once(mut w: Weaver, op: u32, kind: u32, args: Vec<u32>) -> u32 {
+    let key: Vec<u32> = [op, kind]
+    key.append_copy(args)
+    if w.made.get_cloned(key) is .Some(id) { return id }
+    let id = w.id()
+    let all: Vec<u32> = if kind == 0 { [id] } else { [kind, id] }
+    all.append_copy(args)
+    put(mut w.kinds, op, all)
+    w.made.insert(key, id)
+    id
+}
+
+/// The type of a number, a vector or a matrix. A sampler is the word that says which slot it reads.
+fn Weaver.plain(mut w: Weaver, t: Type) -> u32 {
+    if t.cols > 1 {
+        let column = w.plain(vec(t.base, t.rows))
+        return w.once(24, 0, [column, t.cols.to_u32()])
+    }
+    if t.rows > 1 {
+        let one = w.plain(vec(t.base, 1))
+        return w.once(23, 0, [one, t.rows.to_u32()])
+    }
+    match t.base {
+        .Void => w.once(19, 0, [])
+        .Bool => w.once(20, 0, [])
+        .Int => w.once(21, 0, [32, 1])
+        .Float => w.once(22, 0, [32])
+        _ => w.once(21, 0, [32, 0])
+    }
+}
+
+fn Weaver.kind(mut w: Weaver, s: Shader, t: Type) -> u32 {
+    if t.len > 0 {
+        let (one, many) = (w.kind(s, t.element()), w.whole(t.len))
+        return w.once(28, 0, [one, many]) // TypeArray
+    }
+    if t.base != .Struct { return w.plain(t) }
+    let all: Vec<u32> = []
+    for f in s.structs[t.which].fields { all.push(w.kind(s, f.ty)) }
+    w.once(30, 0, all)
+}
+
+fn Weaver.pointer(mut w: Weaver, class: u32, kind: u32) -> u32 { w.once(32, 0, [class, kind]) }
+
+/// A number by its bits.
+fn Weaver.number(mut w: Weaver, base: Base, bits: u32) -> u32 {
+    let kind = w.plain(vec(base, 1))
+    if base == .Bool { w.once(if bits != 0 { 41 } else { 42 }, kind, []) } else { w.once(43, kind, [bits]) }
+}
+
+fn Weaver.whole(mut w: Weaver, n: u32) -> u32 { w.number(.Uint, n) }
+
+/// One number in all places of a vector.
+fn Weaver.all_of(mut w: Weaver, base: Base, rows: u8, bits: u32) -> u32 {
+    let one = w.number(base, bits)
+    if rows == 1 { return one }
+    let kind = w.plain(vec(base, rows))
+    w.once(44, kind, Vec.filled<u32>(rows.to_u64(), one)) // ConstantComposite
+}
+
+/// All of it zero.
+fn Weaver.null(mut w: Weaver, s: Shader, t: Type) -> u32 {
+    let kind = w.kind(s, t)
+    w.once(46, kind, [])
+}
+
+/// Numbers that are known, from `at` on.
+fn Weaver.known(mut w: Weaver, s: Shader, t: Type, mut at: u64) -> u32 {
+    if t.is_single() {
+        at += 1
+        return w.number(t.base, s.numbers[at - 1])
+    }
+    let parts = [w.known(s, u, mut at) for u in s.parts(t)]
+    let kind = w.kind(s, t)
+    w.once(44, kind, parts)
+}
+
+/// Whether it is only one number.
+fn Type.is_single(t: Type) -> bool { t.len == 0 && t.base != .Struct && t.numbers() == 1 }
+
+/// What something is made of: the fields of a struct, the columns of a matrix, or the numbers of a vector.
+fn Shader.parts(s: Shader, t: Type) -> Vec<Type> {
+    if t.len > 0 { return Vec.filled(t.len.to_u64(), t.element()) }
+    if t.base == .Struct { return [f.ty for f in s.structs[t.which].fields] }
+    if t.cols > 1 { Vec.filled(t.cols.to_u64(), vec(t.base, t.rows)) } else { Vec.filled(t.rows.to_u64(), vec(t.base, 1)) }
+}
+
+// --- Values from numbers, and back --------------------------------------------------------------
+
+/// A value out of its numbers, from `at` on.
+fn Weaver.build(mut w: Weaver, s: Shader, t: Type, some: Vec<u32>, mut at: u64) -> u32 {
+    if t.is_single() {
+        at += 1
+        return some[at - 1]
+    }
+    let parts = [w.build(s, u, some, mut at) for u in s.parts(t)]
+    let kind = w.kind(s, t)
+    w.raw(80, kind, parts) // CompositeConstruct
+}
+
+/// All numbers of a value.
+fn Weaver.split(mut w: Weaver, s: Shader, t: Type, v: u32, mut out: Vec<u32>) {
+    if t.is_single() { return out.push(v) }
+    let parts = s.parts(t)
+    for i in 0..parts.len() {
+        let one = w.part(s, parts[i], v, i.to_u32())
+        w.split(s, parts[i], one, mut out)
+    }
+}
+
+/// A part of a value, whose type is `t`.
+fn Weaver.part(mut w: Weaver, s: Shader, t: Type, v: u32, i: u32) -> u32 {
+    let kind = w.kind(s, t)
+    w.raw(81, kind, [v, i]) // CompositeExtract
+}
+
+/// A number in all places of a vector.
+fn Weaver.spread(mut w: Weaver, t: Type, v: u32) -> u32 { if t.rows == 1 { v } else { w.ins(80, t, Vec.filled<u32>(t.rows.to_u64(), v)) } }
+
+// --- Variables and places -----------------------------------------------------------------------
+
+/// A variable of the function at work. All start with zeros.
+fn Weaver.variable(mut w: Weaver, s: Shader, t: Type) -> u32 {
+    let kind = w.kind(s, t)
+    let (p, zero, id) = (w.pointer(LOCAL, kind), w.null(s, t), w.id())
+    put(mut w.locals, 59, [p, id, LOCAL, zero])
+    id
+}
+
+/// One of the module, that starts with a constant.
+priv fn Weaver.own(mut w: Weaver, s: Shader, t: Type, first: u32) -> u32 {
+    let kind = w.kind(s, t)
+    let (p, id) = (w.pointer(OWN, kind), w.id())
+    put(mut w.kinds, 59, [p, id, OWN, first])
+    id
+}
+
+/// One that something from outside fills or takes, with a decoration.
+priv fn Weaver.outside(mut w: Weaver, class: u32, t: Type, mark: u32, at: u32) -> u32 {
+    let kind = w.plain(t)
+    let (p, id) = (w.pointer(class, kind), w.id())
+    put(mut w.kinds, 59, [p, id, class])
+    put(mut w.marks, 71, [id, mark, at])
+    w.interface.push(id)
+    id
+}
+
+/// Puts a value in a variable that is only for that.
+fn Weaver.hold(mut w: Weaver, s: Shader, t: Type, v: u32) -> Site {
+    let x = w.variable(s, t)
+    put(mut w.code, 62, [x, v])
+    Site.new(x, LOCAL)
+}
+
+/// An index, which stays below `count`.
+priv fn Weaver.reach(mut w: Weaver, s: Shader, e: u32, count: u32) -> u32 fails { Wrong } {
+    let v = w.value(s, e)?
+    // Numbers below 0 are large ones here.
+    let bits = if s.ty(e) == INT { w.ins(124, UINT, [v]) } else { v }
+    let last = w.whole(count - 1)
+    w.ins(MATHS + 38, UINT, [bits, last])
+}
+
+/// Where a place is.
+fn Weaver.place(mut w: Weaver, s: Shader, e: u32) -> Site fails { Wrong } {
+    w.deeper()?
+    let x = s.exprs[e]
+    let site = match x.node {
+        .Name(id) => match w.dens[id] {
+            .Var(root, class) => Site.new(root, class)
+            .Words(spot) => Site { spot: .Some(spot), ..Site.new(0, LOCAL) }
+            .Nowhere => fail wrong(x.line, "'${s.symbols[id].name}' : is nowhere")
+        }
+        .Field(a, i) => {
+            let on = w.place(s, a)?
+            if on.spot is .Some(p) { on.spot = .Some(s.field_spot(p, s.ty(a), i)) } else { on.chain.push(w.whole(i)) }
+            on
+        }
+        .At(a, i) => {
+            let (on, t) = (w.place(s, a)?, s.ty(a))
+            let count = if t.len > 0 { t.len } else if t.cols > 1 { t.cols.to_u32() } else { t.rows.to_u32() }
+            let known = s.known_whole(i)
+            if on.spot is .Some(p) {
+                let (out, step) = s.element_spot(p, t)
+                if known is .Some(n) { out.at += n.to_u32() * step } else {
+                    let far = w.reach(s, i, count)?
+                    let by = w.ins(132, UINT, [far, w.whole(step)])
+                    out.by = if p.by == NONE { by } else { w.ins(128, UINT, [by, p.by]) }
+                }
+                on.spot = .Some(out)
+            } else if on.picks is .Some((picks, _)) {
+                // Where that number is in the vector it was picked of.
+                let order = [(picks >> (k * 2) & 3).to_u32() for k in 0..t.rows]
+                on.chain.push(if known is .Some(n) { w.whole(order[n.to_u64()]) } else {
+                    let kind = w.plain(vec(.Uint, t.rows))
+                    let table = w.once(44, kind, [w.whole(k) for k in order])
+                    let far = w.reach(s, i, count)?
+                    w.ins(77, UINT, [table, far]) // VectorExtractDynamic
+                })
+                on.picks = .None
+            } else { on.chain.push(if known is .Some(n) { w.whole(n.to_u32()) } else { w.reach(s, i, count)? }) }
+            on
+        }
+        .Pick(a, picks) => {
+            let on = w.place(s, a)?
+            if on.spot.is_some() {
+                let v = w.load(s, on, s.ty(a))
+                on = w.hold(s, s.ty(a), v)
+            }
+            let (order, whole) = (picks, s.ty(a))
+            if on.picks is .Some((before, t)) {
+                order = 0
+                for i in 0..x.ty.rows { order = order | (before >> ((picks >> (i * 2) & 3) * 2) & 3) << (i * 2) }
+                whole = t
+            }
+            if x.ty.rows == 1 {
+                on.chain.push(w.whole((order & 3).to_u32()))
+                on.picks = .None
+            } else { on.picks = .Some((order, whole)) }
+            on
+        }
+        .Known(at) => {
+            let root = w.tables.get_cloned(at) ?? {
+                let from = at.to_u64()
+                let all = w.known(s, x.ty, mut from)
+                w.own(s, x.ty, all)
+            }
+            w.tables.insert(at, root)
+            Site.new(root, OWN)
+        }
+        _ => {
+            let v = w.value(s, e)?
+            w.hold(s, x.ty, v)
+        }
+    }
+    w.depth -= 1
+    site
+}
+
+/// A pointer to a place where something of this type is.
+priv fn Weaver.aim(mut w: Weaver, s: Shader, x: Site, t: Type) -> u32 {
+    if x.chain.is_empty() { return x.root }
+    let kind = w.kind(s, t)
+    let p = w.pointer(x.class, kind)
+    let all: Vec<u32> = [x.root]
+    all.append_copy(x.chain)
+    w.raw(65, p, all) // AccessChain
+}
+
+/// What is in a place.
+fn Weaver.load(mut w: Weaver, s: Shader, x: Site, t: Type) -> u32 {
+    if x.spot is .Some(spot) { return w.load_words(s, spot, t) }
+    let whole = if x.picks is .Some((_, all)) { all } else { t }
+    let (p, kind) = (w.aim(s, x, whole), w.kind(s, whole))
+    let v = w.raw(61, kind, [p])
+    if x.picks is .Some((picks, _)) { w.picked(v, picks, t) } else { v }
+}
+
+/// Some numbers of a vector.
+fn Weaver.picked(mut w: Weaver, v: u32, picks: u8, t: Type) -> u32 {
+    if t.rows == 1 { return w.ins(81, t, [v, (picks & 3).to_u32()]) }
+    let all: Vec<u32> = [v, v]
+    for i in 0..t.rows { all.push((picks >> (i * 2) & 3).to_u32()) }
+    w.ins(79, t, all) // VectorShuffle
+}
+
+fn Weaver.save(mut w: Weaver, s: Shader, x: Site, t: Type, v: u32) {
+    let (p, new) = if x.picks is .Some((picks, whole)) {
+        let p = w.aim(s, x, whole)
+        // The others stay as they are.
+        let all: Vec<u32> = [w.ins(61, whole, [p]), v]
+        for i in 0..whole.rows {
+            let from = i.to_u32()
+            for k in 0..t.rows { if picks >> (k * 2) & 3 == i { from = whole.rows.to_u32() + k.to_u32() } }
+            all.push(from)
+        }
+        (p, w.ins(79, whole, all))
+    } else { (w.aim(s, x, t), v) }
+    put(mut w.code, 62, [p, new])
+}
+
+/// A value from the uniforms.
+priv fn Weaver.load_words(mut w: Weaver, s: Shader, x: Spot, t: Type) -> u32 {
+    let (words, bases): (Vec<u32>, Vec<Base>) = ([], s.bases(t))
+    s.words_of(t, x, mut words)
+    let one = w.plain(UINT)
+    let p = w.pointer(w.words_class, one)
+    let some: Vec<u32> = []
+    for i in 0..words.len() {
+        let at = w.whole(words[i])
+        let (row, column) = if x.by == NONE { (w.whole(words[i] / 4), w.whole(words[i] % 4)) } else {
+            let far = w.ins(128, UINT, [at, x.by])
+            (w.ins(194, UINT, [far, w.whole(2)]), w.ins(199, UINT, [far, w.whole(3)]))
+        }
+        let from = w.raw(65, p, [w.words, w.whole(0), row, column])
+        let v = w.ins(61, UINT, [from])
+        some.push(match bases[i] {
+            .Bool => w.ins(171, BOOL, [v, w.whole(0)])
+            .Uint | .Sampler => v
+            b => w.ins(124, vec(b, 1), [v])
+        })
+    }
+    let at: u64 = 0
+    w.build(s, t, some, mut at)
+}
+
+/// The variable of a texture, by its slot.
+fn Weaver.texture_at(mut w: Weaver, slot: u32) -> u32 {
+    if w.textures.get_cloned(slot) is .Some(id) { return id }
+    let kind = w.image(w.slots[slot].kind)
+    let p = w.pointer(TEXTURES, w.once(27, 0, [kind]))
+    let id = w.id()
+    put(mut w.kinds, 59, [p, id, TEXTURES])
+    put(mut w.marks, 71, [id, 34, 0]) // DescriptorSet
+    put(mut w.marks, 71, [id, 33, slot + 1]) // Binding
+    w.textures.insert(slot, id)
+    id
+}
+
+/// The type of the images behind a kind of sampler.
+fn Weaver.image(mut w: Weaver, which: u32) -> u32 {
+    let k = SAMPLERS[which.to_u64()]
+    let (gives, shape): (u32, u32) = (w.plain(vec(k.gives, 1)), match k.shape { .Flat | .Layers => 1, .Deep => 2, .Cube => 3 })
+    // It has one sample for each pixel, is read through a sampler, and has any format.
+    w.once(25, 0, [gives, shape, if k.is_shadow { 1 } else { 0 }, if k.shape == .Layers { 1 } else { 0 }, 0, 1, 0])
+}
+
+/// What counts the rounds of loops.
+fn Weaver.fuel(mut w: Weaver, s: Shader) -> u32 {
+    if w.fuel == 0 {
+        let none = w.whole(0)
+        w.fuel = w.own(s, UINT, none)
+    }
+    w.fuel
+}
+
+const ROUNDS: u32 = 0
+const DRAW_NUMBER: u32 = 1
+
+/// One of the words that come with each draw.
+fn Weaver.pushed(mut w: Weaver, which: u32) -> u32 {
+    let one = w.plain(UINT)
+    if w.pushes == 0 {
+        let block = w.id()
+        put(mut w.kinds, 30, [block, one, one])
+        for k in 0..2u32 { put(mut w.marks, 72, [block, k, 35, k * 4]) } // Offset
+        put(mut w.marks, 71, [block, 2]) // Block
+        let p = w.pointer(PUSHED, block)
+        w.pushes = w.id()
+        put(mut w.kinds, 59, [p, w.pushes, PUSHED])
+    }
+    let (p, k) = (w.pointer(PUSHED, one), w.whole(which))
+    let place = w.raw(65, p, [w.pushes, k])
+    w.ins(61, UINT, [place])
+}
+
+// --- Functions ----------------------------------------------------------------------------------
+
+/// The number of a function for these samplers. It is written later.
+fn Weaver.version(mut w: Weaver, function: u32, move given: Vec<Option<Spot>>) -> u32 {
+    for v in w.versions { if v.function == function && v.given == given { return v.id } }
+    let id = w.id()
+    w.versions.push(Version { function, given: move given, id })
+    id
+}
+
+/// Writes a function around the code that was made for it.
+priv fn Weaver.finish(mut w: Weaver, id: u32, gives: u32, params: Vec<(u32, u32)>, start: u32) {
+    let kinds: Vec<u32> = [gives]
+    for (kind, _) in params { kinds.push(kind) }
+    let kind = w.once(33, 0, kinds)
+    put(mut w.bodies, 54, [gives, id, 0, kind]) // Function
+    for (kind, x) in params { put(mut w.bodies, 55, [kind, x]) } // FunctionParameter
+    put(mut w.bodies, 248, [start])
+    w.bodies.append_copy(w.locals)
+    w.bodies.append_copy(w.code)
+    put(mut w.bodies, 56, []) // FunctionEnd
+    w.locals = []
+    w.code = []
+}
+
+priv fn Weaver.write(mut w: Weaver, s: Shader, k: u64) fails { Wrong } {
+    let (at, id, given) = (w.versions[k].function, w.versions[k].id, w.versions[k].given.clone())
+    let f: view Function = s.functions[at]
+    let start = w.id()
+    w.block = start
+    w.is_over = false
+    w.times = 1
+    w.calls_loops = f.calls.any({ c => s.functions[c].has_loop })
+    let params: Vec<(u32, u32)> = []
+    for i in 0..f.params.len() {
+        let p = f.params[i]
+        let x: view Symbol = s.symbols[p]
+        if given[i] is .Some(spot) {
+            let by = if spot.by == NONE { NONE } else { w.id() }
+            if by != NONE { params.push((w.plain(UINT), by)) }
+            w.dens[p] = .Words(Spot { by, ..spot })
+            continue
+        }
+        let (kind, v) = (w.kind(s, x.ty), w.id())
+        if x.role == .In {
+            params.push((kind, v))
+            w.dens[p] = .Var(w.hold(s, x.ty, v).root, LOCAL)
+        } else {
+            params.push((w.pointer(LOCAL, kind), v))
+            w.dens[p] = .Var(v, LOCAL)
+        }
+    }
+    w.statement(s, f.body)?
+    // What comes out where nobody says is zero.
+    if f.gives == VOID { w.end(253, []) } else if !w.is_over { w.end(254, [w.null(s, f.gives)]) }
+    let gives = w.kind(s, f.gives)
+    w.finish(id, gives, params, start)
+    if w.bodies.len() > MOST_WORDS { fail w.too_much() }
+}
+
+// --- A whole shader -----------------------------------------------------------------------------
+
+/// The words of a shader. `Shader.prune` has been there.
+fn weave(s: Shader, x: Fittings) -> Vec<u32> fails { Wrong } {
+    let w = Weaver {
+        next: 1, marks: [], kinds: [], bodies: [], made: std.Map.new(), interface: [], locals: [], code: [], block: 0, is_over: false, exits: [], rounds: [], times: 1, calls_loops: true,
+        dens: Vec.filled(s.symbols.len(), .Nowhere), versions: [], slots: x.slots.clone(), textures: std.Map.new(), tables: std.Map.new(), maths: 0, words: 0, words_class: SMALL_WORDS, fuel: 0, pushes: 0,
+        asks_sizes: false, depth: 0, line: 0,
+    }
+    let (entry, start) = (w.id(), w.id())
+    w.maths = w.id()
+    w.block = start
+    if x.words > 0 { w.all_words(x.words) }
+    for id in 0..s.symbols.len() {
+        let y: view Symbol = s.symbols[id]
+        if y.role == .Uniform { if x.homes[id] is .At(spot) { w.dens[id] = .Words(spot) } } else if y.is_used && y.role is .Attribute | .Varying | .Given | .Taken | .Color | .Global || y.role == .Color && y.writes > 0 {
+            let zero = w.null(s, y.ty)
+            w.dens[id] = .Var(w.own(s, y.ty, zero), OWN)
+        }
+    }
+    w.take_in(s, x)?
+    for (id, first) in s.globals { if first != NONE { if w.dens[id] is .Var(root, OWN) {
+        let v = w.value(s, first)?
+        put(mut w.code, 62, [root, v])
+    } } }
+    let main = w.version(s.main, [])
+    let nothing = w.plain(VOID)
+    let _ = w.raw(57, nothing, [main])
+    if s.is_fragment { w.give_colors(s, x) } else { w.give_corner(s, x) }
+    w.end(253, [])
+    w.finish(entry, nothing, [], start)
+    let k: u64 = 0
+    while k < w.versions.len() {
+        w.write(s, k)?
+        k += 1
+    }
+
+    // The magic number, version 1.3, who made it, and how many numbers have names.
+    let out: Vec<u32> = [0x07230203, 0x00010300, 0, w.next, 0]
+    put(mut out, 17, [1]) // Capability: Shader
+    if w.asks_sizes { put(mut out, 17, [50]) } // ImageQuery
+    let name: Vec<u32> = [w.maths]
+    name.append_copy(text_words("GLSL.std.450"))
+    put(mut out, 11, name)
+    put(mut out, 14, [0, 1]) // MemoryModel: Logical, GLSL450
+    let head: Vec<u32> = [if s.is_fragment { 4 } else { 0 }, entry]
+    head.append_copy(text_words("main"))
+    head.append_copy(w.interface)
+    put(mut out, 15, head)
+    if s.is_fragment { put(mut out, 16, [entry, 7]) } // OriginUpperLeft
+    if w.gives_depth(s) { put(mut out, 16, [entry, 12]) } // DepthReplacing
+    for part in [w.marks, w.kinds, w.bodies] { out.append_copy(part) }
+    move out
+}
+
+/// The buffer with the uniforms, four words after the other. Small ones go where a card reads them the fastest.
+priv fn Weaver.all_words(mut w: Weaver, n: u32) {
+    if n > MANY_UNIFORMS { w.words_class = MANY_WORDS }
+    let (four, rows) = (w.plain(vec(.Uint, 4)), w.whole((n + 3) / 4))
+    let (all, block) = (w.id(), w.id())
+    put(mut w.kinds, 28, [all, four, rows])
+    put(mut w.kinds, 30, [block, all])
+    put(mut w.marks, 71, [all, 6, 16]) // ArrayStride
+    put(mut w.marks, 72, [block, 0, 35, 0]) // Offset
+    put(mut w.marks, 71, [block, 2]) // Block
+    let p = w.pointer(w.words_class, block)
+    w.words = w.id()
+    put(mut w.kinds, 59, [p, w.words, w.words_class])
+    put(mut w.marks, 71, [w.words, 34, 0]) // DescriptorSet
+    put(mut w.marks, 71, [w.words, 33, 0]) // Binding
+    if w.words_class == MANY_WORDS { put(mut w.marks, 71, [w.words, 24]) } // NonWritable
+}
+
+/// Fills the variables that something from outside is for.
+priv fn Weaver.take_in(mut w: Weaver, s: Shader, x: Fittings) fails { Wrong } {
+    for (id, location) in x.attributes {
+        if !(w.dens[id] is .Var(_, _)) { continue }
+        let (t, columns): (Type, Vec<u32>) = (s.symbols[id].ty, [])
+        for c in 0..t.cols.to_u32() {
+            let one = vec(t.base, t.rows)
+            let from = w.outside(INPUT, one, LOCATION, location + c)
+            columns.push(w.ins(61, one, [from]))
+        }
+        let v = if t.cols == 1 { columns[0] } else { w.ins(80, t, columns) }
+        w.fill(id, v)
+    }
+    if s.is_fragment {
+        let some: Vec<u32> = []
+        for i in 0..x.lanes.len() {
+            let four = vec(if x.lanes[i].is_flat { .Uint } else { .Float }, 4)
+            let from = w.outside(INPUT, four, LOCATION, i.to_u32())
+            if x.lanes[i].is_flat { put(mut w.marks, 71, [from, FLAT]) } else if x.lanes[i].is_centroid { put(mut w.marks, 71, [from, CENTROID]) }
+            let v = w.ins(61, four, [from])
+            w.split(s, four, v, mut some)
+        }
+        for (id, at) in x.varyings {
+            if !(w.dens[id] is .Var(_, _)) { continue }
+            let (bases, from) = (s.bases(s.symbols[id].ty), at.to_u64())
+            if x.lanes[from / 4].is_flat { for i in 0..bases.len() { if bases[i] != .Uint { some[from + i] = w.ins(124, vec(bases[i], 1), [some[from + i]]) } } }
+            let v = w.build(s, s.symbols[id].ty, some, mut from)
+            w.fill(id, v)
+        }
+    }
+    for id in 0..s.symbols.len() {
+        let y: view Symbol = s.symbols[id]
+        if y.role != .Given || !y.is_used { continue }
+        if y.name == "gl_DrawID" {
+            let n = w.pushed(DRAW_NUMBER)
+            let v = w.ins(124, y.ty, [n])
+            w.fill(id.to_u32(), v)
+            continue
+        }
+        let which: u32 = match y.name { "gl_VertexID" => 42, "gl_InstanceID" => 43, "gl_FragCoord" => 15, "gl_PointCoord" => 16, "gl_FrontFacing" => 17, _ => fail wrong(0, "'${y.name}' : not on a graphics card") }
+        let from = w.outside(INPUT, y.ty, BUILT_IN, which)
+        let v = w.ins(61, y.ty, [from])
+        if y.name == "gl_PointCoord" {
+            // Its rows count down from the top here, and up on a card.
+            let (left, low) = (w.ins(81, FLOAT, [v, 0]), w.ins(81, FLOAT, [v, 1]))
+            let top = w.ins(131, FLOAT, [w.number(.Float, 1.0f32.to_bits()), low])
+            v = w.ins(80, y.ty, [left, top])
+        }
+        w.fill(id.to_u32(), v)
+    }
+}
+
+priv fn Weaver.fill(mut w: Weaver, id: u32, v: u32) { if w.dens[id] is .Var(root, _) { put(mut w.code, 62, [root, v]) } }
+
+/// What a variable of the module has in the end, if anybody uses it.
+priv fn Weaver.last_of(mut w: Weaver, s: Shader, id: u64) -> Option<u32> {
+    let .Var(root, _) = w.dens[id] else { return .None }
+    let kind = w.kind(s, s.symbols[id].ty)
+    .Some(w.raw(61, kind, [root]))
+}
+
+/// What a vertex shader gives.
+priv fn Weaver.give_corner(mut w: Weaver, s: Shader, x: Fittings) {
+    let zero = w.number(.Float, 0)
+    let (place, size): (Vec<u32>, u32) = ([zero, zero, zero, zero], w.number(.Float, 1.0f32.to_bits()))
+    for id in 0..s.symbols.len() {
+        if s.symbols[id].role != .Taken { continue }
+        let v = w.last_of(s, id) ?? continue
+        if s.symbols[id].name == "gl_Position" { for i in 0..4u32 { place[i] = w.ins(81, FLOAT, [v, i]) } } else { size = v }
+    }
+    // From -w to w there, and from 0 to w on a card.
+    let sum = w.ins(129, FLOAT, [place[2], place[3]])
+    place[2] = w.ins(133, FLOAT, [sum, w.number(.Float, 0.5f32.to_bits())])
+    let v = w.ins(80, vec(.Float, 4), place)
+    let to = w.outside(OUTPUT, vec(.Float, 4), BUILT_IN, 0)
+    // Two shaders that say the same put corners at the same place.
+    put(mut w.marks, 71, [to, INVARIANT])
+    put(mut w.code, 62, [to, v])
+    let to = w.outside(OUTPUT, FLOAT, BUILT_IN, 1)
+    put(mut w.code, 62, [to, size])
+
+    let some = Vec.filled<u32>(x.lanes.len() * 4, 0)
+    for (id, at) in x.varyings {
+        let v = w.last_of(s, id.to_u64()) ?? continue
+        let (bases, all): (Vec<Base>, Vec<u32>) = (s.bases(s.symbols[id].ty), [])
+        w.split(s, s.symbols[id].ty, v, mut all)
+        let is_flat = x.lanes[at.to_u64() / 4].is_flat
+        for i in 0..all.len() { some[at.to_u64() + i] = if is_flat && bases[i] != .Uint { w.ins(124, UINT, [all[i]]) } else { all[i] } }
+    }
+    for i in 0..x.lanes.len() {
+        let base: Base = if x.lanes[i].is_flat { .Uint } else { .Float }
+        let none = w.number(base, 0)
+        let v = w.ins(80, vec(base, 4), [if some[i * 4 + k] == 0 { none } else { some[i * 4 + k] } for k in 0..4u64])
+        let to = w.outside(OUTPUT, vec(base, 4), LOCATION, i.to_u32())
+        if x.lanes[i].is_flat { put(mut w.marks, 71, [to, FLAT]) }
+        put(mut w.code, 62, [to, v])
+    }
+}
+
+/// Whether a fragment shader says how deep its pixels are.
+priv fn Weaver.gives_depth(w: Weaver, s: Shader) -> bool { s.is_fragment && s.symbols.any({ y => y.role == .Taken && y.is_used && y.writes > 0 }) }
+
+/// What a fragment shader gives.
+priv fn Weaver.give_colors(mut w: Weaver, s: Shader, x: Fittings) {
+    for id in 0..s.symbols.len() {
+        let y: view Symbol = s.symbols[id]
+        if y.role == .Taken && y.is_used && y.writes > 0 {
+            let v = w.last_of(s, id) ?? continue
+            let (zero, one) = (w.number(.Float, 0), w.number(.Float, 1.0f32.to_bits()))
+            let v = w.ins(MATHS + 40, FLOAT, [v, zero])
+            let v = w.ins(MATHS + 37, FLOAT, [v, one])
+            let to = w.outside(OUTPUT, FLOAT, BUILT_IN, 22)
+            put(mut w.code, 62, [to, v])
+        }
+        if y.role != .Color { continue }
+        let v = w.last_of(s, id) ?? continue
+        let all: Vec<u32> = []
+        w.split(s, y.ty, v, mut all)
+        let (n, four) = (y.ty.numbers().to_u64(), vec(y.ty.base, 4))
+        for i in 0..std.num.max(y.ty.len, 1) {
+            // What it doesn't say is 0, or 1 for alpha.
+            let some = [if c < n { all[i.to_u64() * n + c] } else { w.number(y.ty.base, if c < 3 { 0 } else if y.ty.base == .Float { 1.0f32.to_bits() } else { 1 }) } for c in 0..4u64]
+            let v = w.ins(80, four, some)
+            let first = if y.location == NONE { i } else { y.location + i }
+            let last = if y.name == "gl_FragColor" && s.has_many_colors { x.colors } else { first + 1 }
+            for at in first..last {
+                let to = w.outside(OUTPUT, four, LOCATION, at)
+                put(mut w.code, 62, [to, v])
+            }
+        }
+    }
+}

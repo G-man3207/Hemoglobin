@@ -233,7 +233,8 @@ Right-click a button and choose "Hide the button". "Open Notes", for example, is
 - **The browser process trusts no page.** Cookies, origins, CORS and storage are enforced there, by what it knows itself.
 - **What others keep in a page stays there.** A chat or a film from another website has cookies and storage for this one website only, so nobody can follow you with them from one website to the next.
 - **On a Mac the window is locked in, too.** It is in a process of its own, with much of the system's code around it. That process can't read your files or write any, reach the network, start programs or use the camera. Each camera and microphone that a website uses has a process of its own, which can do nothing else and ends with that, so the light is out then.
-- **Films on the graphics card** have a process of their own, one for each page. It gets the films of that page and nothing else of yours. If it breaks or stops answering, the page plays on by itself. That is so on Macs, and on Windows where the card can do it. On Windows "Let the graphics card play films" in the settings turns it off.
+- **Films on the graphics card** have a process of their own, one for each page. It gets the films of that page and nothing else of yours. If it breaks or stops answering, the page plays on by itself. That is so on Macs, and on Windows where the card can do it. On Windows "Use the graphics card for films" in the settings turns it off, and on Linux "Use the graphics card for films and 3D" turns it on.
+- **WebGL on the graphics card** of a Linux computer has a process of its own as well, one for each page, which can open no files and reach nothing else. It reads the shaders of the page and writes them anew, and checks every number before the driver hears of it. If it breaks or stops answering, the page goes on drawing by itself. It only starts once you turned that on in the settings.
 - **The engine can't reach the system either.** The package `engine` has no capabilities, and the compiler checks that.
 - **No JIT**, so no memory is ever both written by a page and run as code.
 - For an `http:` link to a public website the window tries `https:` first. It goes back to `http:` if that fails, but never when the site asked for HTTPS only: the profile remembers that even after a restart.
@@ -241,13 +242,13 @@ Right-click a button and choose "Hide the button". "Open Notes", for example, is
 - Some servers forget to send a certificate between their own and the root. Then the browser asks the address that their certificate names for it, as Chrome does: over plain HTTP and without cookies. What comes only counts if the whole chain holds with it.
 - The interface of the window is itself a page, drawn by the engine.
 - The usual user agent is that of Chrome with `Hemoglobin/` and its version in the first brackets: many sites turn away names they don't know, or send them old fonts. `navigator.vendor` and `productSub` are what the HTML standard asks of browsers with such a name.
-- A website learns less about your computer than in Chrome 159, beside which we looked at all of it. WebGL gives it the same name for the graphics card on every computer. It doesn't hear how much memory you have, how fast your network is, where the window stands or whether there is a second screen. Only a page that can share memory between Workers hears how many processors you have, up to 16. As in Chrome it can find out the size of your screen, your time zone, your languages and which of its fonts you have.
+- A website learns less about your computer than in Chrome 159, beside which we looked at all of it. WebGL gives it the same name for the graphics card on every computer, and draws the same there. Only what the card itself draws, on Linux once you turned that on, may tell by its pixels which kind it is. It doesn't hear how much memory you have, how fast your network is, where the window stands or whether there is a second screen. Only a page that can share memory between Workers hears how many processors you have, up to 16. As in Chrome it can find out the size of your screen, your time zone, your languages and which of its fonts you have.
 
 ## What it lacks
 
 - Extensions of other browsers.
-- WebGL on a graphics card: the page process draws it on the CPU.
-- Films on the graphics card of a Linux computer: the processor plays them.
+- WebGL on the graphics card of a Mac or a Windows computer: the page process draws it on the CPU.
+- Films and WebGL on the graphics card of a Linux computer, unless you turn that on in the settings: it is new there.
 - Films with copy protection.
 - Websites that open a folder of yours or write into your files (`showDirectoryPicker`, `showSaveFilePicker`). A page could do too much with that, so Firefox and Safari leave it out, too. You can choose files and folders for a page to read, and what it makes is a download.
 - In calls: the sound of what you show, AV1, and pictures of you in anything but VP8 and H.264.

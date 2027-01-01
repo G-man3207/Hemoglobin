@@ -6,6 +6,8 @@ shareable extern service Jail {
     fn free(at: std.ffi.MutPtr<u64>) = "free"
     @target(os: "linux")
     fn prctl(option: i32, a: u64, b: u64, c: u64, d: u64) -> i32 fails { std.os.Errno } = "prctl"
+    @target(os: "linux")
+    fn seccomp(call: i64, does: i64, flags: i64, program: u64) -> i64 = "syscall"
     fn getrlimit(resource: i32, mut limit: Limit) -> i32 = "getrlimit"
     fn setrlimit(resource: i32, limit: Limit) -> i32 fails { std.os.Errno } = "setrlimit"
     @target(os: "linux")
@@ -18,6 +20,8 @@ shareable extern service Jail {
     fn madvise(from: u64, bytes: u64, advice: i32) -> i32 = "madvise"
     @target(os: "linux")
     fn posix_fadvise(fd: i32, from: i64, bytes: i64, advice: i32) -> i32 = "posix_fadvise"
+    @target(os: "linux")
+    fn preadv2(fd: i32, into: Piece, count: i32, from: i64, flags: i32) -> i64 = "preadv2"
     /// Moves nothing: it only says where something is.
     fn place(@ptr of: [js.Word], from: u64, bytes: u64) -> std.ffi.MutPtr<u8> = "memmove"
     fn place_of_stack(@ptr of: [js.Value], from: u64, bytes: u64) -> std.ffi.MutPtr<u8> = "memmove"
@@ -29,6 +33,14 @@ shareable extern service Jail {
 struct Limit {
     soft: u64
     hard: u64
+}
+
+/// `struct iovec`
+@repr(C)
+@derive(Copy)
+priv struct Piece {
+    at: u64
+    bytes: u64
 }
 
 /// What a page process may still ask of the kernel once it is locked in: talk over the socket it
@@ -71,6 +83,9 @@ const HELPER_CALLS: [(u32, u32); 16] = [
     (1, 64), (3, 57), (20, 66), (42, 203), (44, 206), (46, 211), (47, 212), (56, 220),
     (72, 25), (77, 46), (107, 175), (157, 167), (233, 21), (291, 20), (319, 279), (435, 435),
 ]
+
+/// What the driver of a graphics card adds to `ALLOWED`: it talks with its other half in the kernel (`ioctl`) over what it has open, wakes its threads, and says what went wrong.
+const CARD_CALLS: [(u32, u32); 11] = [(1, 64), (3, 57), (5, 80), (8, 62), (16, 29), (20, 66), (56, 220), (72, 25), (233, 21), (291, 20), (435, 435)]
 
 /// Allowed too, but never for memory that can run as code.
 const MMAP: (u32, u32) = (9, 222)
@@ -167,7 +182,8 @@ fn leave_no_dump() needs { Jail } fails { std.os.Errno } {
 }
 
 /// Asks for all of this program at once, for a start with nothing of it in memory, and answers for how many bytes. Otherwise Linux reads it in some 250 small
-/// pieces, each only when it is missing: from a disk that reads 100 of those in a second a window took 3.2 s instead of 1.6. Where all is in memory this takes 1 ms.
+/// pieces, each only when it is missing: from a disk that reads 100 of those in a second a window took 3.2 s instead of 1.6. Where all is in memory that would take
+/// 0.7 ms for nothing, so first it looks at one byte of each piece, for 0.06 ms in all.
 fn read_ahead() -> i64 needs { Jail, std.sys.Fs } {
     let asked: i64 = 0
     if std.os.target() is .Linux {
@@ -175,10 +191,17 @@ fn read_ahead() -> i64 needs { Jail, std.sys.Fs } {
         let size = (std.sys.Fs.size(fd) ?? 0).to_i64()
         // Of more than some 1.3 MB it leaves out the rest.
         let (piece, will_need) = (1i64 << 20, 3i32)
-        while asked < size && Jail.posix_fadvise(fd.borrow().raw_fd(), asked, piece, will_need) == 0 { asked += piece }
+        if !in_memory(fd.borrow().raw_fd(), size, piece) { while asked < size && Jail.posix_fadvise(fd.borrow().raw_fd(), asked, piece, will_need) == 0 { asked += piece } }
         std.sys.Fs.close_quiet(move fd)
     }
     asked
+}
+
+/// Whether the first byte of each piece of a file is in memory. Where the system can't say so, it isn't.
+priv fn in_memory(fd: i32, size: i64, piece: i64) -> bool needs { Jail } {
+    let (byte, at, no_wait) = ([0u8], 0i64, 8i32)
+    if std.os.target() is .Linux { while at < size && Jail.preadv2(fd, Piece { at: Jail.place_of_byte(byte, 0, 0).raw(), bytes: 1 }, 1, at, no_wait) == 1 { at += piece } }
+    at >= size
 }
 
 priv const FIXED_PAGE_BYTES: u64 = if std.os.macos() { 16384 } else { 4096 }
@@ -409,18 +432,25 @@ pub fn lock_helper(sees_screen: bool = false) needs { Jail, std.Unsafe } fails {
         let core_size = 4i32
         let capped = try Jail.setrlimit(core_size, Limit { soft: 1, hard: 1 })
         if sees_screen { let _ = capped? }
-        seal(helper_filter())?
+        seal(helper_filter(HELPER_CALLS[..], true))?
     }
 }
 
-/// The filter of a helper: the calls of `ALLOWED`, those in `HELPER_CALLS`, `socket` only for AF_UNIX, and memory only without `PROT_EXEC`.
-priv fn helper_filter() -> Vec<u64> {
+/// Locks in what unpacks films with the graphics card, on Linux. It has no files, nobody to talk with and no more than so many bytes of its own from now on, but what the driver has open already. That has
+/// threads by now, too.
+fn lock_films(most: u64) needs { Jail, std.Unsafe } fails { std.os.Errno } {
+    leave_no_dump()?
+    seal(helper_filter(CARD_CALLS[..], false), .Some(most))?
+}
+
+/// The filter of a helper: the calls of `ALLOWED`, those of its own, `socket` only for AF_UNIX and only if it `talks`, and memory only without `PROT_EXEC`.
+priv fn helper_filter(calls: [(u32, u32)], talks: bool) -> Vec<u64> {
     let (load, equals, has_bits, answer, allow, refuse, kill) = (0x20u64, 0x15u64, 0x45u64, 0x06u64, 0x7FFF_0000u32, 0x0005_0001u32, 0x8000_0000u32)
     let machine = here((0xC000_003E, 0xC000_00B7))
     let rules: Vec<u64> = [
         bpf(load, 0, 0, 4), bpf(equals, 1, 0, machine), bpf(answer, 0, 0, kill), bpf(load, 0, 0, 0),
-        bpf(equals, 0, 4, here((41, 198))), bpf(load, 0, 0, 16), bpf(equals, 1, 0, 1), bpf(answer, 0, 0, refuse), bpf(answer, 0, 0, allow),
     ]
+    if talks { rules.append_copy([bpf(equals, 0, 4, here((41, 198))), bpf(load, 0, 0, 16), bpf(equals, 1, 0, 1), bpf(answer, 0, 0, refuse), bpf(answer, 0, 0, allow)]) }
     for call in [MMAP, MPROTECT] {
         rules.push(bpf(equals, 0, 4, here(call)))
         rules.push(bpf(load, 0, 0, 32))
@@ -429,16 +459,16 @@ priv fn helper_filter() -> Vec<u64> {
         rules.push(bpf(answer, 0, 0, kill))
     }
     for call in ALLOWED { rules.push(bpf(equals, 0, 1, here(call))); rules.push(bpf(answer, 0, 0, allow)) }
-    for call in HELPER_CALLS { rules.push(bpf(equals, 0, 1, here(call))); rules.push(bpf(answer, 0, 0, allow)) }
+    for call in calls { rules.push(bpf(equals, 0, 1, here(call))); rules.push(bpf(answer, 0, 0, allow)) }
     rules.push(bpf(answer, 0, 0, refuse))
     rules
 }
 
-/// The setup that both filters share, and the filter itself.
-priv fn seal(rules: Vec<u64>) needs { Jail, std.Unsafe } fails { std.os.Errno } {
-    let (die_with_parent, no_new_privileges, set_filter, address_space, sigkill) = (1i32, 38i32, 22i32, 9i32, 9u64)
+/// The setup that all filters share, and the filter itself. `films`: how much memory of its own a process with a driver may have, whose address space begins with far more that is only reserved.
+priv fn seal(rules: Vec<u64>, films: Option<u64> = .None) needs { Jail, std.Unsafe } fails { std.os.Errno } {
+    let (die_with_parent, no_new_privileges, set_filter, own_memory, address_space, sigkill) = (1i32, 38i32, 22i32, 2i32, 9i32, 9u64)
     let _ = Jail.prctl(die_with_parent, sigkill, 0, 0, 0)?
-    let _ = Jail.setrlimit(address_space, Limit { soft: MAX_MEMORY, hard: MAX_MEMORY })?
+    let _ = if films is .Some(most) { Jail.setrlimit(own_memory, Limit { soft: most, hard: most })? } else { Jail.setrlimit(address_space, Limit { soft: MAX_MEMORY, hard: MAX_MEMORY })? }
     let _ = Jail.prctl(no_new_privileges, 1, 0, 0, 0)?
     // The kernel reads a length and a pointer to the rules, so both have to be in C memory.
     let code = Jail.calloc(rules.len(), 8)
@@ -447,6 +477,12 @@ priv fn seal(rules: Vec<u64>) needs { Jail, std.Unsafe } fails { std.os.Errno } 
     for i in 0..rules.len() { code.write_at(i, rules[i]) }
     program.write_at(0, rules.len())
     program.write_at(1, code.raw())
+    if films.is_some() {
+        // For all threads at once. If one can't have it, none has, and the answer is its number.
+        let (sets_filter, all_threads) = (1i64, 1i64)
+        if Jail.seccomp(here((317, 277)).to_i64(), sets_filter, all_threads, program.raw()) != 0 { fail std.os.Errno { code: std.os.EPERM } }
+        return
+    }
     let _ = Jail.prctl(set_filter, 2, program.raw(), 0, 0)?
 }
 

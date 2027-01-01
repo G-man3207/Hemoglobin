@@ -1,36 +1,46 @@
-# A film in a layer of its own below the window (user32/film.blood), in the real browser: colours, what lies over it, scrolling, the whole screen, the small window, tabs, two windows, a busy page, and what is left at the end.
-mkdir out -Force | Out-Null
-Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+# A picture of a page (Ctrl+Alt+S) and "Save as PDF" out of the sheets of Ctrl+P: where they go, twice each, without and with "Ask where to save each file" (then in Windows' own window: Enter, another name, another folder, Escape), what the window says and what stands in its list. old/ (if it is there) beside next/.
+mkdir out, 'C:\Hier speichern' -Force | Out-Null
+Add-Type -AssemblyName System.Drawing, System.Windows.Forms, UIAutomationClient, UIAutomationTypes
 Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
-Add-Type -Path .github\probe\look.cs
-[Hands]::Sharp(); function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }; $n = 0; function shot($what) { $script:n++; [Hands]::Shot("$PWD\out\$('{0:00}' -f $script:n)-$what.png") }
-$server = Start-Process python ".github\probe\films.py `"$PWD\out\seen.txt`"" -PassThru -WindowStyle Hidden; Start-Sleep 2
-$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; & .\hemo.exe --version
-function desk { $p = Get-CimInstance Win32_Process -Filter "Name='hemo.exe'" | Where-Object CommandLine -match '--user32' | Select-Object -First 1; $q = Get-Process -Id $p.ProcessId; "$([int]($q.PrivateMemorySize64 / 1MB)) MB, $($q.HandleCount) handles, $($q.Threads.Count) threads, the card is $(if (($q.Modules | Where-Object ModuleName -match '^d3d11.dll$')) { 'there' } else { 'not there' })$(foreach ($c in Get-CimInstance Win32_Process -Filter "Name='hemo.exe'" | Where-Object CommandLine -match '--films') { $r = Get-Process -Id $c.ProcessId -ErrorAction SilentlyContinue; ", films by a process of $([int]($r.PrivateMemorySize64 / 1MB)) MB, $([Math]::Round($r.CPU, 2)) s so far" })" }
-$url = 'http://127.0.0.1:8767/under.html'
-Start-Process .\hemo.exe 'about:blank'; Start-Sleep 4; $w = [Look]::All()[0]; [Look]::MoveWindow($w, 10, 10, 960, 700, $true) | Out-Null; [Look]::SetForegroundWindow($w) | Out-Null; hands wait 1000
-"before: $(desk)"
-hands key ctrl+l wait 300 type $url key enter wait 3500; $t = [Hands]::Title(); $line = [Look]::Green($w, 700); "the page: $t, its line at $line; $(desk)"; shot 'window'
-"colours: $([Look]::Colours($w, 50, 800, $line + 100))"
-"it moves: $([Look]::Moves($w, 50, $line + 340, 800, 40, 3000))"
-hands move 300 400 wait 900; shot 'controls'; hands move 300 200 wait 200 key o wait 700; shot 'over'; hands key o wait 300 move 900 240 wait 3500
-[Look]::Watch($w, 580, 450); foreach ($i in 1..5) { hands wheel 0 -120 wait 400; hands wheel 0 120 wait 400 }; foreach ($i in 1..5) { hands wheel 0 -120 wait 60 wheel 0 120 wait 60 }; foreach ($i in 1..4) { hands key down wait 150 }; foreach ($i in 1..4) { hands key up wait 150 }; hands wait 800; "by the wheel: $([Look]::Stop())"; shot 'scrolled'
-[Look]::Watch($w, 580, 450); foreach ($i in 1..12) { [Look]::MoveWindow($w, 10, 10, 960 + 5 * $i, 700 - 4 * $i, $true) | Out-Null; Start-Sleep -Milliseconds 60 }; foreach ($i in 11..0) { [Look]::MoveWindow($w, 10, 10, 960 + 5 * $i, 700 - 4 * $i, $true) | Out-Null; Start-Sleep -Milliseconds 60 }; hands wait 600; "pulled smaller and larger: $([Look]::Stop())"; shot 'resized'
-hands key ctrl+'#BB' wait 900; shot 'larger'; hands key ctrl+0 wait 900; $line = [Look]::Green($w, 700); "back at 100%: line at $line, $([Look]::Colours($w, 50, 800, $line + 100))"
-hands key b wait 300; "while the page is busy: $([Look]::Moves($w, 50, $line + 340, 800, 40, 1600))"; hands wait 1500
-hands click 925 54 wait 900; shot 'menu'; hands key escape wait 400
-hands key f wait 1800; "whole screen: $([Hands]::Title()), $([Look]::Colours($w, 0, 1024, 300))"; shot 'whole'; hands key escape wait 1200; $line = [Look]::Green($w, 700); "back in the window: line at $line, $([Look]::Colours($w, 50, 800, $line + 100))"; shot 'back'
-hands key ctrl+t wait 1200; shot 'tab'; $line2 = [Look]::Green($w, 700); "another tab: the line is at $line2; $(desk)"; hands key ctrl+w wait 1500; "the tab again: $([Look]::Colours($w, 50, 800, $line + 100))"
-hands key p wait 2500; "small window: $([Hands]::Title()), windows $([Look]::All().Count)"; shot 'small'; $small = [Look]::All() | Where-Object { $_ -ne $w } | Select-Object -First 1; if ($small) { "in there: $([Look]::Moves($small, 0, 160, 380, 40, 1500))" }
-[Look]::SetForegroundWindow($w) | Out-Null; hands wait 400 key f5 wait 3500; "after a reload: windows $([Look]::All().Count), $([Look]::Colours($w, 50, 800, $line + 100))"
-hands key ctrl+n wait 2500 type $url key enter wait 3500; $all = [Look]::All(); "two windows: $($all.Count)"; [Look]::MoveWindow($all[0], 60, 60, 960, 700, $true) | Out-Null; hands wait 1500; shot 'two'; "the one in front: $([Look]::Colours($all[0], 50, 800, $line + 100)); $(desk)"; hands key ctrl+shift+w wait 1500; "one again: $([Look]::All().Count)"
-[Look]::SetForegroundWindow($w) | Out-Null; hands wait 400 click 500 200 wait 400; "put away and back: $([Look]::ShowWindow($w, 6) | Out-Null; Start-Sleep 1; [Look]::ShowWindow($w, 9) | Out-Null; [Look]::SetForegroundWindow($w) | Out-Null; Start-Sleep 2; $l = [Look]::Green($w, 700); "line at $l, $([Look]::Colours($w, 50, 800, $l + 100))")"; shot 'restored'
-hands click 500 200 wait 300 key ctrl+l wait 300 type 'about:blank' key enter wait 1500; shot 'gone'; "gone: $(desk)"; Start-Sleep 11; "11 s later: $(desk)"
-hands key ctrl+l wait 300 type $url key enter wait 3500; $l = [Look]::Green($w, 700); "again: line at $l, $([Look]::Colours($w, 50, 800, $l + 100)); $(desk)"; shot 'again'
-# Whoever puts all windows together ends, as with a new driver: what was with it is gone.
-$d = (Get-Process dwm | Select-Object -First 1).Id; taskkill /f /pid $d 2>&1 | Out-Null; Start-Sleep 5; "the desktop began anew ($d, now $((Get-Process dwm -ErrorAction SilentlyContinue | Select-Object -First 1).Id)): $([Look]::Colours($w, 50, 800, $l + 100)); $([Look]::Moves($w, 50, $l + 340, 800, 40, 2000)); $(desk)"; shot 'new-desktop'
-[Look]::SetForegroundWindow($w) | Out-Null; hands click 500 200 wait 300
-# Only a build that shall say so writes that.
-if (Test-Path C:\Users\Public\hemo-card.txt) { "the card: $((Get-Content C:\Users\Public\hemo-card.txt) -join '; ')" }
-$last = Get-Process hemo | Measure-Object; hands key alt+f4 wait 3000; "left at the end: $(@(Get-Process hemo -ErrorAction SilentlyContinue).Count) of $($last.Count)"
-Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; Stop-Process $server -Force; exit 0
+Add-Type @"
+using System; using System.Runtime.InteropServices; using System.Text;
+public static class D { [DllImport("user32", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowW(string k, string t); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr w, StringBuilder s, int n); [DllImport("user32")] static extern bool ShowWindow(IntPtr w, int how);
+  delegate bool Each(IntPtr w, IntPtr m); [DllImport("user32")] static extern bool EnumWindows(Each f, IntPtr m); [DllImport("user32")] static extern bool IsWindowVisible(IntPtr w); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr w, StringBuilder t, int n);
+  /// The question that shows, or none. The Windows of 2025 at GitHub has one of its own open all the time.
+  public static IntPtr Asked() { var o = IntPtr.Zero; EnumWindows((w, m) => { var t = new StringBuilder(300); GetClassNameW(w, t, 300); if (t.ToString() != "#32770" || !IsWindowVisible(w)) return true; GetWindowTextW(w, t, 300); if (t.ToString() == "System Properties") return true; o = w; return false; }, IntPtr.Zero); return o; }
+  public static void Hide() { foreach (var k in new[] { "CASCADIA_HOSTING_WINDOW_CLASS", "ConsoleWindowClass" }) { var t = FindWindowW(k, null); if (t != IntPtr.Zero) ShowWindow(t, 6); } } }
+"@
+[Hands]::Sharp(); function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }; $A = [System.Windows.Automation.AutomationElement]; $any = [System.Windows.Automation.Condition]::TrueCondition
+$server = Start-Process python '.github\probe\files.py' -PassThru -WindowStyle Hidden; Start-Sleep 2; Get-Process WWAHost, CloudExperienceHost*, UserOOBEBroker -ErrorAction SilentlyContinue | Stop-Process -Force; [D]::Hide()
+"$((Get-CimInstance Win32_OperatingSystem).Caption)"; $folders = "$env:USERPROFILE\Downloads", [Environment]::GetFolderPath('MyPictures'), $env:USERPROFILE, 'C:\Hier speichern'; $folders | ForEach-Object { mkdir $_ -Force | Out-Null }; $home0 = @(Get-ChildItem $env:USERPROFILE -File | ForEach-Object { $_.Name })
+function ours { $A::RootElement.FindFirst('Children', (New-Object System.Windows.Automation.PropertyCondition $A::ClassNameProperty, 'Hemoglobin')) }
+function texts($like) { $w = ours; if (-not $w) { return 'no window' }; @($w.FindAll('Descendants', $any) | ForEach-Object { try { $_.Current.Name } catch { } } | Where-Object { $_ -match $like } | Select-Object -Unique) -join ' | ' }
+function press($name) { foreach ($i in 1..30) { $w = ours; if ($w) { foreach ($e in $w.FindAll('Descendants', (New-Object System.Windows.Automation.PropertyCondition $A::NameProperty, $name))) { try { $e.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); return } catch { } } }; Start-Sleep -Milliseconds 300 }; "    no '$name' to press" }
+function look { $h = [D]::Asked(); if ($h -eq [IntPtr]::Zero) { return 'NO QUESTION' }; $w = $A::FromHandle($h)
+  $all = @("'$($w.Current.Name)'"); foreach ($e in $w.FindAll('Descendants', (New-Object System.Windows.Automation.PropertyCondition $A::ControlTypeProperty, ([System.Windows.Automation.ControlType]::ComboBox)))) { $v = ''; try { $v = $e.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value } catch { }; if ($e.Current.Name -match 'name|type') { $all += "$($e.Current.Name)$(if ($v) { "=$v" })" } }
+  $f = @($w.FindAll('Descendants', (New-Object System.Windows.Automation.PropertyCondition $A::ControlTypeProperty, ([System.Windows.Automation.ControlType]::ToolBar))) | ForEach-Object { $_.Current.Name } | Where-Object { $_ -match '^Address' }); ($all + $f) -join ' | ' }
+function keys($k) { [System.Windows.Forms.SendKeys]::SendWait($k); Start-Sleep -Milliseconds 700 }
+# What each file is, by its first bytes, and whether Windows takes it for one from the web.
+function kind($f) { $b = [IO.File]::ReadAllBytes($f.FullName); $k = if ($b.Length -gt 24 -and $b[1] -eq 0x50 -and $b[2] -eq 0x4E) { "PNG $($b[16] * 16777216 + $b[17] * 65536 + $b[18] * 256 + $b[19])x$($b[20] * 16777216 + $b[21] * 65536 + $b[22] * 256 + $b[23])" } elseif ($b.Length -gt 4 -and $b[0] -eq 0x25 -and $b[1] -eq 0x50) { "PDF $([regex]::Matches([Text.Encoding]::GetEncoding(28591).GetString($b), '/Type\s*/Page[^s]').Count) sheets" } else { "$($b.Length) bytes of something" }; "$($f.Name) ($k$(if (Get-Item $f.FullName -Stream Zone.Identifier -ErrorAction SilentlyContinue) { ', from the web' }))" }
+function disk { foreach ($d in $folders) { $all = @(Get-ChildItem $d -File | Where-Object { $_.Name -ne 'desktop.ini' -and ($d -ne $env:USERPROFILE -or $home0 -notcontains $_.Name) } | Sort-Object LastWriteTime | ForEach-Object { kind $_ }); if ($all) { "    ${d}: $($all -join ', ')" } } }
+function clear_disk { foreach ($d in $folders) { Get-ChildItem $d -File | Where-Object { $_.Extension -match '\.(png|pdf|part)$' } | Remove-Item -Force } }
+$n = 0; function shot($what) { $script:n++; [Hands]::Shot("$PWD\out\$('{0:00}' -f $script:n)-$what.png") }
+function comes($what) { foreach ($i in 1..25) { Start-Sleep -Milliseconds 300; if ([D]::Asked() -ne [IntPtr]::Zero) { break } }; Start-Sleep 1; shot $what; "  $what`: $(look)" }
+foreach ($x in 'old', 'next') {
+  $zip = Get-ChildItem $x -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if (-not $zip) { continue }; mkdir "p-$x" -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C "p-$x"
+  foreach ($asks in $false, $true) { "=== ${x}: $(& "p-$x\hemo.exe" --version), $(if ($asks) { 'and it asks where to save' } else { 'as it comes' })"; clear_disk
+    $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\k-$x-$asks"; $own = "$env:LOCALAPPDATA\Hemoglobin\Profiles\default"; mkdir $own -Force | Out-Null; if ($asks) { [IO.File]::WriteAllText("$own\ask-save", "on`n") }; Start-Process ".\p-$x\hemo.exe" 'http://127.0.0.1:8765/'; $env:LOCALAPPDATA = $was; Start-Sleep 6; [Hands]::Restore(); Start-Sleep 1
+    if (-not $asks) {
+      foreach ($k in 1, 2) { hands key ctrl+alt+s wait 2500; "  a picture: $(texts 'Saved |could not')"; if ($k -eq 1) { shot "$x-picture" } }; disk
+      foreach ($k in 1, 2) { hands key ctrl+p wait 3000; press 'Save as PDF'; Start-Sleep 2; "  a PDF: $(texts 'Saved |could not')"; if ($k -eq 1) { shot "$x-pdf" } }; disk
+    } else {
+      hands key ctrl+alt+s; comes 'a picture'; keys '{ENTER}'; Start-Sleep 2; "    then: $(texts 'Saved |could not')"; disk
+      hands key ctrl+alt+s; comes 'another name'; keys '^a'; keys 'mein bild'; keys '{ENTER}'; Start-Sleep 2; disk
+      hands key ctrl+alt+s; comes 'not wanted'; keys '{ESC}'; Start-Sleep 2; "    then: $(texts 'Saved |could not')"; disk
+      hands key ctrl+p wait 3000; press 'Save as PDF'; comes 'a PDF'; keys '{ENTER}'; Start-Sleep 2; "    then: $(texts 'Saved |could not')"; disk
+      hands key ctrl+p wait 3000; press 'Save as PDF'; comes 'another folder'; keys '^a'; keys 'C:\Hier speichern\blatt'; keys '{ENTER}'; Start-Sleep 2; disk
+      hands key ctrl+p wait 3000; press 'Save as PDF'; comes 'a PDF not wanted'; keys '{ESC}'; Start-Sleep 2; "    then: $(texts 'Saved |could not')"; disk
+    }
+    hands key ctrl+j wait 1500; shot "$x-$asks-list"; "  in its list: $(texts '\.(png|pdf)')"; hands key escape; "  tabs at the end: $(@($(ours).FindAll('Descendants', (New-Object System.Windows.Automation.PropertyCondition $A::ControlTypeProperty, ([System.Windows.Automation.ControlType]::TabItem))) | ForEach-Object { $_.Current.Name }) -join ' | '); it still answers: $([Hands]::Title())"
+    Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 } }
+Stop-Process $server -Force; exit 0

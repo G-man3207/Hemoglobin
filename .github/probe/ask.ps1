@@ -1,5 +1,5 @@
 # WHAT AN INPUT METHOD OF WINDOWS WRITES RIGHT AFTER CTRL+L, while the page is still asked whether it wants that key: does the address get it, all of it, and the page nothing? The page takes 0 to 1500 ms, and the search goes to waits.py, which says what it was asked for.
-$env:ONLY = 'ko next plain'
+$env:ONLY = 'ko next'
 # ONLY='ko|ja|zh|vi [next] [old] [plain]': the language, which Windows fetches first, and the builds; plain: no field of the page has the keyboard, as on most pages. ONLY='emoji ...': the panel of Win+. instead.
 $ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null; $ProgressPreference = 'SilentlyContinue'; $words = @("$env:ONLY" -split ' ' | Where-Object { $_ }); $lang = $words[0]; $mine = @($words | Where-Object { $_ -in 'next', 'old' }); if (-not $mine) { $mine = 'old', 'next' }
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms; Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms; [Hands]::Sharp(); $shots = 0; function shot($what) { $script:shots++; [Hands]::Shot("$PWD\out\$('{0:00}' -f $script:shots)-$what.png") }; function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }

@@ -7,6 +7,6 @@ foreach ($who in 'ours', 'chrome') { "=== $who"; $exe = if ($who -eq 'ours') { "
   Start-Process $exe (@($a) + "$at/17"); Start-Sleep 7; [S]::Move(40, 20, 940, 640); hands key ctrl+n wait 2500 key ctrl+l wait 300 text "$at/43" key enter wait 2000; hands key win+shift+right wait 1500; state 'two windows, each on its screen'; shot "$who-before"; Start-Sleep 11
   if ($who -eq 'ours') { hands key ctrl+shift+q wait 500 } else { foreach ($i in 1, 2) { hands key ctrl+shift+w wait 800 } }; gone $p
   # Chrome brings the windows of the last time back only if it ended as a whole.
-  Start-Process $exe (@($a) + $(if ($who -eq 'chrome') { '--restore-last-session' })); Start-Sleep 7; state 'the next day'; shot "$who-after"; if ($who -eq 'ours') { hands key ctrl+shift+q wait 500 } else { foreach ($i in 1, 2) { hands key alt+f4 wait 800 } }; gone $p }
+  if ($who -eq 'ours') { Start-Process $exe } else { Start-Process $exe (@($a) + '--restore-last-session') }; Start-Sleep 7; state 'the next day'; shot "$who-after"; if ($who -eq 'ours') { hands key ctrl+shift+q wait 500 } else { foreach ($i in 1, 2) { hands key alt+f4 wait 800 } }; gone $p }
 '=== the second screen is gone'; driver enableidd 0; Start-Sleep 4; "now: $([S]::Screens())"; [S]::Kind = 'Hemoglobin'; Start-Process .\p\Hemoglobin.exe; Start-Sleep 7; state 'ours without it'; shot 'ours-without'; hands key ctrl+shift+q wait 500; gone 'Hemoglobin'
 Stop-Process $server -Force -ErrorAction SilentlyContinue; exit 0

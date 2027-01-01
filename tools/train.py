@@ -35,6 +35,17 @@ CHANGES = [
     ('processes/process.blood', '    let _ = c.end()\n    std.sys.close_raw(c.fd)\n', '    std.sys.close_raw(c.fd)\n    let _ = c.end()\n'),
     ('browser/browser.blood', '                if ends_all { std.sys.ProcSys._exit(0) }\n', ''),
 ]
+# On Windows the browser locks a page in before that runs, the end of its job ends a page, and a page leaves at once: only `exit` of the C library writes down what it counted. Elsewhere that is so for pages with Workers alone,
+# and with those counted, too, no release was quicker (1 January 2027).
+WINDOWS_CHANGES = [
+    ('processes/process.blood', 'how == "--page" || how == FILMS)?', 'false)?'),
+    ('processes/appcontainer.blood', 'if is_locked { reads | writes } else { reads }', 'reads | writes'),
+    ('processes/appcontainer.blood', '{ others_go | ends_with_us }', '{ others_go }'),
+    ('processes/child.blood', '(try find_locks()) is .Err(_)', 'Result<(), std.os.Errno>.Ok(()) is .Err(_)'),
+    ('processes/child.blood', 'crew.has_begun) { std.sys.Process.exit(0) }', 'crew.has_begun) { Paper.exit(0) }'),
+    ('processes/sheet.blood', '    fn copy(to: u64, from: u64, bytes: u64) -> u64 = "memcpy"\n', '    fn copy(to: u64, from: u64, bytes: u64) -> u64 = "memcpy"\n    fn exit(status: i32) = "exit"\n'),
+    ('package.blood', '"write", "_exit", ', '"write", "_exit", "exit", '),
+]
 SPEEDOMETER = 'https://browserbench.org/Speedometer3.1/?iterationCount=4&startAutomatically'
 WEBSITES = '''en.wikipedia.org/wiki/Blood github.com/nodejs/node www.bbc.com www.theguardian.com www.youtube.com
 developer.mozilla.org/en-US/docs/Web/HTML www.apple.com www.cnn.com www.microsoft.com www.amazon.com www.booking.com www.airbnb.com www.svt.se
@@ -51,21 +62,22 @@ UNSAID = 'engine_wasm'
 def main():
     options = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     options.add_argument('folder', nargs='?', default='.')
-    out = pathlib.Path(options.parse_args().folder).resolve() / f'hemo-{platform.system()}-{platform.machine()}.profdata.xz'.lower()
+    out = pathlib.Path(options.parse_args().folder).resolve() / f'hemo-{platform.system()}-{"x86_64" if pack.WINDOWS else platform.machine()}.profdata.xz'.lower()
     out.parent.mkdir(parents=True, exist_ok=True)
     desks = ['DISPLAY', 'WAYLAND_DISPLAY'] if platform.system() == 'Linux' else []
     if not all(map(os.environ.get, desks)):
         sys.exit('A window needs both an X11 and a Wayland desktop: tools/train.py --help')
     beside = pathlib.Path(shutil.which('clang')).resolve().parent / 'llvm-profdata'
     merge = beside if beside.exists() else shutil.which('llvm-profdata') or sys.exit(f'There is no llvm-profdata, neither {beside} nor in the PATH')
-    with tempfile.TemporaryDirectory() as folder:
-        source, counts, hemo = (pathlib.Path(folder) / name for name in ('source', 'counts', 'hemo'))
+    # On Windows nobody can take away what a page that is slow to end still has open.
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+        source, counts, hemo = (pathlib.Path(folder) / name for name in ('source', 'counts', 'hemo.exe' if pack.WINDOWS else 'hemo'))
         shutil.copytree(HERE, source, ignore=shutil.ignore_patterns('.git', '.blood', '.work'))
-        for name, old, new in CHANGES:
-            text = (source / name).read_text()
+        for name, old, new in CHANGES + (WINDOWS_CHANGES if pack.WINDOWS else []):
+            text = (source / name).read_text(encoding='utf-8')
             if text.count(old) != 1:
                 sys.exit(f'{name} no longer has {old.strip()} once: change tools/train.py as well')
-            (source / name).write_text(text.replace(old, new))
+            (source / name).write_bytes(text.replace(old, new).encode())
         with pack.scripts_compiled(source):
             subprocess.run(['blood', 'build', 'hemo.main', '--lto', 'thin', '--pgo', f'generate={counts}', '-o', hemo], check=True, cwd=source)
         names = [name for desk in desks for name in in_window(hemo, counts, merge, desk)]
@@ -109,7 +121,7 @@ def thin(merge, profile):
     """Divides the counts of `LESS`, where what ran once stays something that ran, and leaves out `UNSAID`."""
     text = profile.with_name('text')
     subprocess.run([merge, 'merge', '--text', '-o', text, profile], check=True)
-    functions = [x for x in text.read_text(errors='surrogateescape').split('\n\n') if f'${UNSAID}.' not in x.split('# Func Hash:')[0]]
+    functions = [x for x in text.read_text(encoding='utf-8', errors='surrogateescape').split('\n\n') if f'${UNSAID}.' not in x.split('# Func Hash:')[0]]
     for i, function in enumerate(functions):
         by = next((by for part, by in LESS.items() if f'${part}.' in function.split('# Func Hash:')[0]), 1)
         less = lambda n: str(max(int(n[0]) // by, min(int(n[0]), 1)))
@@ -117,7 +129,7 @@ def thin(merge, profile):
         # Behind the counts comes what it was called with, and how often: NAME:COUNT.
         counts, kinds, called = counts.partition('# Num Value Kinds:')
         functions[i] = head + line + re.sub(r'\d+', less, counts) + kinds + re.sub(r'(?<=:)\d+$', less, called, flags=re.M)
-    text.write_text('\n\n'.join(functions), errors='surrogateescape')
+    text.write_bytes('\n\n'.join(functions).encode(errors='surrogateescape'))
     subprocess.run([merge, 'merge', '-o', profile, text], check=True)
 
 

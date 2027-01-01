@@ -1,4 +1,5 @@
 # TWO WINDOWS ON TWO SCREENS, AND THE NEXT DAY: one window on the first screen, the other on a second one of another scale, once as it is and once as large as that screen; quit, and start again: with "open my last tabs" on, by "Reopen the last tabs", and when the second screen is gone (the laptop was taken along) and is back: which window stands where, and which tabs does it have? Chrome does the same beside it.
+$env:ONLY = 'update'
 $s = (Get-Content .github\probe\screens.ps1 -Raw).Replace("`r", ''); Invoke-Expression $s.Substring(0, $s.IndexOf('$page = ')).Replace('.github\probe\serve.py', '.github\probe\serve2.py').Replace('Get-Content $log -Encoding utf8', 'Get-Content $log')
 $site = 'http://127.0.0.1:8765/n'; "now: $([S]::Screens())"
 function gone($p) { foreach ($i in 1..60) { if (-not (Get-Process $p -ErrorAction SilentlyContinue)) { break }; Start-Sleep -Milliseconds 200 }; Get-Process $p -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep 2 }

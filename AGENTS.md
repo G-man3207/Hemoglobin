@@ -65,6 +65,7 @@ Before you call work done, run all three. Lint can exit with 1 for warnings. Tak
 
 - The payload of an enum can't be changed in place. Keep state that changes in a struct field, or in a pool that a `Copy` enum names by number (`js.Kind`, `js.Pool`).
 - `match` and `is` bind views. Copy what you need out of a `view` before you change its owner: `.clone()`, `.to_owned()` for `view str`. Matching on a `Copy` enum has no such problem.
+- An `if`, a `match` or a `??` that hands on one of two lists, texts or the like copies it, without a word: `f(if a { x.these } else { x.those })`, and `let v = if ..` as well. In a loop that is the square of the time. `let v: view T = if ..` lends, and so does a function that gives a `view`.
 - A `for` only lends its elements. What a struct, a pair or a list keeps of one needs `.clone()`, or a loop over something that is given away: `for x in move files()`, `for (name, n) in move std.mem.take(mut waiting)`. A list that is written out in the loop can't be.
 - `priv fn Type.method` is visible in its own file only. A free `priv fn` is visible in the whole namespace of the package.
 - `second_class_closure` in a function that stores no closure: it has a whole page as a local of its own (`for a in mut pages`) and a closure as well, and the compiler looks at 4,096 types at the most. Go by index there.

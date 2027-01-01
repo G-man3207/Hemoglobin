@@ -47,6 +47,8 @@ hands down $(at 500 18) drag $(at 530 48) up $(at 530 48) wait 400; echo "moved 
 hands click $(at 600 18) 2 wait 1000; echo "double click on the bar: $(place)"; hands click $(at 600 18) 2 wait 1000; echo "and once more: $(place)"
 from=$(corner 1); to=$(at 700 500); hands down $from drag $(at 850 580) wait 30; shot pulls; hands drag $to up $to wait 600; echo "smaller: $(place)"; title resized; shot smaller
 hands key 3 cmd ctrl wait 2500; title 'full screen'; shot 'full-screen'; hands move 500 0 wait 1200; shot 'full-screen-bar'; hands move 500 400 key 3 cmd ctrl wait 2500; title 'no longer'; place
+# With the tabs at the side its buttons come out over the whole screen, too, and the green one leads back.
+hands key 1 cmd shift wait 900 key 3 cmd ctrl wait 2500 move 500 0 wait 1500; shot 'full-screen-buttons'; hands click 62 47 wait 2500; title 'back by its button'; place; hands key 1 cmd shift wait 900
 hands click $(at 420 230) wait 2500; title 'the page fills it'; shot 'page-full'; hands key 53 wait 2500; title 'and leaves'; place
 hands key 46 cmd wait 1500; echo "put away: $(events "get value of attribute \"AXMinimized\" of window 1 of $US")"; events "set value of attribute \"AXMinimized\" of window 1 of $US to false" > /dev/null; sleep 1
 hands key 4 cmd wait 800; echo "visible after Cmd+H: $(events "get visible of $US")"; events "set visible of $US to true"; events "set frontmost of $US to true"; sleep 1; title 'back again'

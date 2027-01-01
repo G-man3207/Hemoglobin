@@ -158,10 +158,13 @@ It may do what stands in `plugin.json`, and nothing else. Each key is a sentence
     hemo.on('request', f)                       f({ url, method, kind, page }); { block: true } stops it, { redirect: url } asks for the same address without some parts of its query
     hemo.kept, hemo.keep(value)                 one value that stays, up to 1 MB. With `--plugin` it goes with the browser
     fetch(url, { method, headers, body })       only to `talks_to`: GET, POST, PUT, PATCH or DELETE, with headers of yours, such as `authorization`, and without cookies
+    fetch(url, { signal })                      stop it with an AbortController, or use `signal: AbortSignal.timeout(10_000)` for a ten-second timeout
 
-A variable at the top of `main.js` lives on when the panel closes, but not when you turn the plugin off or quit. What an installed plugin saves with `hemo.keep` is readable in your profile. Don't keep passwords or keys there.
+A variable at the top of `main.js` lives on when the panel closes, but not when you turn the plugin off or quit. What an installed plugin saves with `hemo.keep` is readable in your profile. Don't keep passwords or keys there in plain text. If you need to save a secret, encrypt it first with `crypto.subtle`. Keep the encryption key only in a variable. You'll need it again when the plugin starts next time.
 
-[Explain](../plugin/examples/explain/main.js) sends JSON with `fetch`, checks `answer.ok` and `answer.status` and reads `await answer.json()`. You also have `URL`, `URLSearchParams`, `TextEncoder`, `TextDecoder`, `atob` and `btoa`.
+Never answer a command with a password: whoever asked, even an agent, gets the answer, and other programs can read what `hemo.copy` puts on the clipboard.
+
+[Explain](../plugin/examples/explain/main.js) sends JSON with `fetch`, checks `answer.ok` and `answer.status` and reads `await answer.json()`. You also have `URL`, `URLSearchParams`, `TextEncoder`, `TextDecoder`, `atob`, `btoa`, `crypto.getRandomValues`, `crypto.subtle`, `AbortSignal`, `setTimeout` and `WebAssembly`.
 
 While a command runs or within five seconds of a click or key that your `p.on` heard, these work too, even after an `await`:
 
@@ -188,7 +191,7 @@ The first text field gets the keyboard. `p.on('key', 'Enter', f)` works even whi
 
 `const part = await p.put(html)` adds to the panel, or shows something over a page. `part.read`, `part.on`, `part.click` and `part.fill` work just within it. `part.show(html)` changes it, keeping the cursor and typed text in a field that stays the same. Listeners set with `part.on` keep working. `part.remove()` takes it away.
 
-The HTML can have `<style>`, buttons, fields, tables and simple drawings. It loads nothing and has no scripts, links or frames: hear of a click with `on`, and use `hemo.open`. Don't put it inside a text that people edit: the website would save it with the text.
+The HTML can have `<style>`, buttons, fields, tables and simple drawings. In a panel, buttons and fields look like those of the window, light and dark, until your `<style>` says otherwise. It loads nothing and has no scripts, links or frames: hear of a click with `on`, and use `hemo.open`. Don't put it inside a text that people edit: the website would save it with the text.
 
 ## What it can't do
 

@@ -2,8 +2,7 @@
 const STYLE = `<style>
     ul { margin: 8px 0 0; padding: 0; list-style: none }
     li { display: flex }
-    button { padding: 6px 8px; border: 0; border-radius: 8px; font: inherit; color: inherit; background: none }
-    button:hover { background: #8883 }
+    button { padding: 6px 8px; border: 0 }
     .note { flex: 1; min-width: 0; overflow-wrap: anywhere; text-align: start }
     small { display: block; opacity: 0.7 }
 </style>`
@@ -19,10 +18,7 @@ hemo.on('panel', async p => {
         found.sort((a, b) => (b.site === site) - (a.site === site))
         return `${STYLE}<ul>${found.map(({ id, text, site }) => `<li><button class=note value=${id}>${plain(text)}<small>${plain(site)}</small></button><button class=remove value=${id} aria-label="Remove “${plain(text)}”">×</button>`).join('')}</ul>`
     }
-    const field = await p.put(`<style>
-        input { box-sizing: border-box; width: 100%; padding: 6px 8px; font: inherit }
-        input::placeholder { color: color-mix(in srgb, FieldText 65%, Field) }
-    </style><input placeholder="Search, or write a note" aria-label="Search, or write a note">`)
+    const field = await p.put('<input style="width: 100%" placeholder="Search, or write a note" aria-label="Search, or write a note">')
     // It lies apart from the field, so that a new list leaves alone what somebody types.
     const shown = await p.put(list(''))
     const typed = async () => (await field.read('input', 'value'))[0].value

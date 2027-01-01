@@ -121,7 +121,7 @@ Two, three or four pages can stand side by side in one window, with the tabs at 
 
 <img src="docs/assets/beside.webp" alt="The Hemoglobin window with two pages side by side: at the left a Field notes article about tide pools, at the right the checkout of a tea shop, which an agent has filled in. At the bottom of the side it asks: All filled in. Please check it, and pay.">
 
-With the tabs at the side `Ctrl+T` doesn't open an empty tab. It asks in the middle of the window where to go. As you type it finds open tabs, what is pinned, bookmarks and the history, and available commands by name: "Print", "Dark mode". `Ctrl+L` is the same for the address of the tab that you are in. `Enter` opens what is chosen, which is a search for your words at first: `↓` and then `Enter` takes what stands below, as the keys at its end say. `Escape` leaves everything as it was.
+With the tabs at the side `Ctrl+T` doesn't open an empty tab. It asks in the middle of the window where to go. As you type it finds open tabs, what is pinned, bookmarks and the history, and available commands by name: "Print", "Dark mode". `Ctrl+L` is the same for the address of the tab that you are in. `Enter` opens what is chosen, which is a search for your words at first: `↓` and then `Enter` takes what stands below. `Escape` leaves everything as it was.
 
 Your spaces, favourites, pinned tabs and folders from Arc can come along. An empty tab can offer that where Arc has them, and so does "Import" in the list of bookmarks. On another computer choose "Import", then "From a file" if asked, and give it `StorableSidebar.json` from `~/Library/Application Support/Arc` on your Mac. A new space from a separate profile keeps its sign-ins to itself here, too, but you sign in anew.
 

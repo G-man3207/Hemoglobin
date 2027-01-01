@@ -1,13 +1,11 @@
-# THE MAIN MENU ON A LAPTOP: 1920x1080 at 150 % (and 125 %), the window as large as the screen: next/, old/, Chrome and Edge, how tall the menu is, where it stands, and a picture.
-$s = (Get-Content .github\probe\day081.ps1 -Raw).Replace("`r", ''); Invoke-Expression $s.Substring(0, $s.IndexOf('$env:LOCALAPPDATA = "$PWD\d-next"')).Replace('day.py', 'look.py')
-foreach ($f in 'looks', 'screens') { $s = (Get-Content ".github\probe\$f.ps1" -Raw).Replace("`r", ''); $i = $s.IndexOf('Add-Type @"'); $j = $s.IndexOf("`n`"@", $i) + 3; Invoke-Expression $s.Substring($i, $j - $i) }
-$zip = Get-ChildItem old -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if ($zip) { mkdir p-old -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C p-old }
-$chrome = "$env:ProgramFiles\Google\Chrome\Application\chrome.exe"; $edge = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"; $one = [S]::First(); $null = [S]::Put($one, 0, 0, 1920, 1080)
-foreach ($scale in 150, 125) { "=== $scale %: $([S]::Scale($one, $scale))"; Start-Sleep 3; "  $([S]::Screens())"
-  foreach ($x in @('next', "$PWD\p-next\hemo.exe", 'Hemoglobin'), @('old', "$PWD\p-old\hemo.exe", 'Hemoglobin'), @('Chrome', $chrome, 'Chrome_WidgetWin_1'), @('Edge', $edge, 'Chrome_WidgetWin_1')) { if (-not (Test-Path $x[1])) { "  $($x[0]): not here"; continue }
-    $was = $env:LOCALAPPDATA; if ($x[2] -eq 'Hemoglobin') { $env:LOCALAPPDATA = "$PWD\l-$($x[0])-$scale"; mkdir $env:LOCALAPPDATA -Force | Out-Null; Start-Process $x[1] "$at/new" } else { Start-Process $x[1] @("--user-data-dir=$env:TEMP\low-$($x[0])-$scale", '--no-first-run', '--no-default-browser-check', "$at/new") }; $env:LOCALAPPDATA = $was
-    Start-Sleep 7; $w = [L]::FindWindowW($x[2], $null); [L]::Front($w); $null = [L]::ShowWindow($w, 3); Start-Sleep 2; hands key alt+f wait 1200; shot "$scale-$($x[0])"
-    $rows = @($A::RootElement.FindAll('Descendants', (New-Object System.Windows.Automation.PropertyCondition $A::ControlTypeProperty, ([System.Windows.Automation.ControlType]::MenuItem))) | ForEach-Object { try { $c = $_.Current; $r = $c.BoundingRectangle; if (-not $r.IsEmpty -and $r.Height -gt 10) { [pscustomobject]@{ N = $c.Name; Y = [int]$r.Y; H = [int]$r.Height; X = [int]$r.X; Off = $c.IsOffscreen } } } catch { } })
-    if ($rows) { $k = $scale / 100; $a1 = $rows[0]; $z = $rows[-1]; "  $($x[0]): $($rows.Count) entries from y $([int]($a1.Y / $k)) to $([int](($z.Y + $z.H) / $k)) in points, a row $([Math]::Round($a1.H / $k, 1)), the first '$($a1.N)', the last '$($z.N)'$(if ($z.Off) { ' (out of sight)' })" } else { "  $($x[0]): no menu" }
-    hands key escape wait 300; Get-Process hemo, chrome, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 } }
-Stop-Process $server -Force -ErrorAction SilentlyContinue; exit 0
+# THE TWO PAGES THAT END 0.7.5 FOR CERTAIN (ends101.py): old/ and next/, 30 seconds each.
+$ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null; $ProgressPreference = 'SilentlyContinue'
+Add-Type @"
+using System; using System.Runtime.InteropServices;
+public static class Glass { [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] public struct Mode { [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string name; public short version, driver, size, extra; public int fields, x, y, turned, fixedOut; public short color, duplex, yres, tt, collate; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string form; public short dpi; public int bits, width, height, flags, rate; public int a, b, c, d, e, f, g, h; }
+  [DllImport("user32", CharSet = CharSet.Unicode)] static extern bool EnumDisplaySettingsW(string device, int which, ref Mode m); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int ChangeDisplaySettingsW(ref Mode m, int how);
+  public static int Set(int w, int h) { var m = new Mode { size = (short)Marshal.SizeOf(typeof(Mode)) }; for (int i = 0; EnumDisplaySettingsW(null, i, ref m); i++) if (m.width == w && m.height == h) return ChangeDisplaySettingsW(ref m, 0); return -9; } }
+"@
+"$((Get-CimInstance Win32_OperatingSystem).Caption), the screen: $([Glass]::Set(1920, 1080))"; Get-Process WWAHost, CloudExperienceHost*, UserOOBEBroker -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2; $all = @()
+foreach ($x in 'old', 'next') { $zip = Get-ChildItem $x -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if ($zip) { mkdir "p-$x" -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C "p-$x"; "${x}: $(& "p-$x\hemo.exe" --version)"; $all += "$x=$PWD\p-$x\hemo.exe" } }
+$python = Start-Process python "-u .github\probe\ends101.py out 30 $($all -join ' ')" -NoNewWindow -PassThru; $null = $python.Handle; if (-not $python.WaitForExit(420000)) { 'STOPPED'; taskkill /T /F /PID $python.Id }; exit 0

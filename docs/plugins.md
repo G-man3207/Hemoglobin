@@ -188,7 +188,7 @@ The first text field gets the keyboard. `p.on('key', 'Enter', f)` works even whi
 
 `const part = await p.put(html)` adds to the panel, or shows something over a page. `part.read`, `part.on`, `part.click` and `part.fill` work just within it. `part.show(html)` changes it, keeping the cursor and typed text in a field that stays the same. Listeners set with `part.on` keep working. `part.remove()` takes it away.
 
-The HTML can have `<style>`, buttons, fields, tables and simple drawings. It loads nothing and has no scripts, links or frames: hear of a click with `on`, and use `hemo.open`. Don't put it inside a text that people edit: the website would save it with the text.
+The HTML can have `<style>`, buttons, fields, tables and simple drawings. In a panel, buttons and fields look like those of the window, light and dark, until your `<style>` says otherwise. It loads nothing and has no scripts, links or frames: hear of a click with `on`, and use `hemo.open`. Don't put it inside a text that people edit: the website would save it with the text.
 
 ## What it can't do
 

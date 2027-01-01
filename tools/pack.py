@@ -377,7 +377,7 @@ def fill(app, hemo):
 def main():
     options = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     options.add_argument('folder', nargs='?', default='.')
-    options.add_argument('--arm', action='store_true', help='the program for Windows on ARM; that for x86-64 lies in FOLDER already')
+    options.add_argument('--arm', action='store_true', help='the program for Windows on ARM: FOLDER gets hemo.exe alone, and where that runs, the same again packs it')
     options.add_argument('--without-profile', action='store_true', help='a slower program, for a trial where the profile or a clang for it is missing')
     asked = options.parse_args()
     if asked.without_profile:
@@ -393,12 +393,15 @@ def main():
         return
     if WINDOWS:
         cpu = 'aarch64' if asked.arm else 'x86_64'
-        archive = out / f'hemoglobin-windows-{cpu}.zip'
+        archive, bare = out / f'hemoglobin-windows-{cpu}.zip', out / 'hemo.exe'
+        if asked.arm and not bare.exists():
+            with tempfile.TemporaryDirectory() as folder:
+                shutil.copy(built(pathlib.Path(folder), cpu), bare)
+            return
         with tempfile.TemporaryDirectory() as folder, zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as packed:
-            # What is for ARM doesn't run here, so the other one draws its icon.
-            other = zipfile.ZipFile(out / 'hemoglobin-windows-x86_64.zip').extract('hemo.exe', pathlib.Path(folder, 'x86_64')) if asked.arm else None
-            hemo = built(pathlib.Path(folder), cpu)
-            dress(hemo, other or hemo)
+            # It draws its own icon, so what is for ARM is packed on such a computer.
+            hemo = pathlib.Path(shutil.move(bare, folder)) if asked.arm else built(pathlib.Path(folder), cpu)
+            dress(hemo, hemo)
             for file in hemo, HERE / 'packaging/remove.ps1', *(HERE / name for _, name in LICENCES):
                 packed.writestr(zipfile.ZipInfo(file.name), file.read_bytes(), zipfile.ZIP_DEFLATED, 9)
         print(f'{archive}: {archive.stat().st_size / 1e6:.1f} MB')

@@ -11,6 +11,17 @@ public static class E {
   public static void Pump(int ms) { var c = Stopwatch.StartNew(); do { Msg m; while (PeekMessageW(out m, IntPtr.Zero, 0, 0, 1)) DispatchMessageW(ref m); Thread.Sleep(5); } while (c.ElapsedMilliseconds < ms); }
   public static IntPtr Make(string name, int x) { return CreateWindowExW(0, "Static", name, 0xCF0000, x, 100, 400, 300, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero); }
   public static void Show(IntPtr w, int how) { ShowWindow(w, how); } public static void Gone(IntPtr w) { DestroyWindow(w); } public static bool Front(IntPtr w) { return SetForegroundWindow(w); }
+  [DllImport("user32")] static extern bool IsZoomed(IntPtr w); [DllImport("user32")] static extern IntPtr GetWindowLongPtrW(IntPtr w, int i); [DllImport("user32")] static extern IntPtr SetWindowLongPtrW(IntPtr w, int i, IntPtr v); [DllImport("user32")] static extern bool SetWindowPos(IntPtr w, IntPtr after, int x, int y, int a, int b, uint how); [DllImport("user32")] static extern bool IsWindowVisible(IntPtr w);
+  [StructLayout(LayoutKind.Sequential)] public struct R { public int l, t, r, b; } [DllImport("user32")] static extern bool GetWindowRect(IntPtr w, out R r);
+  /// Shows a window that is on its way to another desktop, in one of these ways.
+  public static string Way(IntPtr w, string how) { const int STYLE = -16, MORE = -20; switch (how) {
+      case "1 usual": ShowWindow(w, 1); break; case "4 without the keyboard": ShowWindow(w, 4); break; case "3 large": ShowWindow(w, 3); break;
+      case "3 large, and never active meanwhile": { var m = GetWindowLongPtrW(w, MORE); SetWindowLongPtrW(w, MORE, (IntPtr)((long)m | 0x08000000)); ShowWindow(w, 3); SetWindowLongPtrW(w, MORE, m); break; }
+      case "4, then 3, and never active meanwhile": { var m = GetWindowLongPtrW(w, MORE); SetWindowLongPtrW(w, MORE, (IntPtr)((long)m | 0x08000000)); ShowWindow(w, 4); ShowWindow(w, 3); SetWindowLongPtrW(w, MORE, m); break; }
+      case "its style says large, and 8": SetWindowLongPtrW(w, STYLE, (IntPtr)((long)GetWindowLongPtrW(w, STYLE) | 0x01000000)); ShowWindow(w, 8); break;
+      case "large by its style and its place, and 8": SetWindowLongPtrW(w, STYLE, (IntPtr)((long)GetWindowLongPtrW(w, STYLE) | 0x01000000)); SetWindowPos(w, IntPtr.Zero, -8, -8, 1040, 740, 0x34); ShowWindow(w, 8); break; }
+    R r; GetWindowRect(w, out r); return string.Format("{0}, {1}{2},{3} {4}x{5}", IsWindowVisible(w) ? "visible" : "NOT visible", IsZoomed(w) ? "large, " : "", r.l, r.t, r.r - r.l, r.b - r.t); }
+  public static string Large(IntPtr w) { return IsZoomed(w) ? "large" : "not large"; }
   static string Ms(Stopwatch c) { return (c.Elapsed.TotalMilliseconds).ToString("0.00") + " ms"; }
   public static Guid Which(IntPtr w) { Guid id; desks.Which(w, out id); return id; }
   public static string Ask(IntPtr w) { Guid id; int here; var c = Stopwatch.StartNew(); int a = desks.Which(w, out id); var t = Ms(c); int b = desks.IsHere(w, out here); int cloaked; DwmGetWindowAttribute(w, 14, out cloaked, 4); return string.Format("which {0:x8} {1} in {2}; here {3:x8} {4}; cloaked {5}{6}", a, id, t, b, here, cloaked, GetForegroundWindow() == w ? "; IN FRONT" : ""); }

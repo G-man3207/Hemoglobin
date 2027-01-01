@@ -1,24 +1,14 @@
-# Windows on ARM (ON=windows-11-arm): the program for Intel, which Windows translates, is offered the same version once more, made for ARM, and becomes that (win-changeover.sh LAB ZIPS VERSION). With ONLY='public 0.7.1' (ON=windows-11-arm win-probe.sh changeover): the public 0.7.1 for Intel, by GitHub's own page of releases, twice: first the new version for Intel, then the same for ARM. old/ is a build for Intel with a feed and keys of a test, next/ has both zips of a run of win-arm-pack.sh.
-$env:ONLY = 'public 0.8.1'
-mkdir out, feed -Force | Out-Null; Add-Type -AssemblyName System.Drawing, System.Windows.Forms
-Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms; . .github\probe\reader.ps1
-[Hands]::Sharp(); function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }; $n = 0; function shot($what) { $script:n++; [Hands]::Shot("$PWD\out\$('{0:00}' -f $script:n)-$what.png") }
-$env:LOCALAPPDATA = "$env:TEMP\change"; $to = "$env:LOCALAPPDATA\Programs\Hemoglobin"; mkdir $to -Force | Out-Null; $log = "$PWD\out\log.txt"; '' | Set-Content $log -Encoding ascii
-$public = "$env:ONLY" -match '^public (\S+)'; if ($public) { $version = $Matches[1]; mkdir old -Force | Out-Null; $ProgressPreference = 'SilentlyContinue'; Invoke-WebRequest "https://github.com/G-man3207/Hemoglobin/releases/download/v$version/hemoglobin-windows-x86_64.zip" -OutFile old\hemoglobin-windows-x86_64.zip -UseBasicParsing } else { Copy-Item .github\probe\SHA256SUMS, .github\probe\SHA256SUMS.sig feed; Get-ChildItem next -Recurse -Filter 'hemoglobin-windows-*.zip' | Copy-Item -Destination feed; $version = ((Get-Content feed\SHA256SUMS)[0] -split ' ')[-1] }
-$server = Start-Process python ".github\probe\hand.py `"$log`" `"$PWD\feed`" $version" -PassThru -WindowStyle Hidden; Start-Sleep 2; "$((Get-CimInstance Win32_OperatingSystem).Caption), $((Get-CimInstance Win32_Processor | Select-Object -First 1).Name); the feed has $version"
-function kind($f) { $b = [IO.File]::ReadAllBytes($f); $p = [BitConverter]::ToInt32($b, 60); switch ([BitConverter]::ToUInt16($b, $p + 4)) { 0xAA64 { 'for ARM' } 0x8664 { 'for x86-64' } default { "for $_" } } }
-function pick($like, $rest = 800) { (one 'Menu').GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); hands wait 800
-  $all = (window_of).FindAll($Scope::Descendants, (New-Object System.Windows.Automation.PropertyCondition $A::ControlTypeProperty, ([System.Windows.Automation.ControlType]::MenuItem))); $it = $all | Where-Object { $_.Current.Name -like $like } | Select-Object -First 1
-  "  $like`: $(if ($it) { $it.Current.Name } else { "none of $(($all | ForEach-Object { $_.Current.Name }) -join ', ')" })"; if ($it) { try { $it.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() } catch { '    (the window went away under it)' } } else { hands key escape }; if ($rest) { hands wait $rest } }
-function heard { $all = @(Get-Content $log); $new = $all[$script:seen..($all.Count)]; $script:seen = $all.Count; $new | Where-Object { $_ } | ForEach-Object { "    $_" } }; $seen = 0
-function here { "  hemo.exe $(kind "$to\hemo.exe"), Hemoglobin.exe $(kind "$to\Hemoglobin.exe"), $(& "$to\hemo.exe" --version); in the folder: $((Get-ChildItem $to).Name -join ', ')"; "  $(@(Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^(hemo|Hemoglobin)' } | ForEach-Object { "$($_.Name)$(($_.CommandLine -replace '^("[^"]*"|\S+)', '') -replace '\s+', ' ')" }) -join '; ')" }
-# A fresh Windows 11 may ask about privacy over the whole screen, and gets all keys then.
-"over the screen: $(@(Get-Process WWAHost -ErrorAction SilentlyContinue).Count)"; Get-Process WWAHost -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 12
-$site = 'http://127.0.0.1:8770'; & "$env:SystemRoot\System32\tar.exe" -xf (Get-ChildItem old -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1).FullName -C $to; $b = [IO.File]::ReadAllBytes("$to\hemo.exe"); $b[[BitConverter]::ToInt32($b, 60) + 92] = 2; [IO.File]::WriteAllBytes("$to\Hemoglobin.exe", $b)
-'=== it begins'; Start-Process "$to\Hemoglobin.exe" "$site/login"; Start-Sleep 8; [Hands]::Restore(); hands wait 500; here; hands key ctrl+t wait 900; shot 'an empty tab'; hands type "$site/form" key enter wait 3000 click 200 100 wait 300 text 'written before' wait 900; heard
-foreach ($turn in $(if ($public) { 1, 2 } else { , 1 })) {
-'=== the offer'; pick 'Update to*'; foreach ($i in 1..120) { if (Get-ChildItem $to -Filter *.old) { break }; Start-Sleep -Milliseconds 500 }; hands wait 2000; shot 'there'; here; heard
-'=== the restart'; pick 'Restart with*' 1500; Start-Sleep 7; shot 'after'; here; heard; [Hands]::Restore(); hands wait 500; "  the window: $([Hands]::Title())"; hands key ctrl+t wait 900 type "$site/again" key enter wait 2500; heard
-}
-pick 'About*'; hands wait 800; shot 'about'
-Get-Process hemo, Hemoglobin -ErrorAction SilentlyContinue | Stop-Process -Force; Stop-Process $server -Force; exit 0
+# THE OPEN LIST OF A SELECT ON WINDOWS beside Edge (lists.py), seven kinds. old/ (if it is there), next/ and Edge. ONLY=next,edge: who.
+$env:ONLY = 'next,chrome,edge r'
+$ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null; $ProgressPreference = 'SilentlyContinue'
+Add-Type @"
+using System; using System.Runtime.InteropServices;
+public static class Glass { [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] public struct Mode { [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string name; public short version, driver, size, extra; public int fields, x, y, turned, fixedOut; public short color, duplex, yres, tt, collate; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string form; public short dpi; public int bits, width, height, flags, rate; public int a, b, c, d, e, f, g, h; }
+  [DllImport("user32", CharSet = CharSet.Unicode)] static extern bool EnumDisplaySettingsW(string device, int which, ref Mode m); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int ChangeDisplaySettingsW(ref Mode m, int how);
+  public static int Set(int w, int h) { var m = new Mode { size = (short)Marshal.SizeOf(typeof(Mode)) }; for (int i = 0; EnumDisplaySettingsW(null, i, ref m); i++) if (m.width == w && m.height == h) return ChangeDisplaySettingsW(ref m, 0); return -9; } }
+"@
+"$((Get-CimInstance Win32_OperatingSystem).Caption), the screen: $([Glass]::Set(1920, 1080))"; Get-Process WWAHost, CloudExperienceHost*, UserOOBEBroker -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2
+$who, $ways = $env:ONLY -split ' ', 2; $who = if ($who) { $who -split ',' } else { 'old', 'next', 'edge' }; if ($ways) { $env:KINDS = $ways }; $all = @()
+foreach ($x in $who) { if ($x -eq 'edge') { $all += "`"${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe`""; continue }; if ($x -eq 'chrome') { $all += "`"$env:ProgramFiles\Google\Chrome\Application\chrome.exe`""; continue }; $zip = Get-ChildItem $x -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if (-not $zip) { continue }; mkdir "p\$x" -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C "p\$x"; "${x}: $(& "p\$x\hemo.exe" --version)"; $all += "`"$PWD\p\$x\hemo.exe`"" }
+$python = Start-Process python "-u .github\probe\lists.py out $($all -join ' ')" -NoNewWindow -PassThru; $null = $python.Handle; if (-not $python.WaitForExit(600000)) { 'STOPPED AFTER 10 MINUTES'; taskkill /T /F /PID $python.Id }
+Get-Process hemo, msedge, chrome -ErrorAction SilentlyContinue | Stop-Process -Force; exit 0

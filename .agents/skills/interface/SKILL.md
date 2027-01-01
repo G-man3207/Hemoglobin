@@ -62,7 +62,7 @@ Movement tells where something went or came from. If it tells nothing, leave it 
 
 - Every action goes with the keys alone, in an order that fits what one sees, and the ring shows where the keyboard is. Whoever clicked needs no ring.
 - A menu begins on its first entry when somebody pressed its button by the keys, and on none after a click or the right button.
-- What a picture or a colour says, a screen reader says in words: `aria-label`, `aria-expanded`, `aria-current`, `role="status"`. Only once, and nothing at all for what is decoration.
+- What a picture or a colour says, a screen reader says in words: `aria-label`, `aria-expanded`, `aria-current`, `role="status"`. Only once, and nothing at all for what is decoration. A `title` is read behind the name: let it be word for word the same, say something more (its keys), or come only with the mouse, as on the tabs.
 - Text has a contrast of 4.5 to 1 with its ground, and signs that mean something have 3 to 1. Compute it for light, dark and each colour of a space.
 - Try it 320 pixels wide, in a low window, with text a third larger, and in a contrast theme.
 - What scrolls under a sticky head needs `scroll-padding`, or the keyboard goes to places that nobody sees.

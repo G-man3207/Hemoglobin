@@ -1,13 +1,16 @@
-# PAYING WITH PAYPAL ON WINDOWS (pay.py): does its window show its page, and does the shop hear when somebody closes it? old/ (if it is there), next/ and Edge. ONLY=next,edge: who.
-$ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null; $ProgressPreference = 'SilentlyContinue'
-Add-Type @"
-using System; using System.Runtime.InteropServices;
-public static class Glass { [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] public struct Mode { [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string name; public short version, driver, size, extra; public int fields, x, y, turned, fixedOut; public short color, duplex, yres, tt, collate; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string form; public short dpi; public int bits, width, height, flags, rate; public int a, b, c, d, e, f, g, h; }
-  [DllImport("user32", CharSet = CharSet.Unicode)] static extern bool EnumDisplaySettingsW(string device, int which, ref Mode m); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int ChangeDisplaySettingsW(ref Mode m, int how);
-  public static int Set(int w, int h) { var m = new Mode { size = (short)Marshal.SizeOf(typeof(Mode)) }; for (int i = 0; EnumDisplaySettingsW(null, i, ref m); i++) if (m.width == w && m.height == h) return ChangeDisplaySettingsW(ref m, 0); return -9; } }
-"@
-"$((Get-CimInstance Win32_OperatingSystem).Caption), the screen: $([Glass]::Set(1920, 1080))"; Get-Process WWAHost, CloudExperienceHost*, UserOOBEBroker -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2
-$who, $ways = $env:ONLY -split ' ', 2; $who = if ($who) { $who -split ',' } else { 'old', 'next', 'edge' }; if ($ways) { $env:KINDS = $ways }; $all = @()
-foreach ($x in $who) { if ($x -eq 'edge') { $all += "`"${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe`""; continue }; if ($x -eq 'chrome') { $all += "`"$env:ProgramFiles\Google\Chrome\Application\chrome.exe`""; continue }; $zip = Get-ChildItem $x -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; if (-not $zip) { continue }; mkdir "p\$x" -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C "p\$x"; "${x}: $(& "p\$x\hemo.exe" --version)"; $all += "`"$PWD\p\$x\hemo.exe`"" }
-$python = Start-Process python "-u .github\probe\pay.py out $($all -join ' ')" -NoNewWindow -PassThru; $null = $python.Handle; if (-not $python.WaitForExit(600000)) { 'STOPPED AFTER 10 MINUTES'; taskkill /T /F /PID $python.Id }
-Get-Process hemo, msedge, chrome -ErrorAction SilentlyContinue | Stop-Process -Force; exit 0
+# Our window in a session of Remote Desktop, as companies, Hyper-V and the Windows Sandbox have it: a second user signs in to this machine over RDP, and run.ps1 has ours and Edge there.
+mkdir out, C:\remote\out -Force | Out-Null
+Add-Type -AssemblyName System.Drawing, System.Windows.Forms; Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms; [Hands]::Sharp()
+$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C C:\remote hemo.exe; Copy-Item .github\probe\* C:\remote -Recurse -Force; icacls C:\remote /grant 'Everyone:(OI)(CI)F' /T /Q | Out-Null
+$log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding utf8; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden
+$pass = 'Rdp!' + [guid]::NewGuid().ToString().Substring(0, 8); net user rdpuser $pass /add | Out-Null; net localgroup 'Remote Desktop Users' rdpuser /add | Out-Null
+$ts = 'HKLM:\System\CurrentControlSet\Control\Terminal Server'; Set-ItemProperty $ts fDenyTSConnections 0; Set-ItemProperty "$ts\WinStations\RDP-Tcp" UserAuthentication 0; Enable-NetFirewallRule -DisplayGroup 'Remote Desktop' -ErrorAction SilentlyContinue; Start-Service TermService -ErrorAction SilentlyContinue
+New-Item HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE -Force | Out-Null; Set-ItemProperty HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE DisablePrivacyExperience 1 -Type DWord
+Set-ItemProperty HKLM:\Software\Microsoft\Windows\CurrentVersion\Run Remote 'powershell -ExecutionPolicy Bypass -WindowStyle Minimized -File C:\remote\run.ps1'
+New-Item 'HKCU:\Software\Microsoft\Terminal Server Client' -Force | Out-Null; Set-ItemProperty 'HKCU:\Software\Microsoft\Terminal Server Client' AuthenticationLevelOverride 0 -Type DWord; cmdkey /generic:TERMSRV/127.0.0.2 /user:rdpuser "/pass:$pass" | Out-Null
+try { Set-DisplayResolution -Width 1600 -Height 1200 -Force } catch { "resolution: $_" }; Start-Sleep 2
+$from = Get-Date; Start-Process mstsc '/v:127.0.0.2 /w:1280 /h:800'
+foreach ($i in 1..60) { Start-Sleep 5; if ($i -in 1, 2, 3, 5, 8, 11, 14, 20, 28) { [Hands]::Shot("$PWD\out\console-$i.png") }; if (Test-Path C:\remote\out\done.txt) { break } }
+"it took $([int]((Get-Date) - $from).TotalSeconds) s; $(query session 2>&1 | Out-String)"
+Copy-Item C:\remote\out\* out -Force; if (Test-Path out\run.txt) { Get-Content out\run.txt | Where-Object { $_ -notmatch '^(\*|Windows PowerShell transcript|Start time|Username|RunAs|Configuration|Machine|Host App|Process ID|PS|Edition|Build|CLR|WSMan|Serial|End time)' } }; Get-Content out\errors.txt -ErrorAction SilentlyContinue; Get-Content $log | Where-Object { $_ -match '^### ' }
+logoff (((query session rdpuser 2>$null) -match 'rdpuser' -split '\s+')[3]) 2>$null; Stop-Process $server -Force; exit 0

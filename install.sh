@@ -16,7 +16,10 @@ main() {
     needs='glibc 2.34 or later' app= loader=
     case "$(uname -sm)" in
         'Linux x86_64') file=hemoglobin-linux-x86_64.tar.gz loader=/lib64/ld-linux-x86-64.so.2
-            grep -qw avx2 /proc/cpuinfo || stop 'It needs a processor with AVX2, as those since 2015 have it.' ;;
+            case $(LC_ALL=C "$loader" --help 2>/dev/null) in
+                *'x86-64-v3 (supported'*) ;;
+                *x86-64-v3*) echo "Hemoglobin can't run on this processor. It needs AVX2 and BMI2, which most computers have since about 2015." >&2; exit 1 ;;
+            esac ;;
         'Linux aarch64') file=hemoglobin-linux-aarch64.tar.gz loader=/lib/ld-linux-aarch64.so.1 ;;
         'Darwin arm64') file=Hemoglobin-macos-arm64.zip app=Hemoglobin.app/Contents/MacOS needs='macOS 15 or later' ;;
         *) stop 'So far there are only builds for Linux on x86-64 and arm64, and for Macs with a chip of Apple.' ;;

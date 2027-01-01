@@ -368,11 +368,7 @@ def fill(app, hemo):
     about = (HERE / 'packaging/io.hemoglobin.hemo.metainfo.xml').read_text(encoding='utf-8')
     put(SHARE / 'metainfo/io.hemoglobin.hemo.metainfo.xml', about.replace('<releases/>', f'<releases><release version="{version}" date="{day}"/></releases>').encode())
     # What the runtime starts, and what file managers and launchers look for.
-    if CPU == 'x86_64' and os.environ.get('BLOOD_CPU', '') in ('', 'x86-64-v3'):
-        put('AppRun', (HERE / 'packaging/AppRun').read_bytes())
-        (app / 'AppRun').chmod(0o755)
-    else:
-        (app / 'AppRun').symlink_to('usr/bin/hemo')
+    (app / 'AppRun').symlink_to('usr/bin/hemo')
     (app / 'hemoglobin.desktop').symlink_to(SHARE / 'applications/hemoglobin.desktop')
     (app / 'hemoglobin.png').symlink_to(SHARE / 'icons/hicolor/256x256/apps/hemoglobin.png')
     (app / '.DirIcon').symlink_to('hemoglobin.png')

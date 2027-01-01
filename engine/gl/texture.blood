@@ -40,6 +40,8 @@ struct Texture {
     rules: Rules
     base: u32
     last: u32
+    /// Counts what changes in it, for a graphics card.
+    version: u64 = 0
 }
 
 impl std.Default for Texture {
@@ -124,8 +126,7 @@ fn Texture.view_with(t: Texture, id: u32, rules: Rules, is_old: bool, smooth: (b
             if x.width != std.num.max(w >> by, 1) || x.height != std.num.max(h >> by, 1) || x.depth != (if is_deep { std.num.max(d >> by, 1) } else { d }) || x.format != first.format { return .None }
         }
     }
-    // Sides of a cube end at their edges, whatever is asked for.
-    // shortcut: nothing is mixed with the side next to it, do that once seams show
+    // Sides of a cube end at their edges, whatever is asked for: `spill`.
     let wrap: [u32; 3] = if is_cube { [CLAMP_TO_EDGE; 3] } else { rules.wrap }
     .Some(View { texture: id, kept: f.kept, is_srgb: f.is_srgb, base, last: end, faces, rules: Rules { wrap, ..rules } })
 }
@@ -484,6 +485,61 @@ priv fn across(face: u32, x: f32, y: f32, z: f32) -> (f32, f32) {
     (s / m, t / m)
 }
 
+/// The direction to a place on a side.
+priv fn towards(face: u32, s: f32, t: f32) -> [f32; 3] { match face { 0 => [1.0, -t, -s], 1 => [-1.0, -t, s], 2 => [s, 1.0, t], 3 => [s, -1.0, -t], 4 => [s, -t, 1.0], _ => [-s, -t, -1.0] } }
+
+/// Places on a side of a cube that are less than half a texel from its edge are between that side and the next one, and at a corner three texels share what a fourth would have:
+/// https://registry.khronos.org/OpenGL/specs/es/3.0/es_spec_3.0.pdf, 3.8.10. Chrome does the same in WebGL 1, whatever the wrapping says. Reads what comes from the other sides, and leaves the rest of each share.
+priv fn spill(t: Texture, v: View, level: u32, face: u32, n: u32, p: Places, mut share: Reg, than: Option<Reg>, mut out: [Reg; 4]) {
+    let (size, half) = (n.to_f32(), all(0.5))
+    let edge = all(0.0)
+    for g in 0..8u64 {
+        let (x, y) = (load(p.s, g) * all(size), load(p.t, g) * all(size))
+        let inner = std.simd.f32x8.min(std.simd.f32x8.min(x, all(size) - x), std.simd.f32x8.min(y, all(size) - y))
+        edge = std.simd.f32x8.max(edge, pick(load(share, g) > all(0.0), half - inner, all(0.0)))
+    }
+    if !(std.simd.f32x8.reduce_max(edge) > 0.0) { return }
+    for goes_up in [false, true] {
+        let (there, faces, part, seen) = (Places { s: EMPTY, t: EMPTY, layer: EMPTY }, EMPTY, EMPTY, 0u32)
+        for i in 0..LANES {
+            let w = share.float(i)
+            if !(w > 0.0) { continue }
+            let (sx, sy) = (p.s.float(i), p.t.float(i))
+            let (a, b) = (spilled(sx * size, size), spilled(sy * size, size))
+            let (mine, other) = if goes_up { (b, a) } else { (a, b) }
+            if !(mine > 0.0) { continue }
+            // At the edge itself a direction is in both sides, and one number of it says which is the other.
+            let d = towards(face, if goes_up { sx * 2.0 - 1.0 } else if sx < 0.5 { -1.0 } else { 1.0 }, if !goes_up { sy * 2.0 - 1.0 } else if sy < 0.5 { -1.0 } else { 1.0 })
+            let (k, m) = ((face / 2).to_u64(), if goes_up { 1u64 } else { 0 })
+            let axis = [[2u64, 1], [0, 2], [0, 1]][k][m]
+            let next = axis.to_u32() * 2 + (if d[axis] > 0.0 { 0 } else { 1 })
+            let (x, y) = across(next, d[0], d[1], d[2])
+            there.s.set(i, drawn_in(x, size).to_bits())
+            there.t.set(i, drawn_in(y, size).to_bits())
+            faces.set(i, next)
+            part.set(i, (w * mine * (1.0 - other + other / 3.0)).to_bits())
+            seen = seen | 1 << next
+        }
+        for next in 0..6u32 {
+            if seen >> next & 1 == 0 { continue }
+            let k = t.image(level, next) ?? continue
+            let some = EMPTY
+            for g in 0..8u64 { std.simd.f32x8.store(pick(std.simd.u32x8.load(faces.b, g * 32) == whole(next), load(part, g), all(0.0)), mut some.b, g * 32) }
+            read_image(t.images[k], v, there, [0; 3], true, some, than, mut out)
+        }
+    }
+    for i in 0..LANES {
+        let (a, b) = (spilled(p.s.float(i) * size, size), spilled(p.t.float(i) * size, size))
+        if a > 0.0 || b > 0.0 { share.set(i, (share.float(i) * ((1.0 - a) * (1.0 - b) + a * b / 3.0)).to_bits()) }
+    }
+}
+
+/// How much of a place between two texels belongs to the one that is beyond the edge.
+priv fn spilled(x: f32, size: f32) -> f32 { if x < 0.5 { 0.5 - x } else if x > size - 0.5 { x - (size - 0.5) } else { 0.0 } }
+
+/// From -1 to 1 along a side, as a texture has it from 0 to 1, and at an edge in the middle of its last texel.
+priv fn drawn_in(x: f32, size: f32) -> f32 { (if x >= 1.0 { 1.0 - 1.0 / size } else if x <= -1.0 { 1.0 / size - 1.0 } else { x }) * 0.5 + 0.5 }
+
 /// The same a step further on.
 priv fn moved(r: [Reg], step: Val, face: u32, x: f32, y: f32, z: f32, i: u64) -> (f32, f32) {
     across(face, x + r[step.part(0).r].float(i), y + r[step.part(1).r].float(i), z + r[step.part(2).r].float(i))
@@ -715,6 +771,7 @@ priv fn filter(r: [Reg], l: Lookup, t: Texture, v: View, kind: SamplerKind, mut 
                     some = std.simd.f32x8.max(some, part)
                 }
                 if std.simd.f32x8.reduce_max(some) <= 0.0 { continue }
+                if is_cube && is_linear { spill(t, v, level, face, x.width, p, mut share, than, mut out) }
                 if shape == .Deep {
                     // Between two layers, each with its share.
                     let from = Places { s: p.s, t: p.t, layer: EMPTY }

@@ -1,0 +1,906 @@
+/// WebGL on a graphics card: carries out what `gl.CardPass` says, and brings the picture back.
+///
+/// Nothing here trusts a number that it is told: what isn't there, or doesn't fit, ends the pass before the card hears of it.
+namespace vulkan
+
+/// A card that paints, once it is open.
+pub struct Easel {
+    priv card: Card
+    priv notes: Notes
+    priv queue: u64 = 0
+    /// A list of orders, and what says that they are through.
+    priv orders: u64 = 0
+    priv fence: u64 = 0
+    priv programs: std.Map<u64, Program> = std.Map.new()
+    /// By program the numbers that go in and those that come out: `gl.Woven`.
+    priv ends: std.Map<u64, (Vec<(u32, u32)>, Vec<(u32, u32)>)> = std.Map.new()
+    priv pipelines: std.Map<Vec<u32>, u64> = std.Map.new()
+    priv samplers: std.Map<Vec<u32>, u64> = std.Map.new()
+    priv buffers: std.Map<u64, Held> = std.Map.new()
+    /// Beside those of the page some of our own, from `OWN` on.
+    priv images: std.Map<u64, Shown> = std.Map.new()
+    /// By the image, whether it is drawn on, and which levels or which level and layer.
+    priv views: std.Map<Vec<u32>, u64> = std.Map.new()
+    /// How much memory it has, by its handle and altogether.
+    priv sizes: std.Map<u64, u64> = std.Map.new()
+    priv taken: u64 = 0
+    priv blocks: Vec<Block> = []
+    /// What was brought last, and how many bytes that is.
+    priv back: Option<Held> = .None
+    priv brought: u64 = 0
+    /// For uniforms and the like of one pass, and how much of it is used.
+    priv room: Option<Held> = .None
+    priv used: u64 = 0
+    /// Only for one pass: what textures come from.
+    priv passing: Vec<Held> = []
+    /// Something went wrong, and nobody knows any more what the images look like.
+    priv is_lost: bool = false
+}
+
+/// The two shaders of a program, what they read, how many uniforms and textures that are, and for each texture its shape and how it is read.
+priv struct Program { vertex: u64, fragment: u64, reads: u64, layout: u64, words: u32, slots: u32, kinds: [(u32, u32); 32] }
+
+/// A buffer that both sides reach, where it lies here, and how large it is; and the block that it is in, from which byte on and how many it takes there.
+@derive(Copy)
+priv struct Held { buffer: u64, at: u64, size: u64, memory: u64, from: u64, bytes: u64 }
+
+/// Memory that both sides reach, where it lies here, and what of it nobody uses: from which byte on, and how many. Many buffers share one, and it stays: the driver of NVIDIA opens its device once more for each
+/// piece of memory that it shows us, and behind the lock it can do that only so many times (`processes/store.blood`).
+struct Block { memory: u64, kind: u32, at: u64, size: u64, free: Vec<(u64, u64)> }
+
+/// The first block has so many bytes, and each further one twice as many, up to 16 times.
+priv const BLOCK: u64 = 4 << 20
+/// All buffers begin and end at a multiple of this.
+priv const STEP: u64 = 256
+
+/// An image on the card, and in which `VkImageLayout` all of it is.
+@derive(Copy)
+priv struct Shown { image: u64, memory: u64, size: (u32, u32, u32), format: u32, levels: u32, shape: u32, samples: u32, start: gl.Four, layout: u32 }
+
+/// The numbers of our own images: what a texture reads as that isn't there, one sample for each pixel of an image that has several, and a picture as pages want it.
+priv const OWN: u64 = 1 << 62
+priv const EVEN: u64 = OWN + 100
+priv const TURNED: u64 = OWN + 101
+/// `VK_FORMAT_B8G8R8A8_UNORM`
+priv const BLUE_FIRST: u32 = 44
+
+/// Passes that take the card longer than so many nanoseconds never end, and nobody else sees anything new until then.
+priv const TOO_LATE: u64 = 5_000_000_000
+/// So many rounds of loops there are for all corners or all pixels of a draw together. Weak cards do that in some seconds, and good ones in a tenth of one.
+priv const MOST_ROUNDS: u64 = 1 << 36
+/// So much of the card's memory one page can have, and so much in one piece.
+priv const MOST_MEMORY: u64 = 2 << 30
+priv const MOST_AT_ONCE: u64 = 1 << 30
+/// More pipelines or samplers than that are made again when somebody needs them.
+priv const MANY_MADE: u64 = 1000
+/// What a card has to have that paints for us. Flat numbers are those of the last corner of a shape, as in WebGL, and numbers can be for several instances each.
+priv const EXTENSIONS: [str; 3] = ["VK_KHR_push_descriptor", "VK_EXT_provoking_vertex", "VK_EXT_vertex_attribute_divisor"]
+/// What is on the screen comes before the pages.
+priv const PRIORITY: str = "VK_KHR_global_priority"
+
+/// `VkImageLayout`. `FOR_ALL` is for one that is drawn on and read at the same time, each in other levels.
+priv const FOR_ALL: u32 = 1
+priv const TO_PAINT: u32 = 2
+priv const TO_TEST: u32 = 3
+priv const TO_READ: u32 = 5
+priv const TO_LEAVE: u32 = 6
+priv const TO_FILL: u32 = 7
+/// The parts of a `VkFormat`: colours, a depth, or a depth and a stencil.
+priv fn parts_of(format: u32) -> u32 { match format { 126 => 2, 130 => 6, _ => 1 } }
+
+/// `VkBufferImageCopy` for all layers of a level, or for one side of a cube, and where that is in a buffer.
+priv struct Region { at: u64, size: u64, parts: Vec<Part> }
+
+/// All of an image, level by level, in as many bytes as the second says. After the depths come the stencils.
+priv fn Shown.regions(x: Shown) -> (Vec<Region>, u64) {
+    let (out, at, all) = (Vec<Region>.new(), 0u64, parts_of(x.format))
+    for part in [1u32, 2, 4] {
+        if all & part == 0 { continue }
+        let bytes: u64 = if part == 4 { 1 } else { gl.texel_bytes(x.format) }
+        for level in 0..x.levels {
+            let (w, h, deep) = (std.num.max(x.size.0 >> level, 1), std.num.max(x.size.1 >> level, 1), if x.shape == 2 { std.num.max(x.size.2 >> level, 1) } else { 1 })
+            let layers = if x.shape == 5 { x.size.2 } else { 1 }
+            for side in 0..(if x.shape == 3 { 6u32 } else { 1 }) {
+                let size = w.to_u64() * h.to_u64() * deep.to_u64() * layers.to_u64() * bytes
+                // Each begins where the card can read any of these.
+                at = at + 15 & ~15u64
+                out.push(Region { at, size, parts: [.L(at), .W(0), .W(0), .W(part), .W(level), .W(side), .W(layers), .W(0), .W(0), .W(0), .W(w), .W(h), .W(deep)] })
+                at += size
+            }
+        }
+    }
+    (move out, at)
+}
+
+/// How many layers there are to draw on in a level.
+priv fn Shown.layers(x: Shown, level: u32) -> u32 { match x.shape { 2 => std.num.max(x.size.2 >> level, 1), 3 => 6, 5 => x.size.2, _ => 1 } }
+
+/// Every card that can paint for WebGL, the one that comes first for the system first.
+pub fn easels() -> Vec<Easel> needs { Card.Way } {
+    let (n, out) = (Notes.new(), Vec<Easel>.new())
+    let app = n.about(0, 0, [.L(0), .W(0), .L(0), .W(0), .W(VERSION)])
+    let (about, made) = (n.about(1, 0, [.W(0), .L(app), .W(0), .L(0), .W(0), .L(0)]), n.room(8))
+    if result(Driver.call(0, c"vkCreateInstance", [about, 0, made])) == 0 {
+        let instance = long(made)
+        for physical in n.every(instance, c"vkEnumeratePhysicalDevices", instance) { if painter(mut n, instance, physical) is .Some(c) { out.push(Easel { card: c, notes: Notes.new() }) } }
+    }
+    n.close()
+    out
+}
+
+/// `VkPhysicalDeviceFeatures`
+priv const FEATURES: [u64; 4] = [0, 1, 3, 16]
+
+/// What a card can do, if it paints at all.
+priv fn painter(mut n: Notes, instance: u64, physical: u64) -> Option<Card> needs { Card.Way } {
+    n.clear()
+    let c = Card { instance, physical }
+    let about = c.properties(mut n)
+    if word(about + 16) < VERSION || EXTENSIONS.any({ x => !c.says(mut n, x) }) { return .None }
+    // `VkPhysicalDeviceLimits`: how large images are, flat ones, deep ones and cubes, and how many layers; samplers, textures and all else for a shader; numbers between corners and pixels; viewports, what is drawn on, and how many colours.
+    for (at, least) in [(4u64, 8192u32), (8, 2048), (12, 8192), (16, 2048), (68, 32), (80, 32), (92, 48), (144, 124), (200, 120), (280, 16384), (284, 16384), (364, 8192), (368, 8192), (392, 8)] { if word(about + 312 + at) < least { return .None } }
+    // Of what a card may have or not: no reading past the end of a buffer, long indices, rules of its own for each colour, and large points.
+    let has = n.room(55 * 4)
+    let _ = Driver.call(instance, c"vkGetPhysicalDeviceFeatures", [physical, has])
+    if FEATURES.any({ i => word(has + i * 4) == 0 }) { return .None }
+    let count = n.put([.W(32)])
+    let first = n.room(32 * 24)
+    let _ = Driver.call(instance, c"vkGetPhysicalDeviceQueueFamilyProperties", [physical, count, first])
+    // `VkQueueFamilyProperties` begins with what it does.
+    // What nearly every card can do, but none has to: read between texels of floats and depths, mix colours in such images, and copy to other sizes. `VkFormatFeatureFlagBits`.
+    for (format, has) in [(37u32, 0x1D81u32), (43, 0x1D81), (BLUE_FIRST, 0x881), (109, 0x1D81), (64, 0x1D81), (97, 0x1D81), (107, 0xC81), (108, 0xC81), (126, 0x1E01), (130, 0x1E01)] {
+        let to = n.room(16)
+        let _ = Driver.call(instance, c"vkGetPhysicalDeviceFormatProperties", [physical, format.to_u64(), to])
+        if word(to + 4) & has != has { return .None }
+    }
+    let family = [i for i in 0..std.num.min(word(count), 32)].find({ i => word(first + i.to_u64() * 24) & DRAWS != 0 })?
+    c.copies.family = family
+    let kinds = n.room(4 + 32 * 8 + 4 + 16 * 16)
+    let _ = Driver.call(instance, c"vkGetPhysicalDeviceMemoryProperties", [physical, kinds])
+    for i in 0..std.num.min(word(kinds), 32).to_u64() { c.kinds[i] = word(kinds + 4 + i * 8) }
+    .Some(c)
+}
+
+pub fn Easel.name(e: Easel) -> str needs { Card.Way } { e.card.name() }
+
+/// The number of `/dev/dri/card0` and so on, or zeros.
+pub fn Easel.place(e: Easel) -> (u64, u64) { (e.card.major, e.card.minor) }
+
+/// A canvas is gone, and with it all whose numbers begin as this one does.
+pub fn Easel.end_scene(mut e: Easel, scene: u64) needs { Card.Way } {
+    let all: Vec<u64> = [k for (k, _) in e.programs.entries()]
+    all.append_copy([k for (k, _) in e.buffers.entries()])
+    all.append_copy([k for (k, _) in e.images.entries()])
+    for x in all { if x < OWN && x >> gl.SCENE_BITS == scene >> gl.SCENE_BITS { e.forget(x) } }
+    e.tidy()
+}
+
+/// Opens it. Until then nothing of the card is taken.
+pub fn Easel.open(mut e: Easel) -> bool needs { Card.Way } { e.begin().is_some() }
+
+priv fn Easel.begin(mut e: Easel) -> Option<()> needs { Card.Way } {
+    let (on, wish, names) = (e.card.instance, e.notes.put([.W(1.0f32.to_bits())]), EXTENSIONS[..].to_vec())
+    let waits = if e.card.says(mut e.notes, PRIORITY) {
+        names.push(PRIORITY.clone())
+        e.notes.about(1000174000, 0, [.W(128)])
+    } else { 0 }
+    let queues = e.notes.about(2, waits, [.W(0), .W(e.card.copies.family), .W(1), .L(wish)])
+    let some = e.notes.put([.W(if FEATURES.any({ x => x == i }) { 1 } else { 0 }) for i in 0..55u64])
+    let last = e.notes.about(1000190002, e.notes.about(1000254000, 0, [.W(1), .W(0)]), [.W(1), .W(0)])
+    // Every 1.3 has these: no reading outside of images, plain barriers, and painting without a plan of all passes.
+    let more = e.notes.about(53, last, [.W(1), .W(0), .W(0), .W(0), .W(0), .W(0), .W(0), .W(0), .W(0), .W(1), .W(0), .W(0), .W(1), .W(0), .W(0)])
+    let about = e.notes.about(3, more, [.W(0), .W(1), .L(queues), .W(0), .L(0), .W(names.len().to_u32()), .L(e.notes.texts(names)), .L(some)])
+    let made = e.notes.room(8)
+    if result(Driver.call(on, c"vkCreateDevice", [e.card.physical, about, 0, made])) != 0 { return .None }
+    e.card.device = long(made)
+    let _ = Driver.call(on, c"vkGetDeviceQueue", [e.card.device, e.card.copies.family.to_u64(), 0, made])
+    e.queue = long(made)
+    let pool = e.make(c"vkCreateCommandPool", e.notes.about(39, 0, [.W(2), .W(e.card.copies.family)]))?
+    if result(Driver.call(on, c"vkAllocateCommandBuffers", [e.card.device, e.notes.about(40, 0, [.L(pool), .W(0), .W(1)]), made])) != 0 { return .None }
+    e.orders = long(made)
+    e.fence = e.make(c"vkCreateFence", e.notes.about(8, 0, [.W(0)]))?
+    e.notes.clear()
+    .Some(())
+}
+
+/// Calls something that makes one of these.
+priv fn Easel.make(mut e: Easel, name: std.ffi.CStr, about: u64) -> Option<u64> needs { Card.Way } {
+    let to = e.notes.room(8)
+    let said = if about == 0 || to == 0 { 1 } else { result(Driver.call(e.card.instance, name, [e.card.device, about, 0, to])) }
+    if said != 0 { .None } else { .Some(long(to)) }
+}
+
+priv fn Easel.drop_one(e: Easel, name: std.ffi.CStr, x: u64) needs { Card.Way } { if x != 0 { let _ = Driver.call(e.card.instance, name, [e.card.device, x, 0]) } }
+
+/// So much memory of this kind.
+priv fn Easel.take(mut e: Easel, bytes: u64, kind: u32) -> Option<u64> needs { Card.Way } {
+    if bytes > MOST_MEMORY - e.taken { e.tidy() }
+    if bytes > MOST_MEMORY - e.taken { return .None }
+    let m = e.make(c"vkAllocateMemory", e.notes.about(5, 0, [.L(bytes), .W(kind)]))?
+    e.sizes.insert(m, bytes)
+    e.taken += bytes
+    .Some(m)
+}
+
+/// Gives back the blocks that nobody uses.
+priv fn Easel.tidy(mut e: Easel) needs { Card.Way } {
+    for b in move std.mem.take(mut e.blocks) { if b.free.len() == 1 && b.free[0].1 == b.size { e.give_back(b.memory) } else { e.blocks.push(move b) } }
+}
+
+priv fn Easel.give_back(mut e: Easel, memory: u64) needs { Card.Way } {
+    e.taken -= e.sizes.remove(memory) ?? 0
+    e.drop_one(c"vkFreeMemory", memory)
+}
+
+/// `VkMemoryPropertyFlagBits`, the best first: on the card and in reach, or only in reach; and for what is read here, quick to read.
+priv const TO_CARD: [u32; 2] = [7, 6]
+priv const FROM_CARD: [u32; 2] = [14, 6]
+
+priv fn Easel.hold(mut e: Easel, size: u64, usage: u32, kinds: [u32]) -> Option<Held> needs { Card.Way } {
+    if size > MOST_AT_ONCE { return .None }
+    let on = e.card.instance
+    let buffer = e.make(c"vkCreateBuffer", e.notes.about(12, 0, [.W(0), .L(std.num.max(size, 16)), .W(usage), .W(0), .W(0), .L(0)]))?
+    let needs_it = e.notes.room(24)
+    let _ = Driver.call(on, c"vkGetBufferMemoryRequirements", [e.card.device, buffer, needs_it])
+    let (bytes, step) = (long(needs_it) + STEP - 1 & ~(STEP - 1), std.num.max(long(needs_it + 8), STEP))
+    let (k, from) = e.find_room(bytes, step, word(needs_it + 16), kinds)?
+    let (memory, at) = (e.blocks[k].memory, e.blocks[k].at + from)
+    if result(Driver.call(on, c"vkBindBufferMemory", [e.card.device, buffer, memory, from])) != 0 { return .None }
+    .Some(Held { buffer, at, size, memory, from, bytes })
+}
+
+/// Finds room in a block of the best kind that there is, or makes another one: which one, and from which byte on.
+priv fn Easel.find_room(mut e: Easel, bytes: u64, step: u64, among: u32, kinds: [u32]) -> Option<(u64, u64)> needs { Card.Way } {
+    for has in kinds {
+        let (kind, count) = (e.card.memory(among, has) ?? continue, 0u64)
+        for k in 0..e.blocks.len() {
+            if e.blocks[k].kind != kind { continue }
+            if e.blocks[k].cut(bytes, step) is .Some(from) { return .Some((k, from)) }
+            count += 1
+        }
+        let (size, to) = (std.num.max(bytes, BLOCK << std.num.min(count, 4)), e.notes.room(8))
+        let (memory, size) = if e.take(size, kind) is .Some(m) { (m, size) } else { (e.take(bytes, kind) ?? continue, bytes) }
+        if result(Driver.call(e.card.instance, c"vkMapMemory", [e.card.device, memory, 0, WHOLE, 0, to])) != 0 { return .None }
+        e.blocks.push(Block { memory, kind, at: long(to), size, free: if size > bytes { [(bytes, size - bytes)] } else { [] } })
+        return .Some((e.blocks.len() - 1, 0))
+    }
+    .None
+}
+
+/// Cuts so many bytes out of what is free: from which one on.
+fn Block.cut(mut b: Block, bytes: u64, step: u64) -> Option<u64> {
+    for i in 0..b.free.len() {
+        let (from, size) = b.free[i]
+        let at = (from + step - 1) / step * step
+        if at + bytes > from + size { continue }
+        b.free[i] = (at + bytes, from + size - at - bytes)
+        if b.free[i].1 == 0 { let _ = b.free.try_remove(i) }
+        if at > from { let _ = try b.free.insert(i, (from, at - from)) }
+        return .Some(at)
+    }
+    .None
+}
+
+/// These are free again, and one with what is free beside them.
+fn Block.mend(mut b: Block, from: u64, bytes: u64) {
+    let i = b.free.find_index({ x => x.0 > from }) ?? b.free.len()
+    let _ = try b.free.insert(i, (from, bytes))
+    for k in [i, i - std.num.min(i, 1)] {
+        if k + 1 < b.free.len() && b.free[k].0 + b.free[k].1 == b.free[k + 1].0 { b.free[k].1 += (b.free.try_remove(k + 1) ?? (0, 0)).1 }
+    }
+}
+
+priv fn Easel.let_go(mut e: Easel, h: Held) needs { Card.Way } {
+    e.drop_one(c"vkDestroyBuffer", h.buffer)
+    for b in mut e.blocks { if b.memory == h.memory { b.mend(h.from, h.bytes) } }
+}
+
+priv fn Easel.hide(mut e: Easel, s: Shown) needs { Card.Way } {
+    e.drop_one(c"vkDestroyImage", s.image)
+    e.give_back(s.memory)
+}
+
+/// An image that can be read, drawn on and copied. Nothing is in it yet.
+priv fn Easel.new_image(mut e: Easel, size: (u32, u32, u32), format: u32, levels: u32, shape: u32, samples: u32, start: gl.Four) -> Option<Shown> needs { Card.Way } {
+    let (w, h, d) = size
+    if levels == 0 || levels > 15 || w == 0 || h == 0 || d == 0 || w > 8192 || h > 8192 || d > 2048 || !(format is 37 | 43 | BLUE_FIRST | 64 | 97 | 107 | 108 | 109 | 126 | 130) || !(shape is 1 | 2 | 3 | 5) { return .None }
+    if std.num.max(std.num.max(w, h), if shape == 2 { d } else { 1 }) >> (levels - 1) == 0 || !(samples == 1 || samples == 4 && levels == 1 && shape == 1) || shape == 3 && (w != h || d != 1) || shape == 1 && d != 1 { return .None }
+    // A deep one is no larger in any way than it can be deep, and has no depths. Whole numbers have one sample each, and depths are where a card has them.
+    if shape == 2 && (w > 2048 || h > 2048 || parts_of(format) != 1) || samples == 4 && format is 107 | 108 || parts_of(format) != 1 && !is_near(f32.from_bits(start.a)) { return .None }
+    let x = Shown { image: 0, memory: 0, size, format, levels, shape, samples, start, layout: 0 }
+    if x.regions().1 * samples.to_u64() > MOST_MEMORY { return .None }
+    let (deep, layers): (u32, u32) = match shape { 2 => (d, 1), 3 => (1, 6), 5 => (1, d), _ => (1, 1) }
+    // Read, drawn on, and copied from and to. A cube has sides, and a deep one can be drawn on slice by slice.
+    let usage: u32 = 7 | (if parts_of(format) == 1 { 0x10 } else { 0x20 })
+    let image = e.make(c"vkCreateImage", e.notes.about(14, 0, [
+        .W(if shape == 3 { 0x10 } else if shape == 2 { 0x20 } else { 0 }), .W(if shape == 2 { 2 } else { 1 }), .W(format), .W(w), .W(h), .W(deep), .W(levels), .W(layers), .W(samples), .W(0), .W(usage), .W(0), .W(0), .L(0), .W(0),
+    ]))?
+    let needs_it = e.notes.room(24)
+    let _ = Driver.call(e.card.instance, c"vkGetImageMemoryRequirements", [e.card.device, image, needs_it])
+    let (bytes, among) = (long(needs_it), word(needs_it + 16))
+    // On the card if it has room.
+    let near: Option<u64> = if e.card.memory(among, 1) is .Some(kind) { e.take(bytes, kind) } else { .None }
+    let memory = near ?? e.take(bytes, e.card.memory(among, 0)?)?
+    if result(Driver.call(e.card.instance, c"vkBindImageMemory", [e.card.device, image, memory, 0])) != 0 { return .None }
+    .Some(Shown { image, memory, ..x })
+}
+
+/// Whether a depth is one that every card has. Something that isn't a number isn't.
+priv fn is_near(z: f32) -> bool { z >= 0.0 && z <= 1.0 }
+
+/// How an image is seen by shaders, so many levels from the first on, or by whoever draws on one layer of a level.
+priv fn Easel.view(mut e: Easel, id: u64, is_target: bool, first: u32, other: u32) -> Option<u64> needs { Card.Way } {
+    let key: Vec<u32> = [(id >> 32).to_u32(), (id & 0xFFFF_FFFF).to_u32(), if is_target { 1 } else { 0 }, first, other]
+    if e.views.get_cloned(key) is .Some(x) { return .Some(x) }
+    let x = e.images.get_cloned(id)?
+    if first >= x.levels || (if is_target { other >= x.layers(first) } else { other == 0 || other > x.levels - first }) { return .None }
+    let all = parts_of(x.format)
+    let range: [u32; 5] = if is_target { [all, first, 1, other, 1] } else { [if all == 1 { 1 } else { 2 }, first, other, 0, if x.shape is 3 | 5 { x.layers(0) } else { 1 }] }
+    let made = e.make(c"vkCreateImageView", e.notes.about(15, 0, [.W(0), .L(x.image), .W(if is_target { 1 } else { x.shape }), .W(x.format), .W(0), .W(0), .W(0), .W(0), .W(range[0]), .W(range[1]), .W(range[2]), .W(range[3]), .W(range[4])]))?
+    e.views.insert(key, made)
+    .Some(made)
+}
+
+/// An image goes to another layout, after all that was before and before all that comes.
+priv fn Easel.turn(mut e: Easel, id: u64, to: u32) -> Option<Shown> needs { Card.Way } {
+    let x = e.images.get_cloned(id)?
+    let all = e.notes.about(1000314002, 0, [.L(ANY_STAGE), .L(ANY_WRITE), .L(ANY_STAGE), .L(ANY_WRITE | ANY_READ), .W(x.layout), .W(to), .W(NOBODY), .W(NOBODY), .L(x.image), .W(parts_of(x.format)), .W(0), .W(NOBODY), .W(0), .W(NOBODY)])
+    // What is only read, and was before, needs nothing. What is drawn on once more waits for what was drawn before.
+    if x.layout != to || to != TO_READ { let _ = Driver.call(e.card.instance, c"vkCmdPipelineBarrier2", [e.orders, e.notes.about(1000314003, 0, [.W(0), .W(0), .L(0), .W(0), .L(0), .W(1), .L(all)])]) }
+    let new = Shown { layout: to, ..x }
+    e.images.insert(id, new)
+    .Some(new)
+}
+
+/// `VkAccessFlags2`
+priv const ANY_READ: u64 = 0x8000
+priv const ANY_WRITE: u64 = 0x1_0000
+
+// --- What it keeps ------------------------------------------------------------------------------
+
+priv fn Easel.hear(mut e: Easel, x: gl.CardNews) -> Option<()> needs { Card.Way } {
+    match x {
+        .Program(id, about) => {
+            if e.knows(id) || id >= OWN { return .None }
+            // From here on it is ours: nothing of the page but what our own reader made of it goes to the driver.
+            let w = about.weave()?
+            let (words, slots) = (w.words, w.slots.len().to_u32())
+            let parts: Vec<Part> = []
+            // Uniforms, and then the textures: `VkDescriptorSetLayoutBinding`.
+            if words > 0 { parts.append_copy([.W(0), .W(if words > gl.MANY_UNIFORMS { 7 } else { 6 }), .W(1), .W(17), .L(0)]) }
+            for i in 0..slots { parts.append_copy([.W(i + 1), .W(1), .W(1), .W(17), .L(0)]) }
+            let reads = e.make(c"vkCreateDescriptorSetLayout", e.notes.about(32, 0, [.W(1), .W(slots + (if words > 0 { 1 } else { 0 })), .L(e.notes.put(parts))]))?
+            let layout = e.make(c"vkCreatePipelineLayout", e.notes.about(30, 0, [.W(0), .W(1), .L(e.notes.put([.L(reads)])), .W(1), .L(e.notes.put([.W(17), .W(0), .W(8)]))]))?
+            let (v, f) = (e.shader(w.vertex)?, e.shader(w.fragment)?)
+            let kinds: [(u32, u32); 32] = [(0, 0); 32]
+            for i in 0..w.slots.len() { kinds[i] = w.slots[i] }
+            e.programs.insert(id, Program { vertex: v, fragment: f, reads, layout, words, slots, kinds })
+            e.ends.insert(id, (w.inputs.clone(), w.outputs.clone()))
+        }
+        .Buffer(id, data) => {
+            if e.knows(id) || id >= OWN { return .None }
+            // Vertices and indices.
+            let new = e.hold(data.len(), 0xC0, TO_CARD)?
+            let _ = Kit.put(new.at, data, data.len())
+            // A card's buffer has 16 bytes at least, and here may be what somebody else left.
+            if data.len() < 16 { let _ = Kit.put(new.at + data.len(), Vec.zeroed_u8(16 - data.len()), 16 - data.len()) }
+            e.buffers.insert(id, new)
+        }
+        .Image(id, x) => {
+            if e.knows(id) || id >= OWN { return .None }
+            e.fill(id, x)?
+        }
+    }
+    .Some(())
+}
+
+priv fn Easel.knows(e: Easel, id: u64) -> bool { e.programs.get_cloned(id).is_some() || e.buffers.get_cloned(id).is_some() || e.images.get_cloned(id).is_some() }
+
+priv fn Easel.shader(mut e: Easel, words: Vec<u32>) -> Option<u64> needs { Card.Way } {
+    let at = Kit.calloc(words.len(), 4)
+    let _ = Kit.put_words(at, words, words.len() * 4)
+    let out = e.make(c"vkCreateShaderModule", e.notes.about(16, 0, [.W(0), .L(words.len() * 4), .L(at)]))
+    Kit.free(at)
+    out
+}
+
+/// Makes an image, and puts in it what the page has, or what it starts with.
+priv fn Easel.fill(mut e: Easel, id: u64, x: gl.CardImage) -> Option<()> needs { Card.Way } {
+    let new = e.new_image(x.size, x.format, x.levels, x.shape, x.samples, x.start)?
+    e.images.insert(id, new)
+    let _ = e.turn(id, TO_FILL)?
+    let (parts, on) = (parts_of(x.format), e.card.instance)
+    if x.data.is_empty() {
+        let all = e.notes.put([.W(parts), .W(0), .W(NOBODY), .W(0), .W(NOBODY)])
+        let _ = if parts == 1 { Driver.call(on, c"vkCmdClearColorImage", [e.orders, new.image, TO_FILL.to_u64(), e.notes.four(x.start), 1, all]) } else {
+            Driver.call(on, c"vkCmdClearDepthStencilImage", [e.orders, new.image, TO_FILL.to_u64(), e.notes.put([.W(x.start.a), .W(0)]), 1, all])
+        }
+    } else {
+        let (regions, size) = new.regions()
+        if x.samples != 1 || x.data.len() + x.stencils.len() != regions.len() || x.stencils.len() != (if x.format == 130 { x.data.len() } else { 0 }) { return .None }
+        let from = e.hold(size, 1, TO_CARD)?
+        e.passing.push(from)
+        let parts: Vec<Part> = []
+        for i in 0..regions.len() {
+            let data: view Vec<u8> = if i < x.data.len() { x.data[i] } else { x.stencils[i - x.data.len()] }
+            let r: view Region = regions[i]
+            if data.len() != r.size { return .None }
+            let _ = Kit.put(from.at + r.at, data.view_of()[..], data.len())
+            parts.append_copy(r.parts)
+        }
+        let _ = Driver.call(on, c"vkCmdCopyBufferToImage", [e.orders, from.buffer, new.image, TO_FILL.to_u64(), regions.len(), e.notes.put(parts)])
+    }
+    let _ = e.turn(id, TO_READ)?
+    .Some(())
+}
+
+priv fn Notes.four(mut n: Notes, x: gl.Four) -> u64 needs { Kit, std.Unsafe } { n.put([.W(x.a), .W(x.b), .W(x.c), .W(x.d)]) }
+
+/// What a slot reads that has no texture: black, and a depth that everything passes.
+priv fn Easel.blank(mut e: Easel, v: gl.CardView) -> Option<u64> needs { Card.Way } {
+    if v.reads > 3 || v.shape > 5 { return .None }
+    let id = OWN + v.shape.to_u64() * 4 + v.reads.to_u64()
+    if e.images.get_cloned(id).is_none() { e.fill(id, gl.CardImage { size: (1, 1, 1), format: match v.reads { 1 => 108, 2 => 107, 3 => 126, _ => 37 }, levels: 1, shape: v.shape, samples: 1, start: gl.Four { a: if v.reads == 3 { 1.0f32.to_bits() } else { 0 }, b: 0, c: 0, d: if v.reads is 1 | 2 { 1 } else { 1.0f32.to_bits() } }, data: [], stencils: [] })? }
+    .Some(id)
+}
+
+priv fn Easel.sampler(mut e: Easel, v: gl.CardView) -> Option<u64> needs { Card.Way } {
+    // Nothing is mixed of whole numbers.
+    let (mag, min, between): (u32, u32, u32) = if v.reads is 1 | 2 { (0, 0, 0) } else { v.filters }
+    let (compares, how): (u32, u32) = if v.compare is .Some(x) { (1, x) } else if v.reads == 3 && v.image.is_none() { (1, 7) } else { (0, 0) }
+    let key: Vec<u32> = [mag, min, between, v.wrap.0, v.wrap.1, v.wrap.2, compares, how, v.low.to_bits(), v.high.to_bits()]
+    // Depths are compared, and nothing else is.
+    if std.num.max(std.num.max(mag, min), between) > 1 || std.num.max(std.num.max(v.wrap.0, v.wrap.1), v.wrap.2) > 2 || how > 7 || (compares == 1) != (v.reads == 3) || !(v.low >= 0.0 && v.low <= v.high && v.high <= 1000.0) { return .None }
+    if e.samplers.get_cloned(key) is .Some(x) { return .Some(x) }
+    if e.samplers.len() >= MANY_MADE * 2 { return .None }
+    let made = e.make(c"vkCreateSampler", e.notes.about(31, 0, [
+        .W(0), .W(mag), .W(min), .W(between), .W(v.wrap.0), .W(v.wrap.1), .W(v.wrap.2), .W(0), .W(0), .W(1.0f32.to_bits()), .W(compares), .W(how), .W(v.low.to_bits()), .W(v.high.to_bits()), .W(0), .W(0),
+    ]))?
+    e.samplers.insert(key, made)
+    .Some(made)
+}
+
+// --- A pass -------------------------------------------------------------------------------------
+
+/// Paints these passes, and waits until all of it is there. `there` has what somebody wishes for afterwards.
+pub fn Easel.carry_out(mut e: Easel, all: [gl.CardPass], wish: gl.CardWish) -> bool needs { Card.Way } {
+    if e.is_lost { return false }
+    e.notes.clear()
+    e.used = 0
+    if e.pipelines.len() > MANY_MADE { for (_, x) in std.mem.take(mut e.pipelines).entries() { e.drop_one(c"vkDestroyPipeline", x) } }
+    if e.samplers.len() > MANY_MADE { for (_, x) in std.mem.take(mut e.samplers).entries() { e.drop_one(c"vkDestroySampler", x) } }
+    let on = e.card.instance
+    e.is_lost = result(Driver.call(on, c"vkBeginCommandBuffer", [e.orders, e.notes.about(42, 0, [.W(1), .L(0)])])) != 0 || e.tell(all, wish).is_none() || result(Driver.call(on, c"vkEndCommandBuffer", [e.orders])) != 0 || !e.runs()
+    // The card may be at work with all of this still.
+    if e.is_lost { return false }
+    while e.passing.try_pop() is .Some(x) { e.let_go(x) }
+    for p in all { for x in p.gone { e.forget(x) } }
+    true
+}
+
+/// The card does what it was told, and is through with it.
+priv fn Easel.runs(mut e: Easel) -> bool needs { Card.Way } {
+    let (on, device, list, fences) = (e.card.instance, e.card.device, e.notes.put([.L(e.orders)]), e.notes.put([.L(e.fence)]))
+    result(Driver.call(on, c"vkResetFences", [device, 1, fences])) == 0 && result(Driver.call(on, c"vkQueueSubmit", [e.queue, 1, e.notes.about(4, 0, [.W(0), .L(0), .L(0), .W(1), .L(list), .W(0), .L(0)]), e.fence])) == 0
+        && result(Driver.call(on, c"vkWaitForFences", [device, 1, fences, 1, TOO_LATE])) == 0
+}
+
+/// Nobody reads this any more.
+priv fn Easel.forget(mut e: Easel, id: u64) needs { Card.Way } {
+    if e.buffers.remove(id) is .Some(x) { e.let_go(x) }
+    if e.images.remove(id) is .Some(x) {
+        for key in [k.clone() for (k, _) in e.views.entries() if k[0] == (id >> 32).to_u32() && k[1] == (id & 0xFFFF_FFFF).to_u32()] { if e.views.remove(key) is .Some(v) { e.drop_one(c"vkDestroyImageView", v) } }
+        e.hide(x)
+    }
+    let p = e.programs.remove(id) ?? return
+    let _ = e.ends.remove(id)
+    for key in [k.clone() for (k, _) in e.pipelines.entries() if k[0] == (id >> 32).to_u32() && k[1] == (id & 0xFFFF_FFFF).to_u32()] { if e.pipelines.remove(key) is .Some(x) { e.drop_one(c"vkDestroyPipeline", x) } }
+    e.drop_one(c"vkDestroyShaderModule", p.vertex)
+    e.drop_one(c"vkDestroyShaderModule", p.fragment)
+    e.drop_one(c"vkDestroyPipelineLayout", p.layout)
+    e.drop_one(c"vkDestroyDescriptorSetLayout", p.reads)
+}
+
+/// Room for something that a pass reads, at such a step.
+priv fn Easel.lay(mut e: Easel, words: Vec<u32>) -> Option<u64> needs { Card.Way } {
+    let r = e.room?
+    let (at, size) = (e.used + 255 & ~255u64, words.len() * 4 + 15 & ~15u64)
+    if at + size > r.size { return .None }
+    e.used = at + size
+    let _ = Kit.put_words(r.at + at, words, words.len() * 4)
+    .Some(at)
+}
+
+priv fn Easel.tell(mut e: Easel, all: [gl.CardPass], wish: gl.CardWish) -> Option<()> needs { Card.Way } {
+    // All that these may need of the room, each part at its step.
+    let need: u64 = 0
+    for p in all {
+        for x in p.words { need += x.len() * 4 + 512 }
+        for s in p.steps { if s is .Draw(d) { need += d.own_indices.len() * 4 + 512 + d.inputs.len() * 512 } }
+    }
+    if (if e.room is .Some(r) { r.size } else { 0 }) < std.num.max(need, 1) {
+        if e.room is .Some(old) { e.let_go(old) }
+        // Uniforms of both kinds, vertices and indices.
+        e.room = .None
+        e.room = .Some(e.hold(std.num.max(need * 2, 1 << 20), 0xF0, TO_CARD)?)
+    }
+    let kept = e.notes.used
+    for p in all {
+        for x in p.news {
+            e.notes.used = kept
+            e.hear(x)?
+        }
+        for c in p.copies {
+            e.notes.used = kept
+            e.carry_over(c)?
+        }
+        e.notes.used = kept
+        if !p.colors.is_empty() || p.depth.is_some() { e.paint(p)? }
+    }
+    e.notes.used = kept
+    e.brought = 0
+    match wish {
+        .Nothing => {}
+        .All(id) => e.bring(id)?
+        .Picture(id) => {
+            let shown = e.turned(id)?
+            e.bring(shown)?
+        }
+    }
+    .Some(())
+}
+
+/// The part that is drawn on, if there is such a one, and it is large enough.
+priv fn Easel.target(e: Easel, t: gl.CardTarget, size: (u32, u32), is_depth: bool) -> Option<Shown> {
+    let x = e.images.get_cloned(t.image)?
+    if t.image >= OWN || t.level >= x.levels || t.layer >= x.layers(t.level) || (parts_of(x.format) != 1) != is_depth || t.location > 7 || std.num.max(x.size.0 >> t.level, 1) < size.0 || std.num.max(x.size.1 >> t.level, 1) < size.1 { return .None }
+    .Some(x)
+}
+
+/// What a pass draws on, as far as a pipeline has to know it: the format for each location or 0, that of the depth, and the samples.
+priv struct Ground { formats: Vec<u32>, depth: u32, samples: u32 }
+
+priv fn Easel.paint(mut e: Easel, p: gl.CardPass) -> Option<()> needs { Card.Way } {
+    let (w, h) = p.size
+    if w == 0 || h == 0 { return .None }
+    // What a slot may need is made before anything is painted, since nothing can be copied while that goes on.
+    let reads: Vec<u64> = []
+    for s in p.steps { if s is .Draw(d) { for v in d.views {
+        let id = if v.image is .Some(x) { x } else { e.blank(v)? }
+        if !reads.contains(id) { reads.push(id) }
+    } } }
+    let on = e.card.instance
+    let ground = Ground { formats: [], depth: 0, samples: 0 }
+    let targets: Vec<Vec<Part>> = []
+    let kept = e.notes.used
+    for id in reads {
+        e.notes.used = kept
+        if !p.colors.any({ t => t.image == id }) && !(p.depth is .Some(t) && t.image == id) { let _ = e.turn(id, TO_READ)? }
+    }
+    // `VkRenderingAttachmentInfo`: loaded or cleared, and kept.
+    let nothing: Vec<Part> = [.L(0), .W(0), .W(0), .L(0), .W(0), .W(2), .W(1), .W(0), .W(0), .W(0), .W(0)]
+    for t in p.colors {
+        let x = e.target(t, p.size, false)?
+        if ground.samples == 0 || ground.samples == x.samples { ground.samples = x.samples } else { return .None }
+        while ground.formats.len() <= t.location.to_u64() {
+            ground.formats.push(0)
+            targets.push(nothing.clone())
+        }
+        if ground.formats[t.location] != 0 { return .None }
+        ground.formats[t.location] = x.format
+        let layout = if reads.contains(t.image) { FOR_ALL } else { TO_PAINT }
+        let _ = e.turn(t.image, layout)?
+        targets[t.location] = [.L(e.view(t.image, true, t.level, t.layer)?), .W(layout), .W(0), .L(0), .W(0), .W(if p.wipes { 1 } else { 0 }), .W(0), .W(x.start.a), .W(x.start.b), .W(x.start.c), .W(x.start.d)]
+    }
+    let depth = 0u64
+    if p.depth is .Some(t) {
+        let x = e.target(t, p.size, true)?
+        if ground.samples == 0 || ground.samples == x.samples { ground.samples = x.samples } else { return .None }
+        ground.depth = x.format
+        let layout = if reads.contains(t.image) { FOR_ALL } else { TO_TEST }
+        let _ = e.turn(t.image, layout)?
+        depth = e.notes.about(1000044001, 0, [.L(e.view(t.image, true, t.level, t.layer)?), .W(layout), .W(0), .L(0), .W(0), .W(if p.wipes { 1 } else { 0 }), .W(0), .W(x.start.a), .W(0), .W(0), .W(0)])
+    }
+    let colors = if targets.is_empty() { 0 } else { e.notes.all(1000044001, targets) }
+    let _ = Driver.call(on, c"vkCmdBeginRendering", [e.orders, e.notes.about(1000044000, 0, [.W(0), .W(0), .W(0), .W(w), .W(h), .W(1), .W(0), .W(targets.len().to_u32()), .L(colors), .L(depth), .L(if ground.depth == 130 { depth } else { 0 })])])
+    let words: Vec<Option<u64>> = Vec.filled(p.words.len(), .None)
+    let noted = e.notes.used
+    let is_fine = true
+    for s in p.steps {
+        e.notes.used = noted
+        let is_done = match s {
+            .Draw(d) => e.draw(p, ground, d, mut words).is_some()
+            .Clear(x) => e.clear(p, ground, x).is_some()
+        }
+        is_fine = is_fine && is_done
+    }
+    let _ = Driver.call(on, c"vkCmdEndRendering", [e.orders])
+    if is_fine { .Some(()) } else { .None }
+}
+
+/// Where something is copied from or to: a level and a layer, `VkImageSubresourceLayers`, and how deep that lies in a deep image.
+priv fn whereabouts(x: Shown, t: gl.CardTarget, parts: u32) -> (Vec<Part>, u32) { if x.shape == 2 { ([.W(parts), .W(t.level), .W(0), .W(1)], t.layer) } else { ([.W(parts), .W(t.level), .W(t.layer), .W(1)], 0) } }
+
+/// `VkImageBlit2`, or `VkImageResolve2` where several samples become one.
+priv fn Easel.carry_over(mut e: Easel, c: gl.CardCopy) -> Option<()> needs { Card.Way } {
+    let (a, b) = (e.images.get_cloned(c.from.image)?, e.images.get_cloned(c.to.image)?)
+    let (kinds, from, to) = (parts_of(a.format), c.source, c.goal)
+    for (x, t, r) in [(a, c.from, from), (b, c.to, to)] {
+        if t.image >= OWN || t.level >= x.levels || t.layer >= x.layers(t.level) || std.num.max(r.a, r.c) > std.num.max(x.size.0 >> t.level, 1) || std.num.max(r.b, r.d) > std.num.max(x.size.1 >> t.level, 1) || r.a == r.c || r.b == r.d { return .None }
+    }
+    if c.parts == 0 || c.parts & kinds != c.parts || (kinds != 1 || a.samples != 1) && a.format != b.format || kinds != parts_of(b.format) || b.samples != 1 || kind_of(a.format) != kind_of(b.format) { return .None }
+    let is_one = c.from.image == c.to.image
+    if is_one && c.from.level == c.to.level && c.from.layer == c.to.layer { return .None }
+    let (out, into) = if is_one { (FOR_ALL, FOR_ALL) } else { (TO_LEAVE, TO_FILL) }
+    let _ = e.turn(c.from.image, out)?
+    if !is_one { let _ = e.turn(c.to.image, into)? }
+    let ((first, z), (second, deep)) = (whereabouts(a, c.from, c.parts), whereabouts(b, c.to, c.parts))
+    let how = first
+    if a.samples > 1 {
+        if from.a > from.c || from.b > from.d || to.a > to.c || to.b > to.d || from.c - from.a != to.c - to.a || from.d - from.b != to.d - to.b { return .None }
+        how.append_copy([.W(from.a), .W(from.b), .W(z)])
+        how.append_copy(second)
+        how.append_copy([.W(to.a), .W(to.b), .W(deep), .W(to.c - to.a), .W(to.d - to.b), .W(1)])
+        let part = e.notes.about(1000337010, 0, how)
+        let _ = Driver.call(e.card.instance, c"vkCmdResolveImage2", [e.orders, e.notes.about(1000337005, 0, [.L(a.image), .W(out), .L(b.image), .W(into), .W(1), .L(part)])])
+        return .Some(())
+    }
+    how.append_copy([.W(from.a), .W(from.b), .W(z), .W(from.c), .W(from.d), .W(z + 1)])
+    how.append_copy(second)
+    how.append_copy([.W(to.a), .W(to.b), .W(deep), .W(to.c), .W(to.d), .W(deep + 1)])
+    let part = e.notes.about(1000337008, 0, how)
+    let _ = Driver.call(e.card.instance, c"vkCmdBlitImage2", [e.orders, e.notes.about(1000337004, 0, [.L(a.image), .W(out), .L(b.image), .W(into), .W(1), .L(part), .W(if c.is_smooth && kinds == 1 && kind_of(a.format) == 0 { 1 } else { 0 })])])
+    .Some(())
+}
+
+/// An image with one sample for each pixel, which is the mean of four if it has those.
+priv fn Easel.evened(mut e: Easel, id: u64) -> Option<u64> needs { Card.Way } {
+    let x = e.images.get_cloned(id)?
+    if x.samples == 1 { return .Some(id) }
+    // shortcut: nobody asks for a depth with several samples; have a shader read it once somebody does
+    if parts_of(x.format) != 1 { return .None }
+    e.own_image(EVEN, x.size, x.format, x.start)?
+    let (a, b) = (e.turn(id, TO_LEAVE)?, e.turn(EVEN, TO_FILL)?)
+    let part = e.notes.about(1000337010, 0, [.W(1), .W(0), .W(0), .W(1), .W(0), .W(0), .W(0), .W(1), .W(0), .W(0), .W(1), .W(0), .W(0), .W(0), .W(x.size.0), .W(x.size.1), .W(1)])
+    let _ = Driver.call(e.card.instance, c"vkCmdResolveImage2", [e.orders, e.notes.about(1000337005, 0, [.L(a.image), .W(TO_LEAVE), .L(b.image), .W(TO_FILL), .W(1), .L(part)])])
+    .Some(EVEN)
+}
+
+/// The same from above, and with blue first, as pages have their pictures.
+priv fn Easel.turned(mut e: Easel, id: u64) -> Option<u64> needs { Card.Way } {
+    let from = e.evened(id)?
+    let x = e.images.get_cloned(from)?
+    let (w, h, _) = x.size
+    if x.shape != 1 || !(x.format is 37 | 43) { return .None }
+    e.own_image(TURNED, x.size, BLUE_FIRST, x.start)?
+    let (a, b) = (e.turn(from, TO_LEAVE)?, e.turn(TURNED, TO_FILL)?)
+    let part = e.notes.about(1000337008, 0, [.W(1), .W(0), .W(0), .W(1), .W(0), .W(0), .W(0), .W(w), .W(h), .W(1), .W(1), .W(0), .W(0), .W(1), .W(0), .W(h), .W(0), .W(w), .W(0), .W(1)])
+    let _ = Driver.call(e.card.instance, c"vkCmdBlitImage2", [e.orders, e.notes.about(1000337004, 0, [.L(a.image), .W(TO_LEAVE), .L(b.image), .W(TO_FILL), .W(1), .L(part), .W(0)])])
+    .Some(TURNED)
+}
+
+/// Has one of ours have this size. Whoever had another one is through with it: this comes last.
+priv fn Easel.own_image(mut e: Easel, id: u64, size: (u32, u32, u32), format: u32, start: gl.Four) -> Option<()> needs { Card.Way } {
+    if e.images.get_cloned(id) is .Some(y) && y.size == size && y.format == format { return .Some(()) }
+    e.forget(id)
+    let new = e.new_image(size, format, 1, 1, 1, start)?
+    e.images.insert(id, new)
+    .Some(())
+}
+
+/// A whole image goes to where we can read it.
+priv fn Easel.bring(mut e: Easel, id: u64) -> Option<()> needs { Card.Way } {
+    let from = e.evened(id)?
+    let y = e.turn(from, TO_LEAVE)?
+    let (regions, size) = y.regions()
+    if (if e.back is .Some(b) { b.size } else { 0 }) < size {
+        if e.back is .Some(old) { e.let_go(old) }
+        e.back = .None
+        e.back = .Some(e.hold(size, 2, FROM_CARD)?)
+    }
+    let (to, on, parts) = (e.back?, e.card.instance, Vec<Part>.new())
+    for r in regions { parts.append_copy(r.parts) }
+    let _ = Driver.call(on, c"vkCmdCopyImageToBuffer", [e.orders, y.image, TO_LEAVE.to_u64(), to.buffer, regions.len(), e.notes.put(parts)])
+    let read = e.notes.about(1000314000, 0, [.L(COPIES), .L(COPY_WRITES), .L(HOST), .L(HOST_READS)])
+    let _ = Driver.call(on, c"vkCmdPipelineBarrier2", [e.orders, e.notes.about(1000314003, 0, [.W(0), .W(1), .L(read), .W(0), .L(0), .W(0), .L(0)])])
+    e.brought = size
+    .Some(())
+}
+
+/// Where in our memory that is, and how many bytes: `gl.CardWish`.
+pub fn Easel.there(e: Easel) -> (u64, u64) { if e.back is .Some(b) { (b.at, e.brought) } else { (0, 0) } }
+
+priv fn inside(area: gl.Four, p: gl.CardPass) -> bool { area.a <= area.c && area.b <= area.d && area.c <= p.size.0 && area.d <= p.size.1 }
+
+priv fn Easel.clear(mut e: Easel, p: gl.CardPass, ground: Ground, c: gl.CardClear) -> Option<()> needs { Card.Way } {
+    if !inside(c.area, p) || c.colors.len() > 8 || !is_near(c.depth ?? 0.0) { return .None }
+    if c.area.a == c.area.c || c.area.b == c.area.d { return .Some(()) }
+    let (all, count): (Vec<Part>, u64) = ([], 0)
+    // `VkClearAttachment`: what of the images, and with what.
+    for (location, v) in c.colors {
+        if location.to_u64() >= ground.formats.len() || ground.formats[location] == 0 { return .None }
+        all.append_copy([.W(1), .W(location), .W(v.a), .W(v.b), .W(v.c), .W(v.d)])
+        count += 1
+    }
+    let parts = (if c.depth.is_some() { 2u32 } else { 0 } | if c.stencil.is_some() { 4 } else { 0 }) & (if ground.depth == 0 { 0 } else { parts_of(ground.depth) })
+    if parts != 0 {
+        all.append_copy([.W(parts), .W(0), .W((c.depth ?? 0.0).to_bits()), .W(c.stencil ?? 0), .W(0), .W(0)])
+        count += 1
+    }
+    if count == 0 { return .Some(()) }
+    let area = e.notes.put([.W(c.area.a), .W(c.area.b), .W(c.area.c - c.area.a), .W(c.area.d - c.area.b), .W(0), .W(1)])
+    let _ = Driver.call(e.card.instance, c"vkCmdClearAttachments", [e.orders, count, e.notes.put(all), 1, area])
+    .Some(())
+}
+
+priv fn Easel.draw(mut e: Easel, p: gl.CardPass, ground: Ground, d: gl.CardDraw, mut words: Vec<Option<u64>>) -> Option<()> needs { Card.Way } {
+    let (on, orders) = (e.card.instance, e.orders)
+    let program = e.programs.get_cloned(d.program)?
+    if !inside(d.area, p) || d.words.to_u64() >= p.words.len() || p.words[d.words].len() != program.words.to_u64() || d.views.len() != program.slots.to_u64() || d.inputs.len() > 16 || d.shape > 5 || d.channels.len() != p.colors.len() { return .None }
+    let corners = d.count.to_u64() * d.times.to_u64()
+    let (x, y, w, h) = (f32.from_bits(d.viewport.a), f32.from_bits(d.viewport.b), std.num.max(f32.from_bits(d.viewport.c), 1.0), f32.from_bits(d.viewport.d))
+    if corners > gl.MOST_CORNERS || d.first > 1 << 31 || !is_near(d.range.0) || !is_near(d.range.1) || !(x >= -32768.0 && y >= -32768.0 && w <= 8192.0 && h >= 0.0 && h <= 8192.0 && x + w <= 32767.0 && y + h <= 32767.0) { return .None }
+    if d.area.a == d.area.c || d.area.b == d.area.d || d.count == 0 || d.times == 0 { return .Some(()) }
+    let pipeline = e.pipeline(p, ground, d, program)?
+    let _ = Driver.call(on, c"vkCmdBindPipeline", [orders, 0, pipeline])
+    let _ = Driver.call(on, c"vkCmdSetViewport", [orders, 0, 1, e.notes.put([.W(x.to_bits()), .W(y.to_bits()), .W(w.to_bits()), .W(h.to_bits()), .W(d.range.0.to_bits()), .W(d.range.1.to_bits())])])
+    let _ = Driver.call(on, c"vkCmdSetScissor", [orders, 0, 1, e.notes.put([.W(d.area.a), .W(d.area.b), .W(d.area.c - d.area.a), .W(d.area.d - d.area.b)])])
+    if d.blend is .Some(x) { let _ = Driver.call(on, c"vkCmdSetBlendConstants", [orders, e.notes.put([.W(x.color.a), .W(x.color.b), .W(x.color.c), .W(x.color.d)])]) }
+    if d.stencil is .Some(two) {
+        for (side, s) in [(1u64, two.0), (2, two.1)] {
+            let _ = Driver.call(on, c"vkCmdSetStencilCompareMask", [orders, side, s.read.to_u64()])
+            let _ = Driver.call(on, c"vkCmdSetStencilWriteMask", [orders, side, s.write.to_u64()])
+            let _ = Driver.call(on, c"vkCmdSetStencilReference", [orders, side, s.reference.to_u64()])
+        }
+    }
+    // Numbers for corners, each from a buffer of its own.
+    let room = e.room?
+    let (from, at): (Vec<Part>, Vec<Part>) = ([], [])
+    for i in d.inputs {
+        if i.buffer is .Some(b) {
+            let x = e.buffers.get_cloned(b)?
+            if i.offset.to_u64() > x.size || i.offset % unit_of(i.format) != 0 || i.stride % unit_of(i.format) != 0 { return .None }
+            from.push(.L(x.buffer))
+            at.push(.L(i.offset.to_u64()))
+        } else {
+            from.push(.L(room.buffer))
+            at.push(.L(e.lay([i.fixed.a, i.fixed.b, i.fixed.c, i.fixed.d])?))
+        }
+    }
+    if !d.inputs.is_empty() { let _ = Driver.call(on, c"vkCmdBindVertexBuffers", [orders, 0, d.inputs.len(), e.notes.put(from), e.notes.put(at)]) }
+    // Uniforms and textures: `VkWriteDescriptorSet`.
+    let writes: Vec<Vec<Part>> = []
+    if program.words > 0 {
+        let at = words[d.words] ?? e.lay(p.words[d.words])?
+        words[d.words] = .Some(at)
+        let is_many = program.words > gl.MANY_UNIFORMS
+        writes.push([.L(0), .W(0), .W(0), .W(1), .W(if is_many { 7 } else { 6 }), .L(0), .L(e.notes.put([.L(room.buffer), .L(at), .L(program.words.to_u64() * 4 + 15 & ~15u64)])), .L(0)])
+    }
+    for i in 0..d.views.len() {
+        let v = d.views[i]
+        let id = if v.image is .Some(x) { x } else { e.blank(v)? }
+        let x = e.images.get_cloned(id)?
+        if (v.shape, v.reads) != program.kinds[i] || x.shape != v.shape || (match v.reads { 1 => x.format != 108, 2 => x.format != 107, 3 => parts_of(x.format) == 1, _ => x.format is 107 | 108 }) || x.samples != 1 { return .None }
+        if p.colors.any({ t => is_read(v, t) }) || p.depth is .Some(t) && is_read(v, t) { return .None }
+        let (sampler, seen) = (e.sampler(v)?, if v.image.is_some() { e.view(id, false, v.first, v.levels)? } else { e.view(id, false, 0, 1)? })
+        writes.push([.L(0), .W(i.to_u32() + 1), .W(0), .W(1), .W(1), .L(e.notes.put([.L(sampler), .L(seen), .W(x.layout)])), .L(0), .L(0)])
+    }
+    if !writes.is_empty() { let _ = Driver.call(on, c"vkCmdPushDescriptorSetKHR", [orders, 0, program.layout, 0, writes.len(), e.notes.all(35, writes)]) }
+    let pixels = (d.area.c - d.area.a).to_u64() * (d.area.d - d.area.b).to_u64()
+    let _ = Driver.call(on, c"vkCmdPushConstants", [orders, program.layout, 17, 0, 8, e.notes.put([.W(std.num.min(MOST_ROUNDS / std.num.max(pixels, corners), 1 << 20).to_u32()), .W(d.number)])])
+    if d.own_indices.is_empty() && d.indices.is_none() {
+        let _ = Driver.call(on, c"vkCmdDraw", [orders, d.count.to_u64(), d.times.to_u64(), d.first.to_u64(), 0])
+        return .Some(())
+    }
+    if d.indices is .Some((b, at, kind)) {
+        let x = e.buffers.get_cloned(b)?
+        let unit: u64 = if kind == 1 { 4 } else { 2 }
+        if kind > 1 || at % unit != 0 || at.saturating_add(d.count.to_u64() * unit) > x.size { return .None }
+        let _ = Driver.call(on, c"vkCmdBindIndexBuffer", [orders, x.buffer, at, kind.to_u64()])
+    } else {
+        if d.count.to_u64() > d.own_indices.len() { return .None }
+        let at = e.lay(d.own_indices)?
+        let _ = Driver.call(on, c"vkCmdBindIndexBuffer", [orders, room.buffer, at, 1])
+    }
+    let _ = Driver.call(on, c"vkCmdDrawIndexed", [orders, d.count.to_u64(), d.times.to_u64(), 0, 0, 0])
+    .Some(())
+}
+
+/// Whether a texture is read where somebody draws.
+priv fn is_read(v: gl.CardView, t: gl.CardTarget) -> bool { v.image == .Some(t.image) && t.level >= v.first && t.level - v.first < v.levels }
+
+/// Numbers for corners lie at multiples of so many bytes.
+priv fn unit_of(format: u32) -> u32 { if format >= 98 || format >= 64 && format < 70 { 4 } else if format >= 70 { 2 } else { 1 } }
+
+/// Whether corners can have numbers of this format: `VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT`.
+priv fn Easel.has_input(mut e: Easel, format: u32) -> bool needs { Card.Way } {
+    let to = e.notes.room(16)
+    if format > 130 || to == 0 { return false }
+    let _ = Driver.call(e.card.instance, c"vkGetPhysicalDeviceFormatProperties", [e.card.physical, format.to_u64(), to])
+    word(to + 8) & 0x40 != 0
+}
+
+/// Whether a `VkFormat` has floats, or whole numbers with a sign or without one: 0, 1 and 2 as in `gl.Woven`. In all that are used here they come in this order.
+priv fn kind_of(format: u32) -> u32 {
+    let at = if format >= 98 { match (format - 98) % 3 { 0 => 4, 1 => 5, _ => 0 } } else if format >= 70 { (format - 70) % 7 } else if format >= 64 { format - 64 } else if format >= 9 { (format - 9) % 7 } else { 0 }
+    match at { 4 => 2, 5 => 1, _ => 0 }
+}
+
+/// How a draw is worked out on the card. There is one for each way that was asked for.
+priv fn Easel.pipeline(mut e: Easel, p: gl.CardPass, ground: Ground, d: gl.CardDraw, program: Program) -> Option<u64> needs { Card.Way } {
+    let key: Vec<u32> = [(d.program >> 32).to_u32(), (d.program & 0xFFFF_FFFF).to_u32(), d.shape, if d.has_breaks { 1 } else { 0 }, d.cull, d.front, d.samples, if d.alpha_covers { 1 } else { 0 }, ground.samples, ground.depth, ground.formats.len().to_u32()]
+    key.append_copy(ground.formats)
+    key.append_copy(d.channels)
+    if d.cull > 3 || d.front > 1 || d.has_breaks && d.shape is 0 | 1 | 3 || d.channels.any({ x => x > 15 }) { return .None }
+    for i in d.inputs {
+        if i.step > 0xFFFF || i.stride > 2048 { return .None }
+        key.append_copy([i.location, i.format, if i.buffer.is_some() { i.stride } else { 0 }, i.step])
+    }
+    let (writes, compares) = d.depth ?? (false, 7)
+    let (more, much) = d.offset ?? (0.0, 0.0)
+    key.append_copy([99, if d.depth.is_some() { 1 } else { 0 }, if writes { 1 } else { 0 }, compares, more.to_bits(), much.to_bits()])
+    let still = gl.CardStencil { fail: 0, pass: 0, depth_fail: 0, compare: 7, read: 0, write: 0, reference: 0 }
+    let sides: [gl.CardStencil; 2] = if d.stencil is .Some(two) { [two.0, two.1] } else { [still; 2] }
+    for s in sides { key.append_copy([s.fail, s.pass, s.depth_fail, s.compare]) }
+    if compares > 7 || sides.any({ s => s.fail > 7 || s.pass > 7 || s.depth_fail > 7 || s.compare > 7 }) { return .None }
+    let how: [u32; 6] = if d.blend is .Some(x) { [x.from, x.to, x.how, x.from_alpha, x.to_alpha, x.how_alpha] } else { [1, 0, 0, 1, 0, 0] }
+    key.push(if d.blend.is_some() { 1 } else { 0 })
+    if how[2] > 4 || how[5] > 4 || how.any({ x => x > 14 }) { return .None }
+    for x in how { key.push(x) }
+    if e.pipelines.get_cloned(key) is .Some(x) { return .Some(x) }
+    if e.pipelines.len() >= MANY_MADE * 2 || d.inputs.any({ i => !e.has_input(i.format) }) { return .None }
+    // A driver takes for granted that every number is there which a shader reads, once and of its kind.
+    let (takes, gives) = e.ends.get_cloned(d.program)?
+    for (location, kind) in takes { if d.inputs.count({ i => i.location == location }) != 1 || !d.inputs.any({ i => i.location == location && kind_of(i.format) == kind }) { return .None } }
+    if d.inputs.len() != takes.len() { return .None }
+    if d.alpha_covers && !gives.any({ x => (x.0 == 0 || x.0 == gl.ALL_COLORS) && x.1 == 0 }) { return .None }
+    for k in 0..d.channels.len() { if d.channels[k] != 0 {
+        let at = p.colors[k].location
+        if !gives.any({ x => (x.0 == at || x.0 == gl.ALL_COLORS) && kind_of(ground.formats[at]) == x.1 }) { return .None }
+    } }
+    let main = e.notes.text("main")
+    let stages = e.notes.all(18, [[Part.W(0), .W(1), .L(program.vertex), .L(main), .L(0)].to_vec(), [Part.W(0), .W(16), .L(program.fragment), .L(main), .L(0)].to_vec()])
+    let (bindings, inputs): (Vec<Part>, Vec<Part>) = ([], [])
+    for k in 0..d.inputs.len() {
+        let i = d.inputs[k]
+        bindings.append_copy([.W(k.to_u32()), .W(if i.buffer.is_some() { i.stride } else { 0 }), .W(if i.step > 0 { 1 } else { 0 })])
+        inputs.append_copy([.W(i.location), .W(k.to_u32()), .W(i.format), .W(0)])
+    }
+    // `VkVertexInputBindingDivisorDescriptionEXT`
+    let steps: Vec<Part> = []
+    for k in 0..d.inputs.len() { if d.inputs[k].step > 1 { steps.append_copy([.W(k.to_u32()), .W(d.inputs[k].step)]) } }
+    let more_steps = if steps.is_empty() { 0 } else { e.notes.about(1000190001, 0, [.W((steps.len() / 2).to_u32()), .L(e.notes.put(steps))]) }
+    let corners = e.notes.about(19, more_steps, [.W(0), .W(d.inputs.len().to_u32()), .L(e.notes.put(bindings)), .W(d.inputs.len().to_u32()), .L(e.notes.put(inputs))])
+    let shapes = e.notes.about(20, 0, [.W(0), .W(d.shape), .W(if d.has_breaks { 1 } else { 0 })])
+    let views = e.notes.about(22, 0, [.W(0), .W(1), .L(0), .W(1), .L(0)])
+    let raster = e.notes.about(23, e.notes.about(1000254001, 0, [.W(1)]), [.W(0), .W(0), .W(0), .W(0), .W(d.cull), .W(d.front), .W(if d.offset.is_some() { 1 } else { 0 }), .W(much.to_bits()), .W(0), .W(more.to_bits()), .W(1.0f32.to_bits())])
+    let samples = e.notes.about(24, 0, [.W(0), .W(ground.samples), .W(0), .W(0), .L(e.notes.put([.W(d.samples)])), .W(if d.alpha_covers { 1 } else { 0 }), .W(0)])
+    let tests: Vec<Part> = [.W(0), .W(if d.depth.is_some() && ground.depth != 0 { 1 } else { 0 }), .W(if writes { 1 } else { 0 }), .W(compares), .W(0), .W(if d.stencil.is_some() && ground.depth != 0 { 1 } else { 0 })]
+    for s in sides { tests.append_copy([.W(s.fail), .W(s.pass), .W(s.depth_fail), .W(s.compare), .W(0), .W(0), .W(0)]) }
+    tests.append_copy([.W(0), .W(1.0f32.to_bits())])
+    let depths = e.notes.about(25, 0, tests)
+    // One for each location. Whole numbers aren't mixed.
+    let rules: Vec<Part> = []
+    for k in 0..ground.formats.len() {
+        let mixes: u32 = if d.blend.is_some() && !(ground.formats[k] is 0 | 107 | 108) { 1 } else { 0 }
+        let channels = if p.colors.find_index({ t => t.location.to_u64() == k }) is .Some(i) { d.channels[i] } else { 0 }
+        rules.append_copy([.W(mixes), .W(how[0]), .W(how[1]), .W(how[2]), .W(how[3]), .W(how[4]), .W(how[5]), .W(channels)])
+    }
+    let blends = e.notes.about(26, 0, [.W(0), .W(0), .W(0), .W(ground.formats.len().to_u32()), .L(e.notes.put(rules)), .W(0), .W(0), .W(0), .W(0)])
+    // The viewport, the scissor, the constant colour, and the masks and references of the stencil can change without another one: `VkDynamicState`.
+    let free = e.notes.about(27, 0, [.W(0), .W(6), .L(e.notes.put([.W(0), .W(1), .W(4), .W(6), .W(7), .W(8)]))])
+    let targets = e.notes.about(1000044002, 0, [.W(0), .W(ground.formats.len().to_u32()), .L(e.notes.put([.W(x) for x in ground.formats])), .W(ground.depth), .W(if ground.depth == 130 { 130 } else { 0 })])
+    let about = e.notes.about(28, targets, [.W(0), .W(2), .L(stages), .L(corners), .L(shapes), .L(0), .L(views), .L(raster), .L(samples), .L(depths), .L(blends), .L(free), .L(program.layout), .L(0), .W(0), .L(0), .W(0)])
+    let to = e.notes.room(8)
+    if to == 0 || result(Driver.call(e.card.instance, c"vkCreateGraphicsPipelines", [e.card.device, 0, 1, about, 0, to])) != 0 { return .None }
+    e.pipelines.insert(key, long(to))
+    .Some(long(to))
+}
+
+test "an image has as many bytes as its pixels need, and each of its parts begins at sixteen of them" {
+    let all: Vec<((u32, u32, u32), u32, u32, Vec<(u64, u64)>)> = [((9, 1, 1), 37, 1, [(0, 36)]), ((3, 3, 1), 37, 2, [(0, 36), (48, 4)]), ((5, 1, 1), 130, 1, [(0, 20), (32, 5)])]
+    for (size, format, levels, want) in all {
+        let (all, bytes) = Shown { image: 0, memory: 0, size, format, levels, shape: 1, samples: 1, start: gl.Four { a: 0, b: 0, c: 0, d: 0 }, layout: 0 }.regions()
+        assert [(r.at, r.size) for r in all] == want && bytes == want[want.len() - 1].0 + want[want.len() - 1].1
+    }
+}

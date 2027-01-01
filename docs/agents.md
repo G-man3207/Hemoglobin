@@ -123,6 +123,8 @@ The driver takes BiDi, too, at `ws://127.0.0.1:4444/session`.
 
 - Every session is a browser of its own, with its own cookies, so suites can run side by side.
 - `hemo:options` can have `window` (true shows one), `width`, `height`, `scale`, `dark` and `touch`.
+- `launchPersistentContext()` of Playwright and `userDataDir` of Puppeteer keep cookies and storage in their folder, so a suite signs in once. Other contexts keep nothing.
+- After `puppeteer.disconnect()` the browser stays as it is for `puppeteer.connect()`, with one connection at a time.
 - `acceptInsecureCerts` and `ignoreHTTPSErrors` count for servers on this computer. From elsewhere pages with bad certificates never open.
 - Passkeys and security keys are tried with [virtual authenticators](https://w3c.github.io/webauthn/#sctn-automation), as in Selenium's `add_virtual_authenticator()`.
 - Only programs on this computer can connect, and no website can.

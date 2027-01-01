@@ -33,6 +33,8 @@ struct Watch {
     /// How long all of these may be together.
     room: u64 = 0
     seen: Vec<Sighting> = []
+    /// The requests of pages that began, and nobody saw them yet.
+    line: Vec<u64> = []
     /// By request, and whether it is what the page sent.
     bodies: Vec<(u64, bool, Vec<u8>)> = []
 }
@@ -56,7 +58,7 @@ pub struct Sighting {
 }
 
 /// In which phase the request may wait now: `HOLD_SENT` and so on, or 0.
-pub fn Sighting.phase(s: Sighting) -> u32 { match s.what { .Sent => HOLD_SENT, .Answered(_) => HOLD_ANSWERED, .Login(_) => HOLD_LOGIN, _ => 0 } }
+pub fn Sighting.phase(s: Sighting) -> u32 { match s.what { .Sent => HOLD_SENT, .Answered(t) => if t.is_made { 0 } else { HOLD_ANSWERED }, .Login(_) => HOLD_LOGIN, _ => 0 } }
 
 /// The request as it goes to the server.
 pub struct Wish {
@@ -95,6 +97,8 @@ pub struct Told {
     pub headers: Vec<(str, str)>
     pub kind: str
     pub from_cache: bool = false
+    /// `Reply.is_made`: nobody is asked about it again.
+    pub is_made: bool = false
     /// `http/1.1`, `h2`, or the scheme of the address.
     pub protocol: str
     /// Bytes of the body so far, as they came and decoded.
@@ -132,7 +136,33 @@ pub fn Net.watch(n: Net, is_on: bool, holds: u32, keeps_sent: u64, keeps_answers
     })
 }
 
-pub fn Net.take_seen(n: Net) -> Vec<Sighting> { std.sync.Shared.with_mutex(n.state, { mut s => std.mem.take(mut s.watch.seen) }) }
+pub fn Net.take_seen(n: Net) -> Vec<Sighting> {
+    std.sync.Shared.with_mutex(n.state, { mut s =>
+        let line = std.mem.take(mut s.watch.line)
+        line.retain({ k => s.job(k).is_some() })
+        s.watch.line = line
+        s.watch.take()
+    })
+}
+
+/// What happened so far. Each request has a thread of its own, and these get here in any order, but suites compare lists of what a page asked for. So one that
+/// begins waits for those that the page wanted before it: of 200 times six `fetch` at once 144 came otherwise, and none in Firefox (exp/tools/js-pw/js-ppwire.mjs order).
+fn Watch.take(mut w: Watch) -> Vec<Sighting> {
+    let (out, late): (Vec<Sighting>, Vec<Sighting>) = ([], [])
+    for x in move std.mem.take(mut w.seen) {
+        if late.any({ y => y.id == x.id }) || x.begins() && w.line.any({ k => k < x.id }) { late.push(x) } else { out.push(x) }
+    }
+    w.seen = late
+    out
+}
+
+fn Watch.add(mut w: Watch, key: u64, move x: Sighting) {
+    w.line.retain({ k => k != key })
+    let at = if x.begins() { w.seen.find_index({ y => y.begins() && y.id > x.id }) } else { Option<u64>.None }
+    w.seen.insert(at ?? w.seen.len(), x) ?? ()
+}
+
+fn Sighting.begins(s: Sighting) -> bool { s.what is .Sent && s.wish.hop == 0 && !s.wish.is_preflight }
 
 /// Lets a request go on that waits in `phase`: `HOLD_SENT` and so on. Answers false when none with this number does.
 pub fn Net.give_word(n: Net, id: u64, phase: u32, move w: Word) -> bool {
@@ -170,7 +200,7 @@ fn Net.show(n: Net, mut h: Hand, q: Quest, hold: u32, move what: Sight) -> Word 
     let id = if wish.is_preflight { h.other } else { h.key }
     let seen = Sighting { page: q.page, id, time, begun: h.wished, linked: h.steps.sent, wish: wish.clone(), what: move what }
     let waits = std.sync.Shared.with_mutex(n.state, { mut s =>
-        s.watch.seen.push(move seen)
+        s.watch.add(h.key, move seen)
         let waits = s.watch.holds & hold != 0
         if waits && s.job(h.key) is .Some(i) {
             s.jobs[i].holding = hold
@@ -229,7 +259,10 @@ fn Net.wish(n: Net, q: Quest, sent: [(str, str)], is_preflight: bool) -> Wish ne
 /// Does to a request what somebody wants of it. Answers the headers that go out.
 fn Quest.change(mut q: Quest, w: Word, sent: [(str, str)]) -> Vec<(str, str)> fails { Error } {
     let .Change { url: to, method, headers, cookies, body } = w else { return sent.to_vec() }
-    if to is .Some(address) { q.to = url.parse(address, .None) catch { url.BadUrl { .. } => fail .Failed("This is not an address: ${short(address)}") } }
+    if to is .Some(address) {
+        if q.shown.is_none() { q.shown = .Some(q.to.clone()) }
+        q.to = url.parse(address, .None) catch { url.BadUrl { .. } => fail .Failed("This is not an address: ${short(address)}") }
+    }
     if method is .Some(m) { q.method = m.clone() }
     if body is .Some(b) { q.body = Load { bytes: b.clone() } }
     let out: Vec<(str, str)> = if headers is .Some(all) { all.filter { x => !(std.text.lower(x.0) is "host" | "content-length" | "connection") } } else { sent.to_vec() }
@@ -253,12 +286,13 @@ fn Reply.change(move r: Reply, n: Net, w: Word) -> Reply needs { Outside } {
     if headers is .Some(all) { r.answer.headers = [(std.text.lower(x.0), x.1.clone()) for x in all] }
     r.keep = .None
     let .Some(bytes) = body else { return r }
-    let (answer, space) = (r.answer.clone(), r.space)
+    let (answer, space, is_made) = (r.answer.clone(), r.space, r.is_made)
     n.put_away(move r)
     // It is as long as it is, and nobody packed it.
-    answer.headers.retain({ x => !(x.0 is "content-encoding" | "content-length" | "transfer-encoding") })
+    answer.headers.retain({ x => !(x.0 is "content-encoding" | "transfer-encoding") })
+    for x in mut answer.headers { if x.0 == "content-length" { x.1 = "${bytes.len()}" } }
     answer.keeps = false
-    Reply.memory(move answer, bytes.clone(), space)
+    Reply { is_made, ..Reply.memory(move answer, bytes.clone(), space) }
 }
 
 priv fn protocol_of(c: Conn) -> str { if c.line is .Stream(_, _) { "h2" } else { "http/1.1" } }
@@ -266,14 +300,15 @@ priv fn protocol_of(c: Conn) -> str { if c.line is .Stream(_, _) { "h2" } else {
 priv fn stopped() -> Error { .Failed("Whoever watches stopped this request") }
 
 /// An answer without a server, for others to fill in. A page of this computer may reach its servers then, too.
-fn made_up(to: url.Url) -> Reply { Reply.memory(Answer { status: 200, reason: "OK", headers: [], keeps: false }, [], if is_here(to.host ?? "") { .Local } else { .Public }) }
+fn made_up(to: url.Url) -> Reply { Reply { is_made: true, ..Reply.memory(Answer { status: 200, reason: "OK", headers: [], keeps: false }, [], if is_here(to.host ?? "") { .Local } else { .Public }) } }
 
 /// The answer begins, and somebody may want it another way.
 fn Net.show_answer(n: Net, mut h: Hand, q: Quest, move r: Reply) -> Reply from {} needs { Outside } fails { Error } {
     if h.wish.is_none() { return r }
     let protocol = if r.protocol != "" { r.protocol.clone() } else if is_network(q.to) { "http/1.1" } else { q.to.scheme.clone() }
-    let told = Told { from_cache: r.from_cache, ..Told.of(q, r.answer, protocol) }
-    let word = try n.show(mut h, q, HOLD_ANSWERED, .Answered(told.clone()))
+    // As in Firefox, only what came without a request counts: exp/tools/js-pw/js-ppwire.mjs cached.
+    let told = Told { from_cache: r.from_cache && !r.is_renewed, is_made: r.is_made, ..Told.of(q, r.answer, protocol) }
+    let word = try n.show(mut h, q, if r.is_made { 0 } else { HOLD_ANSWERED }, .Answered(told.clone()))
     if word is .Err(_) | .Ok(.Fail) {
         n.put_away(move r)
         fail if word is .Err(why) { why.clone() } else { stopped() }

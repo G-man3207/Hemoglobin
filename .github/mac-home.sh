@@ -35,6 +35,7 @@ go http://127.0.0.1:8765/cookie.html; title 'the same page in private'; for menu
 hands key 50 cmd wait 600; title 'the other window'; hands key 50 cmd wait 600; title 'and back'
 hands key 45 cmd wait 2500; count 'after Command+N in a private window'; shot three; hands key 13 cmd wait 1200
 open -b io.hemoglobin.hemo http://127.0.0.1:8765/second.html; sleep 2; count 'after a link from elsewhere'
+open -a TextEdit; sleep 2; open -g -b io.hemoglobin.hemo http://127.0.0.1:8765/second.html; sleep 2; echo "after a link that wants to stay in the background $(events 'get name of first process whose frontmost is true') is in front"; pkill -x TextEdit; events "set frontmost of $US to true"; sleep 1
 hands key 45 cmd shift wait 3500; count 'with one more private window'; pkill -9 -n -f -- --guest; sleep 1; count 'after that crashed'
 out/Hemoglobin.app/Contents/MacOS/hemo --private http://127.0.0.1:8765/cookie.html; sleep 3; count 'after hemo --private'; title 'a third browser'; ps -axo pid,ppid,etime,command | grep '[g]uest'
 costs; hands key 12 cmd wait 3000; echo "so many are left after Command+Q: $(pgrep hemo | wc -l)"; ps -axo pid,ppid,command | grep '[h]emo'

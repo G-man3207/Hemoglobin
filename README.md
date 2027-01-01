@@ -248,7 +248,7 @@ Right-click a button and choose "Hide the button". "Open Notes", for example, is
 
 - Extensions of other browsers.
 - WebGL on the graphics card of a Mac or a Windows computer: the page process draws it on the CPU.
-- Films and WebGL on the graphics card of a Linux computer, unless you turn that on in the settings: it is new there.
+- Films and WebGL on the graphics card by default on Linux. To try it, turn on "Use the graphics card for films and 3D" in Settings. The switch appears only when your screen is on a card of NVIDIA, AMD or Intel.
 - Films with copy protection.
 - Websites that open a folder of yours or write into your files (`showDirectoryPicker`, `showSaveFilePicker`). A page could do too much with that, so Firefox and Safari leave it out, too. You can choose files and folders for a page to read, and what it makes is a download.
 - In calls: the sound of what you show, AV1, and pictures of you in anything but VP8 and H.264.

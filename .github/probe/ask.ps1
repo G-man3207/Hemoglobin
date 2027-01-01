@@ -1,15 +1,16 @@
-# HOW EVENLY A PAGE GOES BY, AS THE COMPOSITOR OF WINDOWS SHOWS IT (Desktop Duplication, so any way to the screen counts, a chain of pictures as well): old/, next/ and Edge, on screens that pretend. ONLY='x 1920x1080@60,1920x1080@144'. notch: single turns of the wheel; wheel: one each 60 ms; pad: a small step each 8 ms; self: the page moves itself by 7 pixels with each picture.
-$s = Get-Content .github\probe\roll.ps1 -Raw; Invoke-Expression $s.Substring(0, $s.IndexOf('foreach ($size in $sizes) {'))
-$vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
-cmd /c "`"$vs\VC\Auxiliary\Build\$(if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'vcvarsarm64' } else { 'vcvars64' }).bat`" >nul && cl /nologo /O2 .\.github\probe\glide.c /Feglide.exe" | Select-String 'error|warning'; python .github\probe\ruler.py .github\probe\ruler.png
-$log = "$PWD\out\glide.txt"; '' | Set-Content $log; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2; (Get-Process -Id $PID).PriorityClass = 'High'
-foreach ($size in $sizes) {
-  $part, $rate = $size -split '@'; $wide, $high = $part -split 'x' | ForEach-Object { [int]$_ }; if ($rate -and -not $has_one) { $has_one = $true; pretended }; "=== $size`: $(suit $wide $high $rate), now $([Roll]::Devices())"; Start-Sleep 3
-  foreach ($x in 'one', 'two', 'Edge', 'two', 'one') { $page = 'http://127.0.0.1:8765/glide.html'
-    if ($x -eq 'Edge') { Start-Process 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' "--user-data-dir=$env:TEMP\glide-edge", '--no-first-run', '--no-default-browser-check', '--start-maximized', $page; Start-Sleep 9; $w = [Roll]::Find('Chrome_WidgetWin_1') }
-    else { if (-not (Test-Path ".\$x\hemo.exe")) { continue }; $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\glide-$(Get-Random)"; mkdir $env:LOCALAPPDATA | Out-Null; Start-Process ".\$x\hemo.exe" $page; $env:LOCALAPPDATA = $was; Start-Sleep 6; [Hands]::Restore(); $w = [Roll]::Find('Hemoglobin') }
-    $null = [Roll]::ShowWindow($w, 3); Start-Sleep 2; [Hands]::Do(@('click', 700, 640)); Start-Sleep 1; [Hands]::Shot("$PWD\out\$x-$($size -replace '\W', '-').png"); $script:round++
-    foreach ($how in 'notch', 'wheel', 'pad', 'self') { "$x, $(& .\glide.exe $how 60 600 $(1000.0 / [double]$rate) "out\$x-$rate-$how-$script:round.txt")" }
-    Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 }
-}
-Stop-Process $server -Force; exit 0
+# Our window in a session of Remote Desktop, as companies, Hyper-V and the Windows Sandbox have it: a second user signs in to this machine over RDP, and run.ps1 has ours and Edge there.
+mkdir out, C:\remote\out -Force | Out-Null
+Add-Type -AssemblyName System.Drawing, System.Windows.Forms; Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms; [Hands]::Sharp()
+$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C C:\remote hemo.exe; Copy-Item .github\probe\* C:\remote -Recurse -Force; icacls C:\remote /grant 'Everyone:(OI)(CI)F' /T /Q | Out-Null
+$log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding utf8; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden
+$pass = 'Rdp!' + [guid]::NewGuid().ToString().Substring(0, 8); net user rdpuser $pass /add | Out-Null; net localgroup 'Remote Desktop Users' rdpuser /add | Out-Null
+$ts = 'HKLM:\System\CurrentControlSet\Control\Terminal Server'; Set-ItemProperty $ts fDenyTSConnections 0; Set-ItemProperty "$ts\WinStations\RDP-Tcp" UserAuthentication 0; Enable-NetFirewallRule -DisplayGroup 'Remote Desktop' -ErrorAction SilentlyContinue; Start-Service TermService -ErrorAction SilentlyContinue
+New-Item HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE -Force | Out-Null; Set-ItemProperty HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE DisablePrivacyExperience 1 -Type DWord
+Set-ItemProperty HKLM:\Software\Microsoft\Windows\CurrentVersion\Run Remote 'powershell -ExecutionPolicy Bypass -WindowStyle Minimized -File C:\remote\run.ps1'
+New-Item 'HKCU:\Software\Microsoft\Terminal Server Client' -Force | Out-Null; Set-ItemProperty 'HKCU:\Software\Microsoft\Terminal Server Client' AuthenticationLevelOverride 0 -Type DWord; cmdkey /generic:TERMSRV/127.0.0.2 /user:rdpuser "/pass:$pass" | Out-Null
+try { Set-DisplayResolution -Width 1600 -Height 1200 -Force } catch { "resolution: $_" }; Start-Sleep 2
+$from = Get-Date; Start-Process mstsc '/v:127.0.0.2 /w:1280 /h:800'
+foreach ($i in 1..60) { Start-Sleep 5; if ($i -in 1, 2, 3, 5, 8, 11, 14, 20, 28) { [Hands]::Shot("$PWD\out\console-$i.png") }; if (Test-Path C:\remote\out\done.txt) { break } }
+"it took $([int]((Get-Date) - $from).TotalSeconds) s; $(query session 2>&1 | Out-String)"
+Copy-Item C:\remote\out\* out -Force; if (Test-Path out\run.txt) { Get-Content out\run.txt | Where-Object { $_ -notmatch '^(\*|Windows PowerShell transcript|Start time|Username|RunAs|Configuration|Machine|Host App|Process ID|PS|Edition|Build|CLR|WSMan|Serial|End time)' } }; Get-Content out\errors.txt -ErrorAction SilentlyContinue; Get-Content $log | Where-Object { $_ -match '^### ' }
+logoff (((query session rdpuser 2>$null) -match 'rdpuser' -split '\s+')[3]) 2>$null; Stop-Process $server -Force; exit 0

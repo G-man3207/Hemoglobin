@@ -1,75 +1,100 @@
-# Windows 11 on ARM (ON=windows-11-arm), whose emulator runs our program for Intel: do pages open, how quick is it beside Edge, which is made for that processor, what do films cost, what does it take. For each candidate. ONLY=released: does the website's line install what people get. ONLY=aarch64: the program for ARM itself, of a run of win-arm-pack.sh.
-$env:ONLY = 'aarch64'
-mkdir out, .github\probe\films -Force | Out-Null; $ProgressPreference = 'SilentlyContinue'
-Add-Type -AssemblyName System.Drawing, System.Windows.Forms
-Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
-Add-Type @"
-using System; using System.Runtime.InteropServices; using System.Text;
-public static class W {
-  delegate bool Each(IntPtr w, IntPtr m); [DllImport("user32")] static extern bool EnumWindows(Each f, IntPtr m); [DllImport("user32")] static extern bool IsWindowVisible(IntPtr w); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr w, StringBuilder t, int n);
-  [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr w, StringBuilder t, int n); [DllImport("user32")] public static extern bool SetForegroundWindow(IntPtr w); [DllImport("user32")] public static extern bool MoveWindow(IntPtr w, int x, int y, int a, int b, bool r);
-  [DllImport("kernel32")] static extern bool GetSystemTimes(out long idle, out long kernel, out long user);
-  /// Milliseconds in which any of the processors had something to do, for whomever.
-  public static double Busy() { long i, k, u; GetSystemTimes(out i, out k, out u); return (k + u - i) / 10000.0; }
-  [DllImport("kernel32")] static extern IntPtr OpenProcess(uint access, bool inherits, int id); [DllImport("kernel32")] static extern bool CloseHandle(IntPtr h); [DllImport("kernel32")] static extern bool QueryProcessCycleTime(IntPtr p, out ulong c); [DllImport("kernel32")] static extern bool QueryThreadCycleTime(IntPtr t, out ulong c); [DllImport("kernel32")] static extern IntPtr GetCurrentThread();
-  /// Milliseconds of the processor that a process took, by its cycles. Its times are no good: Windows looks with each tick of its clock who is at work, and never sees whoever begins right after one and is done before the next.
-  static double each; public static double Took(int id) {
-    if (each == 0) { ulong a, b; var w = System.Diagnostics.Stopwatch.StartNew(); System.Threading.Thread.CurrentThread.Priority = System.Threading.ThreadPriority.Highest; QueryThreadCycleTime(GetCurrentThread(), out a); w.Restart(); while (w.ElapsedMilliseconds < 300) { } QueryThreadCycleTime(GetCurrentThread(), out b); each = (b - a) / w.Elapsed.TotalMilliseconds; System.Threading.Thread.CurrentThread.Priority = System.Threading.ThreadPriority.Normal; }
-    var h = OpenProcess(0x1000, false, id); if (h == IntPtr.Zero) return 0; ulong c; var ok = QueryProcessCycleTime(h, out c); CloseHandle(h); return ok ? c / each : 0; }
-  public static double PerMs() { Took(0); return each; }
-  public static IntPtr Find(string kind) { IntPtr found = IntPtr.Zero; EnumWindows((w, m) => { var t = new StringBuilder(100); GetClassNameW(w, t, 100); if (IsWindowVisible(w) && t.ToString() == kind) { var n = new StringBuilder(300); GetWindowTextW(w, n, 300); if (n.Length > 0) { found = w; return false; } } return true; }, IntPtr.Zero); return found; }
+# The proxies of Windows: what it says for each way in which somebody sets them, what Chrome, Edge and the build in next/ make of the exceptions, and whether that one
+# gets out at all where a firewall lets nobody out but by the proxy, as in a company.
+mkdir out -Force | Out-Null
+Add-Type -Path .github\probe\way.cs
+$K = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
+function kept { $r = Get-ItemProperty $K; "    registry: ProxyEnable=$($r.ProxyEnable) ProxyServer='$($r.ProxyServer)' ProxyOverride='$($r.ProxyOverride)' AutoConfigURL='$($r.AutoConfigURL)'" }
+function none { foreach ($n in 'ProxyServer', 'ProxyOverride', 'AutoConfigURL') { Remove-ItemProperty $K $n -ErrorAction SilentlyContinue }; Set-ItemProperty $K ProxyEnable 0; $null = [Way]::Set(9, '', '', '') }
+"--- as it is"; [Way]::Says(); [Way]::Says(); [Way]::Says(); kept
+"--- only written into the registry, as scripts of companies do"
+Set-ItemProperty $K ProxyServer '127.0.0.1:3128'; Set-ItemProperty $K ProxyOverride '*.corp.test;<local>'; Set-ItemProperty $K ProxyEnable 1 -Type DWord; [Way]::Says(); [Way]::Says()
+Set-ItemProperty $K ProxyEnable 0; "off: $([Way]::Says())"
+Set-ItemProperty $K AutoConfigURL 'http://127.0.0.1:8767/proxy.pac'; "a script: $([Way]::Says())"
+none; "none: $([Way]::Says())"
+"--- as the settings of Windows do it"
+foreach ($x in @(3, '127.0.0.1:3128', '*.corp.test;10.*;<local>', ''), @(3, 'http=127.0.0.1:3128;https=127.0.0.1:3129;socks=127.0.0.1:1080', 'a.test b.test', ''), @(5, '', '', 'http://127.0.0.1:8767/proxy.pac'), @(15, 'http://127.0.0.1:3128', '', 'http://127.0.0.1:8767/proxy.pac'), @(1, '127.0.0.1:3128', '', 'http://127.0.0.1:8767/proxy.pac'), @(9, '', '', '')) { "$([Way]::Set($x[0], $x[1], $x[2], $x[3])) $($x -join ' | ')"; "    $([Way]::Says())"; kept }
+"--- the same for all users of the computer, by a policy"
+$P = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\CurrentVersion\Internet Settings'; $M = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings'
+New-Item $P -Force | Out-Null; Set-ItemProperty $P ProxySettingsPerUser 0 -Type DWord; Set-ItemProperty $M ProxyEnable 1 -Type DWord; Set-ItemProperty $M ProxyServer 'machine.test:80'; [Way]::Says()
+Remove-ItemProperty $P ProxySettingsPerUser; Remove-ItemProperty $M ProxyEnable; Remove-ItemProperty $M ProxyServer; [Way]::Says()
+$log = "$PWD\out\proxy.txt"; '' | Set-Content $log -Encoding ascii
+$proxy = Start-Process python "`"$PWD\.github\probe\proxy.py`" `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2
+"--- a script that picks one, run by Windows"
+foreach ($u in 'http://a.test/', 'https://a.test/', 'http://two.test/', 'http://x.direct.test/', 'http://a.test/again') { [Way]::For($u, 'http://127.0.0.1:8767/proxy.pac') }
+"looked for in the network: $([Way]::For('http://a.test/', $null))"; "once more: $([Way]::For('http://a.test/', $null))"
+"asked for: $((Get-Content $log | Where-Object { $_ }) -join '; ')"
+mkdir site -Force | Out-Null
+$all = 'http://corp.test/', 'http://a.corp.test/', 'http://notcorp.test/', 'http://star.test/', 'http://x.star.test/', 'http://dot.test/', 'http://x.dot.test/', 'http://10.1.2.3/', 'http://10.1.2.3:81/', 'http://11.1.2.3/', 'http://192.168.7.9/', 'http://172.16.0.5/', 'http://172.17.0.5/', 'http://printer/', 'http://port.test/', 'http://port.test:8080/', 'http://xmidx.test/', 'http://scheme.test/', 'https://scheme.test/', 'http://upper.test/', 'http://space.test/', 'http://169.254.7.7/', 'http://127.0.0.1:9/', 'http://localhost:9/', 'http://x.localhost:9/', 'http://[fd00::1]/', 'https://plain.test/', 'http://plain.test/'
+$near = 'corp.test;*.star.test;.dot.test;10.*;192.168.*;172.16.0.0/12;port.test:8080;*mid*;https://scheme.test;UPPER.test;<local> space.test'
+$images = ($all | ForEach-Object { '<img src="' + $_ + '">' }) -join ''; "<!doctype html><title>all</title>$images" | Set-Content site\all.html -Encoding ascii
+$server = Start-Process python '-m http.server 8765 --bind 127.0.0.1 --directory site' -PassThru -WindowStyle Hidden; Start-Sleep 1
+function who_asks($name, $servers) {
+    $set = [Way]::Set(3, $servers, $near, ''); $says = [Way]::Says(); "$name`: $set, $says"; if ($set -ne 'set' -or $says -notmatch [regex]::Escape($servers)) { '    NOT TRIED: Windows did not take it'; return }
+    foreach ($b in @('Chrome', 'C:\Program Files\Google\Chrome\Application\chrome.exe'), @('Edge', 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe')) {
+        $from = @(Get-Content $log).Count; $dir = "$env:TEMP\$($b[0])-$(Get-Random)"
+        $p = Start-Process $b[1] '--headless=new', "--user-data-dir=$dir", '--no-first-run', '--disable-component-update', '--enable-logging=stderr', '--dump-dom', '--timeout=9000', 'http://127.0.0.1:8765/all.html' -PassThru -RedirectStandardOutput "out\$($b[0]).html" -RedirectStandardError "out\$($b[0]).txt"
+        if (-not $p.WaitForExit(20000)) { '    (it had to be ended)' }; Get-Process chrome, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1
+        $got = @(Get-Content $log) | Select-Object -Skip $from | Where-Object { $_ -match 'test|1\d+\.\d+\.\d+\.\d+|printer|localhost|fd00' }
+        "$name, $($b[0]) $((Get-Item $b[1]).VersionInfo.ProductVersion), a page of $((Get-Item "out\$($b[0]).html").Length) bytes:"; "    by a proxy: $(($got | Sort-Object -Unique) -join '; ')"
+    }
 }
-public static class Glass {
-  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] public struct Mode {
-    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string name; public short version, driver, size, extra; public int fields, x, y, turned, fixedOut; public short color, duplex, yres, tt, collate;
-    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string form; public short logPixels; public int bits, width, height, flags, rate, a, b, c, d, e, f, g, h; }
-  [DllImport("user32", CharSet = CharSet.Unicode)] static extern bool EnumDisplaySettingsW(string device, int which, ref Mode m);
-  [DllImport("user32", CharSet = CharSet.Unicode)] static extern int ChangeDisplaySettingsW(ref Mode m, int how);
-  public static int Set(int w, int h) { var m = new Mode { size = (short)Marshal.SizeOf(typeof(Mode)) }; for (int i = 0; EnumDisplaySettingsW(null, i, ref m); i++) if (m.width == w && m.height == h) return ChangeDisplaySettingsW(ref m, 0); return -9; }
+"--- which exceptions the settings of Windows take, each alone"
+foreach ($x in 'corp.test', '*.star.test', '.dot.test', '10.*', '192.168.*', '172.16.0.0/12', 'port.test:8080', '*mid*', 'https://scheme.test', 'UPPER.test', '<local>', '<-loopback>', 'space.test tab.test', '*') { $set = [Way]::Set(3, '127.0.0.1:3128', $x, ''); "    '$x': $set, $([Way]::Says())"; none }
+"  and what stands in the registry without being asked"
+Set-ItemProperty $K ProxyServer '127.0.0.1:3128'; Set-ItemProperty $K ProxyOverride $near; Set-ItemProperty $K ProxyEnable 1 -Type DWord; "    $([Way]::Says())"; none
+$near = 'corp.test;*.star.test;10.*;192.168.*;port.test:8080;*mid*;UPPER.test;<local> space.test'
+$ours = "$PWD\hemo.exe"; $zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1
+if ($zip) { & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; "ours: $(& $ours --version)" }
+function log_from { $script:from = @(Get-Content $log).Count }
+function log_since { (@(Get-Content $log) | Select-Object -Skip $from | Sort-Object -Unique) -join '; ' }
+function who_asks($name, $servers, $near, [switch]$written) {
+    if ($written) { none; Set-ItemProperty $K ProxyServer $servers; Set-ItemProperty $K ProxyOverride $near; Set-ItemProperty $K ProxyEnable 1 -Type DWord; $set = 'written' } else { $set = [Way]::Set(3, $servers, $near, '') }
+    $says = [Way]::Says(); "$name`: $set, $says"; if ($says -notmatch [regex]::Escape($servers)) { '    NOT TRIED: Windows did not take it'; return }
+    foreach ($b in @('Chrome', 'C:\Program Files\Google\Chrome\Application\chrome.exe'), @('Edge', 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'), @('ours', $ours)) {
+        if (-not (Test-Path $b[1])) { continue }; log_from; $dir = "$env:TEMP\$($b[0])-$(Get-Random)"
+        if ($b[0] -eq 'ours') { & $ours --session who open http://127.0.0.1:8765/all.html | Out-Null; Start-Sleep 6; & $ours --session who quit | Out-Null }
+        else {
+            $p = Start-Process $b[1] '--headless=new', "--user-data-dir=$dir", '--no-first-run', '--disable-component-update', '--dump-dom', '--timeout=9000', 'http://127.0.0.1:8765/all.html' -PassThru -RedirectStandardOutput "out\$($b[0]).html" -RedirectStandardError "out\$($b[0]).txt"
+            if (-not $p.WaitForExit(20000)) { '    (it had to be ended)' }; Get-Process chrome, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1
+        }
+        $got = (log_since) -split '; ' | Where-Object { $_ -match 'test|1\d+\.\d+\.\d+\.\d+|printer|localhost|fd00|SOCKS' -and $_ -notmatch 'google|gvt1|SOCKS4 040101bb' } | ForEach-Object { $_ -replace '^(\d+) (GET|CONNECT|SOCKS5) (http://)?([^/ ]*)/?.*', '$4>$1' }
+        "    $($b[0].PadRight(6)) by a proxy: $(($got | Sort-Object -Unique) -join ' ')"
+    }
 }
-"@
-# Windows 11 asks its first user about privacy there, over all windows.
-Get-Process WWAHost, CloudExperienceHost*, UserOOBEBroker -ErrorAction SilentlyContinue | Stop-Process -Force
-[Hands]::Sharp(); $n = 0
-function shot($name) { $script:n++; [Hands]::Shot("$PWD\out\$('{0:00}' -f $script:n)-$name.png") }
-function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }
-function title { (Get-Process hemo, Hemoglobin -ErrorAction SilentlyContinue | Where-Object MainWindowTitle | Select-Object -First 1).MainWindowTitle }
-function front { [W]::SetForegroundWindow([W]::Find('Hemoglobin')) | Out-Null; Start-Sleep -Milliseconds 300 }
-function mid($all) { $s = @($all | Sort-Object); $s[[int][Math]::Floor($s.Count / 2)] }
-function stopped { Get-Process hemo, Hemoglobin, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; foreach ($i in 1..60) { if (-not (Get-Process hemo, Hemoglobin -ErrorAction SilentlyContinue)) { break }; Start-Sleep -Milliseconds 50 } }
-$os = Get-CimInstance Win32_OperatingSystem; $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
-"$($os.Caption) $($os.Version).$((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').UBR), $($os.OSArchitecture), $($cpu.Name) x $env:NUMBER_OF_PROCESSORS, this shell $env:PROCESSOR_ARCHITECTURE, $([int]($os.TotalVisibleMemorySize / 1MB)) GB"
-if ($env:ONLY -eq 'released') { '--- the line of the website'; $t = Get-Date; try { irm https://raw.githubusercontent.com/G-man3207/Hemoglobin/main/install.ps1 | iex } catch { "it says: $_" }; "  after $([int]((Get-Date) - $t).TotalSeconds) s"; exit 0 }
-$log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding utf8; $seen = "$PWD\out\seen.txt"; '' | Set-Content $seen -Encoding ascii
-$server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; $films = Start-Process python ".github\probe\films.py `"$seen`"" -PassThru -WindowStyle Hidden; Start-Sleep 3
-$zip = Get-ChildItem next -Recurse -Filter "hemoglobin-windows-$(if ($env:ONLY -match 'aarch64') { 'aarch64' } else { 'x86_64' }).zip" | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; $hemo = "$PWD\hemo.exe"
-# As install.ps1 does it.
-$program = [IO.File]::ReadAllBytes($hemo); $program[[BitConverter]::ToInt32($program, 60) + 92] = 2; $exe = "$PWD\Hemoglobin.exe"; [IO.File]::WriteAllBytes($exe, $program)
-'--- without a window'; foreach ($i in 1..3) { $t = Get-Date; $said = & $hemo --version 2>&1; "  $said after $([int]((Get-Date) - $t).TotalMilliseconds) ms, status $LASTEXITCODE" }
-"  what install.ps1 asks: $(& $hemo --once open 'data:text/html,hello' | Select-String hello -Quiet)"
-foreach ($url in 'data:text/html,<h1>hello</h1>', 'https://example.com/', 'https://en.wikipedia.org/wiki/Stockholm', 'https://github.com/', 'https://www.bbc.com/news') { $t = Get-Date; $said = (& $hemo --once open $url 2>&1 | Out-String) -split "`n" | Select-Object -First 3; "  $url after $([int]((Get-Date) - $t).TotalMilliseconds) ms: $((($said -join ' | ') -replace '\s+', ' ') | ForEach-Object { $_.Substring(0, [Math]::Min(160, $_.Length)) })" }
-'--- a window'
-foreach ($i in 1..3) { $t = Get-Date; Start-Process $exe 'https://en.wikipedia.org/wiki/Stockholm'; foreach ($k in 1..1000) { if ([Hands]::Find('Hemoglobin')) { break }; Start-Sleep -Milliseconds 10 }; "  its window after $([int]((Get-Date) - $t).TotalMilliseconds) ms"
-  foreach ($k in 1..300) { if ((title) -match 'Wikipedia') { break }; Start-Sleep -Milliseconds 50 }; "  its title after $([int]((Get-Date) - $t).TotalMilliseconds) ms: $(title)"; Start-Sleep 4; shot "wikipedia-$i"; if ($i -lt 3) { stopped; Start-Sleep 1 } }
-front; hands move 400 400 wait 100; foreach ($k in 1..10) { hands wheel 0 -120 wait 200 }; shot scrolled
-"  $((Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^(hemo|Hemoglobin)\.exe' } | ForEach-Object { "$(if ($_.CommandLine -match '--(page|user32)') { $Matches[1] } else { 'browser' }) $([int]($_.PrivatePageCount / 1MB)) MB, $([int](($_.KernelModeTime + $_.UserModeTime) / 10000)) ms" }) -join '; ')"
-stopped; Start-Process $exe 'http://127.0.0.1:8765/speed.html?who=ours'; Start-Sleep 25; shot speed; stopped
-$edge = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"; "Edge $((Get-Item $edge).VersionInfo.ProductVersion)"; $no = '--no-first-run', '--no-default-browser-check'
-Start-Process $edge (@("--user-data-dir=$env:TEMP\arm-edge", 'http://127.0.0.1:8765/speed.html?who=edge') + $no); Start-Sleep 15; Get-Content $log | Where-Object { $_ -match '^###.*numbers' } | ForEach-Object { "  $_" }; stopped
-'--- starts, until a page has run a script'
-foreach ($who in 'ours', 'edge') { $all = foreach ($i in 1..8) { $c = (Get-Content $seen | Measure-Object).Count; $t = Get-Date; $url = "http://127.0.0.1:8767/start.html?$who"
-    if ($who -eq 'ours') { $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\arm-$(Get-Random)"; mkdir $env:LOCALAPPDATA | Out-Null; Start-Process $exe $url; $env:LOCALAPPDATA = $was } else { Start-Process $edge (@("--user-data-dir=$env:TEMP\arm-edge", $url) + $no) }
-    while ((Get-Content $seen | Measure-Object).Count -le $c -and ((Get-Date) - $t).TotalSeconds -lt 20) { Start-Sleep -Milliseconds 10 }; [int]((Get-Date) - $t).TotalMilliseconds; Start-Sleep -Milliseconds 300; stopped }; "  $who`: median $(mid $all) ms ($(($all | Sort-Object) -join ' '))" }
-'--- films, on the whole screen'; "the screen: $([Glass]::Set(1920, 1080))"; $name = 'Big_Buck_Bunny_1080_10s_5MB'; $from = 'https://test-videos.co.uk/vids/bigbuckbunny'; $dir = '.github\probe\films'
-foreach ($x in @('h264.mp4', "mp4/h264/1080/$name.mp4"), @('vp9.webm', "webm/vp9/1080/$name.webm"), @('av1.mp4', "mp4/av1/1080/$name.mp4")) { curl.exe -sfL -m 120 -o "$dir\$($x[0])" "$from/$($x[1])" }
-function costs { $all = @{}; foreach ($x in Get-CimInstance Win32_Process -Filter "Name='hemo.exe' OR Name='Hemoglobin.exe' OR Name='msedge.exe'") { $role = if ($x.Name -eq 'msedge.exe') { if ($x.CommandLine -match '--type=([a-z-]+)') { $Matches[1] } else { 'browser' } } elseif ($x.CommandLine -match '--(page|user32)') { $Matches[1] } else { 'browser' }; $all[$role] += [W]::Took($x.ProcessId) }; $all }
-foreach ($film in 'h264.mp4', 'vp9.webm', 'av1.mp4') { foreach ($who in 'ours', 'edge') { $url = "http://127.0.0.1:8767/cost.html?f=$film&rate=$(if ($film -eq 'h264.mp4') { 60 } else { 30 })&who=$who$film"
-  if ($who -eq 'ours') { Start-Process $exe $url } else { Start-Process $edge (@("--user-data-dir=$env:TEMP\arm-edge", $url) + $no) }; Start-Sleep 6; if ($who -eq 'ours') { front }; hands key f11 wait 5000
-  $a = costs; $t = Get-Date; Start-Sleep 10; $b = costs; $s = ((Get-Date) - $t).TotalSeconds; $each = $b.Keys | ForEach-Object { [pscustomobject]@{ role = $_; ms = [int](($b[$_] - $a[$_]) / $s) } } | Sort-Object ms -Descending
-  $l = @(Get-Content $seen | Where-Object { $_ -match " $who$film&" } | Select-Object -Last 9 | ForEach-Object { , ($_ -split '[ &]') }); $rate = if ($l.Count -gt 1) { "$([Math]::Round(([int]$l[-1][5] - [int]$l[0][5]) / ([double]$l[-1][0] - [double]$l[0][0]), 1)) a second went to the screen, $([int]$l[-1][6] - [int]$l[0][6]) left out" } else { "no word of it: $((Get-Content $seen | Select-Object -Last 1))" }
-  "  $film, $who`: $(($each | Measure-Object ms -Sum).Sum) ms a second ($(($each | ForEach-Object { "$($_.role) $($_.ms)" }) -join ', ')); $rate"; shot "film-$who-$film"; stopped; Start-Sleep 1 } }
-'--- Speedometer, 3 rounds'; $url = 'https://browserbench.org/Speedometer3.1/?iterationCount=3&startAutomatically'
-foreach ($i in 1..2) { $said = & $hemo --session "arm$i" --once open $url then wait 'script=benchmarkClient._hasResults' 400000 then eval 'document.getElementById(`"result-number`").textContent' 2>&1 | Select-Object -Last 3; "  ours: $("$said" -replace '\s+', ' ')" }
-Start-Process $edge (@('--user-data-dir=' + "$env:TEMP\arm-edge2", '--remote-debugging-port=9333', $url) + $no); Start-Sleep 5; "  edge: $(node .github\probe\ask.mjs 'globalThis.benchmarkClient?._hasResults ? document.getElementById(\"result-number\").textContent : null' 300) | $(node .github\probe\ask.mjs 'document.title + location.hash + document.querySelector(\"#info-label, h1\")?.textContent' 5)"; stopped
-$seenevents = Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Application Error' } -MaxEvents 5 -ErrorAction SilentlyContinue | Where-Object { $_.Message -match 'hemo' } | ForEach-Object { ($_.Message -split "`n" | Select-Object -First 5) -join ' | ' }; "--- what ended by itself: $(if ($seenevents) { $seenevents } else { 'nothing' })"
-Stop-Process $server, $films -Force; Remove-Item $dir -Recurse -Force; exit 0
+"--- which addresses browsers send to the proxy"; "asked: $($all -join ' ')"
+$usual = 'corp.test;*.star.test;10.*;192.168.*;port.test:8080;*mid*;UPPER.test;<local> space.test'
+who_asks 'one for all' '127.0.0.1:3128' $usual
+who_asks 'each its own' 'http=127.0.0.1:3128;https=127.0.0.1:3129' $usual
+who_asks 'only for http' 'http=127.0.0.1:3128' $usual
+who_asks 'socks' 'socks=127.0.0.1:1080' $usual
+who_asks 'exceptions that only the registry takes' '127.0.0.1:3128' '.dot.test;172.16.0.0/12;https://scheme.test;http://plain.test;[fd00::1]' -written
+who_asks 'none of the names' '127.0.0.1:3128' '' -written
+none
+if ($zip) {
+    "--- a company: nobody gets out but by the proxy"
+    $page = 'https://example.com/'
+    function ask($what, $url = $page) { log_from; $t = Get-Date; $said = (& $ours --session firm open $url 2>&1 | Out-String).Trim() -replace '\s+', ' '; "  $what`: $($said.Substring(0, [Math]::Min(520, $said.Length))) [$([int]((Get-Date) - $t).TotalMilliseconds) ms; proxy: $(log_since)]" }
+    ask 'before the firewall'
+    $rule = New-NetFirewallRule -DisplayName 'Nobody gets out' -Direction Outbound -Program $ours -Action Block -Profile Any; Start-Sleep 2
+    & $ours --session firm quit | Out-Null
+    ask 'no proxy is set'
+    Set-ItemProperty $K ProxyServer '127.0.0.1:3128'; Set-ItemProperty $K ProxyEnable 1 -Type DWord; Start-Sleep 4; ask 'now one is, and the browser goes on running'
+    ask 'http' 'http://neverssl.com/'
+    ask 'a server of its own on this computer' 'http://127.0.0.1:8765/'
+    $null = [Way]::Set(3, 'http=127.0.0.1:3128;https=127.0.0.1:3129', '', ''); Start-Sleep 4; ask 'https has another one' 'https://www.iana.org/'
+    $null = [Way]::Set(3, 'socks=127.0.0.1:1080', '', ''); Start-Sleep 4; ask 'SOCKS' 'https://www.gnu.org/'
+    $null = [Way]::Set(3, '127.0.0.1:3130', '', ''); Start-Sleep 4; ask 'one that wants to know who is signed in' 'https://www.kernel.org/'
+    $null = [Way]::Set(3, '127.0.0.1:9', '', ''); Start-Sleep 4; ask 'one that is gone' 'https://www.debian.org/'
+    none; Start-Sleep 4; ask 'none again' 'https://www.python.org/'
+    $null = [Way]::Set(5, '', '', 'http://127.0.0.1:8767/proxy.pac'); Start-Sleep 4; ask 'only a script'; ask 'only a script, and this computer' 'http://127.0.0.1:9/'
+    & $ours --session firm quit | Out-Null
+    $env:HTTPS_PROXY = 'http://127.0.0.1:3129'; $null = [Way]::Set(3, '127.0.0.1:3128', '', ''); ask 'the environment names another one'; & $ours --session firm quit | Out-Null; Remove-Item Env:HTTPS_PROXY
+    "--- the same in a window, whose four tabs all begin at once"
+    Add-Type -AssemblyName System.Drawing, System.Windows.Forms; Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms; [Hands]::Sharp()
+    log_from; $w = Start-Process $ours 'https://example.com/ https://example.org/ https://example.net/ https://www.iana.org/' -PassThru -NoNewWindow; Start-Sleep 9; "  title: $([Hands]::Title()), proxy: $(log_since)"; [Hands]::Shot("$PWD\out\by-proxy.png")
+    $null = [Way]::Set(5, '', '', 'http://proxy.corp.test/proxy.pac'); Start-Sleep 4; [Hands]::Do(@('key', 'ctrl+t', 'wait', '500', 'type', 'www.kernel.org', 'key', 'enter', 'wait', '4000')); "  title: $([Hands]::Title())"; [Hands]::Shot("$PWD\out\by-script.png")
+    $r = [Hands]::Place(); [Hands]::Do(@('click', ($r.Width - 23), 18, 'wait', 2000)); Stop-Process $w -Force -ErrorAction SilentlyContinue
+    Remove-NetFirewallRule -DisplayName 'Nobody gets out'
+}
+none; Stop-Process $proxy, $server -Force
+exit 0

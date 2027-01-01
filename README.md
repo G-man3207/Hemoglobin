@@ -259,9 +259,9 @@ Right-click a button and choose "Hide the button". "Open Notes", for example, is
 
 ## Build
 
-You need Git. On Linux you also need `curl` and Clang 16 or newer. On a Mac run `xcode-select --install` once. Windows needs LLVM and the C++ desktop workload of Visual Studio Build Tools with a Windows SDK.
+You need Git. On Linux you also need `curl` and Clang 16 or newer (18 or newer on ARM). On a Mac run `xcode-select --install` once and check that you have Apple Clang 17 or newer. Windows needs LLVM and the C++ desktop workload of Visual Studio Build Tools with a Windows SDK.
 
-[Install Blood](https://github.com/anomalyco/blood/blob/v0.0.26/README.md#get-started) and put `blood` on your `PATH`. On [Windows](https://github.com/anomalyco/blood/blob/v0.0.26/docs/windows-bootstrap.md#install-it) use PowerShell and `-Version 0.0.26`. On Linux and Mac `workspace.blood` picks that version. Clone this repository and run these lines in the folder with that file:
+[Install Blood](https://github.com/anomalyco/blood/blob/v0.0.30/README.md#get-started) and put `blood` on your `PATH`. On [Windows](https://github.com/anomalyco/blood/blob/v0.0.30/docs/windows-bootstrap.md#install-it) use PowerShell and `-Version 0.0.30`. On Linux and Mac `workspace.blood` picks that version. Clone this repository and run these lines in the folder with that file:
 
     blood pkg fetch
     blood build hemo.main --lto thin -o ./hemo
@@ -271,7 +271,7 @@ The last line prints `Hello` and exits. Run `./hemo` by itself for a window. On 
 
 `tools/pack.py` makes what others download. That also runs on older systems, and it is quicker: it brings its built-in scripts compiled, which each page of the build above does for itself, and it was built with a profile of what runs most. GitHub does that for tags matching `v*`, and `gh attestation verify FILE -R G-man3207/Hemoglobin` shows that a file comes from there. `AGENTS.md` has the map of the code and the rules for changing it.
 
-A release for Linux can be built again, to the byte, so you can check that ours came from this source. In a container (`docker run -it -e HOME=/home/runner ubuntu:24.04`) with Blood and Ubuntu's `curl git python3 clang-20 lld-20 libgcc-14-dev squashfs-tools`, these lines build version 0.10.0 and compare it with the list that we published:
+A release for Linux can be built again, to the byte, so you can check that ours came from this source. In a container (`docker run -it -e HOME=/home/runner ubuntu:24.04`) with Blood 0.0.26 and Ubuntu's `curl git python3 clang-20 lld-20 libgcc-14-dev squashfs-tools`, these lines build version 0.10.0 and compare it with the list that we published:
 
     git clone -b v0.10.0 https://github.com/G-man3207/Hemoglobin && cd Hemoglobin && blood pkg fetch
     PATH=/usr/lib/llvm-20/bin:$PATH tools/pack.py out && cd out

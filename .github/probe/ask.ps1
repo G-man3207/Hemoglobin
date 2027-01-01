@@ -1,39 +1,66 @@
-# TWO WINDOWS ON TWO SCREENS, AND THE NEXT DAY: one window on the first screen, the other on a second one of another scale, once as it is and once as large as that screen; quit, and start again: with "open my last tabs" on, by "Reopen the last tabs", and when the second screen is gone (the laptop was taken along) and is back: which window stands where, and which tabs does it have? Chrome does the same beside it.
-$s = (Get-Content .github\probe\screens.ps1 -Raw).Replace("`r", ''); Invoke-Expression $s.Substring(0, $s.IndexOf('$page = ')).Replace('.github\probe\serve.py', '.github\probe\serve2.py').Replace('Get-Content $log -Encoding utf8', 'Get-Content $log')
-$site = 'http://127.0.0.1:8765/n'; "now: $([S]::Screens())"
-function gone($p) { foreach ($i in 1..60) { if (-not (Get-Process $p -ErrorAction SilentlyContinue)) { break }; Start-Sleep -Milliseconds 200 }; Get-Process $p -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep 2 }
-$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; mkdir p | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C p; function windowed($folder) { $program = [IO.File]::ReadAllBytes("$folder\hemo.exe"); $at = [BitConverter]::ToInt32($program, 60) + 92; $program[$at] = 2; [IO.File]::WriteAllBytes("$folder\Hemoglobin.exe", $program) }; windowed "$PWD\p"; $env:LOCALAPPDATA = "$PWD\d"; $own = "$env:LOCALAPPDATA\Hemoglobin\Profiles\default"; mkdir $own -Force | Out-Null; [IO.File]::WriteAllText("$own\reopens", "on`n")
-# A window of its own screen each, and the whole program ends. The second one is 'small', as 'large' as its screen, or fills it ('full', F11).
-function begin($who, $how) { [S]::Kind = if ($who -eq 'ours') { 'Hemoglobin' } else { 'Chrome_WidgetWin_1' }; Start-Process $exe (@($more) + "$site/17"); Start-Sleep 7; [S]::Move(40, 20, 940, 640); hands key ctrl+n wait 2500 key ctrl+l wait 300 text "$site/43" key enter wait 2000; hands key win+shift+right wait 1500; if ($how -ne 'small') { state 'first as it is' }; if ($how -eq 'large') { hands key win+up wait 1500 }; if ($how -eq 'full') { hands key f11 wait 2000 }; state "two windows, each on its screen, Track $how"; shot "$who-$how-before"; Start-Sleep 2 }
-function quit($who) { if ($who -eq 'ours') { hands key ctrl+shift+q wait 500; gone 'Hemoglobin' } else { hands key alt+f wait 900 key x wait 800; gone 'chrome' } }
-function track { foreach ($k in 1, 2) { if ([Hands]::Front() -match 'Track') { return }; hands key alt+tab wait 900 } }
-Add-Type 'using System; using System.Runtime.InteropServices; public static class Breaks { [DllImport("kernel32")] static extern IntPtr OpenProcess(uint what, bool inherits, int id); [DllImport("kernel32")] static extern bool TerminateProcess(IntPtr p, uint code); public static bool It(int id) { return TerminateProcess(OpenProcess(1, false, id), 0xC0000005); } }'
-# ONLY: some of these, or update, or ends: Windows ends the session, and starts us again with what we left it for that ("restart my apps").
-$hows = @(if ($env:ONLY) { $env:ONLY -split ' ' | Where-Object { $_ -notin 'update', 'ends' } } else { 'small', 'large', 'full' })
-if (-not $env:ONLY -or $env:ONLY -match 'ends') { Add-Type @'
-using System; using System.Collections.Generic; using System.Runtime.InteropServices; using System.Text;
-public static class Ends {
-  delegate bool Each(IntPtr w, IntPtr x);
-  [DllImport("user32")] static extern bool EnumWindows(Each f, IntPtr x);
-  [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr w, StringBuilder s, int n);
-  [DllImport("user32")] static extern int GetWindowThreadProcessId(IntPtr w, out int id);
-  [DllImport("user32")] static extern IntPtr SendMessageTimeoutW(IntPtr w, uint m, IntPtr a, IntPtr b, uint how, uint ms, out IntPtr answer);
-  [DllImport("kernel32")] static extern IntPtr OpenProcess(uint what, bool inherits, int id);
-  [DllImport("kernel32", CharSet = CharSet.Unicode)] static extern int GetApplicationRestartSettings(IntPtr p, StringBuilder s, ref int n, out int flags);
-  static List<IntPtr> All() { var all = new List<IntPtr>(); EnumWindows((w, x) => { var s = new StringBuilder(64); GetClassNameW(w, s, 64); if (s.ToString() == "Hemoglobin") all.Add(w); return true; }, IntPtr.Zero); return all; }
-  public static string Words() { foreach (var w in All()) { int id, n = 1024, flags; GetWindowThreadProcessId(w, out id); var s = new StringBuilder(1024); if (GetApplicationRestartSettings(OpenProcess(0x410, false, id), s, ref n, out flags) == 0) return s.ToString(); } return ""; }
-  public static string Session() { var o = new StringBuilder(); var all = All(); foreach (var w in all) { IntPtr a; SendMessageTimeoutW(w, 0x11, IntPtr.Zero, new IntPtr(unchecked((int)0x80000000)), 0, 5000, out a); o.Append(a + " "); } foreach (var w in all) { IntPtr a; SendMessageTimeoutW(w, 0x16, new IntPtr(1), new IntPtr(unchecked((int)0x80000000)), 0, 5000, out a); } return o.ToString(); } }
-'@
-  foreach ($how in 'small', 'large', 'full') { "=== Windows ends the session, Track $how and in front"; $exe = "$PWD\p\Hemoglobin.exe"; $more = @(); Remove-Item "$own\tabs", "$own\window" -ErrorAction SilentlyContinue; [IO.File]::WriteAllText("$own\reopens", "off`n"); begin 'ours' $how; Start-Sleep 3
-    $words = [Ends]::Words(); "  Windows would start us with: $words; the answers: $([Ends]::Session())"; gone 'Hemoglobin'; "  kept: window $((Get-Content "$own\window" -ErrorAction SilentlyContinue) -join ' ')"; if ($words) { Start-Process $exe $words } else { Start-Process $exe }; Start-Sleep 8; state "after signing in again, Track $how"; shot "ours-$how-signed-in"; quit 'ours' }; [IO.File]::WriteAllText("$own\reopens", "on`n") }
-foreach ($how in $hows) { foreach ($who in 'ours', 'chrome') { "=== $who, $how"; $exe = if ($who -eq 'ours') { "$PWD\p\Hemoglobin.exe" } else { 'C:\Program Files\Google\Chrome\Application\chrome.exe' }; $more = if ($who -eq 'ours') { @() } else { @("--user-data-dir=$env:TEMP\two$how", '--no-first-run', '--no-default-browser-check') }
-  if ($who -eq 'ours') { Remove-Item "$own\tabs", "$own\window" -ErrorAction SilentlyContinue; [IO.File]::WriteAllText("$own\reopens", "on`n") }; begin $who $how; quit $who
-  if ($who -eq 'ours') { Start-Process $exe } else { Start-Process $exe (@($more) + '--restore-last-session') }; Start-Sleep 7; state 'the next day, by itself'; shot "$who-$how-after"
-  if ($how -ne 'small') { track; if ($how -eq 'large') { hands key win+down wait 1500 } else { hands key f11 wait 2000 }; state 'Track made smaller again'; shot "$who-$how-smaller"; if ($how -eq 'large') { hands key win+up wait 1500 } else { hands key f11 wait 2000 }; state "and $how again" }
-  if ($who -eq 'ours') { Start-Sleep 24; $b = Get-CimInstance Win32_Process -Filter "Name='Hemoglobin.exe'" | Where-Object { $_.CommandLine -notmatch '--(page|user32)' } | Select-Object -First 1; "  the browser breaks: $([Breaks]::It($b.ProcessId))"; Start-Sleep 9; state 'it began anew by itself'; shot "ours-$how-anew" }; quit $who
-  if ($who -eq 'ours') { [IO.File]::WriteAllText("$own\reopens", "off`n"); Start-Process $exe; Start-Sleep 6; state 'the day after, before the click'; hands key down wait 400 key enter wait 3500; state 'by "Reopen the last tabs"'; shot "ours-$how-by-hand"; quit $who; [IO.File]::WriteAllText("$own\reopens", "on`n"); Start-Process $exe; Start-Sleep 7; state 'and by itself once more'; quit $who } } }
-# The last one has Track on the second screen, in $how.
-if ($hows) { '=== the second screen is gone'; driver enableidd 0; Start-Sleep 4; "now: $([S]::Screens())"; [S]::Kind = 'Hemoglobin'; $exe = "$PWD\p\Hemoglobin.exe"; Start-Process $exe; Start-Sleep 7; state 'ours without it'; shot 'ours-without'; quit 'ours'
-'=== and it is back'; driver enableidd 1; Start-Sleep 6; "now: $([S]::Screens())"; Start-Process $exe; Start-Sleep 7; state 'ours with it'; shot 'ours-with'; quit 'ours' }
-if (Test-Path .github\probe\sums) { '=== an update, small'; . .github\probe\update.ps1 }
-Stop-Process $server -Force -ErrorAction SilentlyContinue; exit 0
+# Two builds of ours in turns on the same computer, the one in old/ and that in next/: starts, Speedometer without a window, and what films cost on the whole screen of 1920x1080, in milliseconds of the processor by cycles. ONLY=films, starts, pictures or speed: that alone.
+mkdir out, .github\probe\films, one, two -Force | Out-Null
+$kind = 'x86_64'; if ($env:ONLY -match 'aarch64') { $kind = 'aarch64'; $env:ONLY = ($env:ONLY -replace 'aarch64', '').Trim(); Get-Process WWAHost, CloudExperienceHost*, UserOOBEBroker -ErrorAction SilentlyContinue | Stop-Process -Force } # ONLY='starts aarch64' with ON=windows-11-arm: the programs for ARM itself.
+Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
+Add-Type @"
+using System; using System.Runtime.InteropServices; using System.Text;
+public static class W {
+  delegate bool Each(IntPtr w, IntPtr m); [DllImport("user32")] static extern bool EnumWindows(Each f, IntPtr m); [DllImport("user32")] static extern bool IsWindowVisible(IntPtr w); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr w, StringBuilder t, int n);
+  [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr w, StringBuilder t, int n); [DllImport("user32")] public static extern bool SetForegroundWindow(IntPtr w); [DllImport("user32")] public static extern bool MoveWindow(IntPtr w, int x, int y, int a, int b, bool r);
+  [DllImport("kernel32")] static extern bool GetSystemTimes(out long idle, out long kernel, out long user);
+  /// Milliseconds in which any of the processors had something to do, for whomever.
+  public static double Busy() { long i, k, u; GetSystemTimes(out i, out k, out u); return (k + u - i) / 10000.0; }
+  [DllImport("kernel32")] static extern IntPtr OpenProcess(uint access, bool inherits, int id); [DllImport("kernel32")] static extern bool CloseHandle(IntPtr h); [DllImport("kernel32")] static extern bool QueryProcessCycleTime(IntPtr p, out ulong c); [DllImport("kernel32")] static extern bool QueryThreadCycleTime(IntPtr t, out ulong c); [DllImport("kernel32")] static extern IntPtr GetCurrentThread();
+  /// Milliseconds of the processor that a process took, by its cycles. Its times are no good: Windows looks with each tick of its clock who is at work, and never sees whoever begins right after one and is done before the next.
+  static double each; public static double Took(int id) {
+    if (each == 0) { ulong a, b; var w = System.Diagnostics.Stopwatch.StartNew(); System.Threading.Thread.CurrentThread.Priority = System.Threading.ThreadPriority.Highest; QueryThreadCycleTime(GetCurrentThread(), out a); w.Restart(); while (w.ElapsedMilliseconds < 300) { } QueryThreadCycleTime(GetCurrentThread(), out b); each = (b - a) / w.Elapsed.TotalMilliseconds; System.Threading.Thread.CurrentThread.Priority = System.Threading.ThreadPriority.Normal; }
+    var h = OpenProcess(0x1000, false, id); if (h == IntPtr.Zero) return 0; ulong c; var ok = QueryProcessCycleTime(h, out c); CloseHandle(h); return ok ? c / each : 0; }
+  public static double PerMs() { Took(0); return each; }
+  public static IntPtr Find(string kind) { IntPtr found = IntPtr.Zero; EnumWindows((w, m) => { var t = new StringBuilder(100); GetClassNameW(w, t, 100); if (IsWindowVisible(w) && t.ToString() == kind) { var n = new StringBuilder(300); GetWindowTextW(w, n, 300); if (n.Length > 0) { found = w; return false; } } return true; }, IntPtr.Zero); return found; }
+}
+public static class Glass {
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] public struct Mode {
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string name; public short version, driver, size, extra; public int fields, x, y, turned, fixedOut; public short color, duplex, yres, tt, collate;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string form; public short logPixels; public int bits, width, height, flags, rate, a, b, c, d, e, f, g, h; }
+  [DllImport("user32", CharSet = CharSet.Unicode)] static extern bool EnumDisplaySettingsW(string device, int which, ref Mode m);
+  [DllImport("user32", CharSet = CharSet.Unicode)] static extern int ChangeDisplaySettingsW(ref Mode m, int how);
+  public static int Set(int w, int h) { var m = new Mode { size = (short)Marshal.SizeOf(typeof(Mode)) }; for (int i = 0; EnumDisplaySettingsW(null, i, ref m); i++) if (m.width == w && m.height == h) return ChangeDisplaySettingsW(ref m, 0); return -9; }
+}
+"@
+[Hands]::Sharp(); function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }
+$log = "$PWD\out\seen.txt"; '' | Set-Content $log -Encoding ascii
+foreach ($x in @('one', 'old'), @('two', 'next')) { $zip = Get-ChildItem $x[1] -Recurse -Filter "hemoglobin-windows-$kind.zip" | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C $x[0] hemo.exe; "$($x[0]) ($($x[1])/): $(& ".\$($x[0])\hemo.exe" --version), $([int]((Get-Item ".\$($x[0])\hemo.exe").Length / 1000)) kB" }
+$name = 'Big_Buck_Bunny_1080_10s_5MB'; $films = '.github\probe\films'; $from = 'https://test-videos.co.uk/vids/bigbuckbunny'
+$server = Start-Process python ".github\probe\films.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 3
+"$((Get-CimInstance Win32_Processor | Select-Object -First 1).Name) x $env:NUMBER_OF_PROCESSORS, the screen: $([Glass]::Set(1920, 1080)); $([int][W]::PerMs()) cycles are a millisecond"
+function mid($all) { $s = @($all | Sort-Object); $s[[int][Math]::Floor($s.Count / 2)] }
+function stopped { Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; foreach ($i in 1..60) { if (-not (Get-Process hemo -ErrorAction SilentlyContinue)) { break }; Start-Sleep -Milliseconds 50 } }
+function begun($exe, $url) { $dir = "$env:TEMP\pair-$(Get-Random)"; $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = $dir; mkdir $dir | Out-Null; Start-Process ".\$exe\hemo.exe" $url; $env:LOCALAPPDATA = $was }
+# Milliseconds of the processor so far, by what a process is for.
+function costs { $all = @{}; foreach ($x in Get-CimInstance Win32_Process -Filter "Name='hemo.exe' OR Name='dwm.exe'") { $role = if ($x.Name -ne 'hemo.exe') { 'dwm' } elseif ($x.CommandLine -match '--(page|user32)') { $Matches[1] } else { 'browser' }; $all[$role] += [W]::Took($x.ProcessId) }; $all }
+if ($env:ONLY -in $null, '', 'starts') {
+  $t = @{ one = @(); two = @() }
+  foreach ($i in 1..16) { foreach ($x in $(if ($i % 2) { 'one', 'two' } else { 'two', 'one' })) { $n = (Get-Content $log | Measure-Object).Count; $a = Get-Date; begun $x "http://127.0.0.1:8767/start.html?$x"; while ((Get-Content $log | Measure-Object).Count -le $n -and ((Get-Date) - $a).TotalSeconds -lt 15) { Start-Sleep -Milliseconds 10 }; $t[$x] += [int]((Get-Date) - $a).TotalMilliseconds; Start-Sleep -Milliseconds 300; stopped } }
+  foreach ($x in 'one', 'two') { "starts, $x`: median $(mid $t[$x]) ms until its page has run a script ($(($t[$x] | Sort-Object) -join ' '))" }
+}
+if ($env:ONLY -in $null, '', 'pictures') {
+  foreach ($x in 'one', 'two', 'two', 'one') { $n = @(Select-String -Path $log -Pattern 'pictures-').Count; begun $x "http://127.0.0.1:8767/pictures.html?$x"; foreach ($i in 1..300) { if (@(Select-String -Path $log -Pattern 'pictures-').Count -gt $n) { break }; Start-Sleep -Milliseconds 100 }; "pictures, ms each: $((Get-Content $log | Where-Object { $_ -match 'pictures-' } | Select-Object -Last 1) -replace '^\S+ pictures-')"; stopped }
+}
+if ($env:ONLY -in $null, '', 'speed') {
+  $url = 'https://browserbench.org/Speedometer3.1/?iterationCount=3&startAutomatically'
+  $all = @{ one = @(); two = @() }
+  foreach ($x in $(if ($env:ONLY -eq 'speed') { @('one', 'two', 'two', 'one') * 5 } else { 'one', 'two', 'two', 'one' })) { $said = & ".\$x\hemo.exe" --session "pair$(Get-Random)" --once open $url then wait 'script=benchmarkClient._hasResults' 400000 then eval 'document.getElementById(`"result-number`").textContent' 2>&1 | Select-Object -Last 2
+    if ("$said" -match '([0-9.]+)') { $all[$x] += [double]$Matches[1] } else { "Speedometer, $x`: $said" } }
+  foreach ($x in 'one', 'two') { "Speedometer, $x`: median $(mid $all[$x]), the mean $([Math]::Round(($all[$x] | Measure-Object -Average).Average, 2)) ($($all[$x] -join ' '))" }
+}
+if ($env:ONLY -in $null, '', 'films') {
+  foreach ($x in @('h264.mp4', "mp4/h264/1080/$name.mp4"), @('vp9.webm', "webm/vp9/1080/$name.webm"), @('av1.mp4', "mp4/av1/1080/$name.mp4")) { curl.exe -sfL -m 120 -o "$films\$($x[0])" "$from/$($x[1])" }
+  foreach ($film in 'h264.mp4', 'vp9.webm', 'av1.mp4') { foreach ($x in 'one', 'two', 'two', 'one') {
+    begun $x "http://127.0.0.1:8767/cost.html?f=$film&rate=$(if ($film -eq 'h264.mp4') { 60 } else { 30 })&who=$x$film"; Start-Sleep 5; $w = [W]::Find('Hemoglobin'); [W]::SetForegroundWindow($w) | Out-Null; hands key f11 wait 5000
+    $a = costs; $t = Get-Date; Start-Sleep 10; $b = costs; $s = ((Get-Date) - $t).TotalSeconds; $each = $b.Keys | ForEach-Object { [pscustomobject]@{ role = $_; ms = [int](($b[$_] - $a[$_]) / $s) } } | Sort-Object ms -Descending
+    $l = @(Get-Content $log | Where-Object { $_ -match " $x$film&" } | Select-Object -Last 9 | ForEach-Object { , ($_ -split '[ &]') }); $rate = if ($l.Count -gt 1) { "$([Math]::Round(([int]$l[-1][5] - [int]$l[0][5]) / ([double]$l[-1][0] - [double]$l[0][0]), 1)) a second went to the screen, $([int]$l[-1][6] - [int]$l[0][6]) left out" } else { 'no word of it' }
+    "$film, $x`: $(($each | Measure-Object ms -Sum).Sum) ms a second ($(($each | ForEach-Object { "$($_.role) $($_.ms)" }) -join ', ')); $rate"
+    if ($film -eq 'h264.mp4') { [Hands]::Shot("$PWD\out\$x.png") }; stopped; Start-Sleep 1 } }
+}
+Stop-Process $server -Force; Remove-Item $films -Recurse -Force; exit 0

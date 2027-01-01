@@ -360,9 +360,13 @@ def fill(app, hemo):
         put(SHARE / f'icons/hicolor/{size}x{size}/apps/hemoglobin.png', drawn(hemo, size))
     for path, name in [
         ('icons/hicolor/scalable/apps/hemoglobin.svg', 'brand/icon.svg'), ('applications/hemoglobin.desktop', 'packaging/hemoglobin.desktop'),
-        ('metainfo/io.hemoglobin.hemo.metainfo.xml', 'packaging/io.hemoglobin.hemo.metainfo.xml'),
     ]:
         put(SHARE / path, (HERE / name).read_bytes())
+    # Software centres say from this which version it is, and of which day.
+    version = re.search(r'VERSION: str = "(.+)"', (HERE / 'browser/browser.blood').read_text(encoding='utf-8'))[1]
+    day = subprocess.run(['git', 'log', '-1', '--format=%cs'], cwd=HERE, check=True, capture_output=True, text=True).stdout.strip()
+    about = (HERE / 'packaging/io.hemoglobin.hemo.metainfo.xml').read_text(encoding='utf-8')
+    put(SHARE / 'metainfo/io.hemoglobin.hemo.metainfo.xml', about.replace('<releases/>', f'<releases><release version="{version}" date="{day}"/></releases>').encode())
     # What the runtime starts, and what file managers and launchers look for.
     (app / 'AppRun').symlink_to('usr/bin/hemo')
     (app / 'hemoglobin.desktop').symlink_to(SHARE / 'applications/hemoglobin.desktop')

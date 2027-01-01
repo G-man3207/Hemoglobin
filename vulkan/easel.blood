@@ -24,6 +24,7 @@ pub struct Easel {
     /// How much memory it has, by its handle and altogether.
     priv sizes: std.Map<u64, u64> = std.Map.new()
     priv taken: u64 = 0
+    priv blocks: Vec<Block> = []
     /// What was brought last, and how many bytes that is.
     priv back: Option<Held> = .None
     priv brought: u64 = 0
@@ -39,9 +40,18 @@ pub struct Easel {
 /// The two shaders of a program, what they read, how many uniforms and textures that are, and for each texture its shape and how it is read.
 priv struct Program { vertex: u64, fragment: u64, reads: u64, layout: u64, words: u32, slots: u32, kinds: [(u32, u32); 32] }
 
-/// A buffer that both sides reach, its memory, where it lies here, and how large it is.
+/// A buffer that both sides reach, where it lies here, and how large it is; and the block that it is in, from which byte on and how many it takes there.
 @derive(Copy)
-priv struct Held { buffer: u64, memory: u64, at: u64, size: u64 }
+priv struct Held { buffer: u64, at: u64, size: u64, memory: u64, from: u64, bytes: u64 }
+
+/// Memory that both sides reach, where it lies here, and what of it nobody uses: from which byte on, and how many. Many buffers share one, and it stays: the driver of NVIDIA opens its device once more for each
+/// piece of memory that it shows us, and behind the lock it can do that only so many times (`processes/store.blood`).
+struct Block { memory: u64, kind: u32, at: u64, size: u64, free: Vec<(u64, u64)> }
+
+/// The first block has so many bytes, and each further one twice as many, up to 16 times.
+priv const BLOCK: u64 = 4 << 20
+/// All buffers begin and end at a multiple of this.
+priv const STEP: u64 = 256
 
 /// An image on the card, and in which `VkImageLayout` all of it is.
 @derive(Copy)
@@ -162,6 +172,7 @@ pub fn Easel.end_scene(mut e: Easel, scene: u64) needs { Card.Way } {
     all.append_copy([k for (k, _) in e.buffers.entries()])
     all.append_copy([k for (k, _) in e.images.entries()])
     for x in all { if x < OWN && x >> gl.SCENE_BITS == scene >> gl.SCENE_BITS { e.forget(x) } }
+    e.tidy()
 }
 
 /// Opens it. Until then nothing of the card is taken.
@@ -201,18 +212,19 @@ priv fn Easel.make(mut e: Easel, name: std.ffi.CStr, about: u64) -> Option<u64> 
 
 priv fn Easel.drop_one(e: Easel, name: std.ffi.CStr, x: u64) needs { Card.Way } { if x != 0 { let _ = Driver.call(e.card.instance, name, [e.card.device, x, 0]) } }
 
-/// Memory of the best kind that there is for something that needs so much.
-priv fn Easel.allot(mut e: Easel, needs_it: u64, kinds: [u32]) -> Option<u64> needs { Card.Way } {
-    if long(needs_it) > MOST_MEMORY - e.taken { return .None }
-    for has in kinds {
-        let kind = e.card.memory(word(needs_it + 16), has) ?? continue
-        if e.make(c"vkAllocateMemory", e.notes.about(5, 0, [.L(long(needs_it)), .W(kind)])) is .Some(m) {
-            e.sizes.insert(m, long(needs_it))
-            e.taken += long(needs_it)
-            return .Some(m)
-        }
-    }
-    .None
+/// So much memory of this kind.
+priv fn Easel.take(mut e: Easel, bytes: u64, kind: u32) -> Option<u64> needs { Card.Way } {
+    if bytes > MOST_MEMORY - e.taken { e.tidy() }
+    if bytes > MOST_MEMORY - e.taken { return .None }
+    let m = e.make(c"vkAllocateMemory", e.notes.about(5, 0, [.L(bytes), .W(kind)]))?
+    e.sizes.insert(m, bytes)
+    e.taken += bytes
+    .Some(m)
+}
+
+/// Gives back the blocks that nobody uses.
+priv fn Easel.tidy(mut e: Easel) needs { Card.Way } {
+    for b in move std.mem.take(mut e.blocks) { if b.free.len() == 1 && b.free[0].1 == b.size { e.give_back(b.memory) } else { e.blocks.push(move b) } }
 }
 
 priv fn Easel.give_back(mut e: Easel, memory: u64) needs { Card.Way } {
@@ -223,22 +235,64 @@ priv fn Easel.give_back(mut e: Easel, memory: u64) needs { Card.Way } {
 /// `VkMemoryPropertyFlagBits`, the best first: on the card and in reach, or only in reach; and for what is read here, quick to read.
 priv const TO_CARD: [u32; 2] = [7, 6]
 priv const FROM_CARD: [u32; 2] = [14, 6]
-priv const IN_CARD: [u32; 2] = [1, 0]
 
 priv fn Easel.hold(mut e: Easel, size: u64, usage: u32, kinds: [u32]) -> Option<Held> needs { Card.Way } {
     if size > MOST_AT_ONCE { return .None }
     let on = e.card.instance
     let buffer = e.make(c"vkCreateBuffer", e.notes.about(12, 0, [.W(0), .L(std.num.max(size, 16)), .W(usage), .W(0), .W(0), .L(0)]))?
-    let (needs_it, to) = (e.notes.room(24), e.notes.room(8))
+    let needs_it = e.notes.room(24)
     let _ = Driver.call(on, c"vkGetBufferMemoryRequirements", [e.card.device, buffer, needs_it])
-    let memory = e.allot(needs_it, kinds)?
-    if result(Driver.call(on, c"vkBindBufferMemory", [e.card.device, buffer, memory, 0])) != 0 || result(Driver.call(on, c"vkMapMemory", [e.card.device, memory, 0, WHOLE, 0, to])) != 0 { return .None }
-    .Some(Held { buffer, memory, at: long(to), size })
+    let (bytes, step) = (long(needs_it) + STEP - 1 & ~(STEP - 1), std.num.max(long(needs_it + 8), STEP))
+    let (k, from) = e.find_room(bytes, step, word(needs_it + 16), kinds)?
+    let (memory, at) = (e.blocks[k].memory, e.blocks[k].at + from)
+    if result(Driver.call(on, c"vkBindBufferMemory", [e.card.device, buffer, memory, from])) != 0 { return .None }
+    .Some(Held { buffer, at, size, memory, from, bytes })
+}
+
+/// Finds room in a block of the best kind that there is, or makes another one: which one, and from which byte on.
+priv fn Easel.find_room(mut e: Easel, bytes: u64, step: u64, among: u32, kinds: [u32]) -> Option<(u64, u64)> needs { Card.Way } {
+    for has in kinds {
+        let (kind, count) = (e.card.memory(among, has) ?? continue, 0u64)
+        for k in 0..e.blocks.len() {
+            if e.blocks[k].kind != kind { continue }
+            if e.blocks[k].cut(bytes, step) is .Some(from) { return .Some((k, from)) }
+            count += 1
+        }
+        let (size, to) = (std.num.max(bytes, BLOCK << std.num.min(count, 4)), e.notes.room(8))
+        let (memory, size) = if e.take(size, kind) is .Some(m) { (m, size) } else { (e.take(bytes, kind) ?? continue, bytes) }
+        if result(Driver.call(e.card.instance, c"vkMapMemory", [e.card.device, memory, 0, WHOLE, 0, to])) != 0 { return .None }
+        e.blocks.push(Block { memory, kind, at: long(to), size, free: if size > bytes { [(bytes, size - bytes)] } else { [] } })
+        return .Some((e.blocks.len() - 1, 0))
+    }
+    .None
+}
+
+/// Cuts so many bytes out of what is free: from which one on.
+fn Block.cut(mut b: Block, bytes: u64, step: u64) -> Option<u64> {
+    for i in 0..b.free.len() {
+        let (from, size) = b.free[i]
+        let at = (from + step - 1) / step * step
+        if at + bytes > from + size { continue }
+        b.free[i] = (at + bytes, from + size - at - bytes)
+        if b.free[i].1 == 0 { let _ = b.free.try_remove(i) }
+        if at > from { let _ = try b.free.insert(i, (from, at - from)) }
+        return .Some(at)
+    }
+    .None
+}
+
+/// These are free again, and one with what is free beside them.
+fn Block.mend(mut b: Block, from: u64, bytes: u64) {
+    let i = b.free.find_index({ x => x.0 > from }) ?? b.free.len()
+    let _ = try b.free.insert(i, (from, bytes))
+    for k in [i, i - std.num.min(i, 1)] {
+        if k + 1 < b.free.len() && b.free[k].0 + b.free[k].1 == b.free[k + 1].0 { b.free[k].1 += (b.free.try_remove(k + 1) ?? (0, 0)).1 }
+    }
 }
 
 priv fn Easel.let_go(mut e: Easel, h: Held) needs { Card.Way } {
     e.drop_one(c"vkDestroyBuffer", h.buffer)
-    e.give_back(h.memory)
+    for b in mut e.blocks { if b.memory == h.memory { b.mend(h.from, h.bytes) } }
 }
 
 priv fn Easel.hide(mut e: Easel, s: Shown) needs { Card.Way } {
@@ -263,7 +317,10 @@ priv fn Easel.new_image(mut e: Easel, size: (u32, u32, u32), format: u32, levels
     ]))?
     let needs_it = e.notes.room(24)
     let _ = Driver.call(e.card.instance, c"vkGetImageMemoryRequirements", [e.card.device, image, needs_it])
-    let memory = e.allot(needs_it, IN_CARD)?
+    let (bytes, among) = (long(needs_it), word(needs_it + 16))
+    // On the card if it has room.
+    let near: Option<u64> = if e.card.memory(among, 1) is .Some(kind) { e.take(bytes, kind) } else { .None }
+    let memory = near ?? e.take(bytes, e.card.memory(among, 0)?)?
     if result(Driver.call(e.card.instance, c"vkBindImageMemory", [e.card.device, image, memory, 0])) != 0 { return .None }
     .Some(Shown { image, memory, ..x })
 }
@@ -325,6 +382,8 @@ priv fn Easel.hear(mut e: Easel, x: gl.CardNews) -> Option<()> needs { Card.Way 
             // Vertices and indices.
             let new = e.hold(data.len(), 0xC0, TO_CARD)?
             let _ = Kit.put(new.at, data, data.len())
+            // A card's buffer has 16 bytes at least, and here may be what somebody else left.
+            if data.len() < 16 { let _ = Kit.put(new.at + data.len(), Vec.zeroed_u8(16 - data.len()), 16 - data.len()) }
             e.buffers.insert(id, new)
         }
         .Image(id, x) => {

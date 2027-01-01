@@ -1,5 +1,5 @@
 # DOES ANY LETTER GET LOST that another program types for somebody? As password managers and little keys do it (all in one SendInput: 'once' as text, 'keys' as keys), and as our own scripts do (one letter every 30 ms). Into a field of a page, into the address, into that of a new tab. Each word is looked at by itself, with who had the keyboard meanwhile: another window that pops up for a moment takes letters away from whoever had it. ONLY: next, old, chrome.
-$env:ONLY = 'chrome'
+$env:ONLY = 'next chrome'
 $ErrorActionPreference = 'Continue'; $ProgressPreference = 'SilentlyContinue'; mkdir out -Force | Out-Null; $mine = if ($env:ONLY) { $env:ONLY -split ' ' } else { 'next', 'old' }
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms; Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms; Add-Type -Path .github\probe\typist.cs; [Hands]::Sharp(); function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }
 $asks = @(Get-Process WWAHost, CloudExperienceHost*, UserOOBEBroker -ErrorAction SilentlyContinue); if ($asks) { $asks | Stop-Process -Force; Start-Sleep 4; [System.Windows.Forms.SendKeys]::SendWait('{ESC}'); Start-Sleep 1 }; try { Set-DisplayResolution -Width 1600 -Height 900 -Force } catch { }

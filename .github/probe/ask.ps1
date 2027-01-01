@@ -1,5 +1,5 @@
 # Does a tone have holes while something else uses all of the processor? What Windows plays is recorded, in ours and in Edge.
-$env:ONLY = 'stops 90 300 1000'
+$env:ONLY = 'echo'
 mkdir out -Force | Out-Null
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms
 Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms

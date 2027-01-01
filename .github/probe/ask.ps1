@@ -1,8 +1,6 @@
-# Two builds of ours in turns on the same computer, the one in old/ and that in next/: starts, Speedometer without a window, and what films cost on the whole screen of 1920x1080, in milliseconds of the processor by cycles. ONLY=films, starts, pictures or speed: that alone.
-mkdir out, .github\probe\films, one, two -Force | Out-Null
-$kind = 'x86_64'; if ($env:ONLY -match 'aarch64') { $kind = 'aarch64'; $env:ONLY = ($env:ONLY -replace 'aarch64', '').Trim(); Get-Process WWAHost, CloudExperienceHost*, UserOOBEBroker -ErrorAction SilentlyContinue | Stop-Process -Force } # ONLY='starts aarch64' with ON=windows-11-arm: the programs for ARM itself.
-Add-Type -AssemblyName System.Drawing, System.Windows.Forms
-Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
+# COMMENTS THAT FLY OVER A FILM (issue 44, driver-moves for 0.11): old/ beside next/ at 100 and 150 %: what it costs in milliseconds of the processor a second, pictures on the way, and at the end all of them stand at the same place in both: is every pixel the same? ONLY: some of '100 150'.
+$ErrorActionPreference = 'Continue'; $ProgressPreference = 'SilentlyContinue'; mkdir out -Force | Out-Null; Add-Type -AssemblyName System.Drawing, System.Windows.Forms; Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms; [Hands]::Sharp(); function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }
+$s = (Get-Content .github\probe\screens.ps1 -Raw).Replace("`r", ''); $i = $s.IndexOf('Add-Type @"'); Invoke-Expression $s.Substring($i, $s.IndexOf("`n`"@", $i) - $i + 3)
 Add-Type @"
 using System; using System.Runtime.InteropServices; using System.Text;
 public static class W {
@@ -28,39 +26,16 @@ public static class Glass {
   public static int Set(int w, int h) { var m = new Mode { size = (short)Marshal.SizeOf(typeof(Mode)) }; for (int i = 0; EnumDisplaySettingsW(null, i, ref m); i++) if (m.width == w && m.height == h) return ChangeDisplaySettingsW(ref m, 0); return -9; }
 }
 "@
-[Hands]::Sharp(); function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }
-$log = "$PWD\out\seen.txt"; '' | Set-Content $log -Encoding ascii
-foreach ($x in @('one', 'old'), @('two', 'next')) { $zip = Get-ChildItem $x[1] -Recurse -Filter "hemoglobin-windows-$kind.zip" | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C $x[0] hemo.exe; "$($x[0]) ($($x[1])/): $(& ".\$($x[0])\hemo.exe" --version), $([int]((Get-Item ".\$($x[0])\hemo.exe").Length / 1000)) kB" }
-$name = 'Big_Buck_Bunny_1080_10s_5MB'; $films = '.github\probe\films'; $from = 'https://test-videos.co.uk/vids/bigbuckbunny'
-$server = Start-Process python ".github\probe\films.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 3
-"$((Get-CimInstance Win32_Processor | Select-Object -First 1).Name) x $env:NUMBER_OF_PROCESSORS, the screen: $([Glass]::Set(1920, 1080)); $([int][W]::PerMs()) cycles are a millisecond"
-function mid($all) { $s = @($all | Sort-Object); $s[[int][Math]::Floor($s.Count / 2)] }
-function stopped { Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; foreach ($i in 1..60) { if (-not (Get-Process hemo -ErrorAction SilentlyContinue)) { break }; Start-Sleep -Milliseconds 50 } }
-function begun($exe, $url) { $dir = "$env:TEMP\pair-$(Get-Random)"; $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = $dir; mkdir $dir | Out-Null; Start-Process ".\$exe\hemo.exe" $url; $env:LOCALAPPDATA = $was }
-# Milliseconds of the processor so far, by what a process is for.
 function costs { $all = @{}; foreach ($x in Get-CimInstance Win32_Process -Filter "Name='hemo.exe' OR Name='dwm.exe'") { $role = if ($x.Name -ne 'hemo.exe') { 'dwm' } elseif ($x.CommandLine -match '--(page|user32)') { $Matches[1] } else { 'browser' }; $all[$role] += [W]::Took($x.ProcessId) }; $all }
-if ($env:ONLY -in $null, '', 'starts') {
-  $t = @{ one = @(); two = @() }
-  foreach ($i in 1..16) { foreach ($x in $(if ($i % 2) { 'one', 'two' } else { 'two', 'one' })) { $n = (Get-Content $log | Measure-Object).Count; $a = Get-Date; begun $x "http://127.0.0.1:8767/start.html?$x"; while ((Get-Content $log | Measure-Object).Count -le $n -and ((Get-Date) - $a).TotalSeconds -lt 15) { Start-Sleep -Milliseconds 10 }; $t[$x] += [int]((Get-Date) - $a).TotalMilliseconds; Start-Sleep -Milliseconds 300; stopped } }
-  foreach ($x in 'one', 'two') { "starts, $x`: median $(mid $t[$x]) ms until its page has run a script ($(($t[$x] | Sort-Object) -join ' '))" }
-}
-if ($env:ONLY -in $null, '', 'pictures') {
-  foreach ($x in 'one', 'two', 'two', 'one') { $n = @(Select-String -Path $log -Pattern 'pictures-').Count; begun $x "http://127.0.0.1:8767/pictures.html?$x"; foreach ($i in 1..300) { if (@(Select-String -Path $log -Pattern 'pictures-').Count -gt $n) { break }; Start-Sleep -Milliseconds 100 }; "pictures, ms each: $((Get-Content $log | Where-Object { $_ -match 'pictures-' } | Select-Object -Last 1) -replace '^\S+ pictures-')"; stopped }
-}
-if ($env:ONLY -in $null, '', 'speed') {
-  $url = 'https://browserbench.org/Speedometer3.1/?iterationCount=3&startAutomatically'
-  $all = @{ one = @(); two = @() }
-  foreach ($x in $(if ($env:ONLY -eq 'speed') { @('one', 'two', 'two', 'one') * 5 } else { 'one', 'two', 'two', 'one' })) { $said = & ".\$x\hemo.exe" --session "pair$(Get-Random)" --once open $url then wait 'script=benchmarkClient._hasResults' 400000 then eval 'document.getElementById(`"result-number`").textContent' 2>&1 | Select-Object -Last 2
-    if ("$said" -match '([0-9.]+)') { $all[$x] += [double]$Matches[1] } else { "Speedometer, $x`: $said" } }
-  foreach ($x in 'one', 'two') { "Speedometer, $x`: median $(mid $all[$x]), the mean $([Math]::Round(($all[$x] | Measure-Object -Average).Average, 2)) ($($all[$x] -join ' '))" }
-}
-if ($env:ONLY -in $null, '', 'films') {
-  foreach ($x in @('h264.mp4', "mp4/h264/1080/$name.mp4"), @('vp9.webm', "webm/vp9/1080/$name.webm"), @('av1.mp4', "mp4/av1/1080/$name.mp4")) { curl.exe -sfL -m 120 -o "$films\$($x[0])" "$from/$($x[1])" }
-  foreach ($film in 'h264.mp4', 'vp9.webm', 'av1.mp4') { foreach ($x in 'one', 'two', 'two', 'one') {
-    begun $x "http://127.0.0.1:8767/cost.html?f=$film&rate=$(if ($film -eq 'h264.mp4') { 60 } else { 30 })&who=$x$film"; Start-Sleep 5; $w = [W]::Find('Hemoglobin'); [W]::SetForegroundWindow($w) | Out-Null; hands key f11 wait 5000
-    $a = costs; $t = Get-Date; Start-Sleep 10; $b = costs; $s = ((Get-Date) - $t).TotalSeconds; $each = $b.Keys | ForEach-Object { [pscustomobject]@{ role = $_; ms = [int](($b[$_] - $a[$_]) / $s) } } | Sort-Object ms -Descending
-    $l = @(Get-Content $log | Where-Object { $_ -match " $x$film&" } | Select-Object -Last 9 | ForEach-Object { , ($_ -split '[ &]') }); $rate = if ($l.Count -gt 1) { "$([Math]::Round(([int]$l[-1][5] - [int]$l[0][5]) / ([double]$l[-1][0] - [double]$l[0][0]), 1)) a second went to the screen, $([int]$l[-1][6] - [int]$l[0][6]) left out" } else { 'no word of it' }
-    "$film, $x`: $(($each | Measure-Object ms -Sum).Sum) ms a second ($(($each | ForEach-Object { "$($_.role) $($_.ms)" }) -join ', ')); $rate"
-    if ($film -eq 'h264.mp4') { [Hands]::Shot("$PWD\out\$x.png") }; stopped; Start-Sleep 1 } }
-}
-Stop-Process $server -Force; Remove-Item $films -Recurse -Force; exit 0
+$asks = @(Get-Process WWAHost, CloudExperienceHost*, UserOOBEBroker -ErrorAction SilentlyContinue); if ($asks) { $asks | Stop-Process -Force; Start-Sleep 4; [System.Windows.Forms.SendKeys]::SendWait('{ESC}'); Start-Sleep 1 }
+$log = "$PWD\out\said.txt"; '' | Set-Content $log -Encoding ascii; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2; $one = [S]::First()
+foreach ($x in 'old', 'next') { $zip = Get-ChildItem $x -Recurse -Filter hemoglobin-windows-x86_64.zip -ErrorAction SilentlyContinue | Select-Object -First 1; mkdir "p-$x" -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C "p-$x"; "${x}: $(& ".\p-$x\hemo.exe" --version)" }
+"$((Get-CimInstance Win32_OperatingSystem).Caption), $((Get-CimInstance Win32_Processor | Select-Object -First 1).Name) x $env:NUMBER_OF_PROCESSORS; the screen: $([S]::Put($one, 0, 0, 1920, 1080))"
+function differ($a, $b) { $p = [Drawing.Bitmap]::FromFile($a); $q = [Drawing.Bitmap]::FromFile($b); $r = New-Object Drawing.Rectangle 0, 0, $p.Width, $p.Height; $u = $p.LockBits($r, 'ReadOnly', 'Format32bppRgb'); $v = $q.LockBits($r, 'ReadOnly', 'Format32bppRgb'); $n = $p.Width * $p.Height * 4; $x = New-Object byte[] $n; $y = New-Object byte[] $n; [Runtime.InteropServices.Marshal]::Copy($u.Scan0, $x, 0, $n); [Runtime.InteropServices.Marshal]::Copy($v.Scan0, $y, 0, $n); $p.UnlockBits($u); $q.UnlockBits($v); $p.Dispose(); $q.Dispose(); [Diff]::Of($x, $y, $r.Width) }
+Add-Type 'public static class Diff { public static string Of(byte[] a, byte[] b, int w) { int n = 0, most = 0, l = w, t = 1 << 20, r = 0, d = 0; for (int i = 0; i < a.Length; i++) { if (i % 4 == 3) continue; int x = a[i] - b[i]; if (x < 0) x = -x; if (x > 0) { n++; if (x > most) most = x; int p = i / 4, px = p % w, py = p / w; if (px < l) l = px; if (px > r) r = px; if (py < t) t = py; if (py > d) d = py; } } return n == 0 ? "the same to the pixel" : n + " values differ, by " + most + " of 255 at the most, in " + l + "," + t + " to " + r + "," + d; } }'
+foreach ($z in $(if ($env:ONLY) { $env:ONLY } else { '100 150' }) -split ' ') { "=== $z %: $([S]::Scale($one, [int]$z))"; Start-Sleep 3
+  foreach ($film in '', '&film=1') { foreach ($x in 'old', 'next', 'next', 'old') { $script:r++; $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$PWD\d-$x"; mkdir $env:LOCALAPPDATA -Force | Out-Null; Start-Process ".\p-$x\hemo.exe" "http://127.0.0.1:8765/flies.html?n=30&stop=24$film"; $env:LOCALAPPDATA = $was; Start-Sleep 5; [Hands]::Restore(); hands key f11 wait 1500
+      $a = costs; $c = [Diagnostics.Stopwatch]::StartNew(); Start-Sleep 8; $b = costs; $t = $c.Elapsed.TotalSeconds; $name = "$z$(if ($film) { '-film' })-$x-$r"; "  $name`: $([int](($b.Keys | ForEach-Object { $b[$_] - $a[$_] } | Measure-Object -Sum).Sum / $t)) ms a second ($(($b.Keys | Sort-Object | ForEach-Object { "$_ $([int](($b[$_] - $a[$_]) / $t))" }) -join ', '))"
+      foreach ($k in 1..3) { [Hands]::Shot("$PWD\out\$name-goes-$k.png"); Start-Sleep -Milliseconds 400 }; foreach ($k in 1..60) { if ([Hands]::Title() -match 'still') { break }; Start-Sleep -Milliseconds 250 }; Start-Sleep 1; [Hands]::Shot("$PWD\out\$name-still.png"); Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 }
+    $of = "$PWD\out\$z$(if ($film) { '-film' })"; $o = Get-ChildItem "$of-old-*-still.png" | Sort-Object Name; $m = Get-ChildItem "$of-next-*-still.png" | Sort-Object Name; "  at rest$(if ($film) { ', over the film' }): old and old: $(differ $o[0].FullName $o[1].FullName); old and next: $(differ $o[0].FullName $m[0].FullName)" } }
+Stop-Process $server -Force -ErrorAction SilentlyContinue; exit 0

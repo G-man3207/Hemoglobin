@@ -1,5 +1,5 @@
 # THE VERY FIRST START: when has our window words, and when are they in the font that they stay in? old/ and next/. ONLY='4': so many rounds, each with a new profile and the files of fonts out of memory, as most of them are where the program was just installed. 'unnamed': next/ no longer names the font that no Windows has: unnamed.py. 'cold': all files, as after the computer was switched on (then the window itself takes longer than all fonts: 53100586609). The first round is the first start on a computer that never saw the program.
-$env:ONLY = '4'
+$env:ONLY = '1'
 $ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null; $ProgressPreference = 'SilentlyContinue'; Add-Type -AssemblyName System.Drawing, System.Windows.Forms; Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms; Add-Type -Path .github\probe\face.cs -ReferencedAssemblies System.Drawing, System.Core; [Hands]::Sharp()
 Add-Type @"
 using System; using System.Runtime.InteropServices;

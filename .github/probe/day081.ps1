@@ -20,7 +20,7 @@ function spot($n, $dx = 0.5) { $r = $script:spots[$n]; ($script:x0 + $r[0] + [in
 function held($key, $times) { foreach ($i in 1..$times) { hands keydown $key wait 33 }; hands keyup $key wait 400 }
 function pages { @(Get-CimInstance Win32_Process -Filter "Name='hemo.exe'" | Where-Object { $_.CommandLine -match 'hemo(\.exe)?"?\s+--page' }).Count }
 $n = 0; function shot($name) { $script:n++; [Hands]::Shot("$PWD\out\$('{0:00}' -f $script:n)-$name.png") }
-$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-aarch64.zip | Select-Object -First 1; mkdir p-next -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C p-next; "=== $(& .\p-next\hemo.exe --version), $((Get-CimInstance Win32_OperatingSystem).Caption)"
+$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; mkdir p-next -Force | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C p-next; "=== $(& .\p-next\hemo.exe --version), $((Get-CimInstance Win32_OperatingSystem).Caption)"
 $env:LOCALAPPDATA = "$PWD\d-next"; $own = "$env:LOCALAPPDATA\Hemoglobin\Profiles\default"; mkdir $own -Force | Out-Null; [IO.File]::WriteAllText("$own\bookmarks", "[Bookmark bar/Garden]`n$at/p/Radish Radish`n$at/p/Sorrel Sorrel`n$at/p/Thyme Thyme`n[Bookmark bar]`n$at/p/Umbel Umbel`n")
 Get-ChildItem "$env:USERPROFILE\Downloads" -Filter '*.txt' -ErrorAction SilentlyContinue | Remove-Item -Force
 Start-Process .\p-next\hemo.exe "$at/p/Apples"; Start-Sleep 6; [Hands]::Restore(); foreach ($p in 'Beans', 'Carrots', 'Dill') { opens "p/$p" }; "  four tabs: $(tabs)"

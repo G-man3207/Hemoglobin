@@ -33,6 +33,7 @@ Take what exists before you make something new. A page of Settings that has the 
 - **Off** is only an edge. **On** is full.
 - **Two that look alike** differ by a letter or a word, such as the spaces at the side, and never by their colour alone.
 - A **link** in a sentence is better than one more button below it.
+- **A name that does something** says so: it is underlined while the mouse or the keyboard is on it, and its `title` is what comes ("Open"). In a menu, where each row does something, neither is needed.
 
 ## Where things come from
 
@@ -54,6 +55,7 @@ Movement tells where something went or came from. If it tells nothing, leave it 
 - Only what is in sight moves. With 80 tabs that is what decides.
 - Whoever clicks something that is on its way means the place where it goes: `under(e)`.
 - **Nothing flashes.** What is over within 0.2 seconds shows no ring, no bar and no empty place. An icon or a name that is known already is there in the first picture.
+- **What changes its state stays the same element.** Exchange its words and its picture. Made anew it loses the keyboard, the mouse over it and the sheet that hangs from it: `hemo.on('panels')`.
 - With "reduce motion" nothing moves, `::before` and `::after` included. What only waits may still wait.
 
 ## For everybody

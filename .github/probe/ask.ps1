@@ -1,5 +1,5 @@
 # ONLY='0.7.1 real': old/ is the released program itself, and real.py makes it ask here. What a restart after an update hands over from one version to the next, on Windows (win-handover.sh OLD NEW): a sign-in that ends with the browser, typed text in two windows, the tabs; that nothing of a password goes along; what a private window makes of it; and that the public version OPENS (ONLY=0.7.0) finds its way back. old/ is that version with a feed and keys of a test, next/ the build that comes, as it is.
-$env:ONLY = '0.9.0 real'
+$env:ONLY = '0.8.1 real'
 mkdir out, feed -Force | Out-Null; Add-Type -AssemblyName System.Drawing, System.Windows.Forms
 Add-Type -Path .github\probe\win-hands.cs -ReferencedAssemblies System.Drawing, System.Windows.Forms; . .github\probe\reader.ps1
 [Hands]::Sharp(); function hands { [Hands]::Do(@($args | ForEach-Object { $_ })) }; $n = 0; function shot($what) { $script:n++; [Hands]::Shot("$PWD\out\$('{0:00}' -f $script:n)-$what.png") }

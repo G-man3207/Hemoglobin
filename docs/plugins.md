@@ -119,7 +119,7 @@ Put the folder on GitHub, or on any `https:` server. One link in your README is 
     [Add to Hemoglobin](https://raw.githubusercontent.com/you/plugins/HEAD/shout/plugin.json)
     [Add to Hemoglobin](https://example.com/shout/plugin.json)
 
-The first is for a repository that is the plugin, the second for one with a folder for each. Open the link in Hemoglobin and you'll see "This is a plugin for Hemoglobin." Choose "What it may do". You can then choose "Read its files" before you say "No" or "Add".
+The first is for a repository that is the plugin, the second for one with a folder for each. Open the link in Hemoglobin and you'll see a page with the name of your plugin, its picture if it has a panel, and its "about". Choose "Add to Hemoglobin" to see what it may do. You can then choose "Read its files" before you say "No" or "Add".
 
 Whoever only knows its name writes `you/shout`, or that address, in Settings, "Plugins", and presses "Look at it". At a terminal it is one line, and the question comes in the window that is open:
 

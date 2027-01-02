@@ -1,0 +1,170 @@
+/// One table per list. The header has its version, length, number of rules and hours until the next check, then the start of each bucket and the
+/// end of the last. Each rule has a key, size and flags, the lengths of its five fields, the fields themselves and, if different, the rule as written.
+namespace hemo.filters
+
+const MOST_TABLE: u64 = 40 * 1024 * 1024
+priv const VERSION: [u8; 4] = b"HF\x06\0"
+priv const BUCKETS: u64 = 32768
+priv const HEADER: u64 = 16 + 4 * (BUCKETS + 1)
+priv const FIXED: u64 = 22
+priv const NAME: u32 = 0x8000_0000
+priv const SOURCE: u32 = 0x4000_0000
+priv const PARAM: u32 = 0xc000_0000
+priv const METHOD: u32 = 17
+
+/// The browser can only get one of these through `checked`. No address or source id comes from the child.
+struct Table { priv data: Vec<u8>, priv present: Vec<u64> }
+
+/// A small bit set beside each list saves walking buckets for words absent from most or all lists.
+priv fn bit(key: u32) -> u64 { (key >> 1 & 0x1ffff).to_u64() }
+fn Table.may_have(t: Table, key: u32) -> bool { t.present[bit(key) >> 6] & (1u64 << (bit(key) & 63)) != 0 }
+
+priv fn long(data: [u8], at: u64) -> u64 { std.bytes.load_u32_le(data, at).to_u64() }
+priv fn short(data: [u8], at: u64) -> u64 { std.bytes.load_u16_le(data, at).to_u64() }
+priv fn bucket(key: u32) -> u64 { (key >> 17).to_u64() }
+priv fn key_of(word: [u8], tag: u32) -> u32 { (std.hash.xxh64(word, 0) & 0x3FFF_FFFF).to_u32() | tag | 1 }
+/// A percent sign begins a new word in escaped text, though it isn't a separator for `^`.
+priv fn letter(c: u8) -> bool { std.text.is_ascii_alnum(c) }
+
+/// Pick one word that a matching URL must have, preferring the less crowded ones. The ends of a pattern, like `*`, need not be word boundaries.
+priv fn key_for(r: Rule, used: [u32]) -> u32 {
+    let p: [u8] = r.pattern
+    if r.flags & REMOVE != 0 && r.value != "" { return key_of(r.value, PARAM) }
+    if p.starts_with(b"||") {
+        let end = 2u64
+        while end < p.len() && !(p[end] is '^' | '/' | ':') { end += 1 }
+        if end < p.len() && is_name(p[2..end]) { return key_of(p[2..end], NAME) }
+    }
+    if is_name(r.from) { return key_of(r.from, SOURCE) }
+    let from: [u8] = r.from
+    if from.ends_with(b".*") && is_name(from[..from.len() - 2]) { return key_of(from[..from.len() - 2], SOURCE) }
+    if r.flags & REGEX != 0 { return if is_name(r.to) { key_of(r.to, NAME) } else { r.regex_key } }
+    let (at, best, count, size) = (0u64, 0u32, std.u32.MAX, 0u64)
+    while at < p.len() {
+        if !letter(p[at]) { at += 1; continue }
+        let start = at
+        while at < p.len() && letter(p[at]) { at += 1 }
+        if start == 0 || p[start - 1] == '*' || at == p.len() || p[at] == '*' { continue }
+        // A short word is likely on every page, even if it is still rare in the list.
+        let word = r.pattern[start..at]
+        let key = key_of(word, 0)
+        let n = used[(key & 65535).to_u64()] + if word is "https" | "http" | "com" | "www" | "net" | "org" | "cdn" { 128 } else if word.len() <= 2 { 64 } else { 0 }
+        if n < count || n == count && at - start > size { best = key; count = n; size = at - start }
+    }
+    best
+}
+
+priv struct Packing { entries: std.bytes.Bytes, order: Vec<(u32, u64)> = [], used: Vec<u32> }
+
+priv fn Packing.add(mut a: Packing, r: Rule, line: str) -> bool {
+    let pattern = r.pattern.len() + if r.program.is_empty() { 0 } else { r.program.len() + 2 }
+    let logged = line != r.pattern || !r.program.is_empty()
+    let size = FIXED + pattern + r.from.len() + r.to.len() + r.top.len() + r.value.len() + if logged { line.len() } else { 0 }
+    if a.order.len() == MOST_RULES || HEADER + a.entries.len() + size > MOST_TABLE || line.len() > MOST_LINE { return false }
+    let key = key_for(r, a.used)
+    a.used[(key & 65535).to_u64()] += 1
+    a.order.push((key, a.entries.len()))
+    a.entries.push_u32_le(key)
+    a.entries.push_u32_le(size.to_u32())
+    a.entries.push_u32_le(r.flags | (r.methods << METHOD))
+    for n in [pattern, r.from.len(), r.to.len(), r.top.len(), r.value.len()] { a.entries.push_u16_le(n.to_u16()) }
+    if !r.program.is_empty() { a.entries.push_u16_le(r.program.len().to_u16()); a.entries.push_bytes(r.program) }
+    a.entries.push_str(r.pattern)
+    a.entries.push_str(r.from)
+    a.entries.push_str(r.to)
+    a.entries.push_str(r.top)
+    a.entries.push_str(r.value)
+    if logged { a.entries.push_str(line) }
+    true
+}
+
+/// In the locked process. A table cannot be partially installed even when a limit is hit late.
+fn compile(data: [u8]) -> Option<Vec<u8>> {
+    let lines = lines_of(data)?
+    let a = Packing { entries: std.bytes.Bytes.new(), used: Vec.filled<u32>(65536, 0) }
+    for line in lines.rules {
+        let r = rule_of(line) ?? continue
+        // For these three patterns `badfilter` may pick out a single positive domain. Log only the domain that matched.
+        if r.pattern is "*" | "|http://" | "|https://" && r.from.contains("|") && !r.from.contains("~") {
+            let domain: Option<u64> = try line.find("domain=")
+            let start = if domain is .Some(i) { i + 7 } else { (line.find("from=") ?? return .None) + 5 }
+            let end = start + (line[start..].find(",") ?? line.len() - start)
+            let names = r.from.split("|")
+            for name in names {
+                r.from = name.clone()
+                if !a.add(r, "${line[..start]}$name${line[end..]}") { return .None }
+            }
+        } else if !a.add(r, line) { return .None }
+    }
+    let (entries, order) = (move a.entries, move a.order)
+    if order.is_empty() { return .None }
+    order.sort_by_key({ x => x.0 })
+    let (out, offsets) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    out.push_bytes(VERSION)
+    out.push_u32_le((HEADER + entries.len()).to_u32())
+    out.push_u32_le(order.len().to_u32())
+    out.push_u32_le(lines.hours ?? 0)
+    let i = 0u64
+    for k in 0..BUCKETS {
+        out.push_u32_le((HEADER + offsets.len()).to_u32())
+        while i < order.len() && bucket(order[i].0) == k {
+            let start = order[i].1
+            offsets.push_bytes(entries.view_range(start, start + long(entries, start + 4)))
+            i += 1
+        }
+    }
+    out.push_u32_le((HEADER + offsets.len()).to_u32())
+    out.push_bytes(offsets)
+    .Some(out.into_vec())
+}
+
+fn Table.count(t: Table) -> u64 { long(t.data, 8) }
+fn Table.bytes(t: Table) -> [u8] from { t } { t.data[..] }
+fn Table.hours(t: Table) -> u32 { std.bytes.load_u32_le(t.data, 12) }
+
+/// Check both the child's answer and a file kept from the last run before ever using an offset. Neither knows the browser's limits.
+fn checked(move data: Vec<u8>) -> Option<Table> {
+    if data.len() < HEADER || data.len() > MOST_TABLE || !std.bytes.starts_with(data, VERSION) || long(data, 4) != data.len() { return .None }
+    let (count, hours) = (long(data, 8), std.bytes.load_u32_le(data, 12))
+    if count == 0 || count > MOST_RULES || hours != 0 && (hours < LEAST_HOURS || hours > MOST_HOURS) { return .None }
+    let (at, seen) = (HEADER, 0u64)
+    let present = Vec.filled<u64>(2048, 0)
+    let previous = 0u32
+    if long(data, 16) != at { return .None }
+    for k in 0..BUCKETS {
+        let end = long(data, 20 + k * 4)
+        if end < at || end > data.len() { return .None }
+        while at < end {
+            if seen == count || at + FIXED > end { return .None }
+            let key = std.bytes.load_u32_le(data, at)
+            if key < previous || bucket(key) != k { return .None }
+            previous = key
+            present[bit(key) >> 6] |= 1u64 << (bit(key) & 63)
+            let stop = at + long(data, at + 4)
+            let flags = std.bytes.load_u32_le(data, at + 8)
+            if stop > end || stop < at + FIXED || !valid_flags(flags) || short(data, at + 12) == 0 { return .None }
+            if flags & REDIRECT != 0 && flags & REMOVE != 0 || flags & STANDALONE != 0 && flags & REDIRECT == 0 { return .None }
+            if flags & PLAIN != 0 && flags & ~(PLAIN | EXCEPT | BAD) != ORDINARY { return .None }
+            let from = at + FIXED
+            for i in 0..6u64 {
+                let to = if i == 5 { stop } else { from + short(data, at + 12 + i * 2) }
+                if to > stop || to - from > MOST_LINE { return .None }
+                if i == 0 && flags & REGEX != 0 {
+                    if from + 2 > to { return .None }
+                    let after = from + 2 + short(data, from)
+                    if after >= to || !sound_program(data[from + 2..after]) { return .None }
+                    from = after
+                }
+                if !printable(data[from..to]) || !std.bytes.is_valid_utf8(data[from..to]) || i == 5 && flags & REGEX != 0 && from == to { return .None }
+                if i == 4 && flags & REDIRECT != 0 {
+                    if to - from > 64 || directive(std.text.from_utf8_lossy(data[from..to]), flags).is_none() { return .None }
+                } else if i == 4 && from != to && (flags & REMOVE == 0 || !parameter(data[from..to])) { return .None }
+                from = to
+            }
+            at = stop
+            seen += 1
+        }
+    }
+    if seen != count || at != data.len() { return .None }
+    .Some(Table { data: move data, present })
+}

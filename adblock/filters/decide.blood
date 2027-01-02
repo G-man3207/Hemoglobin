@@ -1,0 +1,250 @@
+/// Ask every enabled list before deciding. An exception in one can let through what another would stop.
+namespace hemo.filters
+
+enum Action { Allow, Block, Rewrite(str), Substitute(StandIn) }
+struct Decision { list: u64, rule: str, action: Action }
+
+priv struct Site { name: str, registered: str, entity: str }
+
+priv fn site(name: str) -> Site {
+    let host = if name.ends_with(".") { name[..name.len() - 1].clone() } else { name.clone() }
+    let registered = url.registered(host)
+    let dot: Option<u64> = try registered.find(".")
+    let entity = if dot is .Some(i) { host[..host.len() - registered.len() + i].clone() } else { "" }
+    Site { name: move host, registered, entity }
+}
+
+priv struct Request {
+    address: str
+    exact: str
+    host: u64
+    kind: u32
+    method: u32
+    party: u32
+    to: Site
+    from: Site
+    top: Site
+    pieces: [u64; 32] = [0; 32]
+}
+
+/// A four-byte piece missing from the URL can rule out a pattern before we search for it. Hits still need a full match.
+@overflow(wrap)
+priv fn piece(bytes: [u8], i: u64) -> u64 { (std.bytes.load_u32_le(bytes, i) * 2654435761u32 >> 21).to_u64() }
+
+priv fn fits(q: Request, data: [u8], flags: u32, mut left: u64) -> bool {
+    let methods = flags >> METHOD & 255
+    if flags & q.kind == 0 || flags & (FIRST | THIRD) != 0 && flags & q.party == 0 || methods != 0 && methods & q.method == 0 { return false }
+    if flags & SAME_HOST != 0 && q.from.name != q.to.name || flags & OTHER_HOST != 0 && q.from.name == q.to.name { return false }
+    let p = FIXED + short(data, 12)
+    if flags & REGEX == 0 && p >= FIXED + 4 && data[FIXED] != '|' {
+        let i = if data[FIXED] == '*' { FIXED + 1 } else { FIXED }
+        if i + 4 <= p && !data[i..i + 4].any({ c => c is '*' | '^' | '|' }) {
+            let part = piece(data, i)
+            if q.pieces[part >> 6] & (1u64 << (part & 63)) == 0 { return false }
+        }
+    }
+    let f = p + short(data, 14)
+    let t = f + short(data, 16)
+    let end = t + short(data, 18)
+    if end - p >= left { left = 0; return false }
+    left -= end - p
+    if !applies(data[p..f], q.from.name, q.from.entity) || !applies(data[f..t], q.to.name, q.to.entity) || !applies(data[t..end], q.top.name, q.top.entity) { return false }
+    if flags & REGEX != 0 { return accepts(data[FIXED + 2..FIXED + 2 + short(data, FIXED)], q.exact, mut left) }
+    matches(data[FIXED..p], q.address, q.host, q.host + q.to.name.len(), mut left)
+}
+
+@derive(Copy)
+priv struct Hit { list: u64, at: u64, flags: u32 }
+
+/// The budget includes misses and the work of matching patterns, not just rules that fit. If we run out, we might have missed an exception.
+priv struct Search { left: u64 = 131072, hits: Vec<Hit> = [], seen: [u32; 128] = [0u32; 128], blocked: bool = false }
+
+priv fn Search.ask(mut s: Search, q: Request, lists: [Table], key: u32) {
+    // A long query may repeat the same words hundreds of times. Each lookup tests the whole URL.
+    let slot = (key >> 1 & 127).to_u64()
+    if key != 0 && s.seen[slot] == key { return }
+    s.seen[slot] = key
+    let off = 16 + 4 * bucket(key)
+    for i in 0..lists.len() {
+        if s.left == 0 { return }
+        s.left -= 1
+        if !lists[i].may_have(key) { continue }
+        let data = lists[i].bytes()
+        let (at, end) = (long(data, off), long(data, off + 4))
+        while at < end {
+            if s.left == 0 { return }
+            s.left -= 1
+            let found = std.bytes.load_u32_le(data, at)
+            if found > key { break }
+            let stop = at + long(data, at + 4)
+            if found == key {
+                let flags = std.bytes.load_u32_le(data, at + 8)
+                if s.blocked && flags & (IMPORTANT | EXCEPT | REMOVE | REDIRECT | BAD) == 0 { at = stop; continue }
+                if fits(q, data[at..stop], flags, mut s.left) && !s.hits.any({ h => h.list == i && h.at == at }) {
+                    if s.hits.len() >= 64 { s.left = 0; return }
+                    s.hits.push(Hit { list: i, at, flags })
+                }
+            }
+            at = stop
+        }
+    }
+}
+
+priv fn Search.names(mut s: Search, q: Request, lists: [Table], name: [u8], tag: u32) {
+    for i in 0..name.len() {
+        if s.left == 0 { break }
+        if i == 0 || name[i - 1] == '.' { s.ask(q, lists, key_of(name[i..], tag)) }
+    }
+}
+
+priv fn end_of(data: [u8], at: u64) -> u64 { at + FIXED + short(data, at + 12) + short(data, at + 14) + short(data, at + 16) + short(data, at + 18) + short(data, at + 20) }
+
+/// Compare the compiled conditions, not the order of the options, their spelling or their hash.
+priv fn disabled(lists: [Table], hits: [Hit], hit: Hit) -> bool {
+    for bad in hits {
+        if bad.flags != (hit.flags | BAD) { continue }
+        let a = lists[hit.list].bytes()
+        let b = lists[bad.list].bytes()
+        if std.bytes.eq(a[hit.at + 12..end_of(a, hit.at)], b[bad.at + 12..end_of(b, bad.at)]) { return true }
+    }
+    false
+}
+
+/// A list can strip hundreds of names everywhere. Ask only for ones actually present, exactly as encoded.
+priv fn Search.parameters(mut s: Search, q: Request, lists: [Table], original: str) {
+    let mark = original.find("?") ?? return
+    let bytes: [u8] = original
+    let i = mark + 1
+    for _ in 0..256u64 {
+        let start = i
+        while i < bytes.len() && !(bytes[i] is '=' | '&' | '#') { i += 1 }
+        if i > start { s.ask(q, lists, key_of(bytes[start..i], PARAM)) }
+        while i < bytes.len() && !(bytes[i] is '&' | '#') { i += 1 }
+        if i == bytes.len() || bytes[i] == '#' || s.left == 0 { break }
+        i += 1
+    }
+}
+
+priv fn find(lists: [Table], q: Request, first: u64, original: str) -> Option<Decision> {
+    let s = Search {}
+    s.names(q, lists, q.to.name, NAME)
+    // A plain name and any badfilter for it share a key. Don't spend the budget on more ordinary blocks when one already fits.
+    for hit in s.hits {
+        if hit.flags == (ORDINARY | PLAIN) && !disabled(lists, s.hits, hit) { s.blocked = true; break }
+    }
+    s.ask(q, lists, 0)
+    s.names(q, lists, q.from.name, SOURCE)
+    s.names(q, lists, q.from.entity, SOURCE)
+    s.parameters(q, lists, original)
+    let address: [u8] = q.address
+    let at = 0u64
+    while at < address.len() && s.left != 0 {
+        if !letter(address[at]) { at += 1; continue }
+        let start = at
+        while at < address.len() && letter(address[at]) { at += 1 }
+        s.ask(q, lists, key_of(address[start..at], 0))
+    }
+    if s.left == 0 { return .None }
+    let best: Option<Hit> = .None
+    let remove: Vec<Hit> = []
+    let redirects: Vec<Directive> = []
+    for hit in s.hits {
+        if hit.flags & BAD != 0 || disabled(lists, s.hits, hit) { continue }
+        if hit.flags & REMOVE != 0 { remove.push(hit); continue }
+        if hit.flags & REDIRECT != 0 {
+            let data = lists[hit.list].bytes()
+            let end = end_of(data, hit.at)
+            let value = std.text.from_utf8_lossy(data[end - short(data, hit.at + 20)..end])
+            redirects.push(directive(value, hit.flags) ?? continue)
+            if hit.flags & STANDALONE != 0 { continue }
+        }
+        if best is .Some(b) && (b.flags & (IMPORTANT | EXCEPT)) >= (hit.flags & (IMPORTANT | EXCEPT)) { continue }
+        best = .Some(hit)
+    }
+    let (h, action) = if best is .Some(block) && block.flags & EXCEPT == 0 { (block, substitute(redirects, q.kind)) } else {
+        if remove.is_empty() { return .None }
+        let (hit, address) = cleaned(lists, remove, original)?
+        (hit, Action.Rewrite(move address))
+    }
+    let data = lists[h.list].bytes()
+    let (a, b) = (end_of(data, h.at), h.at + long(data, h.at + 4))
+    let rule = if a < b { data[a..b] } else { data[h.at + FIXED..h.at + FIXED + short(data, h.at + 12)] }
+    .Some(Decision { list: first + h.list, rule: std.text.from_utf8_lossy(rule), action })
+}
+
+/// `from` and `top` are the hosts of the asking frame and the outer page. The latter doesn't decide which requests are third party.
+fn decide(lists: [Table], address: str, method: str, kind: u32, from: str, top: str, dangers: u64 = 0, allow: bool = false) -> Option<Decision> {
+    if lists.is_empty() || dangers > lists.len() || dangers == 0 && allow || address.len() > 16384 || from.len() > 254 || top.len() > 254 { return .None }
+    let u = url.parse(address, .None) catch { _ => return .None }
+    if !(u.scheme is "http" | "https" | "ws" | "wss") { return .None }
+    let host = u.host ?? return .None
+    if host == "" || host.len() > 254 { return .None }
+    let to = site(host)
+    let asking = if host == from { to.clone() } else { site(from) }
+    let outer = if top == from { asking.clone() } else { site(top) }
+    u.username = ""
+    u.password = ""
+    u.host = .Some(to.name.clone())
+    let party = if to.registered == asking.registered { FIRST } else { THIRD }
+    let word = method.lower()
+    let mask: u32 = if METHODS.find_index({ m => m == word }) is .Some(i) { 1 << i.to_u32() } else { 0 }
+    let exact = u.without_fragment()
+    let q = Request { address: exact.lower(), exact, host: u.scheme.len() + 3, kind, method: mask, party, to, from: asking, top: outer }
+    if q.address.len() >= 4 {
+        for i in 0..q.address.len() - 3 {
+            let part = piece(q.address, i)
+            q.pieces[part >> 6] |= 1u64 << (part & 63)
+        }
+    }
+    if kind == POPUP { q.kind |= DOCUMENT | PLAIN }
+    // Neither an exception for ads nor the switch on this website lets a dangerous request through.
+    if dangers != 0 {
+        if kind == DOCUMENT { q.kind |= PLAIN }
+        let danger = find(lists[..dangers], q, 0, address)
+        if danger.is_some() || allow { return danger }
+        if kind == DOCUMENT { q.kind = DOCUMENT }
+    }
+    find(lists[dangers..], q, dangers, address)
+}
+
+/// Remove at most once, without decoding and serialising the other parameters. In particular `+` and `%20` may not be interchangeable.
+priv fn cleaned(lists: [Table], hits: [Hit], address: str) -> Option<(Hit, str)> {
+    let end = address.find("#") ?? address.len()
+    let mark = address[..end].find("?") ?? return .None
+    if mark + 1 == end { return .None }
+    // A named exception doesn't undo removal of the whole query (exp/tmp/lists12/kit/ask/param).
+    let all: Option<Hit> = .None
+    for hit in hits {
+        if short(lists[hit.list].bytes(), hit.at + 20) != 0 { continue }
+        if all is .Some(b) && (b.flags & (IMPORTANT | EXCEPT)) >= (hit.flags & (IMPORTANT | EXCEPT)) { continue }
+        all = .Some(hit)
+    }
+    if all is .Some(hit) && hit.flags & EXCEPT == 0 { return .Some((hit, "${address[..mark]}${address[end..]}")) }
+    let kept: Vec<str> = []
+    let reason: Option<Hit> = .None
+    let start = mark + 1
+    for _ in 0..256u64 {
+        let next = start + (address[start..end].find("&") ?? end - start)
+        let part = address[start..next]
+        let equal = part.find("=") ?? part.len()
+        let name: [u8] = part[..equal]
+        let best: Option<Hit> = .None
+        for hit in hits {
+            let data = lists[hit.list].bytes()
+            let last = end_of(data, hit.at)
+            let param = data[last - short(data, hit.at + 20)..last]
+            if !param.is_empty() && !std.bytes.eq(param, name) { continue }
+            if best is .Some(b) && (b.flags & (IMPORTANT | EXCEPT)) >= (hit.flags & (IMPORTANT | EXCEPT)) { continue }
+            best = .Some(hit)
+        }
+        if best is .Some(h) && h.flags & EXCEPT == 0 { reason = .Some(h) }
+        else if next != end || part != "" { kept.push(part.clone()) }
+        if next == end {
+            let hit = reason ?? return .None
+            let query = if kept.is_empty() { "" } else { "?${std.text.join(kept, "&")}" }
+            return .Some((hit, "${address[..mark]}$query${address[end..]}"))
+        }
+        start = next + 1
+    }
+    .None
+}

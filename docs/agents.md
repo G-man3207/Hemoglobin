@@ -76,9 +76,9 @@ For an app at `localhost:3000` with an Email field and a Join button, at a termi
 ## Looking for faults
 
 - `hemo audit` finds what the text can't show: things covered, out of reach, cut off, hard to read, too small, broken or without a name. `hemo resize 390x844 --touch then audit` tries a phone.
-- `hemo styles e5` says why something looks as it does: its box, the CSS rules that apply to it, the strongest first, and what it inherits. `(lost)` stands behind what others decide.
+- If the answer says `button "Join" e1`, `hemo styles e1` says why the button looks as it does: its box, the CSS rules that apply to it, the strongest first, and what it inherits. `(lost)` stands behind what others decide.
 
-      e5 <button>Join</button>
+      e1 <button>Join</button>
       120 x 36 at 40,300: content 88 x 20, padding 8 16, margin 0 8 0 0; display inline-flex
 
       .primary { background: var(--accent) } (/app.css:12:1)

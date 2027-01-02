@@ -362,6 +362,7 @@ def fill(app, hemo):
         put(SHARE / f'icons/hicolor/{size}x{size}/apps/hemoglobin.png', drawn(hemo, size))
     for path, name in [
         ('icons/hicolor/scalable/apps/hemoglobin.svg', 'brand/icon.svg'), ('applications/hemoglobin.desktop', 'packaging/hemoglobin.desktop'),
+        ('hemoglobin/Hemoglobin.py', 'packaging/Hemoglobin.py'),
     ]:
         put(SHARE / path, (HERE / name).read_bytes())
     # Software centres say from this which version it is, and of which day.

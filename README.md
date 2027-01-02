@@ -179,6 +179,7 @@ On Linux, Orca reads the window and the page. In browse mode `H` finds the next 
 
 - With Orca 48.1 and 49.1 the file goes in `~/.local/share/orca/orca-scripts/`.
 - With Orca 50.1.2, `H` and `K` work without the file. To hear the messages and move between cells, put it in Orca's own `scripts` folder instead. On Ubuntu that's `/usr/lib/python3/dist-packages/orca/scripts/`.
+- With Orca 51.2 the keys work without the file. To hear the messages, copy `share/hemoglobin/Hemoglobin.py` from the Linux archive into Orca's `scripts` folder, for example `/usr/lib/python3.15/site-packages/orca/scripts/` on Fedora 45.
 
 On GNOME, turn on Zoom in Accessibility. The magnifier follows `Tab` from one place to the next and the caret as you type in a field or in the address bar. On GNOME 48 the on-screen keyboard can still cover a field the first time you tap it.
 

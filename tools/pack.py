@@ -35,14 +35,14 @@ SHA256 = {'x86_64': '2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47e
 OLDEST = {'x86_64': (b'GLIBC_2.2.5\0', 0x09691A75), 'aarch64': (b'GLIBC_2.17\0', 0x06969197)}.get(CPU)
 # What tools/train.py found out about the program, so that clang can put what runs all the time together. An older clang than this can't read it, and Apple counts its own.
 CLANG = 17 if MAC else 20
-PROFILE = 'https://github.com/G-man3207/Hemoglobin/releases/download/profile-23/'
+PROFILE = 'https://github.com/G-man3207/Hemoglobin/releases/download/profile-24/'
 PROFILES = {
-    'hemo-linux-x86_64.profdata.xz': 'efd5f2af62781861b253f83e905290a3912a474e52096449be44e55d901b2fd5',
-    'hemo-linux-x86_64.order.xz': 'a40551e59b2c3d58393b4ed02eca419a3d4ad8cae6705195924e96cc4d132126',
-    'hemo-linux-aarch64.profdata.xz': 'a6ebf1780936bf45394fb02f154fdc35d6b40c8eb5ea680b88e9e04f96d6727a',
-    'hemo-linux-aarch64.order.xz': 'd36f9dbe13b6bf4c9858b085f06be3d136fa9519826affcf6a76da472296dd35',
-    'hemo-darwin-arm64.profdata.xz': '7648dde522a762254976b18f020d5257f092a014ed4bd058bf348f99a57024f3',
-    'hemo-windows-x86_64.profdata.xz': 'e86ce48065b846b4aa64110bcbae69c23729434f453a6951f0f95059587d5575',
+    'hemo-linux-x86_64.profdata.xz': 'e8e57003fd35f37c19f9975ca280f664ca6fbc1b23a409bb2ca784d488ccffa6',
+    'hemo-linux-x86_64.order.xz': '7d248b27f2d2d21376b46be942274a4cd659000ffb6953db17c7ff04dc41d047',
+    'hemo-linux-aarch64.profdata.xz': 'd974977c56184ddba72277957fe95b1f62ed79e030dff4356e0ab9651c128129',
+    'hemo-linux-aarch64.order.xz': '4b5bc4556479aa043aced37c881c1800ef638562835dcd718e89319d5b36eb83',
+    'hemo-darwin-arm64.profdata.xz': '131861556d93be2a86d4e6bbcacdeff25452568ad08598fa604beeb8b454e5ed',
+    'hemo-windows-x86_64.profdata.xz': '299a1c0319f08861a5fc3ca23467f316270f4bab123df173133466765c7f09eb',
 }
 HERE = pathlib.Path(__file__).resolve().parent.parent
 SHARE = pathlib.Path('usr/share')

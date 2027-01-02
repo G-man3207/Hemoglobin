@@ -1,5 +1,5 @@
 # day.py LOG: this folder at http://127.0.0.1:8765. What a page says goes into LOG, and each request with how fresh it has to be: 'GET /s.css no-cache'.
-import http.server, socketserver, os, sys
+import http.server, os, sys
 D = os.path.dirname(os.path.abspath(__file__)); LOG = open(sys.argv[1], 'a', encoding='utf-8', buffering=1)
 class H(http.server.SimpleHTTPRequestHandler):
     def do_POST(s):
@@ -12,7 +12,4 @@ class H(http.server.SimpleHTTPRequestHandler):
         try: super().do_GET()
         except (ConnectionError, OSError): pass
     def log_message(s, *a): pass
-# Without looking for the name of this computer: macOS 26 asks over our window whether Python may look around in the network.
-class Here(http.server.ThreadingHTTPServer):
-    def server_bind(self): socketserver.TCPServer.server_bind(self); self.server_name, self.server_port = self.server_address[:2]
-Here(('127.0.0.1', 8765), lambda *a: H(*a, directory=D)).serve_forever()
+http.server.ThreadingHTTPServer(('127.0.0.1', 8765), lambda *a: H(*a, directory=D)).serve_forever()

@@ -1,0 +1,17 @@
+#!/bin/bash
+. .github/mac-tools.sh; set +u; P=.github/probe; C='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'; swiftc -o /tmp/things .github/mac-things.swift 2>&1 | grep error; DB="$HOME/Library/Application Support/com.apple.TCC/TCC.db"
+head -c 3000000 /dev/urandom > site/big.bin; csrutil status
+[ -f /tmp/trial.zip ] || [ ! -f hemo ] || { make_app; ditto -ck --keepParent out/Hemoglobin.app /tmp/trial.zip; rm -rf out/Hemoglobin.app; }; [ "$OLD" = none ] || curl -fsSL -o /tmp/old.zip https://github.com/G-man3207/Hemoglobin/releases/download/v${OLD:-0.6.5}/Hemoglobin-macos-arm64.zip
+known() { echo "    $1: $(sqlite3 "$DB" "select service, client, auth_value, auth_reason from access where service like '%Downloads%' or service like '%AllFiles%' or client like '%hemo%' or client like '%Chrome%'" 2>&1 | tr '\n' ' ' | cut -c1-400)"; sudo sqlite3 "/Library/Application Support/com.apple.TCC/TCC.db" "select service, client, auth_value from access where service like '%Downloads%' or service like '%AllFiles%'" 2>&1 | tr '\n' ' ' | cut -c1-500 | sed 's/^/      for all users: /'; echo; }
+echo "  before"; known 'who may'; sqlite3 "$DB" '.schema access' | tr '\n' ' ' | cut -c1-900; echo
+for which in ${WHO:-old trial chrome}; do for may in ask no; do
+  case $which in chrome) who='Google Chrome'; id=com.google.Chrome;; *) [ -f /tmp/$which.zip ] || continue; who=hemo; id=io.hemoglobin.hemo;; esac
+  tccutil reset SystemPolicyDownloadsFolder $id; [ $may = no ] && { sqlite3 "$DB" "insert or replace into access (service, client, client_type, auth_value, auth_reason, auth_version, indirect_object_identifier, flags, last_modified) values ('kTCCServiceSystemPolicyDownloadsFolder', '$id', 0, 0, 2, 1, 'UNUSED', 0, $(date +%s))" 2>&1; killall tccd; sudo killall tccd; sleep 1; }
+  case $which in chrome) (open -na 'Google Chrome' --args --user-data-dir=/tmp/c-may-$may --no-first-run --no-default-browser-check --disable-search-engine-choice-screen "http://127.0.0.1:8765/second.html" > /dev/null 2>&1 < /dev/null) & sleep 10;;
+    *) rm -rf "$HOME/Library/Application Support/hemo" ~/Library/Caches/hemo /tmp/m; mkdir /tmp/m; ditto -xk /tmp/$which.zip /tmp/m; open /tmp/m/Hemoglobin.app; sleep 5;; esac
+  W="window 1 of (first process whose name is \"$who\" and background only is false)"; events "set frontmost of process \"$who\" to true" > /dev/null; events "set position of $W to {5, 30}" > /dev/null; events "set size of $W to {900, 600}" > /dev/null; sleep 1; rm -f ~/Downloads/big*
+  echo "  $which, $may"; from=$(date '+%Y-%m-%d %H:%M:%S'); hands key 37 cmd wait 400 type "http://127.0.0.1:8765/big.bin" key 36 wait 4000; shot "$which-$may"; echo "    windows of: $(events 'get name of every process whose (count of windows) > 0')"; ls -la ~/Downloads | grep big | cut -c1-90; known 'who may now'
+  log show --start "$from" --predicate 'subsystem == "com.apple.TCC" AND eventMessage CONTAINS "Downloads"' --style compact 2>/dev/null | grep -v '^Timestamp' | cut -c1-260 | head -6
+  [ $which = chrome ] || { hands key 38 cmd shift wait 1500; shot "$which-$may-list"; /tmp/things all AXStaticText '' 2>/dev/null | cut -c1-160 | head -12; }
+  case $which in chrome) pkill -f 'Google Chrome';; *) hands key 12 cmd;; esac; sleep 3; tccutil reset SystemPolicyDownloadsFolder $id > /dev/null
+done; done; rm -rf /tmp/m "$HOME/Library/Application Support/hemo" ~/Library/Caches/hemo ~/Downloads/big*; true

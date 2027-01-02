@@ -1,0 +1,16 @@
+#!/bin/bash
+. .github/mac-tools.sh; set +u
+P=$PWD/.github/probe; swiftc -O -o /tmp/costs $P/costs.swift 2>&1 | grep error; which ffmpeg > /dev/null || HOMEBREW_NO_AUTO_UPDATE=1 brew install -q ffmpeg > /dev/null 2>&1; mkdir -p site/films; cp $P/chips.html site/; python3 $P/count.py
+now() { sleep ${2:-1.6}; echo "  $1: $(events "get name of (first window of $US whose name contains \"Chips\")" | sed 's/ — Hemoglobin//')"; }
+go() { hands key 37 cmd wait 300 type "$1" key 36 wait ${2:-2500}; }
+chip() { echo "  $1: $(pgrep -f -- '--films' | wc -l | tr -d ' ') process for the chip, $(ps -o time= -p $(pgrep -f -- '--films' | head -1) 2>/dev/null) of the processor"; }
+memory() { echo "  $1, MB by process: $(for p in $(pgrep hemo); do echo "$(ps -o command= -p $p | sed 's/.*hemo *//; s/^$/browser/' | cut -c1-9) $(sudo footprint -p $p 2>/dev/null | sed -n 's/.*Footprint: \([0-9.]* [KMG]B\).*/\1/p' | head -1)"; done | tr '\n' ';')"; }
+rm -rf "$HOME/Library/Application Support/hemo"; make_app; A=$PWD/out/Hemoglobin.app; open --stderr $PWD/out/said-chips.txt $A; sleep 5; events "set position of window 1 of $US to {20, 40}" > /dev/null; events "set size of window 1 of $US to {960, 660}" > /dev/null; sleep 1
+echo '--- nobody reads the pictures'; go "http://127.0.0.1:8765/chips.html?unread=count-h264.mp4" 6000; now 'as most films'; chip 'then'; sudo /tmp/costs 6; memory 'then'; hands key 45 wait 2500; now 'and now a script does'; sudo /tmp/costs 6; memory 'then'
+for f in count-h264.mp4 count-vp9.webm; do echo "--- $f"; go "http://127.0.0.1:8765/chips.html?$f" 4000; now 'after 4 seconds'; chip 'then'; sleep 4; now 'after 10'; chip 'then'; shot "$f"; sudo /tmp/costs 6
+  hands key 35 wait 1500; now 'stands' 0.3; shot "$f-stands"; hands key 35 wait 2500; now 'goes on'; hands key 1 wait 4000; now 'small'; chip 'small'; hands key 1 wait 4000; now 'large again'; chip 'large again'
+  hands key 31 wait 300; now 'something mixes with it' 0.3; shot "$f-mixed"; sleep 3; now 'three seconds later' 0.3; shot "$f-mixed-later"; chip 'then'; hands key 31 wait 4000; now 'and no more'; chip 'then'
+  hands key 3 cmd ctrl wait 4000; now 'on the whole screen'; shot "$f-whole"; hands key 3 cmd ctrl wait 4000; now 'and back'; chip 'then'; done
+echo '--- jumps'; go "http://127.0.0.1:8765/chips.html?jumps=count-h264.mp4" 20000; now 'twenty seconds of them'; chip 'then'
+echo '--- the process ends in the middle of it'; go "http://127.0.0.1:8765/chips.html?count-h264.mp4" 6000; now 'before'; chip 'before'; pkill -9 -f -- '--films'; now 'right after' 1; now 'three seconds later' 3; now 'and later' 5; chip 'then'
+echo '--- the tab closes'; hands key 17 cmd wait 1000; go "http://127.0.0.1:8765/chips.html?count-h264.mp4" 6000; chip 'a second tab with a film'; hands key 13 cmd wait 1500; chip 'closed'; hands key 12 cmd wait 2500; echo "so many are left: $(pgrep hemo | wc -l)"; head -20 out/said-chips.txt; ls ~/Library/Logs/DiagnosticReports 2>/dev/null | grep -i hemo; log show --last 6m --style compact --predicate 'eventMessage CONTAINS "deny" AND eventMessage CONTAINS "hemo("' 2>/dev/null | sed 's/.*hemo([0-9]*) //' | sort | uniq -c | sort -rn | head -8 | cut -c1-200; rm -rf out/Hemoglobin.app site/films; true

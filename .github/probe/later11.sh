@@ -1,0 +1,19 @@
+#!/bin/bash
+. .github/mac-tools.sh; set +u; H="$HOME/Library/Application Support/hemo"; A=/tmp/m/Hemoglobin.app; U=http://127.0.0.1:8765; swiftc -o /tmp/things .github/mac-things.swift 2>&1 | grep error
+echo 'Dear Ada, this is the letter.' > site/letter.txt; (cd site && zip -q sheet.zip letter.txt); python3 -c "
+import struct, zlib
+def part(kind, d): return struct.pack('>I', len(d)) + kind + d + struct.pack('>I', zlib.crc32(kind + d))
+open('site/photo.png', 'wb').write(b'\x89PNG\r\n\x1a\n' + part(b'IHDR', struct.pack('>IIBBBBB', 64, 64, 8, 2, 0, 0, 0)) + part(b'IDAT', zlib.compress((b'\0' + b'\x20\x90\xff' * 64) * 64)) + part(b'IEND', b''))"
+echo '<!doctype html><title>Files</title><h1>Files</h1><p><a href=letter.txt download>letter</a> <a href=sheet.zip download>sheet</a> <a href=photo.png download>photo</a>' > site/files.html
+asks() { local p t=; for p in SecurityAgent UserNotificationCenter CoreServicesUIAgent; do t+=$(events "tell process \"$p\" to get {value of every static text of window 1, name of every button of window 1}" | grep -v 'rror' | cut -c1-260 | sed "s/^/ ($p) /"); done; echo "      macOS asks: ${t:-nothing}"; }
+mid() { perl -e 'alarm shift; exec @ARGV' 15 /tmp/things all "$1" "$2" | sed -n 's/.* at \(-*[0-9]*\),\(-*[0-9]*\) \([0-9]*\)x\([0-9]*\)$/\1 \2 \3 \4/p' | head -1 | awk '{ print int($1 + $3 / 2), int($2 + $4 / 2) }'; }
+list() { hands key 38 cmd shift wait 1500; asks; perl -e 'alarm shift; exec @ARGV' 20 /tmp/things tree 40 > /tmp/tree.txt 2>&1; grep -i 'letter\|sheet\|photo\|finder\|download\|moved\|deleted\|clear\|empty\|nothing' /tmp/tree.txt | sed 's/^ */        /' | cut -c1-170 | head -${1:-30}; }
+click() { local m; m=$(mid "$1" "$2"); [ -n "$m" ] && hands click $m wait ${3:-1500} || echo "      nothing is called $2"; }
+for w in ${WHO:-trial}; do [ -f /tmp/$w.zip ] || continue; rm -rf /tmp/m "$H" ~/Downloads/{letter,sheet,photo}* ~/Desktop/sheet.zip; mkdir -p /tmp/m "$H/default" ~/Downloads; echo off > "$H/default/newer"; ditto -xk /tmp/$w.zip /tmp/m; tccutil reset All io.hemoglobin.hemo 2>&1 | tail -1; echo "=== $w, $($A/Contents/MacOS/hemo --version), macOS $(sw_vers -productVersion)"
+  open -a $A $U/files.html; sleep 6; events "set position of window 1 of $US to {25, 40}" > /dev/null; events "set size of window 1 of $US to {980, 640}" > /dev/null; sleep 0.5
+  for f in letter sheet photo; do click AXStaticText $f 1800; echo "    $f is here: $(ls ~/Downloads | grep -c $f)"; asks; done; shot "$w-today"; echo '    the list of today:'; list; shot "$w-list-today"; hands key 53 wait 300
+  hands key 12 cmd wait 2500; echo "    left: $(pgrep -x hemo | wc -l | tr -d ' ')"; rm -f ~/Downloads/photo.png; mv ~/Downloads/sheet.zip ~/Desktop/; echo '    photo is deleted, sheet moved to the desktop. The next day:'; open -a $A $U/second.html; sleep 6; asks; list; shot "$w-list-later"
+  echo '    a click on letter.txt:'; click AXButton letter 2200; asks; title '      in front'; shot "$w-opened"
+  echo '    Show in Finder:'; list 3 > /dev/null; click AXButton 'Show in Finder' 2500; asks; echo "      the Finder shows: $(osascript -e 'tell application "Finder" to get name of (selection as alias list)' 2>&1 | cut -c1-100), in front: $(events 'get name of first process whose frontmost is true')"; shot "$w-finder"; events "set frontmost of $US to true" > /dev/null; sleep 1
+  echo '    cleared, and another start:'; hands key 53 wait 500 key 53 wait 500; list 3 > /dev/null; click AXButton 'Clear' 1200; shot "$w-cleared"; hands key 53 wait 300 key 12 cmd wait 2500; open -a $A $U/second.html; sleep 5; list; echo "    the letter itself is here: $(ls ~/Downloads | grep -c letter)"; ls -la "$H/default" | grep -i down; hands key 12 cmd wait 2000; pkill -x hemo; done
+ls ~/Library/Logs/DiagnosticReports 2> /dev/null | grep -i hemo; rm -rf /tmp/m "$H" ~/Downloads/{letter,sheet,photo}* ~/Desktop/sheet.zip; true

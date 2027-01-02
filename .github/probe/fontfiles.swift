@@ -1,0 +1,7 @@
+import Cocoa
+let urls = (CTFontManagerCopyAvailableFontURLs() as! [URL]); var by: [String: [String]] = [:]
+for u in urls { for d in (CTFontManagerCreateFontDescriptorsFromURL(u as CFURL) as? [CTFontDescriptor]) ?? [] { let n = CTFontDescriptorCopyAttribute(d, kCTFontNameAttribute) as? String ?? "?", f = CTFontDescriptorCopyAttribute(d, kCTFontFamilyNameAttribute) as? String ?? "?"; by[u.path, default: []].append("\(f)/\(n)") } }
+for (p, n) in by.sorted(by: { $0.key < $1.key }) { let f = try? FileHandle(forReadingFrom: URL(fileURLWithPath: p)); let size = (try? FileManager.default.attributesOfItem(atPath: p)[.size] as? Int) ?? 0; _ = f; print("\(p) | \(size ?? 0) | \(Set(n).sorted().prefix(14).joined(separator: ", "))") }
+let said = ["ja": "日本語", "zh": "中文网页", "ko": "한국어", "ar": "متصفح", "he": "דפדפן", "th": "เว็บ", "hi": "वेब", "check": "✓", "star": "★", "box": "☐", "bolt": "⚡"]
+for base in [".AppleSystemUIFont", "Helvetica", "Times-Roman", "Georgia", "Menlo-Regular"] { let f = CTFontCreateWithName(base as CFString, 16, nil); for (k, t) in said.sorted(by: { $0.key < $1.key }) { let g = CTFontCreateForString(f, t as CFString, CFRange(location: 0, length: (t as NSString).length)); let u = CTFontCopyAttribute(g, kCTFontURLAttribute) as? URL
+  print("beside \(base) | \(k) | \(CTFontCopyPostScriptName(g)) | \(u?.path ?? "no file") | \(String(format: "%.3f/%.3f/%.3f", CTFontGetAscent(g) / 16, CTFontGetDescent(g) / 16, CTFontGetLeading(g) / 16))") } }

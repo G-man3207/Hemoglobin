@@ -1,0 +1,11 @@
+#!/bin/bash
+. .github/mac-tools.sh; set +u; C='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'; H="$HOME/Library/Application Support/hemo"; K=com.apple.inputmethod.Korean.2SetKorean; V=com.apple.inputmethod.VietnameseIM.VietnameseSimpleTelex; ABC=com.apple.keylayout.ABC
+{ cat .github/probe/ime-site.html; echo '<script>const which = location.hash.slice(1) || "chat"; field(which).focus(); setInterval(() => { const r = result(which), all = r.events, at = all.map(e => /cupdate/.test(e)).lastIndexOf(true); document.title = `T[${r.text}|${field(which).selectionStart ?? ""}] S[${r.sent.join("/")}] F[${r.focus}] E[${all.slice(-8).join(" ")}]` }, 120)</script>'; } > site/ime.html
+says() { events "get name of window 1 of $W1" | sed 's/ — Hemoglobin//; s/ - Google Chrome.*//' | cut -c1-330; }
+for which in ${WHO:-chrome trial}; do U="http://127.0.0.1:8765/ime.html"
+  case $which in chrome) W1='process "Google Chrome"'; ("$C" --user-data-dir=/tmp/c-ime --no-first-run --no-default-browser-check --disable-search-engine-choice-screen "$U" > /dev/null 2>&1 < /dev/null) & sleep 9;; *) W1=$US; rm -rf "$H" /tmp/m; mkdir /tmp/m; ditto -xk /tmp/$which.zip /tmp/m; open -a /tmp/m/Hemoglobin.app "$U"; sleep 7;; esac
+  events "set frontmost of $W1 to true" > /dev/null; events "set position of window 1 of $W1 to {5, 30}" > /dev/null; events "set size of window 1 of $W1 to {1010, 700}" > /dev/null; sleep 0.6; echo "=== $which"
+  for m in "$V vieejt" "$K gk"; do set -- $m; for key in ${KEYS:-36 123 48 53 49 51}; do case $key in 36) k=Return;; 123) k='arrow left';; 48) k=Tab;; 53) k=Escape;; 49) k=Space;; 51) k=Backspace;; esac
+    for try in 1 2 3; do hands writes $ABC wait 300 key 15 cmd wait 1300 > /dev/null 2>&1; hands writes "${1%.*}" wait 400 writes $1 wait 2000 type "$2" wait 700 2>&1 | sed 's/.*: //' | tr '\n' ' ' > /tmp/chosen; a=$(says); hands key $key wait 700; b=$(says); case "$a" in *cupdate*|*'i*'*) echo "  $2, $k: $a"; echo "      then: $b"; break;; *) [ $try = 3 ] && echo "  $2, $k: never composed ($(cat /tmp/chosen)): $a";; esac; done; done; done
+  hands writes $ABC wait 300 > /dev/null 2>&1; case $which in chrome) pkill -f 'Google Chrome'; sleep 1; rm -rf /tmp/c-ime;; *) pkill -x hemo;; esac; sleep 1.5; done
+rm -rf /tmp/m "$H"; true

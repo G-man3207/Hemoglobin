@@ -1,0 +1,38 @@
+#import <Cocoa/Cocoa.h>
+#import <QuartzCore/QuartzCore.h>
+#import <AVFoundation/AVFoundation.h>
+#import <CoreVideo/CoreVideo.h>
+#import <IOSurface/IOSurface.h>
+#include <sys/mman.h>
+enum { W = 1920, H = 1080 };
+static const int yuv[8][3] = { {16,128,128}, {235,128,128}, {126,128,128}, {63,102,240}, {173,42,26}, {32,240,118}, {180,90,140}, {80,140,150} };
+static void fill(uint8_t *y, size_t ry, uint8_t *c, size_t rc, uint8_t *v) {
+  for (int j = 0; j < H; j++) for (int i = 0; i < W; i++) y[j * ry + i] = yuv[i * 8 / W][0];
+  for (int j = 0; j < H / 2; j++) for (int i = 0; i < W / 2; i++) if (v) { c[j * rc + i] = yuv[i * 16 / W][1]; v[j * rc + i] = yuv[i * 16 / W][2]; } else { c[j * rc + 2 * i] = yuv[i * 16 / W][1]; c[j * rc + 2 * i + 1] = yuv[i * 16 / W][2]; }
+}
+static CVPixelBufferRef buffer(NSDictionary *more) {
+  CVPixelBufferRef b = NULL; NSMutableDictionary *how = [@{ (id)kCVPixelBufferIOSurfacePropertiesKey: @{} } mutableCopy]; [how addEntriesFromDictionary:more ?: @{}]; CVPixelBufferCreate(NULL, W, H, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, (__bridge CFDictionaryRef)how, &b);
+  CVPixelBufferLockBaseAddress(b, 0); fill(CVPixelBufferGetBaseAddressOfPlane(b, 0), CVPixelBufferGetBytesPerRowOfPlane(b, 0), CVPixelBufferGetBaseAddressOfPlane(b, 1), CVPixelBufferGetBytesPerRowOfPlane(b, 1), NULL); CVPixelBufferUnlockBaseAddress(b, 0); return b;
+}
+static void tag(CVPixelBufferRef b, CFStringRef curve) { CVBufferSetAttachment(b, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate); CVBufferSetAttachment(b, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate); CVBufferSetAttachment(b, kCVImageBufferTransferFunctionKey, curve, kCVAttachmentMode_ShouldPropagate); }
+static IOSurfaceRef own(void *at, BOOL full, uint32_t kind) {
+  size_t row = W, y = row * H; NSMutableArray *p = [NSMutableArray new]; int n = kind == 'y420' ? 3 : 2; size_t to = 0;
+  for (int k = 0; k < n; k++) { size_t w = k ? W / 2 : W, h = k ? H / 2 : H, r = k && n == 3 ? row / 2 : row, e = k && n == 2 ? 2 : 1; NSMutableDictionary *d = [@{ (id)kIOSurfacePlaneWidth: @(w), (id)kIOSurfacePlaneHeight: @(h), (id)kIOSurfacePlaneBytesPerRow: @(r), (id)kIOSurfacePlaneOffset: @(to), (id)kIOSurfacePlaneSize: @(r * h), (id)kIOSurfacePlaneBytesPerElement: @(e) } mutableCopy];
+    if (full) { d[(id)kIOSurfacePlaneElementWidth] = @1; d[(id)kIOSurfacePlaneElementHeight] = @1; d[(id)kIOSurfacePlaneBitsPerElement] = @(e * 8); d[(id)kIOSurfacePlaneComponentBitDepths] = e == 2 ? @[@8, @8] : @[@8]; d[(id)kIOSurfacePlaneComponentBitOffsets] = e == 2 ? @[@0, @8] : @[@0]; } [p addObject:d]; to += r * h; }
+  NSMutableDictionary *d = [@{ (id)kIOSurfaceWidth: @(W), (id)kIOSurfaceHeight: @(H), (id)kIOSurfacePixelFormat: @(kind), (id)kIOSurfaceAllocSize: @((y * 3 / 2 + 16383) & ~16383), (id)kIOSurfacePlaneInfo: p } mutableCopy]; if (at) d[@"IOSurfaceAddress"] = @((uint64_t)at); if (full) d[(id)kIOSurfaceBytesPerElement] = @1;
+  IOSurfaceRef s = IOSurfaceCreate((__bridge CFDictionaryRef)d); if (!s) return NULL; IOSurfaceLock(s, 0, NULL); if (!at) fill(IOSurfaceGetBaseAddressOfPlane(s, 0), IOSurfaceGetBytesPerRowOfPlane(s, 0), IOSurfaceGetBaseAddressOfPlane(s, 1), IOSurfaceGetBytesPerRowOfPlane(s, 1), n == 3 ? IOSurfaceGetBaseAddressOfPlane(s, 2) : NULL); IOSurfaceUnlock(s, 0, NULL); return s;
+}
+int main(int n, char **v) { @autoreleasepool {
+  setvbuf(stdout, NULL, _IONBF, 0); NSApplication *app = NSApplication.sharedApplication; [app setActivationPolicy:NSApplicationActivationPolicyRegular]; [app finishLaunching]; NSScreen *screen = NSScreen.screens[0];
+  NSWindow *w = [[NSWindow alloc] initWithContentRect:NSMakeRect(40, 120, 900, 540) styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO]; w.colorSpace = NSColorSpace.sRGBColorSpace; NSView *view = w.contentView; view.wantsLayer = YES; view.layer.backgroundColor = NSColor.blackColor.CGColor; NSMutableArray *kept = [NSMutableArray new];
+  size_t size = (W * H * 3 / 2 + 16383) & ~16383; shm_unlink("/ways"); int fd = shm_open("/ways", O_RDWR | O_CREAT, 0600); ftruncate(fd, size); uint8_t *at = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0); fill(at, W, at + W * H, W, NULL);
+  CVPixelBufferRef a = buffer(nil), b = buffer(nil), c = buffer(@{ (id)kCVPixelBufferMetalCompatibilityKey: @YES }), d = buffer(nil); tag(a, kCVImageBufferTransferFunction_sRGB); tag(b, kCVImageBufferTransferFunction_ITU_R_709_2); tag(c, kCVImageBufferTransferFunction_sRGB); tag(d, kCVImageBufferTransferFunction_sRGB);
+  NSLog(@"what CoreVideo asked for: %@", IOSurfaceCopyAllValues(CVPixelBufferGetIOSurface(a))); NSLog(@"alloc %zu row %zu %zu offset %zu align", IOSurfaceGetAllocSize(CVPixelBufferGetIOSurface(a)), IOSurfaceGetBytesPerRowOfPlane(CVPixelBufferGetIOSurface(a), 0), IOSurfaceGetBytesPerRowOfPlane(CVPixelBufferGetIOSurface(a), 1), (uint8_t *)IOSurfaceGetBaseAddressOfPlane(CVPixelBufferGetIOSurface(a), 1) - (uint8_t *)IOSurfaceGetBaseAddressOfPlane(CVPixelBufferGetIOSurface(a), 0));
+  IOSurfaceRef e = own(NULL, NO, '420v'), f = own(at, YES, '420v'), y = own(NULL, YES, 'y420'); CVPixelBufferRef g = NULL; if (f) CVPixelBufferCreateWithIOSurface(NULL, f, NULL, &g); if (g) tag(g, kCVImageBufferTransferFunction_sRGB);
+  IOSurfaceRef rgb = IOSurfaceCreate((__bridge CFDictionaryRef)@{ (id)kIOSurfaceWidth: @(W), (id)kIOSurfaceHeight: @(H), (id)kIOSurfaceBytesPerElement: @4, (id)kIOSurfacePixelFormat: @('BGRA') }); IOSurfaceSetValue(rgb, CFSTR("IOSurfaceColorSpace"), kCGColorSpaceSRGB); IOSurfaceLock(rgb, 0, NULL); uint8_t *q = IOSurfaceGetBaseAddress(rgb); size_t rq = IOSurfaceGetBytesPerRow(rgb);
+  for (int i = 0; i < W; i++) { const int *p = yuv[i * 8 / W]; double l = 1.164384 * (p[0] - 16), u = p[1] - 128, z = p[2] - 128; double x[3] = { l + 2.112402 * u, l - 0.213249 * u - 0.532909 * z, l + 1.792741 * z }; for (int j = 0; j < H; j++) { for (int k = 0; k < 3; k++) q[j * rq + i * 4 + k] = x[k] < 0 ? 0 : x[k] > 255 ? 255 : (uint8_t)(x[k] + 0.5); q[j * rq + i * 4 + 3] = 255; } } IOSurfaceUnlock(rgb, 0, NULL);
+  id what[9] = { (__bridge id)CVPixelBufferGetIOSurface(a), (__bridge id)CVPixelBufferGetIOSurface(b), (__bridge id)c, (__bridge id)e, (__bridge id)f, nil, (__bridge id)y, nil, (__bridge id)rgb };
+  for (int i = 0; i < 9; i++) { CGRect r = CGRectMake(i % 3 * 300, 360 - i / 3 * 180, 298, 178); if (i == 5 || i == 7) { AVSampleBufferDisplayLayer *l = [AVSampleBufferDisplayLayer new]; l.frame = r; l.videoGravity = AVLayerVideoGravityResize; [view.layer addSublayer:l]; CVPixelBufferRef x = i == 5 ? d : g; if (!x) { printf("no buffer for %d\n", i); continue; } CMVideoFormatDescriptionRef k; CMVideoFormatDescriptionCreateForImageBuffer(NULL, x, &k); CMSampleTimingInfo t = { kCMTimeInvalid, kCMTimeZero, kCMTimeInvalid }; CMSampleBufferRef s; CMSampleBufferCreateReadyWithImageBuffer(NULL, x, k, &t, &s); CFMutableDictionaryRef z = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(CMSampleBufferGetSampleAttachmentsArray(s, YES), 0); CFDictionarySetValue(z, kCMSampleAttachmentKey_DisplayImmediately, kCFBooleanTrue); [l enqueueSampleBuffer:s]; [kept addObject:l]; continue; }
+    CALayer *l = [CALayer layer]; l.frame = r; l.contentsGravity = kCAGravityResize; l.contents = what[i]; [view.layer addSublayer:l]; if (!what[i]) printf("nothing for %d\n", i); }
+  [w makeKeyAndOrderFront:nil]; [app activateIgnoringOtherApps:YES]; NSDate *end = [NSDate dateWithTimeIntervalSinceNow:7]; while (end.timeIntervalSinceNow > 0) { NSEvent *x = [app nextEventMatchingMask:NSEventMaskAny untilDate:end inMode:NSDefaultRunLoopMode dequeue:YES]; if (x) [app sendEvent:x]; } (void)screen; (void)kept;
+} return 0; }

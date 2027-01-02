@@ -1,0 +1,10 @@
+#!/bin/bash
+. .github/mac-tools.sh; set +u; P=.github/probe; U=http://127.0.0.1:8765; sw_vers -buildVersion; limit() { perl -e 'alarm shift; exec @ARGV' "$@"; }
+clang -O1 -Wno-deprecated-declarations -o /tmp/refused $P/refused11.c 2>&1 | grep -A3 error; for how in 12 '12 none'; do echo "--- a limit 12 GB above what is there${how#12}"; /tmp/refused $how 2>&1 | cut -c1-200; echo "  ended with $?"; done
+clang -O1 -dynamiclib -Wno-deprecated-declarations -install_name /tmp/s.dylib -o /tmp/s.dylib $P/space11.c 2>&1 | grep -A3 error; echo '--- the same where refused memory counts'; rm -f /tmp/space11.log; DYLD_INSERT_LIBRARIES=/tmp/s.dylib /tmp/refused 12 2>&1 | cut -c1-200; echo "  ended with $?"; cat /tmp/space11.log
+for who in ${WHO:-old trial}; do [ -f /tmp/$who.zip ] || continue; cp /tmp/$who.zip /tmp/counted-$who.zip; bash $P/counted.sh /tmp/counted-$who.zip
+  for zip in $who counted-$who; do rm -rf /tmp/m "$HOME/Library/Application Support/hemo"; mkdir /tmp/m; ditto -xk /tmp/$zip.zip /tmp/m; B=/tmp/m/Hemoglobin.app/Contents/MacOS/hemo; echo "=== $zip: $($B --version 2>&1 | tail -1)"; rm -f /tmp/space11.log
+    echo "--- without a window"; limit 30 $B --once open 'data:text/html,Hello' > /tmp/once.txt 2>&1; echo "  ended with $?"; cut -c1-260 /tmp/once.txt | head -12
+    echo "--- its window"; (limit 25 $B "$U/second.html" > /tmp/window.txt 2>&1 < /dev/null &); sleep 9; title '  it is'; shot "$zip"; echo "  pages: $(ps -axo command | grep -c '[h]emo --page')"; hands key 12 cmd wait 1500; pkill -x hemo; sleep 1; [ -f /tmp/space11.log ] && { echo '  counted:'; cut -d: -f2- /tmp/space11.log | sort | uniq -c | sort -rn | head -14 | cut -c1-200; }; sort /tmp/window.txt | uniq -c | sort -rn | head -6 | cut -c1-260; done; done
+ls ~/Library/Logs/DiagnosticReports 2>/dev/null | grep -i hemo | head -5; f=$(ls -t ~/Library/Logs/DiagnosticReports/*hemo*.ips 2>/dev/null | head -1); [ -n "$f" ] && { cp "$f" out/; grep -o '"symbol":"[^"]*"' "$f" | head -24 | tr '\n' ' '; echo; }
+rm -rf /tmp/m "$HOME/Library/Application Support/hemo"; true

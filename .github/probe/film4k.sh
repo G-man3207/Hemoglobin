@@ -1,0 +1,9 @@
+#!/bin/bash
+. .github/mac-tools.sh; set +u
+P=$PWD/.github/probe; swiftc -O -o /tmp/costs $P/costs.swift 2>&1 | grep error; clang -fobjc-arc -framework Cocoa -Wno-objc-method-access -o /tmp/screen2 $P/screen2.m 2>&1 | grep error; make_app; A=$PWD/out/Hemoglobin.app; mkdir -p site/films; cp $P/cost.html site/
+T=https://test-videos.co.uk/vids/bigbuckbunny; B=Big_Buck_Bunny_1080_10s_5MB; curl -sfL -m 120 -o site/films/h264.mp4 $T/mp4/h264/1080/$B.mp4; curl -sfL -m 120 -o site/films/vp9.webm $T/webm/vp9/1080/$B.webm
+which ffmpeg > /dev/null || HOMEBREW_NO_AUTO_UPDATE=1 brew install -q ffmpeg > /dev/null 2>&1; ffmpeg -v error -nostdin -y -i site/films/h264.mp4 -t 6 -an -vf scale=3840:2160 -c:v libx264 -preset veryfast -b:v 16M site/films/h264-4k.mp4
+kill $server; sed -n "/^cat > \/tmp\/clock.py/,/^W$/p" $P/filmcost.sh | sed '1d;$d' > /tmp/clock.py; python3 /tmp/clock.py & clock=$!; /tmp/screen2 1512 982 1 0 0 main & second=$!; sleep 7; U=http://127.0.0.1:8767/cost.html
+for film in h264-4k.mp4 vp9.webm; do for size in full tiny; do : > /tmp/seen.txt; echo "--- $film, $size"; rm -rf "$HOME/Library/Application Support/hemo"; open -a $A "$U?f=$film&who=ours"; sleep 5; events "set position of window 1 of $US to {60, 60}" > /dev/null; [ $size = tiny ] && events "set size of window 1 of $US to {500, 320}" > /dev/null; sleep 3; hands move 1500 970; [ $size = full ] && hands key 3 cmd ctrl wait 5000 move 1500 970
+  sudo /tmp/costs 8; tail -3 /tmp/seen.txt; p=$(ps -Ao pid,pcpu,command | grep '[h]emo --page' | sort -k2 -rn | head -1 | awk '{ print $1 }'); sudo sample $p 5 1 -mayDie -file out/sample-$film-$size.txt > /dev/null 2>&1; sed -n '/Sort by top of stack/,/Binary Images/p' out/sample-$film-$size.txt | head -45; ps -M -p $p | awk '{ print $5, $6, $7 }' | head -20
+  hands key 12 cmd wait 2500; pkill -x hemo; done; done; kill $clock $second; rm -rf out/Hemoglobin.app site/films; true

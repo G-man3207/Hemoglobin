@@ -1,0 +1,15 @@
+#!/bin/bash
+. .github/mac-tools.sh; set +u; P=$PWD/.github/probe; REPO=$PWD; H="$HOME/Library/Application Support/hemo"; A=/tmp/m/Hemoglobin.app; os=mac$(sw_vers -productVersion | cut -d. -f1)
+swiftc -o /tmp/things .github/mac-things.swift 2>&1 | grep error; clang -fobjc-arc -framework Cocoa -Wno-objc-method-access -o /tmp/screen2 $P/screen2.m 2>&1 | grep error
+/tmp/screen2 1600 1000 1 0 0 main & screen=$!; sleep 6; /tmp/screen2; rm -rf /tmp/m; mkdir -p /tmp/m; ditto -xk /tmp/${WHO:-trial}.zip /tmp/m; echo "=== $($A/Contents/MacOS/hemo --version), $os"
+limit() { perl -e 'alarm shift; exec @ARGV' "$@"; }; mid() { limit 15 /tmp/things all "$1" "$2" | sed -n 's/.* at \(-*[0-9]*\),\(-*[0-9]*\) \([0-9]*\)x\([0-9]*\)$/\1 \2 \3 \4/p' | head -1 | awk '{ print int($1 + $3 / 2), int($2 + $4 / 2) }'; }
+pic() { n=$((n + 1)); screencapture -C -x -R180,60,1140,800 "$REPO/out/$os-bar-$place-$look-$(printf %02d $n)-$1.png"; }; entries() { limit 20 /tmp/things tree 40 | grep AXMenuItem | sed 's/.*AXMenuItem[^“]*(menu item) //; s/ at .*//' | tr '\n' '|' | cut -c1-700; echo; }
+choose() { local b=$(mid AXMenuItem "$1"); [ -n "$b" ] && hands click $b wait 1200 || echo "    $place $look: NO entry $1"; }
+for place in top side; do for look in light dark; do n=0; echo "--- $place $look"; events "tell appearance preferences to set dark mode to $([ $look = dark ] && echo true || echo false)" > /dev/null; rm -rf "$H"; mkdir -p "$H/default"; echo "$place 240" > "$H/default/side"; echo '1100 760' > "$H/default/window"
+  open -a $A 'data:text/html,<title>Tea</title><h1>Tea'; sleep 6; open -a $A 'data:text/html,<title>Coffee</title><h1>Coffee'; sleep 1.2; events "set position of window 1 of $US to {200, 80}" > /dev/null; sleep 0.7
+  [ $place = top ] && at='1000 96' || at='300 600'; hands right $at wait 800; pic menu; echo "  on the empty bar: $(entries)"; hands key 125 wait 200 key 125 wait 300; pic by-keys; hands key 53 wait 500; pic closed
+  hands right $at wait 700; choose 'New tab'; pic new-tab; hands key 53 wait 400; [ $place = top ] && hands key 13 cmd wait 600; hands right $at wait 700; choose Zoom; echo "  Zoom: $(place)"; [ $place = top ] && big='1000 50' || big='200 600'; hands right $big wait 700; choose Zoom; echo "  again: $(place)"
+  hands right $at wait 700; choose Minimize; echo "  Minimize: $(events "get value of attribute \"AXMinimized\" of window 1 of $US")"; events "set value of attribute \"AXMinimized\" of window 1 of $US to false" > /dev/null; sleep 1
+  hands right 760 400 wait 700; pic page-menu; hands key 53 wait 400; [ $place = side ] && { hands right 760 83 wait 700; pic edge; echo "  on the edge above the page: $(entries)"; hands key 53 wait 400; }
+  hands right $at wait 700; choose 'Close window'; sleep 0.5; echo "  Close window: $(events "count windows of $US") windows, the program still runs: $(pgrep -x hemo | wc -l | tr -d ' ')"; hands key 12 cmd wait 1500; pkill -x hemo; sleep 1; done; done
+kill $screen; events 'tell appearance preferences to set dark mode to false' > /dev/null; ls ~/Library/Logs/DiagnosticReports 2> /dev/null | grep -i hemo; rm -rf /tmp/m "$H"; true

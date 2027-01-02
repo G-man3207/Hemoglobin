@@ -1,0 +1,15 @@
+#!/bin/bash
+. .github/mac-tools.sh; set +u; which ffmpeg > /dev/null || HOMEBREW_NO_AUTO_UPDATE=1 brew install -q ffmpeg > /dev/null 2>&1; mkdir -p site/sure; f() { ffmpeg -v error -nostdin -y "$@" 2>&1 | head -3; }
+f -f lavfi -i testsrc2=r=30:d=8:s=1280x720 -f lavfi -i sine=r=48000:d=8 -c:v libx265 -preset ultrafast -x265-params log-level=error:keyint=30 -tag:v hvc1 -pix_fmt yuv420p -c:a aac site/sure/hvc1.mp4; f -i site/sure/hvc1.mp4 -c copy site/sure/hvc1.mov
+f -f lavfi -i testsrc2=r=30:d=8:s=1280x720 -c:v libx264 -preset ultrafast -pix_fmt yuv420p site/sure/plain.mp4; f -f lavfi -i testsrc2=r=30:d=8:s=1280x720 -f lavfi -i sine=r=48000:d=8 -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a pcm_s16le site/sure/camera.mov
+cp .github/probe/soonfilm.html .github/probe/soonsource.html site/; ls -l site/sure | cut -c20-
+[ -f /tmp/trial.zip ] || { make_app; ditto -ck --keepParent out/Hemoglobin.app /tmp/trial.zip; rm -rf out/Hemoglobin.app; }; curl -fsSL -o /tmp/old.zip https://github.com/G-man3207/Hemoglobin/releases/download/v${OLD:-0.7.1}/Hemoglobin-macos-arm64.zip
+H="$HOME/Library/Application Support/hemo"; U=http://127.0.0.1:8765; A=/tmp/m/Hemoglobin.app
+name() { events "get name of window 1 of $US" | sed 's/ — Hemoglobin//' | cut -c1-240; }; begin() { rm -rf /tmp/m; mkdir /tmp/m; ditto -xk /tmp/$1.zip /tmp/m; }; quit() { hands key 12 cmd wait 1500; pkill -x hemo; sleep 0.5; }; chips() { pgrep -f -- '--films' | wc -l | tr -d ' '; }
+for which in ${WHO:-old trial}; do echo "=== $which"; begin $which
+  for i in $(seq ${N:-5}); do rm -rf "$H"; open -a $A "$U/soonfilm.html?hvc1.mp4"; sleep 13; echo "  first start: $(name); $(chips) process"; open -a $A "$U/soonfilm.html?hvc1.mov"; sleep 3; echo "  another tab: $(name)"; open -a $A "$U/soonfilm.html?plain.mp4"; sleep 3; echo "  H.264: $(name)"
+    open -a $A "$U/soonfilm.html?camera.mov"; sleep 5; echo "  a camera's: $(name); $(chips) process"; quit
+    open -a $A "$U/soonfilm.html?hvc1.mp4"; sleep 4; echo "  second start: $(name); $(chips) process"; quit; done
+  echo '--- pages with <source>'; for how in 'first start' 'second start'; do for q in 0 1 2 3 4; do [ "$how" = 'first start' ] && rm -rf "$H"; [ $q = 0 -o "$how" = 'first start' ] && { open -a $A "$U/soonsource.html?$q"; sleep 3; } || { open -a $A "$U/soonsource.html?$q"; sleep 2; }; echo "  $how: $(name)"; [ "$how" = 'first start' ] && quit; done; [ "$how" = 'first start' ] && { open -a $A $U/second.html; sleep 12; quit; }; done; quit
+  open -a $A "$U/soonfilm.html?hvc1.mp4"; sleep 4; F=$(pgrep -f -- '--films' | head -1); echo "--- what the process with the chip holds"; [ -n "$F" ] && { sudo lsof -n -p $F 2>/dev/null | awk 'NR > 1 && $4 !~ /cwd/ { print "  " $4, $5, $9 }' | grep -v "/usr/lib/dyld\|Hemoglobin.app/Contents/MacOS/hemo" | sort | uniq -c | head -24; sudo lsmp -p $F 2>/dev/null | grep -i 'send' | awk '{ $1 = ""; print }' | cut -c1-170 | sort | uniq -c | sort -rn | head -40; }; quit; done
+rm -rf /tmp/m "$H"; ls ~/Library/Logs/DiagnosticReports 2>/dev/null | grep -i hemo; true

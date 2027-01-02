@@ -1,0 +1,44 @@
+#!/bin/bash
+. .github/mac-tools.sh; set +u; P=$PWD/.github/probe; REPO=$PWD; H="$HOME/Library/Application Support/hemo"; A=/tmp/m/Hemoglobin.app; U=http://127.0.0.1:8765; V=http://127.0.0.1:8766
+swiftc -o /tmp/things .github/mac-things.swift 2>&1 | grep error; mkdir -p /tmp/look/plugs; cp $P/look-site.py /tmp/look/site9.py; cp -R plugin/examples/* /tmp/look/plugs/; cat > /tmp/look/run.py <<'PY'
+import http.server, socketserver, sys
+sys.path.insert(0, '/tmp/look')
+import site9
+class Here(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    def server_bind(self): socketserver.TCPServer.server_bind(self); self.server_name, self.server_port = '127.0.0.1', 8766
+Here(('127.0.0.1', 8766), site9.Site).serve_forever()
+PY
+python3 /tmp/look/run.py > /dev/null 2>&1 & web=$!
+for p in Tea Coffee Water; do echo "<!doctype html><html lang=en><title>$p</title><h1>$p</h1><p><a href=x>More of it</a></p>" > site/e9-$p.html; done
+for d in com.apple.VoiceOverTraining com.apple.VoiceOver4/default; do defaults write $d doNotShowSplashScreen -bool true; done; defaults write com.apple.VoiceOver4/default SCREnableAppleScript -bool YES; defaults write com.apple.symbolichotkeys AppleSymbolicHotKeys -dict-add 164 '{ enabled = 0; }'
+defaults write com.apple.VoiceOver4/default SCRCategories_SCRCategorySystemWide_SCRSpeechComponentSettings_SCRSpeakHints -bool false; defaults write com.apple.VoiceOver4/default SCRSpeakHintsEnabled -bool false; defaults write com.apple.VoiceOver4/default SCRVerbosityHintsEnabled -bool false
+sudo -n bash -c 'mkdir -p /private/var/db/Accessibility; printf a > /private/var/db/Accessibility/.VoiceOverAppleScriptEnabled'
+limit() { perl -e 'alarm shift; exec @ARGV' "$@"; }; press() { osascript -l JavaScript $P/asks10.js "$@"; }; go() { hands key 37 cmd wait 400 type "$1" key 36 wait ${2:-1700}; }; focus() { echo "    the keyboard: $(limit 15 /tmp/things focus | tail -1 | cut -c1-170)"; }
+heard() { local l=$1; shift; osascript -l JavaScript $P/phrases.js 2.4 -1 > /tmp/h.txt 2>&1 & local p=$!; sleep 0.3; hands "$@"; wait $p; echo "  $l | $(tr '\n' ' ' < /tmp/h.txt | cut -c1-420)"; }
+mid() { limit 15 /tmp/things all "$1" "$2" | sed -n 's/.* at \(-*[0-9]*\),\(-*[0-9]*\) \([0-9]*\)x\([0-9]*\)$/\1 \2 \3 \4/p' | head -1 | awk '{ print int($1 + $3 / 2), int($2 + $4 / 2) }'; }
+until_at() { local i; for i in $(seq ${2:-8}); do limit 15 /tmp/things focus | grep -q "$1" && return; hands key 48 wait 450; done; echo "    (Tab never came to $1)"; }
+part() { [[ " ${PARTS:-settings address plugin tabs asks rows} " == *" $1 "* ]]; }
+for which in ${WHO:-trial}; do [ -f /tmp/$which.zip ] || continue; rm -rf "$H" /tmp/m; mkdir -p /tmp/m "$H/default"; echo "${PLACE:-top} 240" > "$H/default/side"; printf '%s\n' '[Bookmark bar/Work]' "$U/e9-Tea.html Tea" "$U/e9-Coffee.html Coffee" '[Bookmark bar]' "$U/e9-Water.html Water" '[Bookmarks]' > "$H/default/bookmarks"
+  ditto -xk /tmp/$which.zip /tmp/m; open -a $A "$U/e9-Tea.html"; sleep 7; events "set position of window 1 of $US to {5, 30}" > /dev/null; events "set size of window 1 of $US to {1000, 700}" > /dev/null
+  pgrep -x VoiceOver > /dev/null || { /System/Library/CoreServices/VoiceOver.app/Contents/MacOS/VoiceOverStarter > /dev/null 2>&1 & (for i in $(seq 500); do events 'tell process "UserNotificationCenter" to click button "Allow" of window 1' > /dev/null; sleep 2.5; done) & yes=$!; sleep 12; osascript -e 'tell application "VoiceOver" to get content of last phrase' > /dev/null 2>&1; sleep 4; }
+  events "set frontmost of $US to true" > /dev/null; sleep 1.5; echo "=== $which: $($A/Contents/MacOS/hemo --version), macOS $(sw_vers -productVersion), tabs ${PLACE:-top}"
+  part settings && { echo '--- Settings'; press 2.6 'Command+comma=43+cmd'; focus; press 1.8 'Tab=48' 'Down=125' 'Down=125' 'End=119' 'Home=115' 'Down=125' 'Return=36'; focus; shot "$which-parts"; press 1.8 'Tab=48' 'Tab=48' 'Tab=48'
+    hands key 13 cmd wait 700 key 43 cmd wait 1800 key 48 wait 400 key 48 wait 400; press 1.8 'Tab, the first choice=48' 'Right=124' 'Right=124' 'Left=123' 'Left=123' 'Tab=48' 'Space=49' 'Space=49' 'Tab=48' 'Tab=48' 'Space=49' 'Space=49' 'Tab=48' 'Right=124' 'Left=123' 'Tab=48'; shot "$which-settings"
+    echo '  what a choice says of itself:'; limit 20 /tmp/things all AXRadioButton 'As the system' | grep -v 'AXFrame\|error' | cut -c1-200 | head -40; limit 20 /tmp/things tree 40 | grep -B3 -A7 'As the system' | cut -c1-150 | head -24
+    f=$(mid AXTextField 'Search settings'); [ -n "$f" ] && { heard 'a click on the search' click $f; press 1.8 'd=2' 'a=0' 'r=15' 'k=40' 'Tab=48' 'Tab=48'; shot "$which-search"; }; hands key 13 cmd wait 700; }
+  part address && { echo '--- the address, letter by letter'; press 1.8 'Command+T=17+cmd' 't=17' 'e=14' 'a=0' 'Down=125' 'Down=125' 'Up=126' 'Escape=53' 'Escape=53'; hands key 13 cmd wait 700; press 1.8 'Command+L=37+cmd' 'c=8' 'o=31' 'Down=125' 'Return=36'; focus; }
+  part plugin && { echo '--- a plugin'; hands key 17 cmd wait 500; go "$V/plugs/link-keys/plugin.json" 2600; focus; until_at 'Add to Hemoglobin'; press 7 'Return, what it may do=36'; focus; shot "$which-asks"; press 1.8 'Tab=48' 'Tab=48' 'Tab=48' 'Tab=48'; press 2.4 'Escape=53'; focus
+    go "$V/plugs/notes/plugin.json" 2600; until_at 'Add to Hemoglobin'; press 7 'Return, add to Hemoglobin=36'; until_at 'AXButton Add'; focus; press 3.5 'Space, Add=49'; focus; shot "$which-added"; press 1.8 'F6=97' 'Tab=48' 'Tab=48' 'Tab=48' 'Tab=48' 'Tab=48'; focus; hands key 53 wait 400 key 97 wait 500; until_at 'Notes: Your'; press 3 'Space, its button=49'; focus; press 1.6 't=17' 'e=14' 'a=0' 'Return=36' 'Tab=48' 'Tab=48' 'Shift+Tab=48+shift' 'Escape=53'; focus; shot "$which-panel"
+    echo '--- plugins in Settings'; hands key 43 cmd wait 2000 key 48 wait 500 key 119 wait 500; press 1.8 'Up, in the list of parts=126' 'Return=36'; focus; press 1.8 'Tab=48'; until_at 'Change'; focus; press 1.8 'Space, Change=49' 'Down=125' 'Down=125' 'Escape=53'; focus; shot "$which-change"; hands key 13 cmd wait 700; }
+  part tabs && { echo '--- tabs that somebody moves'; for p in Coffee Water; do hands key 17 cmd wait 600; go "$U/e9-$p.html"; done; hands click 700 250 wait 400; press 2 'Control+Shift+PageUp=116+ctrl+shift' 'Control+Shift+PageUp=116+ctrl+shift' 'Control+Shift+PageDown=121+ctrl+shift' 'Control+Tab=48+ctrl' 'Command+W=13+cmd' 'Shift+Command+T=17+cmd+shift'
+    r=$(mid AXRadioButton Tea); [ -n "$r" ] && { [ "$PLACE" = side ] && to="${r% *} $((${r#* } + 70))" || to="$((${r% *} + 430)) ${r#* }"; heard 'a tab dragged by the mouse' down $r wait 100 drag $to wait 200 up $to; }; shot "$which-dragged"; press 1.6 'F6=97' 'F6=97' 'Right=124' 'Down=125' 'Escape=53'; }
+  part asks && { echo '--- a website that asks'; go "$V/tides" 2200; b=$(mid AXButton where); [ -n "$b" ] && heard 'a click on where' click $b; sleep 1.5; press 3 'F6=97'; press 1.6 'Tab=48' 'Tab=48' 'Shift+Tab=48+shift'; focus; shot "$which-where"; press 2 'Escape=53'; b=$(mid AXButton notes); [ -n "$b" ] && heard 'a click on notes' click $b; sleep 1.5; press 3 'F6=97'; press 2 'Tab=48' 'Return=36'; focus; }
+  part stale && { echo '--- a second question right after a first one: are the words its own?'
+    for x in link-keys notes; do go "$V/plugs/$x/plugin.json" 2600; until_at 'Add to Hemoglobin'; press 7 "Return, add $x=36"; focus; press 1.8 'Tab=48' 'Tab=48' 'Tab=48'; press 2 'Escape=53' 'Escape=53'; done
+    for u in 127.0.0.1 localhost; do for q in where notes; do go "http://$u:8766/tides" 2200; b=$(mid AXButton $q); [ -n "$b" ] && heard "$u: a click on $q" click $b; sleep 1.5; press 3 'F6=97'; press 1.8 'Tab=48' 'Tab=48' 'Tab=48'; press 2 'Escape=53' 'Escape=53'; done; done; shot "$which-stale"
+    for u in 127.0.0.1:ada localhost:grace; do go "http://${u%:*}:8766/sign" 2200; f=$(mid AXTextField ''); [ -n "$f" ] && hands click $f wait 300 type "${u#*:}" key 48 wait 300 type secret-99 wait 200; heard "$u: Return, signs in" key 36; sleep 1.5; shot "$which-save-${u#*:}"; press 3 'F6=97'; press 1.8 'Tab=48' 'Tab=48' 'Tab=48'; press 2 'Escape=53' 'Escape=53'; done; }
+  part rows && { echo '--- rows of the history and of bookmarks'; press 2 'Command+Y=16+cmd' 'Down=125' 'Down=125' 'Shift+F10=109+shift' 'Down=125' 'Down=125' 'Escape=53' 'Escape=53'; focus; press 2 'Shift+Command+O=31+cmd+shift' 'Down=125' 'Shift+F10=109+shift' 'Down=125' 'Escape=53' 'Escape=53'; focus; press 1.8 'Shift+Command+A=0+cmd+shift' 'Down=125' 'Escape=53'; focus
+    b=$(mid AXCheckBox Bookmark); [ -n "$b" ] && heard 'a click on the star' click $b; press 1.6 'Tab=48' 'Tab=48' 'Tab=48' 'Return=36'; focus; }
+  hands key 12 cmd wait 1500; pkill -x hemo; sleep 1; done
+kill $yes $web 2> /dev/null; osascript -e 'tell application "VoiceOver" to quit' > /dev/null 2>&1; sleep 2; pkill -x VoiceOver; ls ~/Library/Logs/DiagnosticReports 2> /dev/null | grep -i hemo; rm -rf /tmp/m "$H"; true

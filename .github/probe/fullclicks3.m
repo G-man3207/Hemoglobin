@@ -1,0 +1,31 @@
+#import <Cocoa/Cocoa.h>
+static int all, off, entered, mode; static double t0, kept, press_kept; static NSWindow *own; static NSMutableDictionary *by; static NSCursor *cursor;
+static const char *MODES[] = {"title and pointer", "only the title", "only the pointer", "neither"};
+static double now(void) { return (NSProcessInfo.processInfo.systemUptime - t0) * 1000; }
+static double cover_of(void) { if (!(own.styleMask & NSWindowStyleMaskFullScreen)) return 0; NSWindow *b = [own standardWindowButton:NSWindowCloseButton].window; if (!b || b == own) return 0; NSRect r = own.frame, s = b.frame; return MIN(MAX(r.origin.y + r.size.height - s.origin.y - s.size.height, 0), r.size.height / 2); }
+static void look(const char *why) { double c = cover_of(); if (c == kept) return; NSWindow *b = [own standardWindowButton:NSWindowCloseButton].window; static int said; if (said++ < 60 || NSEvent.pressedMouseButtons) printf("  %8.0f ms %s (%s): covered %.0f, was %.0f; the bar's window %.0f,%.0f %.0fx%.0f, ours %.0f,%.0f %.0fx%.0f, buttons down %lu%s\n", now(), why, MODES[mode], c, kept, b.frame.origin.x, b.frame.origin.y, b.frame.size.width, b.frame.size.height, own.frame.origin.x, own.frame.origin.y, own.frame.size.width, own.frame.size.height, (unsigned long)NSEvent.pressedMouseButtons, NSEvent.pressedMouseButtons ? "   <--- WHILE HELD" : ""); kept = c; }
+@interface V : NSView @end
+@implementation V
+- (BOOL)acceptsFirstResponder { return YES; } - (BOOL)acceptsFirstMouse:(NSEvent *)e { return YES; } - (BOOL)mouseDownCanMoveWindow { return NO; }
+- (void)resetCursorRects { [self addCursorRect:self.bounds cursor:cursor ?: NSCursor.arrowCursor]; }
+- (void)hear:(NSEvent *)e { NSWindow *w = e.window; NSPoint at = e.locationInWindow, p = w == own ? at : [own convertPointFromScreen:w ? [w convertPointToScreen:at] : at]; double H = self.bounds.size.height, y = H - kept - p.y, mended = H - (NSEvent.pressedMouseButtons ? press_kept : kept) - p.y; unsigned long held = NSEvent.pressedMouseButtons; int t = (int)e.type; all++;
+  if (t == 1) press_kept = kept, y = mended = H - kept - p.y;
+  NSString *k = [NSString stringWithFormat:@"%d%@ by %@, %s", t, held ? @" held" : @"", w == own ? @"ours" : w ? @"another" : @"none", MODES[mode]]; by[k] = @([by[k] intValue] + 1);
+  int is_off = y < -25 || y > 38 + 25; if (held && t != 1 && t != 2) entered++; static int said;
+  if ((held && t != 1 && t != 2 && said++ < 60) || (held && is_off) || (t < 3 && is_off)) { if (is_off) off++; printf("  %8.0f ms type %d (%s) held %lu by %s: spot %.0f %.0f from the top; in our sums y = %.0f, with the mend %.0f; covered %.0f, right now %.0f, at the press %.0f%s\n", now(), t, MODES[mode], held, w == own ? "ours" : w ? NSStringFromClass(w.class).UTF8String : "none", p.x, H - p.y, y, mended, kept, cover_of(), press_kept, is_off ? "   <--- OFF THE STRIP" : ""); } }
+- (void)mouseDown:(NSEvent *)e { [self hear:e]; static int n; n++; mode = n / 24 % 4; int m = mode, k = n; double after = (k % 8) * 0.008 + 0.002;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, after * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ if (m == 0 || m == 1) own.title = k % 2 ? @"Second — Hemoglobin" : @"A third page with a longer name — Hemoglobin"; if (m == 0 || m == 2) { cursor = k % 2 ? NSCursor.IBeamCursor : NSCursor.arrowCursor; [own invalidateCursorRectsForView:self]; } }); }
+- (void)mouseUp:(NSEvent *)e { [self hear:e]; } - (void)mouseDragged:(NSEvent *)e { [self hear:e]; } - (void)mouseMoved:(NSEvent *)e { [self hear:e]; } - (void)mouseEntered:(NSEvent *)e { [self hear:e]; } - (void)mouseExited:(NSEvent *)e { [self hear:e]; }
+@end
+@interface D : NSObject <NSApplicationDelegate, NSWindowDelegate> @end
+@implementation D
+- (void)windowWillEnterFullScreen:(NSNotification *)n { own.toolbar.visible = NO; }
+- (void)windowDidEnterFullScreen:(NSNotification *)n { NSWindow *bar = [own standardWindowButton:NSWindowCloseButton].window; printf("  the bar's window: %s\n", bar == own ? "ours" : NSStringFromClass(bar.class).UTF8String); if (bar && bar != own) { bar.contentView.hidden = YES; bar.ignoresMouseEvents = YES; [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(bars:) name:nil object:bar]; } }
+- (void)bars:(NSNotification *)n { look(n.name.UTF8String); }
+- (void)applicationDidFinishLaunching:(NSNotification *)n { NSWindow *w = own = [[NSWindow alloc] initWithContentRect:NSMakeRect(60, 100, 800, 560) styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskFullSizeContentView backing:NSBackingStoreBuffered defer:NO];
+  w.titleVisibility = NSWindowTitleHidden; w.titlebarAppearsTransparent = YES; w.titlebarSeparatorStyle = NSTitlebarSeparatorStyleNone; w.toolbar = [[NSToolbar alloc] initWithIdentifier:@"x"]; w.toolbarStyle = NSWindowToolbarStyleUnifiedCompact; w.tabbingMode = NSWindowTabbingModeDisallowed; w.collectionBehavior = NSWindowCollectionBehaviorFullScreenPrimary; w.title = @"Second — Hemoglobin";
+  w.delegate = self; V *v = [[V alloc] initWithFrame:NSMakeRect(0, 0, 800, 560)]; [v addTrackingArea:[[NSTrackingArea alloc] initWithRect:v.bounds options:NSTrackingMouseEnteredAndExited | NSTrackingMouseMoved | NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect owner:v userInfo:nil]]; w.contentView = v; [w makeKeyAndOrderFront:nil]; [w makeFirstResponder:v]; [NSApp activateIgnoringOtherApps:YES]; [w performSelector:@selector(toggleFullScreen:) withObject:nil afterDelay:1];
+  [NSTimer scheduledTimerWithTimeInterval:1.0 / 60 repeats:YES block:^(NSTimer *t) { if (kept > 0) look("a beat"); }]; }
+- (void)applicationWillTerminate:(NSNotification *)n { printf("  -- %d events, %d with a button held that are no press, %d off the strip\n", all, entered, off); for (NSString *k in [by.allKeys sortedArrayUsingSelector:@selector(compare:)]) printf("     type %s: %d\n", k.UTF8String, [by[k] intValue]); }
+@end
+int main(void) { @autoreleasepool { setbuf(stdout, 0); by = [NSMutableDictionary new]; NSApplication *a = NSApplication.sharedApplication; a.activationPolicy = NSApplicationActivationPolicyRegular; D *d = [D new]; a.delegate = d; t0 = NSProcessInfo.processInfo.systemUptime; [a run]; } }

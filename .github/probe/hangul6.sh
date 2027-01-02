@@ -1,0 +1,11 @@
+#!/bin/bash
+. .github/mac-tools.sh; set +u; C='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'; H="$HOME/Library/Application Support/hemo"; K=com.apple.inputmethod.Korean.2SetKorean; V=com.apple.inputmethod.VietnameseIM.VietnameseSimpleTelex
+{ cat .github/probe/ime-site.html; echo '<script>const which = location.hash.slice(1) || "chat"; field(which).focus(); setInterval(() => { const r = result(which); document.title = `T[${r.text}] S[${(which === "chat" ? r.sent : r.chosen).join("/")}] E[${r.events.slice(-9).join(" ")}]` }, 120)</script>'; } > site/ime.html
+says() { events "get name of window 1 of $W1" | sed 's/ — Hemoglobin//; s/ - Google Chrome.*//' | cut -c1-300; }
+rm -rf /tmp/m; mkdir /tmp/m; ditto -xk /tmp/trial.zip /tmp/m
+for k in $(seq ${TRIES:-3}); do for m in "$K gk" "$V vieejt" "$K gksrmf"; do set -- $m; for which in ${WHO:-trial chrome safari}; do U="http://127.0.0.1:8765/ime.html?$k"
+  case $which in chrome) W1='process "Google Chrome"'; ("$C" --user-data-dir=/tmp/c-ime --no-first-run --no-default-browser-check --disable-search-engine-choice-screen "$U" > /dev/null 2>&1 < /dev/null) & sleep 7;; safari) W1='process "Safari"'; open -a Safari "$U"; sleep 6;; *) W1=$US; rm -rf "$H"; open -a /tmp/m/Hemoglobin.app "$U"; sleep 6;; esac
+  events "set frontmost of $W1 to true" > /dev/null; events "set position of window 1 of $W1 to {5, 30}" > /dev/null; events "set size of window 1 of $W1 to {1010, 700}" > /dev/null; sleep 0.6
+  hands writes "${1%.*}" wait 400 writes $1 wait ${W:-2200} type "$2" wait 900 > /tmp/chosen 2>&1; a=$(says); hands key 36 wait 900; b=$(says); hands key 36 wait 900; c=$(says); case "$a" in *cstart*|*cupdate*) echo "  $which, $2: $a"; echo "      Return once: $b"; echo "      and once more: $c"; [ $k = 1 ] && shot "$which-$2";; *) echo "  $which, $2: plain letters ($(sed 's/.*: //' /tmp/chosen | tr '\n' ' ')): $a";; esac
+  hands writes com.apple.keylayout.ABC wait 300 > /dev/null 2>&1; case $which in chrome) pkill -f 'Google Chrome'; sleep 1; rm -rf /tmp/c-ime;; safari) osascript -e 'tell application "Safari" to close every window' > /dev/null 2>&1; pkill -x Safari;; *) pkill -x hemo;; esac; sleep 1.5; done; done; done
+rm -rf /tmp/m "$H"; true

@@ -1,0 +1,13 @@
+#import <Carbon/Carbon.h>
+#import <Cocoa/Cocoa.h>
+static id get(AXUIElementRef x, NSString *n) { CFTypeRef o = NULL; if (!x) return nil; AXUIElementCopyAttributeValue(x, (__bridge CFStringRef)n, &o); return CFBridgingRelease(o); }
+static void walk(id menu, NSString *path, NSMutableDictionary *out, int deep) { if (deep > 4) return; for (id i in get((__bridge AXUIElementRef)menu, @"AXChildren")) { AXUIElementRef x = (__bridge AXUIElementRef)i; NSString *t = get(x, @"AXTitle") ?: @""; NSString *at = t.length ? [NSString stringWithFormat:@"%@ > %@", path, t] : path; id c = get(x, @"AXMenuItemCmdChar"), k = get(x, @"AXMenuItemCmdVirtualKey"); int m = [get(x, @"AXMenuItemCmdModifiers") intValue];
+  if ([c length] || (k && [k intValue])) out[at] = [NSString stringWithFormat:@"%@%@%@%@%@", m & 4 ? @"ctrl+" : @"", m & 2 ? @"option+" : @"", m & 1 ? @"shift+" : @"", m & 8 ? @"" : @"cmd+", [c length] && [c characterAtIndex:0] > 32 ? c : [NSString stringWithFormat:@"key %@", k]]; walk(i, at, out, deep + 1); } }
+int main(int c, char **v) { @autoreleasepool { AXUIElementRef app = NULL; NSDictionary *first = nil; NSString *name = @(v[1]);
+  for (NSRunningApplication *r in NSWorkspace.sharedWorkspace.runningApplications) if ([r.localizedName isEqual:name] || [r.executableURL.lastPathComponent isEqual:name]) { AXUIElementRef x = AXUIElementCreateApplication(r.processIdentifier); if (get(x, @"AXMenuBar") && [get(x, @"AXWindows") count]) app = x; }
+  if (!app) { printf("    no %s\n", v[1]); return 1; }
+  for (int l = 2; l < c; l++) { NSArray *all = CFBridgingRelease(TISCreateInputSourceList((__bridge CFDictionaryRef)@{(__bridge id)kTISPropertyInputSourceID: [@"com.apple.keylayout." stringByAppendingString:@(v[l])]}, true)); if (!all.count) { printf("    no keyboard %s\n", v[l]); continue; } TISEnableInputSource((__bridge TISInputSourceRef)all[0]); TISSelectInputSource((__bridge TISInputSourceRef)all[0]); [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:1.5]];
+    NSMutableDictionary *now = [NSMutableDictionary new]; for (id i in get((__bridge AXUIElementRef)get(app, @"AXMenuBar"), @"AXChildren")) walk(i, get((__bridge AXUIElementRef)i, @"AXTitle") ?: @"", now, 0);
+    printf("    %s:", v[l]); int n = 0; for (NSString *k in [now.allKeys sortedArrayUsingSelector:@selector(compare:)]) if (!first || ![first[k] isEqual:now[k]]) { printf(" %s = %s;", k.UTF8String, [now[k] UTF8String]); n++; } printf("%s\n", n ? "" : " the same"); if (!first) first = now; }
+  NSArray *all = CFBridgingRelease(TISCreateInputSourceList((__bridge CFDictionaryRef)@{(__bridge id)kTISPropertyInputSourceID: @"com.apple.keylayout.ABC"}, true)); if (all.count) TISSelectInputSource((__bridge TISInputSourceRef)all[0]);
+} }

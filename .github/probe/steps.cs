@@ -21,5 +21,6 @@ public static class Steps {
   // To the front, as by a click on its button in the task bar. "": the topmost one on this desktop.
   public static bool Front(string title) { var w = Find(title); if (w == IntPtr.Zero) return false; mouse_event(1, 0, 0, 0, IntPtr.Zero); SetForegroundWindow(w); Thread.Sleep(400); return GetForegroundWindow() == w; }
   public static void Close(string title) { PostMessageW(Find(title), 0x10, IntPtr.Zero, IntPtr.Zero); } public static void Large(string title) { PostMessageW(Find(title), 0x112, (IntPtr)0xF030, IntPtr.Zero); } public static void Usual(string title) { PostMessageW(Find(title), 0x112, (IntPtr)0xF120, IntPtr.Zero); }
+  [DllImport("user32")] static extern bool SetWindowPos(IntPtr w, IntPtr after, int x, int y, int a, int b, uint how); public static bool Move(string title, int x, int y, int a, int b) { return SetWindowPos(Find(title), IntPtr.Zero, x, y, a, b, 0x14); }
   public static string Where(string title) { var w = Find(title); R r; if (w == IntPtr.Zero || PlaceOf(w, 9, out r, 16) != 0) return title + ": none"; return string.Format("{0}: {1},{2} {3}x{4}{5}{6}", title, r.l, r.t, r.r - r.l, r.b - r.t, IsZoomed(w) ? ", large" : "", IsIconic(w) ? ", put away" : ""); }
 }

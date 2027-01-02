@@ -33,7 +33,6 @@ Take what exists before you make something new. A page of Settings that has the 
 - **Off** is only an edge. **On** is full.
 - **Two that look alike** differ by a letter or a word, such as the spaces at the side, and never by their colour alone.
 - A **link** in a sentence is better than one more button below it.
-- **A name that does something** says so: it is underlined while the mouse or the keyboard is on it, and its `title` is what comes ("Open"). In a menu, where each row does something, neither is needed.
 
 ## Where things come from
 
@@ -55,14 +54,13 @@ Movement tells where something went or came from. If it tells nothing, leave it 
 - Only what is in sight moves. With 80 tabs that is what decides.
 - Whoever clicks something that is on its way means the place where it goes: `under(e)`.
 - **Nothing flashes.** What is over within 0.2 seconds shows no ring, no bar and no empty place. An icon or a name that is known already is there in the first picture.
-- **What changes its state stays the same element.** Exchange its words and its picture. Made anew it loses the keyboard, the mouse over it and the sheet that hangs from it: `hemo.on('panels')`.
 - With "reduce motion" nothing moves, `::before` and `::after` included. What only waits may still wait.
 
 ## For everybody
 
 - Every action goes with the keys alone, in an order that fits what one sees, and the ring shows where the keyboard is. Whoever clicked needs no ring.
 - A menu begins on its first entry when somebody pressed its button by the keys, and on none after a click or the right button.
-- What a picture or a colour says, a screen reader says in words: `aria-label`, `aria-expanded`, `aria-current`, `role="status"`. Only once, and nothing at all for what is decoration. A `title` is read behind the name: let it be word for word the same, say something more (its keys), or come only with the mouse, as on the tabs.
+- What a picture or a colour says, a screen reader says in words: `aria-label`, `aria-expanded`, `aria-current`, `role="status"`. Only once, and nothing at all for what is decoration.
 - Text has a contrast of 4.5 to 1 with its ground, and signs that mean something have 3 to 1. Compute it for light, dark and each colour of a space.
 - Try it 320 pixels wide, in a low window, with text a third larger, and in a contrast theme.
 - What scrolls under a sticky head needs `scroll-padding`, or the keyboard goes to places that nobody sees.

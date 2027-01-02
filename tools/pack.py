@@ -35,13 +35,14 @@ SHA256 = {'x86_64': '2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47e
 OLDEST = {'x86_64': (b'GLIBC_2.2.5\0', 0x09691A75), 'aarch64': (b'GLIBC_2.17\0', 0x06969197)}.get(CPU)
 # What tools/train.py found out about the program, so that clang can put what runs all the time together. An older clang than this can't read it, and Apple counts its own.
 CLANG = 17 if MAC else 20
-PROFILE = 'https://github.com/G-man3207/Hemoglobin/releases/download/profile-22/'
+PROFILE = 'https://github.com/G-man3207/Hemoglobin/releases/download/profile-23/'
 PROFILES = {
-    'hemo-linux-x86_64.profdata.xz': '20d423c6210e30e301e04fb99e675421bd59c0a0b29c00d8864c1611389105a0',
-    'hemo-linux-x86_64.order.xz': 'b22e1e2fdd2f24bd603881d55626c96bece421a9a982d824200e49c5b31019d4',
-    'hemo-linux-aarch64.profdata.xz': '034fcdbab0ab15bc2846ff24998c9c0ee7baf9d54f3ec83d6e51e8a355ca044c',
-    'hemo-linux-aarch64.order.xz': 'e8d2008762a8cbcc4b772540859f74d4cf751e5d5fa3b18e273de33f031955ef',
-    'hemo-darwin-arm64.profdata.xz': '32108fe4602084cb03c069987e388bd791663e3428f8721141f3cbe5b41ef242',
+    'hemo-linux-x86_64.profdata.xz': 'efd5f2af62781861b253f83e905290a3912a474e52096449be44e55d901b2fd5',
+    'hemo-linux-x86_64.order.xz': 'a40551e59b2c3d58393b4ed02eca419a3d4ad8cae6705195924e96cc4d132126',
+    'hemo-linux-aarch64.profdata.xz': 'a6ebf1780936bf45394fb02f154fdc35d6b40c8eb5ea680b88e9e04f96d6727a',
+    'hemo-linux-aarch64.order.xz': 'd36f9dbe13b6bf4c9858b085f06be3d136fa9519826affcf6a76da472296dd35',
+    'hemo-darwin-arm64.profdata.xz': '7648dde522a762254976b18f020d5257f092a014ed4bd058bf348f99a57024f3',
+    'hemo-windows-x86_64.profdata.xz': 'e86ce48065b846b4aa64110bcbae69c23729434f453a6951f0f95059587d5575',
 }
 HERE = pathlib.Path(__file__).resolve().parent.parent
 SHARE = pathlib.Path('usr/share')
@@ -57,8 +58,9 @@ def runtime():
 
 def trained(folder, cpu):
     """The options for a build with a profile."""
-    # What runs all the time on Windows is what does so on Linux.
-    if not fetched(f'hemo-{"linux" if WINDOWS else platform.system()}-{cpu}.profdata.xz'.lower(), folder / 'profile'):
+    # Blood divides the program for Windows into other parts than for Linux, and clang counts after it has put the small functions of each part into the large ones. So no profile of another system fits there.
+    # shortcut: that of Linux for Windows on ARM, where 1,440 functions go without one, train there once that is worth its time
+    if not fetched(f'hemo-{"linux" if WINDOWS and cpu == "aarch64" else platform.system()}-{cpu}.profdata.xz'.lower(), folder / 'profile'):
         return []
     here = int(re.search(r'version (\d+)', subprocess.run(['clang', '--version'], check=True, capture_output=True, text=True).stdout)[1])
     if here < CLANG:
@@ -368,7 +370,11 @@ def fill(app, hemo):
     about = (HERE / 'packaging/io.hemoglobin.hemo.metainfo.xml').read_text(encoding='utf-8')
     put(SHARE / 'metainfo/io.hemoglobin.hemo.metainfo.xml', about.replace('<releases/>', f'<releases><release version="{version}" date="{day}"/></releases>').encode())
     # What the runtime starts, and what file managers and launchers look for.
-    (app / 'AppRun').symlink_to('usr/bin/hemo')
+    if CPU == 'x86_64' and os.environ.get('BLOOD_CPU', '') in ('', 'x86-64-v3'):
+        put('AppRun', (HERE / 'packaging/AppRun').read_bytes())
+        (app / 'AppRun').chmod(0o755)
+    else:
+        (app / 'AppRun').symlink_to('usr/bin/hemo')
     (app / 'hemoglobin.desktop').symlink_to(SHARE / 'applications/hemoglobin.desktop')
     (app / 'hemoglobin.png').symlink_to(SHARE / 'icons/hicolor/256x256/apps/hemoglobin.png')
     (app / '.DirIcon').symlink_to('hemoglobin.png')

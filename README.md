@@ -16,7 +16,7 @@ Nothing in it comes from another browser. The HTML and CSS engines, layout, font
 
     curl -fsSL https://raw.githubusercontent.com/G-man3207/Hemoglobin/main/install.sh | sh
 
-This puts the [newest release](https://github.com/G-man3207/Hemoglobin/releases/latest) into `~/.local`, and the same line again updates it. It is for Linux with glibc 2.34, from 2021, or later, on arm64 or on x86-64 with AVX2. To remove the program and launcher, delete `~/.local/bin/hemo` and `~/.local/share/applications/hemoglobin.desktop`. Bookmarks, cookies, passwords and other data stay in `~/.local/share/hemo` and `~/.cache/hemo` until you delete those, too.
+On Linux this installs the [newest release](https://github.com/G-man3207/Hemoglobin/releases/latest) in `~/.local`. Run it again to update. You need glibc 2.34 (2021) or later on arm64 or x86-64-v3 (AVX2 and BMI2). To remove the program and launcher, delete `~/.local/bin/hemo` and `~/.local/share/applications/hemoglobin.desktop`. Bookmarks, cookies, passwords and other data stay in `~/.local/share/hemo` and `~/.cache/hemo` until you delete those, too.
 
 **AppImage on GNOME:** Right-click the file, choose Properties, scroll down and turn on Executable as Program. Then open it. In a terminal, `chmod +x` followed by the file name makes it executable. Without FUSE use `bin/hemo` from the archive instead.
 
@@ -96,14 +96,38 @@ We hid ten bugs in each of three web apps. On 26 December 2026, with three teste
 
 The keys here are for Linux and Windows. On a Mac the menu bar shows yours.
 
+**Find a tab.** Press `Ctrl+Shift+A`. On a Mac use `Command+Shift+A` or choose "Find a Tab…" in the Window menu. Type part of a title or address. `Enter` takes you there, even in another window.
+
 <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/window-dark.png">
     <img src="docs/assets/window-light.png" alt="An empty tab in the Hemoglobin window on the next day: the logo, the address bar in the middle, and below it Reopen the last 6 tabs, with the names Salt marsh, Coastal walks, Along the harbour wall and 3 more. Then three sites that the user often goes to.">
 </picture>
 
-An empty tab lists your bookmarks and where you often go. After a start it can bring back your last tabs, and with "Open my last tabs when Hemoglobin starts" in the settings they open by themselves. `Ctrl+Shift+A` lists the open pages of all your windows and finds one by a part of its title or address. If others see your screen, turn off "Show bookmarks and where I often go" in the settings. "Bookmarks" in the menu has all of them, and imports those of Safari, Chrome, Firefox and others. The window draws the empty tab and the settings (`Ctrl+,`, or in the menu), so no website can open or read them. PDF files open like pages, with Save and Print at the top. You can jump to a page by number or use the table of contents if there is one. You see the sheets before you print. You can fill in, print and save ordinary PDF forms. Some forms made with Adobe LiveCycle need Acrobat Reader. Scripts in such a file never run, so sums are yours to work out. Searches go to DuckDuckGo, or wherever you choose in the settings. There you can also have it offer words while you type, which is off at first: the search engine then hears what you type. The disk cache for what websites sent has a budget of 256 MiB and goes with the history. Drag a tab out of the strip to give it a window of its own, or drop it in another window. A private window (`hemo --private`) forgets where you went. Downloads, bookmarks and some settings stay. At startup and every few hours, a window asks GitHub for the address of the newest release, without cookies. An empty tab and the menu say if a newer one is out. The settings have a switch for it. Where offered, choose "Update" to fetch it, then "Restart" to go on with your tabs. The button at the front of the address says what a site keeps on your computer, and deletes it. A site that wants to show notifications or to see what you copied has to ask. The same button takes that back, as do the settings, which list all sites with an answer of yours. A router or printer at home with a certificate of its own can be opened anyway, if you say so. Files and text from other programs can be dropped on pages. On Linux the middle button pastes the last selection where enabled. Input methods for Chinese, Japanese and Korean work through IBus or Fcitx. The window speaks both Wayland and X11 by itself. Under Wayland it follows the scale of each screen. `HEMO_X11=1` takes the X server all the same. The strip of tabs is its title bar and has the buttons where the desktop has them, but not where the desktop lays the windows out itself, as sway and i3 do. Where only a proxy leads out, `https_proxy`, `http_proxy`, `all_proxy` and `no_proxy` say which, as for curl: HTTP or SOCKS 5.
+An empty tab lists your bookmarks and where you often go. If others see your screen, turn off "Show bookmarks and where I often go" in Settings. To bring those of Safari, Chrome, Firefox or others, choose "Bookmarks" in the menu, then "Import".
+
+**Reopen your last tabs** from an empty tab. To do it every time, turn on "Open my last tabs when Hemoglobin starts" in Settings. That also keeps you signed in to sites that would sign you out when you quit.
+
+Either way, unfinished forms come back, but never passwords, one-time codes or card numbers. What you wrote lies encrypted in your profile, with its key beside it, and goes when you clear the history. Nothing from a private window is saved this way.
+
+`Ctrl+,` opens Settings. Start typing to search them. No website can open or read Settings or the empty tab. Searches on the web go to DuckDuckGo unless you choose another engine. Suggestions are off at first: if you turn them on, the search engine hears what you type.
+
+PDF files open like pages, with Save and Print at the top. You can jump to a page by number or use the table of contents if there is one. You see the sheets before you print. You can fill in, print and save ordinary PDF forms. Some forms made with Adobe LiveCycle need Acrobat Reader. Scripts in such a file never run, so sums are yours to work out.
+
+Drag a tab out of the strip to give it a window of its own, or drop it in another window.
+
+The disk cache for what websites sent has a budget of 256 MiB and goes with the history. A private window (`hemo --private`) forgets where you went. Files you download, bookmarks and some settings stay.
+
+At startup and every few hours, a window asks GitHub for the address of the newest release, without cookies. You can turn this off in Settings. An empty tab and the menu say if a newer one is out. Where offered, choose "Update" to fetch it, then "Restart" to go on with your tabs.
+
+The button at the front of the address shows what a site keeps on your computer and lets you delete it. A site has to ask to show notifications or see what you copied. You can take back your answer there or in Settings. A router or printer at home with a certificate of its own can be opened anyway, if you say so.
+
+You can drop files and text from other programs on pages. On Linux the middle button pastes the last selection where enabled. Input methods for Chinese, Japanese and Korean work through IBus or Fcitx.
+
+The window speaks both Wayland and X11. Under Wayland it follows the scale of each screen. `HEMO_X11=1` chooses X11. The tab strip is the title bar. Its buttons are where the desktop puts them, unless the desktop lays out the windows itself, as sway and i3 do.
 
 When your computer runs short of memory, tabs that you haven't looked at for ten minutes can let go of theirs, the oldest first, and load again when you return. A tab stays awake if it plays something, downloads a file, can notify you, is pinned, has an agent in it or holds something you wrote. So does one where you are in a call. "Put to sleep" and "Put other tabs to sleep" in the menu of a tab do that at once, whether memory is short or not.
+
+Where only a proxy leads out, `https_proxy`, `http_proxy`, `all_proxy` and `no_proxy` say which, as for curl: HTTP or SOCKS 5.
 
 If the environment names no proxy, Hemoglobin follows the settings of Windows, macOS, GNOME or Plasma. On Linux the desktop portal can also choose a proxy by script. If such a script names several ways and the first proxy can't be reached, the next one leads on, and the first is asked again after five minutes. When an HTTP proxy asks you to sign in with a name and a password (Basic), the window names the proxy and remembers your answer only until you quit. The connection to the proxy itself is not encrypted.
 
@@ -114,6 +138,8 @@ On Windows, servers and proxies of your company can hear from Windows who you ar
 If you like your tabs at the side, one below the other, `Ctrl+Shift+S` puts them there, and so do the menu and the settings. The page is a sheet beside them then and has the whole height of the window. The same keys put the side away: it comes back over the page while the mouse is at the left edge. Its edge can be pulled to make it wider. Below your tabs it lists the agents that work in this browser, each with what it does right now, and one that needs you says so there. "Above the page" in the settings leads back. In narrow windows the tabs stay above the page.
 
 What you go back to every day can stay at the side. Drag a tab up there, or take "Pin" from its menu: favourites are icons in a row, and pinned tabs a list below them, with folders and with the names that you give them. `Ctrl+W` puts such a tab to rest. Its row stays, a click opens it again, and when it went elsewhere the arrow on the row leads back to its address. Below a thin line are the tabs of today, and "Clear" closes all of those; "Undo" brings them back. In your bookmarks, favourites are in "Favourites". Pinned tabs are in "Pinned" for the first space and in a folder named after each other space.
+
+With the tabs above the page, "Pin" in the menu of a tab makes it an icon at the left end of the row, and "Unpin" a tab again. Once there is one, you can also drag tabs there and back. At the side these are your favourites.
 
 Work, home and a journey can each have a space: a name, a colour, pinned tabs and tabs of today of its own. The `+` at the bottom of the side makes one, and a letter of its name stands there for each. Click that or push the side with two fingers. `Ctrl+Alt+Left` and `Ctrl+Alt+Right` take you from one space to the next. On GNOME use `Ctrl+Alt+PageUp` and `Ctrl+Alt+PageDown` instead. To go straight to a space, press `Ctrl+T`, type its name and choose it from the list. A tab goes to another space from its menu, or when you let go of it on that letter. A space can keep its sign-ins to itself: websites don't know you there from the others, so you can be in two accounts of the same website at once. You choose that when you make it. Favourites are in all spaces.
 
@@ -162,7 +188,7 @@ On GNOME, turn on Zoom in Accessibility. The magnifier follows `Tab` from one pl
 
 In Settings under Look, turn on “Home button” and choose an address for `Alt+Home` (`⇧⌘H` on a Mac), or leave it empty for a new tab.
 
-`Ctrl+L` address, `Ctrl+T` new tab, `Ctrl+W` close, `Ctrl+Shift+T` open it again, `Ctrl+N` new window, `Ctrl+Shift+N` private window, `Ctrl+F` find, `Ctrl+D` bookmark, `Ctrl+Shift+O` all bookmarks, `Ctrl+Shift+B` a bar of them, `Ctrl` with `+` and `-` zoom, `Alt+Left` back, `F5` reload, `F11` full screen, `Ctrl+P` print, `Ctrl+S` save, `Ctrl+Alt+S` a picture of the page, `Ctrl+Shift+S` tabs at the side, `Ctrl+O` open a file, `Ctrl+H` history, `Ctrl+J` downloads, `Ctrl+Shift+Delete` clear history and data, `Ctrl+,` settings, `F12` developer tools.
+`Ctrl+L` address, `Ctrl+T` new tab, `Ctrl+Shift+A` find a tab, `Ctrl+W` close, `Ctrl+Shift+T` reopen, `Ctrl+N` new window, `Ctrl+Shift+N` private window, `Ctrl+F` find on the page, `Ctrl+D` bookmark, `Ctrl+Shift+O` all bookmarks, `Ctrl+Shift+B` bookmark bar, `Ctrl` with `+` or `-` zoom, `Alt+Left` back, `F5` reload, `F11` full screen, `Ctrl+P` print, `Ctrl+S` save, `Ctrl+Alt+S` a picture of the page, `Ctrl+Shift+S` tabs at the side, `Ctrl+O` open a file, `Ctrl+H` history, `Ctrl+Shift+Delete` clear history and data, `Ctrl+,` settings.
 
 `Ctrl+J` opens Downloads. Use the up and down arrows to choose a file. `Enter` opens a finished file or shows it in its folder. Right-click or press `Shift+F10` to copy its web address or remove it from the list. Removing a finished file from the list leaves it on the disk.
 
@@ -195,14 +221,10 @@ Commands answer with what an agent, or a person at a terminal, wants to know nex
     = sent: POST /api/todos 201
 
 - Commands wait until the page is at rest, and answers tell what is new since the last one: `+` came, `-` went, `~` is different now, `=` is a word of the browser.
-- `e1` is a reference, which never means another thing later. Commands also take a name, a text, a CSS selector or a point of a screenshot.
-- Actions go the way of a real mouse and keyboard. A click tells you if something is disabled or covered. For something hidden, asking by name may give `Nothing matches`.
+- `e1` always refers to the same thing. You can also [choose by name, text, CSS selector or a point in a screenshot](docs/agents.md#what-commands-act-on). A click tells you if something is disabled or covered.
 - Lines with `!` say what went wrong meanwhile: errors in the console, failed requests, a page that scrolls sideways, crashes. `hemo audit` finds what the text can't show: things that are covered, cut off, hard to read, too small, broken or without a name. `hemo styles e5` says why something looks as it does: its box, and the CSS rules that apply to it with their files and lines.
 - [Connect your agent](docs/agents.md#connect-your-agent) for the same answers over MCP, with or without a window.
-- Selenium and WebdriverIO use `hemo driver`. Playwright, from 1.57 on, and Puppeteer start `hemo` themselves. Give its path, here `./hemo`:
-
-      use: { browserName: 'firefox', channel: 'moz-firefox', launchOptions: { executablePath: './hemo' } }    // playwright.config.js
-      puppeteer.launch({ browser: 'firefox', executablePath: './hemo' })
+- Selenium and WebdriverIO use `hemo driver`. Playwright (1.57 or newer) and Puppeteer start `hemo` themselves. [How to set up each one](docs/agents.md#playwright-puppeteer-selenium-and-webdriverio).
 
   We ran 121 tests from the suites of SvelteKit, Astro, Django, Vue and Turbo. With one line changed per suite to start the browser, and a newer Playwright for Turbo, all 121 passed.
 
@@ -210,9 +232,9 @@ Commands answer with what an agent, or a person at a terminal, wants to know nex
 
 ## Plugins
 
-[Write a plugin in ten minutes](docs/plugins.md): a style, a key, a command or a panel, in up to four small files. Others add it by its address. Before that they read what it may do, which stands in its `plugin.json`.
+[Write a plugin in ten minutes](docs/plugins.md): a style, a key, a command or a panel. Others add it by its address. First they see what `plugin.json` lets it do.
 
-[Six to use and to learn from](plugin/examples): notes to write, search and copy, the text of Wikipedia as wide as the window, keys for the speed of a film, letters that click links, words explained by a language model you run on your own computer, and a list of whom pages asked besides their own website. Each link shows what the plugin is for. You see what it may do before you add it. If you have none yet, Settings offers you the first of them under Plugins.
+[Six to use and to learn from](plugin/examples): notes to write, search and copy, the text of Wikipedia as wide as the window, keys for the speed of a film, letters that click links, words explained by a language model you run on your own computer, and a list of whom pages asked besides their own website. If you have no plugins yet, look for "Try Notes" in Settings under Plugins.
 
 A plugin with a panel gets a button beside the menu, or at the side if your tabs are there. If there isn't room, look in the menu itself. When you open the panel, the plugin learns the address of the website in front of you. `Escape` closes it.
 
@@ -259,9 +281,9 @@ Right-click a button and choose "Hide the button". "Open Notes", for example, is
 
 ## Build
 
-You need Git. On Linux you also need `curl` and Clang 16 or newer. On a Mac run `xcode-select --install` once. Windows needs LLVM and the C++ desktop workload of Visual Studio Build Tools with a Windows SDK.
+You need Git. On Linux you also need `curl` and Clang 16 or newer (18 or newer on ARM). On a Mac run `xcode-select --install` once and check that you have Apple Clang 17 or newer. Windows needs LLVM and the C++ desktop workload of Visual Studio Build Tools with a Windows SDK.
 
-[Install Blood](https://github.com/anomalyco/blood/blob/v0.0.26/README.md#get-started) and put `blood` on your `PATH`. On [Windows](https://github.com/anomalyco/blood/blob/v0.0.26/docs/windows-bootstrap.md#install-it) use PowerShell and `-Version 0.0.26`. On Linux and Mac `workspace.blood` picks that version. Clone this repository and run these lines in the folder with that file:
+[Install Blood](https://github.com/anomalyco/blood/blob/v0.0.30/README.md#get-started) and put `blood` on your `PATH`. On [Windows](https://github.com/anomalyco/blood/blob/v0.0.30/docs/windows-bootstrap.md#install-it) use PowerShell and `-Version 0.0.30`. On Linux and Mac `workspace.blood` picks that version. Clone this repository and run these lines in the folder with that file:
 
     blood pkg fetch
     blood build hemo.main --lto thin -o ./hemo

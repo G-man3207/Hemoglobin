@@ -2,12 +2,12 @@
 import ctypes, http.server, json, os, subprocess as sp, sys, tempfile, threading, time
 sys.stdout.reconfigure(encoding='utf-8'); HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE); import hands as g
 P = 28441; WHO = [x.split('=', 1) for x in sys.argv[1:]]; ONLY = (os.environ.get('ONLY') or '').split(); SAID = []; u = g.u
-ROWS = 'a b field link nodown noup nomenu noptr gone last'.split()
-PAGE = '''<!doctype html><meta charset=utf-8><title>menu</title><style>body { margin: 0; height: 520px } body > * { position: absolute; left: 0; width: 500px; height: 40px; font: 20px/40px Arial; box-sizing: border-box }</style>''' + ''.join(
+ROWS = 'a b field link nodown noup nomenu noptr gone last nokd noku'.split()
+PAGE = '''<!doctype html><meta charset=utf-8><title>menu</title><style>body { margin: 0; height: 610px } body > * { position: absolute; left: 0; width: 500px; height: 40px; font: 20px/40px Arial; box-sizing: border-box }</style>''' + ''.join(
     f'<{t} id={i} style="top: {k * 50}px"{m}</{t.split()[0]}>' for k, (i, t, m) in enumerate([('a', 'div', '>kettle drum words'), ('b', 'div', '>second row'), ('field', 'textarea', '>some words here'), ('link', 'a href=#x', '>a link'), ('nodown', 'div', '>mousedown prevented'), ('noup', 'div', '>mouseup prevented'),
-    ('nomenu', 'div', '>contextmenu prevented'), ('noptr', 'div', '>pointerdown prevented'), ('gone', 'div', '>goes at the press'), ('last', 'div', '>last row')])) + '''<script>let n = 0, moved = false
+    ('nomenu', 'div', '>contextmenu prevented'), ('noptr', 'div', '>pointerdown prevented'), ('gone', 'div', '>goes at the press'), ('last', 'div', '>last row'), ('nokd', 'textarea', '>keydown prevented'), ('noku', 'textarea', '>keyup prevented')])) + '''<script>let n = 0, moved = false
 const say = (what, e) => fetch('/said', { method: 'POST', keepalive: true, body: JSON.stringify([n++, Date.now(), what + ' ' + (e.target.id || e.target.nodeName || '-') + (e.button === undefined ? ' ' + e.key : ` ${e.button}/${e.buttons} ${e.detail} ${Math.round(e.clientX)},${Math.round(e.clientY)}`) + (e.pointerType && e.pointerType !== 'mouse' ? ' ' + e.pointerType : '')]) })
-for (const t of ['pointerdown', 'pointerup', 'pointercancel', 'mousedown', 'mouseup', 'click', 'auxclick', 'contextmenu', 'keydown', 'keyup', 'dragstart', 'focusin', 'touchstart', 'touchend']) addEventListener(t, e => { moved = false; say(t, e); if (e.target.id === { mousedown: 'nodown', mouseup: 'noup', contextmenu: 'nomenu', pointerdown: 'noptr' }[t]) e.preventDefault(); if (t === 'mousedown' && e.target.id === 'gone') e.target.remove() }, true)
+for (const t of ['pointerdown', 'pointerup', 'pointercancel', 'mousedown', 'mouseup', 'click', 'auxclick', 'contextmenu', 'keydown', 'keyup', 'dragstart', 'focusin', 'touchstart', 'touchend']) addEventListener(t, e => { moved = false; say(t, e); if (e.target.id === { mousedown: 'nodown', mouseup: 'noup', contextmenu: 'nomenu', pointerdown: 'noptr', keydown: 'nokd', keyup: 'noku' }[t]) e.preventDefault(); if (t === 'mousedown' && e.target.id === 'gone') e.target.remove() }, true)
 addEventListener('pointermove', e => { if (e.buttons && !moved) { moved = true; say('moves', e) } }, true)
 document.addEventListener('selectionchange', () => say('selects "' + String(getSelection()).slice(0, 20) + '"', {}))
 addEventListener('blur', () => say('blur', {})); addEventListener('focus', () => say('focus', {})); onload = onresize = () => { document.title = 'menu ' + innerHeight }
@@ -38,7 +38,7 @@ for who, program in WHO:
         time.sleep(.25)
     if not new: print(f'=== {who}: no window'); continue
     w = new[0]; time.sleep(2); u.SetWindowPos(w, None, 20, 20, 1000, 720, 0x40); time.sleep(1.5); g.all_ours = lambda: [w]; g.bring(w); time.sleep(.3)
-    r = g.frame(w); high = int(title(w).split()[1]); top = r[1] + r[3] - high; X = r[0] + 60; Y = lambda row: top + ROWS.index(row) * 50 + 20; to(X + 300, top + 515); button(LEFT, 1); button(LEFT, 0); time.sleep(.5)
+    r = g.frame(w); high = int(title(w).split()[1]); top = r[1] + r[3] - high; X = r[0] + 60; Y = lambda row: top + ROWS.index(row) * 50 + 20; to(X + 560, top + 515); button(LEFT, 1); button(LEFT, 0); time.sleep(.5)
     print(f'=== {who}: page at {r[0]},{top}, {high} high', flush=True)
     def case(name, down, up, hold=.45, keep=False):
         """`down` presses, `up` lets go. What came before that by the page's clock stands before the ^."""
@@ -63,6 +63,10 @@ for who, program in WHO:
     case('a menu opens', rb('a'), ru(), keep=True); case('a menu is open, right click elsewhere', rb('last'), ru(), keep=True); case('and again in the same place', rb('last'), ru(), keep=True); case('a menu is open, left click elsewhere', lambda: (to(X, Y('b')), button(LEFT, 1)), lambda: button(LEFT, 0))
     case('the menu key', lambda: g.press(0x5D, 1), lambda: g.press(0x5D, 0)); case('Shift and F10', lambda: (g.press(0x10, 1), g.press(0x79, 1)), lambda: (g.press(0x79, 0), g.press(0x10, 0)))
     to(X, Y('field')); button(LEFT, 1); button(LEFT, 0); time.sleep(.3); case('the menu key in a field', lambda: g.press(0x5D, 1), lambda: g.press(0x5D, 0))
-    case('a finger held down', lambda: g.touch('down', X, Y('a')), lambda: g.touch('up'), hold=1.6); case('a finger that taps', lambda: g.touch('down', X, Y('b')), lambda: g.touch('up'), hold=.08)
+    for row in 'nokd', 'noku': to(X, Y(row)); button(LEFT, 1); button(LEFT, 0); time.sleep(.3); case('the menu key with ' + ('keydown' if row == 'nokd' else 'keyup') + ' prevented', lambda: g.press(0x5D, 1), lambda: g.press(0x5D, 0))
+    # Windows lifts a pretended finger that isn't told of again every few milliseconds.
+    def finger(row, ms, far=0): return lambda: (g.touch('down', X, Y(row)), [(time.sleep(.03), g.touch('move', X + far * k * 30 // ms, Y(row))) for k in range(ms // 30)])
+    lift = lambda: g.touch('up')
+    case('a finger held down for 1.5 s', finger('a', 1500), lift, hold=0); case('a finger held down for 0.3 s', finger('b', 300), lift, hold=0); case('a finger held down on a link', finger('link', 1500), lift, hold=0); case('a finger held down in a field', finger('field', 1500), lift, hold=0); case('a finger held down, contextmenu prevented', finger('nomenu', 1500), lift, hold=0)
     case('pressed beside the page, let go in it', lambda: (to(r[0] + r[2] + 60, top + 20), button(RIGHT, 1)), ru('a'))
     sp.run(['taskkill', '/T', '/F', '/PID', str(b.pid)], capture_output=True); [sp.run(['taskkill', '/F', '/IM', f], capture_output=True) for f in ('hemo.exe', 'chrome.exe', 'msedge.exe')]; time.sleep(1.5)

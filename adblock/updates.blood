@@ -1,0 +1,136 @@
+/// Only the user's own window ever fetches a list. A private window reads the last good copies, as it reads the switch, but never changes them.
+namespace hemo
+
+struct ListChecks {
+    started: bool = false
+    opened: bool = false
+    working: bool = false
+    due: u64 = std.u64.MAX
+    next: [u64; 9] = [0; 9]
+    /// A table and the date of the same copy, in the same slot. A list without a checked copy has no slot.
+    tables: Vec<filters.Table> = []
+    dates: Vec<(u64, ListDate)> = []
+    /// Two independent groups: dangerous websites first, so that each has its own exceptions and work limit.
+    dangers: u64 = 0
+    /// At most one request or one reader at a time.
+    number: u32 = 0
+    id: u64 = 0
+    received: Option<ListDate> = .None
+    bytes: Vec<u8> = []
+}
+
+priv fn ListChecks.date(l: ListChecks, id: u64) -> Option<ListDate> {
+    let i = l.dates.find_index({ p => p.0 == id })?
+    .Some(l.dates[i].1.clone())
+}
+
+priv fn validators(date: ListDate) -> Vec<(str, str)> {
+    let pairs: Vec<(str, str)> = []
+    if date.tag != "" { pairs.push(("if-none-match", date.tag.clone())) }
+    if date.modified != "" { pairs.push(("if-modified-since", date.modified.clone())) }
+    pairs
+}
+
+/// Even an unusable answer or a reader that fails gets a rest. The last good copy goes on doing its job.
+priv fn Browser.end_list(mut b: Browser) {
+    if b.lists.number == 0 { return }
+    b.net.forget(b.lists.number)
+    b.net.drop_user(b.lists.number)
+    b.lists.number = 0
+    b.lists.bytes = []
+    b.lists.received = .None
+}
+
+pub fn Browser.start_lists(mut b: Browser) needs { Machine } {
+    if b.lists.started { return }
+    b.lists.started = true
+    b.check_lists()
+}
+
+fn Browser.check_lists(mut b: Browser) needs { Machine } {
+    b.lists.due = std.u64.MAX
+    b.end_list()
+    if !b.lists.started || b.lists.working || b.quiet() != "on" { return }
+    if !b.lists.opened {
+        b.lists.working = true
+        let _ = b.chores.jobs.send(.OpenLists(b.profile.own.clone()))
+        return
+    }
+    if b.profile.folder == "" { return }
+    let now = std.sys.Clock.now()
+    for id in 0..filters.LISTS.len() {
+        if b.lists.next[id] > now { b.lists.due = std.num.min(b.lists.due, b.lists.next[id]); continue }
+        b.lists.id = id
+        b.lists.next[id] = now + filters.LEAST_HOURS.to_u64() * 3600 * SECOND
+        b.lists.due = now + 60 * SECOND
+        let number = b.take_number()
+        let headers = if b.lists.date(id) is .Some(date) { validators(date) } else { [] }
+        b.lists.number = number
+        b.net.for_plugin(number, filters.LISTS[id].1, "GET", "", move headers, filters.MOST_BYTES)
+        break
+    }
+}
+
+/// Both at start and after a download, only a worker which has checked the entire table can send it here.
+fn Browser.have_lists(mut b: Browser, move found: Vec<KeptList>) needs { Machine } {
+    let (now, wall) = (std.sys.Clock.now(), wall_seconds())
+    for kept in move found {
+        let (id, hours) = (kept.id, kept.table.hours())
+        let hours = if hours == 0 { filters.LISTS[id].2 } else { hours }
+        let age = if kept.date.since <= wall { (wall - kept.date.since).to_u64() } else { std.u64.MAX }
+        b.lists.next[id] = now + (hours.to_u64() * 3600).saturating_sub(age) * SECOND
+        if b.lists.dates.find_index({ p => p.0 == id }) is .Some(i) {
+            b.lists.tables[i] = move kept.table
+            b.lists.dates[i] = (id, move kept.date)
+        } else if id is 3 | 7 {
+            let _ = try b.lists.tables.insert(0, move kept.table)
+            let _ = try b.lists.dates.insert(0, (id, move kept.date))
+            b.lists.dangers += 1
+        } else {
+            b.lists.tables.push(move kept.table)
+            b.lists.dates.push((id, move kept.date))
+        }
+    }
+    b.lists.opened = true
+    b.lists.working = false
+    b.check_lists()
+}
+
+priv fn Browser.got_list(mut b: Browser, move date: ListDate, move data: Option<Vec<u8>>) needs { Machine } {
+    let (id, room, rules) = (b.lists.id, MOST_LIST_SPACE, MOST_LIST_RULES)
+    b.end_list()
+    for i in 0..b.lists.tables.len() {
+        if b.lists.dates[i].0 == id { continue }
+        room -= b.lists.tables[i].bytes().len()
+        rules -= b.lists.tables[i].count()
+    }
+    b.lists.due = std.u64.MAX
+    b.lists.working = true
+    let _ = b.chores.jobs.send(.UpdateList(ListUpdate { id, folder: b.profile.folder.clone(), program: first_program(), date, data, room, rules }))
+}
+
+fn Browser.hear_list(mut b: Browser, move m: page.In) needs { Machine } {
+    match move m {
+        .Head(h) => {
+            if b.lists.received.is_some() || h.redirected || h.url != filters.LISTS[b.lists.id].1 { return b.check_lists() }
+            if h.status == 304 && b.lists.date(b.lists.id) is .Some(old) && !validators(old).is_empty() {
+                let date = old.clone()
+                date.since = wall_seconds()
+                return b.got_list(move date, .None)
+            }
+            if h.status != 200 { return b.check_lists() }
+            b.lists.received = .Some(ListDate { since: wall_seconds(), tag: list_header(header(h, "etag")), modified: list_header(header(h, "last-modified")) })
+        }
+        .Body { data, done, .. } => {
+            if b.lists.received.is_none() || b.lists.bytes.len() + data.len() > filters.MOST_BYTES { return b.check_lists() }
+            b.lists.bytes.append_move(move data)
+            if done {
+                let date = std.mem.replace(mut b.lists.received, .None) ?? return b.check_lists()
+                let bytes = std.mem.take(mut b.lists.bytes)
+                b.got_list(move date, .Some(move bytes))
+            }
+        }
+        .Failed { .. } => b.check_lists()
+        _ => {}
+    }
+}

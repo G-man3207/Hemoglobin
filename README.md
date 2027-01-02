@@ -261,9 +261,9 @@ Right-click a button and choose "Hide the button". "Open Notes", for example, is
 
 ## Build
 
-You need Git. On Linux you also need `curl` and Clang 16 or newer. On a Mac run `xcode-select --install` once. Windows needs LLVM and the C++ desktop workload of Visual Studio Build Tools with a Windows SDK.
+You need Git. On Linux you also need `curl` and Clang 16 or newer (18 or newer on ARM). On a Mac run `xcode-select --install` once and check that you have Apple Clang 17 or newer. Windows needs LLVM and the C++ desktop workload of Visual Studio Build Tools with a Windows SDK.
 
-[Install Blood](https://github.com/anomalyco/blood/blob/v0.0.26/README.md#get-started) and put `blood` on your `PATH`. On [Windows](https://github.com/anomalyco/blood/blob/v0.0.26/docs/windows-bootstrap.md#install-it) use PowerShell and `-Version 0.0.26`. On Linux and Mac `workspace.blood` picks that version. Clone this repository and run these lines in the folder with that file:
+[Install Blood](https://github.com/anomalyco/blood/blob/v0.0.30/README.md#get-started) and put `blood` on your `PATH`. On [Windows](https://github.com/anomalyco/blood/blob/v0.0.30/docs/windows-bootstrap.md#install-it) use PowerShell and `-Version 0.0.30`. On Linux and Mac `workspace.blood` picks that version. Clone this repository and run these lines in the folder with that file:
 
     blood pkg fetch
     blood build hemo.main --lto thin -o ./hemo

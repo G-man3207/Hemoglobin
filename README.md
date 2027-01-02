@@ -16,7 +16,9 @@ Nothing in it comes from another browser. The HTML and CSS engines, layout, font
 
     curl -fsSL https://raw.githubusercontent.com/G-man3207/Hemoglobin/main/install.sh | sh
 
-On Linux this installs the [newest release](https://github.com/G-man3207/Hemoglobin/releases/latest) in `~/.local`. Run it again to update. You need glibc 2.34 (2021) or later on arm64 or x86-64-v3 (AVX2 and BMI2). To remove the program and launcher, delete `~/.local/bin/hemo` and `~/.local/share/applications/hemoglobin.desktop`. Bookmarks, cookies, passwords and other data stay in `~/.local/share/hemo` and `~/.cache/hemo` until you delete those, too.
+On Linux this installs the [newest release](https://github.com/G-man3207/Hemoglobin/releases/latest) in `~/.local`. Run it again to update. You need glibc 2.34 (2021) or later on arm64 or x86-64-v3 (AVX2 and BMI2).
+
+If Hemoglobin is your default browser, choose another before you remove it. Delete `~/.local/bin/hemo` and `~/.local/share/applications/hemoglobin.desktop`. Under `~/.local/share` you can also remove `doc/hemoglobin`, `hemoglobin/Hemoglobin.py`, `metainfo/io.hemoglobin.hemo.metainfo.xml` and the icons named `hemoglobin.png` or `hemoglobin.svg` in `icons/hicolor/*/apps/`. Bookmarks, cookies, passwords and other data stay in `~/.local/share/hemo` and `~/.cache/hemo` until you delete those, too.
 
 **AppImage on GNOME:** Right-click the file, choose Properties, scroll down and turn on Executable as Program. Then open it. In a terminal, `chmod +x` followed by the file name makes it executable. Without FUSE use `bin/hemo` from the archive instead.
 

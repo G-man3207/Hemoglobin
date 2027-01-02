@@ -8,7 +8,7 @@ namespace hemo.net
 
 /// A connection that is open.
 struct Older {
-    wire: tls.io.Wire
+    wire: Wire
     keys: Keys
     /// What arrived and isn't a whole record yet.
     rx: std.bytes.Bytes
@@ -719,37 +719,86 @@ fn Half.open(mut h: Half, kind: u8, body: [u8], mut out: std.bytes.Bytes) fails 
 
 // --- On the wire --------------------------------------------------------------------------------
 
+/// The line below TLS may itself be TLS to a proxy. One element, so it can contain another Wire.
+struct Wire {
+    under: Vec<Line>
+    tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    busy: bool = false
+}
+
+fn Wire.on(move line: Line) -> Wire {
+    let under: Vec<Line> = Vec.new_linear()
+    under.push_linear(move line)
+    Wire { under }
+}
+
+fn Wire.wants_write(w: Wire) -> bool { w.busy || !w.tx.is_empty() }
+
+fn Wire.queue_write(mut w: Wire, bytes: [u8]) { w.tx.push_bytes(bytes) }
+
+fn Wire.drain(mut w: Wire) -> Result<bool, Error> needs { Outside } {
+    try {
+        let clear = w.under[0].drain(mut w.tx)?
+        w.busy = !clear
+        clear
+    }
+}
+
+fn Wire.close(move w: Wire) needs { Outside } {
+    for line in move w.under { line.close() }
+}
+
+/// A short write can leave bytes in either layer. Take no more until both are clear.
+fn Line.drain(mut line: Line, mut tx: std.bytes.Bytes) -> bool needs { Outside } fails { Error } {
+    loop {
+        let (took, clear) = line.offer(tx.view_of())?
+        tx.consume(took)
+        if !clear { return false }
+        if tx.is_empty() { return true }
+        if took == 0 { return false }
+    }
+}
+
+/// Send this part of the handshake; listen only when another answer is due.
+priv fn Line.exchange(mut wire: Line, n: Net, mut h: Hand, host: str, until: u64, mut tx: std.bytes.Bytes, mut rx: std.bytes.Bytes, done: bool) needs { Outside } fails { Error } {
+    loop {
+        h.check(n)?
+        if std.sys.Clock.now() >= until { break }
+        let sent = wire.drain(mut tx)?
+        if sent && done { return }
+        // The outer TLS layer may have bytes ready even when the socket has none.
+        if sent {
+            match wire.read(mut rx)? {
+                .Moved { .. } => return
+                .Blocked => {}
+                .Ended => fail .Failed("Could not connect to $host: it closed the connection")
+                .Failed { error } => fail .Failed("Could not connect to $host: ${tls_error(error)}")
+            }
+        }
+        let want: std.sys.InterestFlag = if sent { .Readable } else { .Writable }
+        let ready = wire.with_socket({ fd => try h.wait_ready(n, fd, want, until) }) ?? fail Error.Failed("The connection is closed")
+        if !ready? { break }
+    }
+    fail .Failed("Could not connect to $host: it doesn't finish the handshake")
+}
+
 /// Sends what is in `tx`, and hands over what the server says until `hear` answers that this was all of the handshake.
-fn Net.greet(n: Net, mut h: Hand, mut wire: tls.io.Wire, host: str, until: u64, mut tx: std.bytes.Bytes, hear: |tls.TrustStore, [u8], mut std.bytes.Bytes| -> Result<bool, Error>)
+fn Net.greet(n: Net, mut h: Hand, mut wire: Line, host: str, until: u64, mut tx: std.bytes.Bytes, hear: |tls.TrustStore, [u8], mut std.bytes.Bytes| -> Result<bool, Error>)
     needs { Outside } fails { Error } {
     let rx = std.bytes.Bytes.new()
     let roots = n.roots_for(host)?
     let r: Result<(), Error> = try {
         let done = false
         loop {
-            wire.queue_write(tx.view_of())
-            tx.clear()
-            let sent = wire.drain() catch { e => fail Error.Failed("Could not connect to $host: ${tls_error(e)}") }
-            if sent && done { break }
-            let want: std.sys.InterestFlag = if sent { .Readable } else { .Writable }
-            if !h.wait_ready(n, wire.borrow(), want, until)? { fail Error.Failed("Could not connect to $host: it doesn't finish the handshake") }
-            if !sent { continue }
-            match wire.receive() {
-                .Moved { .. } => wire.take_read(mut rx)
-                .Blocked => continue
-                .Ended => fail Error.Failed("Could not connect to $host: it closed the connection")
-                .Failed { error } => fail Error.Failed("Could not connect to $host: ${tls_error(error)}")
-            }
+            wire.exchange(n, mut h, host, until, mut tx, mut rx, done)?
+            if done { break }
             let got = std.sync.Shared.with(roots, { r => hear(r, rx.view_of(), mut tx) })
             rx.clear()
             match move got {
                 .Ok(over) => done = over
                 .Err(.Failed(why)) => {
-                    if !tx.is_empty() {
-                        wire.queue_write(tx.view_of())
-                        tx.clear()
-                        let _ = wire.drain()
-                    }
+                    // Report what went wrong in the handshake even if our alert doesn't get through.
+                    if !tx.is_empty() { let _ = wire.drain(mut tx) ?? false }
                     fail Error.Failed("Could not connect to $host: $why")
                 }
                 .Err(.Aborted) => fail Error.Aborted
@@ -759,8 +808,6 @@ fn Net.greet(n: Net, mut h: Hand, mut wire: tls.io.Wire, host: str, until: u64, 
     roots.release()
     r?
 }
-
-fn Older.borrow(o: Older) -> std.os.BorrowedFd from { o } { o.wire.borrow() }
 
 /// Sends some of `bytes`, and answers how many it took.
 fn Older.write(mut o: Older, bytes: [u8]) -> u64 {
@@ -772,12 +819,12 @@ fn Older.write(mut o: Older, bytes: [u8]) -> u64 {
         o.keys.write.seal(DATA, bytes[at..end], mut tx)
         at = end
     }
-    o.wire.queue_write(tx.view_of())
+    o.wire.tx = move tx
     at
 }
 
 /// Sends a fatal alert (or a warning close_notify) with the current write keys and stops writing.
-fn Older.alarm(mut o: Older, level: u8, desc: u8) needs { std.sys.Net } {
+fn Older.alarm(mut o: Older, level: u8, desc: u8) needs { Outside } {
     if o.over { return }
     let tx = std.bytes.Bytes.new()
     o.keys.write.seal(ALERT, [level, desc], mut tx)
@@ -836,8 +883,8 @@ fn Older.read(mut o: Older, mut out: std.bytes.Bytes) -> tls.io.Flow needs { Out
         }
         if out.len() > before { return .Moved { n: out.len() - before } }
         if o.over { break }
-        match o.wire.receive() {
-            .Moved { .. } => o.wire.take_read(mut o.rx)
+        match o.wire.under[0].read(mut o.rx)? {
+            .Moved { .. } => {}
             // Without a last word something may be missing.
             .Ended => return .Failed { error: tls.Error.Truncated { at: .Connected } }
             other => return other
@@ -848,7 +895,7 @@ fn Older.read(mut o: Older, mut out: std.bytes.Bytes) -> tls.io.Flow needs { Out
 
 fn Older.close(move o: Older) needs { Outside } {
     let Older { wire, keys, over, .. } = move o
-    if !over {
+    if !over && !wire.wants_write() {
         let tx = std.bytes.Bytes.new()
         keys.write.seal(ALERT, [1, 0], mut tx)
         wire.queue_write(tx.view_of())

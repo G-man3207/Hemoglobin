@@ -1,13 +1,15 @@
-# STATES TIMES ENDINGS IN A REAL WINDOW (fresh's table, table.py by take-table.py): a page is brought into a state by hand (scrolled in a box, still gliding, a button held, a menu open, a film over the whole screen ...), then something takes it away (reload, another page, Back, a tab, closing, killed, another size or scale ...): does the browser live, does the page answer, does the window look the same after a change of tab? $env:ONLY: 'ends=reload,back states=box from=3'. The build in next/.
-$env:ONLY = 'ends=reload,kill,small,large,close'
-$ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null; $ProgressPreference = 'SilentlyContinue'
-Add-Type @"
-using System; using System.Runtime.InteropServices;
-public static class Glass { [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] public struct Mode { [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string name; public short version, driver, size, extra; public int fields, x, y, turned, fixedOut; public short color, duplex, yres, tt, collate; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string form; public short logPixels; public int bits, width, height, flags, rate, a, b, c, d, e, f, g, h; }
-  [DllImport("user32", CharSet = CharSet.Unicode)] static extern bool EnumDisplaySettingsW(string device, int which, ref Mode m); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int ChangeDisplaySettingsW(ref Mode m, int how);
-  public static int Set(int w, int h) { var m = new Mode { size = (short)Marshal.SizeOf(typeof(Mode)) }; for (int i = 0; EnumDisplaySettingsW(null, i, ref m); i++) if (m.width == w && m.height == h) return ChangeDisplaySettingsW(ref m, 0); return -9; } }
-"@
-"$((Get-CimInstance Win32_OperatingSystem).Caption), the screen: $([Glass]::Set(1920, 1080))"; Get-Process WWAHost, CloudExperienceHost*, UserOOBEBroker -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2
-$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; "ours: $(.\hemo.exe --version)"
-$more = "$env:ONLY"; $python = Start-Process python "-u .github\probe\table.py `"$PWD\hemo.exe`" out=out $more" -NoNewWindow -PassThru; $null = $python.Handle; if (-not $python.WaitForExit(720000)) { 'STOPPED AFTER TWELVE MINUTES'; taskkill /T /F /PID $python.Id | Out-Null }
-Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; Get-ChildItem out -Filter '?.png' | Remove-Item; exit 0
+# HOW EVENLY A PAGE GOES BY, AS THE COMPOSITOR OF WINDOWS SHOWS IT (Desktop Duplication, so any way to the screen counts, a chain of pictures as well): old/, next/ and Edge, on screens that pretend. ONLY='x 1920x1080@60,1920x1080@144'. notch: single turns of the wheel; wheel: one each 60 ms; pad: a small step each 8 ms; self: the page moves itself by 7 pixels with each picture.
+$s = Get-Content .github\probe\roll.ps1 -Raw; Invoke-Expression $s.Substring(0, $s.IndexOf('foreach ($size in $sizes) {'))
+$vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+cmd /c "`"$vs\VC\Auxiliary\Build\$(if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'vcvarsarm64' } else { 'vcvars64' }).bat`" >nul && cl /nologo /O2 .\.github\probe\glide.c /Feglide.exe" | Select-String 'error|warning'; python .github\probe\ruler.py .github\probe\ruler.png
+$log = "$PWD\out\glide.txt"; '' | Set-Content $log; $server = Start-Process python ".github\probe\serve.py `"$log`"" -PassThru -WindowStyle Hidden; Start-Sleep 2; (Get-Process -Id $PID).PriorityClass = 'High'
+foreach ($size in $sizes) {
+  $part, $rate = $size -split '@'; $wide, $high = $part -split 'x' | ForEach-Object { [int]$_ }; if ($rate -and -not $has_one) { $has_one = $true; pretended }; "=== $size`: $(suit $wide $high $rate), now $([Roll]::Devices())"; Start-Sleep 3
+  foreach ($x in 'one', 'two', 'Edge', 'two', 'one') { $page = 'http://127.0.0.1:8765/glide.html'
+    if ($x -eq 'Edge') { Start-Process 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' "--user-data-dir=$env:TEMP\glide-edge", '--no-first-run', '--no-default-browser-check', '--start-maximized', $page; Start-Sleep 9; $w = [Roll]::Find('Chrome_WidgetWin_1') }
+    else { if (-not (Test-Path ".\$x\hemo.exe")) { continue }; $was = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$env:TEMP\glide-$(Get-Random)"; mkdir $env:LOCALAPPDATA | Out-Null; Start-Process ".\$x\hemo.exe" $page; $env:LOCALAPPDATA = $was; Start-Sleep 6; [Hands]::Restore(); $w = [Roll]::Find('Hemoglobin') }
+    $null = [Roll]::ShowWindow($w, 3); Start-Sleep 2; [Hands]::Do(@('click', 700, 640)); Start-Sleep 1; [Hands]::Shot("$PWD\out\$x-$($size -replace '\W', '-').png"); $script:round++
+    foreach ($how in 'notch', 'wheel', 'pad', 'self') { "$x, $(& .\glide.exe $how 60 600 $(1000.0 / [double]$rate) "out\$x-$rate-$how-$script:round.txt")" }
+    Get-Process hemo, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 }
+}
+Stop-Process $server -Force; exit 0

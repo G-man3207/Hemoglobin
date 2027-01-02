@@ -54,8 +54,6 @@ public static class Hands {
     /// Without the edges that nobody sees.
     public static Rectangle Place() { Rect r; SetThreadDpiAwarenessContext((IntPtr)(-4)); if (DwmGetWindowAttribute(Ours(), 9, out r, 16) != 0) GetWindowRect(Ours(), out r); return Rectangle.FromLTRB(r.left, r.top, r.right, r.bottom); }
     public static bool IsIconic() { return IsIconic(Ours()); }
-    /// What kind of window is in front, and its title.
-    public static string Front() { var w = GetForegroundWindow(); StringBuilder kind = new StringBuilder(100), title = new StringBuilder(200); GetClassNameW(w, kind, 100); GetWindowTextW(w, title, 200); return kind + ": " + title; }
     [DllImport("user32")] static extern int GetGuiResources(IntPtr process, int which);
     /// Everything for drawing and all windows, menus and the like that the process of our window has. That must not grow with time.
     public static string Things() { int id; GetWindowThreadProcessId(Ours(), out id); var p = System.Diagnostics.Process.GetProcessById(id); return string.Format("{0} for drawing, {1} others, {2} handles", GetGuiResources(p.Handle, 0), GetGuiResources(p.Handle, 1), p.HandleCount); }

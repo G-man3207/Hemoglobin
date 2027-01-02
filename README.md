@@ -110,7 +110,7 @@ On 30 December 2026 we visited 53 news sites, shops and forums from the United S
 
 ### Your tabs
 
-**Find a tab.** Press `Ctrl+Shift+A`. On a Mac use `Command+Shift+A` or choose "Find a Tab…" in the Window menu. Type part of a title or address. `Enter` takes you there, even in another window.
+**Find a tab.** Press `Ctrl+Shift+A`. On a Mac use `Command+Shift+A` or choose "Find a Tab…" in the Window menu. Once there are many, a magnifying glass beside them does the same. Type part of a title or address. `Enter` takes you there, even in another window.
 
 <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/window-dark.png">

@@ -42,6 +42,7 @@ Take what exists before you make something new. A page of Settings that has the 
 - What was just added shows where it is (`ring_at`). A notice below the page (`notify`) says it as well, and has the next step as a button: Undo, Open, Show in folder.
 - What is hidden until the mouse comes, such as the cross of a tab, gives its place to the name until then. An empty tab, a question or a menu that was only the way to something goes once that is there.
 - Whoever opens a list needs no notice that says the same. A notice never covers a row that somebody could want.
+- A list that hides some of its rows shows that there are more: a row that is cut, a bar, or the button that finds one of them. What can only be done by a key has a place in sight as soon as somebody needs it.
 - A notice is gone after some seconds. Steps that somebody has to take in another program stand in the place that they come back to.
 - The right button opens a menu of ours for what is below it (`open_menu`). Whatever in the bar has none gets that of the bar (`bar_menu`), and the one that the desktop has for windows is an entry in there.
 - Escape goes back by one step, and the keyboard returns to where it was.

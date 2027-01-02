@@ -22,7 +22,7 @@ if getattr(getattr(orca, "orca_platform", None), "version", "").startswith("48."
     _insert = Script.on_text_inserted
 
     def _inserted(self, event):
-        # Say All can have remembered a status as having no text before its first announcement.
+        # Say All can remember an empty status. This cache name and key are private to Orca 48.
         if event.detail1 == 0:
             self.utilities._treatAsTextObject.pop(hash(event.source), None)
         return _insert(self, event)

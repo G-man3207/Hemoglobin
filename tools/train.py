@@ -39,6 +39,7 @@ CHANGES = [
 # and with those counted, too, no release was quicker (1 January 2027).
 WINDOWS_CHANGES = [
     ('processes/process.blood', 'how == "--page" || how == FILMS)?', 'false)?'),
+    ('processes/appcontainer.blood', 'begin_on_windows(program, how, env, sheet, trays, true)?', 'begin_on_windows(program, how, env, sheet, trays, false)?'),
     ('processes/appcontainer.blood', 'if is_locked { reads | writes } else { reads }', 'reads | writes'),
     ('processes/appcontainer.blood', '{ others_go | ends_with_us }', '{ others_go }'),
     ('processes/child.blood', '(try find_locks()) is .Err(_)', 'Result<(), std.os.Errno>.Ok(()) is .Err(_)'),

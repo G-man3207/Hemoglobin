@@ -56,7 +56,7 @@ def show(case, results):
         if same and who != next(iter(results)): continue
         for line in x: print(f'    {who:6} {line}')
     sys.stdout.flush()
-NAMES = [w for w in ('chrome', 'old', 'next') if w in WHO]
+NAMES = [w for w in ('chrome', os.environ.get('OURS', 'next')) if w in WHO]
 for who in NAMES:
     home = tempfile.mkdtemp(); before = windows_of('Hemoglobin') + windows_of('Chrome_WidgetWin_1'); at = f'http://127.0.0.1:{P}/clip?{who}'
     sp.Popen([WHO[who], *(['--user-data-dir=' + home, '--no-first-run', '--no-default-browser-check'] if who == 'chrome' else []), at], env=None if who == 'chrome' else {**os.environ, 'LOCALAPPDATA': home}, stderr=sp.DEVNULL)

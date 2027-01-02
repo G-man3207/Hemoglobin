@@ -1,0 +1,11 @@
+// capture.mjs PROGRAM|firefox|chrome: when the events of a pointer's capture come, and what they say: after a press, 150 ms later, after a move, a release and the next move
+import { createRequire } from 'node:module'
+const puppeteer = createRequire(process.env.LIB ?? '/root/js-tool/libs/codeceptjs/package.json')('puppeteer'), who = process.argv[2], chrome = /chrome/.test(who)
+const b = await puppeteer.launch({ browser: chrome ? 'chrome' : 'firefox', executablePath: who, headless: true, args: chrome ? ['--no-sandbox'] : [] }), p = await b.newPage()
+for (const [name, html, script] of [['a slider', '<input id=a type=range style="position:absolute;left:0;top:0;width:200px;height:40px">', ''], ['set at pointerdown', '<div id=a style="position:absolute;left:0;top:0;width:200px;height:40px">', "a.onpointerdown = e => a.setPointerCapture(e.pointerId)"],
+  ['set at mousedown', '<div id=a style="position:absolute;left:0;top:0;width:200px;height:40px">', "a.onpointerdown = e => window.id = e.pointerId; a.onmousedown = e => a.setPointerCapture(id)"], ['released at pointermove', '<div id=a style="position:absolute;left:0;top:0;width:200px;height:40px">', "a.onpointerdown = e => a.setPointerCapture(e.pointerId); a.onpointermove = e => { if (a.hasPointerCapture(e.pointerId)) a.releasePointerCapture(e.pointerId) }"]]) {
+  await p.goto('data:text/html,<!doctype html><body style="margin:0">' + encodeURIComponent(html) + '<script>h=[];for(const t of ["pointerdown","pointerup","pointermove","gotpointercapture","lostpointercapture","mousedown","mouseup","click","input"])addEventListener(t,e=>h.push(t.replace("pointercapture","")+(e.button===undefined?"":" "+e.button+" "+e.buttons+" "+(e.pressure??""))),true);' + encodeURIComponent(script) + '</script>')
+  const said = async n => console.log(name, '|', n, '|', await p.evaluate(() => h.splice(0).join(', ')))
+  await p.mouse.move(100, 20); await said('before'); await p.mouse.down(); await said('press'); await new Promise(f => setTimeout(f, 150)); await said('later'); await p.mouse.move(120, 20); await said('move'); await p.mouse.up(); await said('release'); await p.mouse.move(130, 20); await said('next move')
+}
+await Promise.race([b.close(), new Promise(f => setTimeout(f, 3000))]); process.exit()

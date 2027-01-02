@@ -1,35 +1,12 @@
-$s = (Get-Content .github\probe\screens.ps1 -Raw).Replace("`r", ''); Invoke-Expression $s.Substring(0, $s.IndexOf('$page = ')).Replace('.github\probe\serve.py', '.github\probe\serve2.py').Replace('Get-Content $log -Encoding utf8', 'Get-Content $log')
-$site = 'http://127.0.0.1:8765/n'; "now: $([S]::Screens())"
-function gone($p) { foreach ($i in 1..60) { if (-not (Get-Process $p -ErrorAction SilentlyContinue)) { break }; Start-Sleep -Milliseconds 200 }; Get-Process $p -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep 2 }
-$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; mkdir p | Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName -C p; function windowed($folder) { $program = [IO.File]::ReadAllBytes("$folder\hemo.exe"); $at = [BitConverter]::ToInt32($program, 60) + 92; $program[$at] = 2; [IO.File]::WriteAllBytes("$folder\Hemoglobin.exe", $program) }; windowed "$PWD\p"; $env:LOCALAPPDATA = "$PWD\d"; $own = "$env:LOCALAPPDATA\Hemoglobin\Profiles\default"; mkdir $own -Force | Out-Null; [IO.File]::WriteAllText("$own\reopens", "on`n")
-function begin($who, $how) { [S]::Kind = if ($who -eq 'ours') { 'Hemoglobin' } else { 'Chrome_WidgetWin_1' }; Start-Process $exe (@($more) + "$site/17"); Start-Sleep 7; [S]::Move(40, 20, 940, 640); hands key ctrl+n wait 2500 key ctrl+l wait 300 text "$site/43" key enter wait 2000; hands key win+shift+right wait 1500; if ($how -ne 'small') { state 'first as it is' }; if ($how -eq 'large') { hands key win+up wait 1500 }; if ($how -eq 'full') { hands key f11 wait 2000 }; state "two windows, each on its screen, Track $how"; shot "$who-$how-before"; Start-Sleep 2 }
-function quit($who) { if ($who -eq 'ours') { hands key ctrl+shift+q wait 500; gone 'Hemoglobin' } else { hands key alt+f wait 900 key x wait 800; gone 'chrome' } }
-function track { foreach ($k in 1, 2) { if ([Hands]::Front() -match 'Track') { return }; hands key alt+tab wait 900 } }
-Add-Type 'using System; using System.Runtime.InteropServices; public static class Breaks { [DllImport("kernel32")] static extern IntPtr OpenProcess(uint what, bool inherits, int id); [DllImport("kernel32")] static extern bool TerminateProcess(IntPtr p, uint code); public static bool It(int id) { return TerminateProcess(OpenProcess(1, false, id), 0xC0000005); } }'
-$hows = @(if ($env:ONLY) { $env:ONLY -split ' ' | Where-Object { $_ -notin 'update', 'ends' } } else { 'small', 'large', 'full' })
-if (-not $env:ONLY -or $env:ONLY -match 'ends') { Add-Type @'
-using System; using System.Collections.Generic; using System.Runtime.InteropServices; using System.Text;
-public static class Ends {
-  delegate bool Each(IntPtr w, IntPtr x);
-  [DllImport("user32")] static extern bool EnumWindows(Each f, IntPtr x);
-  [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr w, StringBuilder s, int n);
-  [DllImport("user32")] static extern int GetWindowThreadProcessId(IntPtr w, out int id);
-  [DllImport("user32")] static extern IntPtr SendMessageTimeoutW(IntPtr w, uint m, IntPtr a, IntPtr b, uint how, uint ms, out IntPtr answer);
-  [DllImport("kernel32")] static extern IntPtr OpenProcess(uint what, bool inherits, int id);
-  [DllImport("kernel32", CharSet = CharSet.Unicode)] static extern int GetApplicationRestartSettings(IntPtr p, StringBuilder s, ref int n, out int flags);
-  static List<IntPtr> All() { var all = new List<IntPtr>(); EnumWindows((w, x) => { var s = new StringBuilder(64); GetClassNameW(w, s, 64); if (s.ToString() == "Hemoglobin") all.Add(w); return true; }, IntPtr.Zero); return all; }
-  public static string Words() { foreach (var w in All()) { int id, n = 1024, flags; GetWindowThreadProcessId(w, out id); var s = new StringBuilder(1024); if (GetApplicationRestartSettings(OpenProcess(0x410, false, id), s, ref n, out flags) == 0) return s.ToString(); } return ""; }
-  public static string Session() { var o = new StringBuilder(); var all = All(); foreach (var w in all) { IntPtr a; SendMessageTimeoutW(w, 0x11, IntPtr.Zero, new IntPtr(unchecked((int)0x80000000)), 0, 5000, out a); o.Append(a + " "); } foreach (var w in all) { IntPtr a; SendMessageTimeoutW(w, 0x16, new IntPtr(1), new IntPtr(unchecked((int)0x80000000)), 0, 5000, out a); } return o.ToString(); } }
-'@
-  foreach ($how in 'small', 'large', 'full') { "=== Windows ends the session, Track $how and in front"; $exe = "$PWD\p\Hemoglobin.exe"; $more = @(); Remove-Item "$own\tabs", "$own\window" -ErrorAction SilentlyContinue; [IO.File]::WriteAllText("$own\reopens", "off`n"); begin 'ours' $how; Start-Sleep 3
-    $words = [Ends]::Words(); "  Windows would start us with: $words; the answers: $([Ends]::Session())"; gone 'Hemoglobin'; "  kept: window $((Get-Content "$own\window" -ErrorAction SilentlyContinue) -join ' ')"; if ($words) { Start-Process $exe $words } else { Start-Process $exe }; Start-Sleep 8; state "after signing in again, Track $how"; shot "ours-$how-signed-in"; quit 'ours' }; [IO.File]::WriteAllText("$own\reopens", "on`n") }
-foreach ($how in $hows) { foreach ($who in 'ours', 'chrome') { "=== $who, $how"; $exe = if ($who -eq 'ours') { "$PWD\p\Hemoglobin.exe" } else { 'C:\Program Files\Google\Chrome\Application\chrome.exe' }; $more = if ($who -eq 'ours') { @() } else { @("--user-data-dir=$env:TEMP\two$how", '--no-first-run', '--no-default-browser-check') }
-  if ($who -eq 'ours') { Remove-Item "$own\tabs", "$own\window" -ErrorAction SilentlyContinue; [IO.File]::WriteAllText("$own\reopens", "on`n") }; begin $who $how; quit $who
-  if ($who -eq 'ours') { Start-Process $exe } else { Start-Process $exe (@($more) + '--restore-last-session') }; Start-Sleep 7; state 'the next day, by itself'; shot "$who-$how-after"
-  if ($how -ne 'small') { track; if ($how -eq 'large') { hands key win+down wait 1500 } else { hands key f11 wait 2000 }; state 'Track made smaller again'; shot "$who-$how-smaller"; if ($how -eq 'large') { hands key win+up wait 1500 } else { hands key f11 wait 2000 }; state "and $how again" }
-  if ($who -eq 'ours') { Start-Sleep 24; $b = Get-CimInstance Win32_Process -Filter "Name='Hemoglobin.exe'" | Where-Object { $_.CommandLine -notmatch '--(page|user32)' } | Select-Object -First 1; "  the browser breaks: $([Breaks]::It($b.ProcessId))"; Start-Sleep 9; state 'it began anew by itself'; shot "ours-$how-anew" }; quit $who
-  if ($who -eq 'ours') { [IO.File]::WriteAllText("$own\reopens", "off`n"); Start-Process $exe; Start-Sleep 6; state 'the day after, before the click'; hands key down wait 400 key enter wait 3500; state 'by "Reopen the last tabs"'; shot "ours-$how-by-hand"; quit $who; [IO.File]::WriteAllText("$own\reopens", "on`n"); Start-Process $exe; Start-Sleep 7; state 'and by itself once more'; quit $who } } }
-if ($hows) { '=== the second screen is gone'; driver enableidd 0; Start-Sleep 4; "now: $([S]::Screens())"; [S]::Kind = 'Hemoglobin'; $exe = "$PWD\p\Hemoglobin.exe"; Start-Process $exe; Start-Sleep 7; state 'ours without it'; shot 'ours-without'; quit 'ours'
-'=== and it is back'; driver enableidd 1; Start-Sleep 6; "now: $([S]::Screens())"; Start-Process $exe; Start-Sleep 7; state 'ours with it'; shot 'ours-with'; quit 'ours' }
-if (Test-Path .github\probe\sums) { '=== an update, small'; . .github\probe\update.ps1 }
-Stop-Process $server -Force -ErrorAction SilentlyContinue; exit 0
+$env:ONLY = 'hasty=99,3000'
+$ErrorActionPreference = 'Continue'; mkdir out -Force | Out-Null; $ProgressPreference = 'SilentlyContinue'
+Add-Type @"
+using System; using System.Runtime.InteropServices;
+public static class Glass { [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] public struct Mode { [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string name; public short version, driver, size, extra; public int fields, x, y, turned, fixedOut; public short color, duplex, yres, tt, collate; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string form; public short logPixels; public int bits, width, height, flags, rate, a, b, c, d, e, f, g, h; }
+  [DllImport("user32", CharSet = CharSet.Unicode)] static extern bool EnumDisplaySettingsW(string device, int which, ref Mode m); [DllImport("user32", CharSet = CharSet.Unicode)] static extern int ChangeDisplaySettingsW(ref Mode m, int how);
+  public static int Set(int w, int h) { var m = new Mode { size = (short)Marshal.SizeOf(typeof(Mode)) }; for (int i = 0; EnumDisplaySettingsW(null, i, ref m); i++) if (m.width == w && m.height == h) return ChangeDisplaySettingsW(ref m, 0); return -9; } }
+"@
+"$((Get-CimInstance Win32_OperatingSystem).Caption), the screen: $([Glass]::Set(1920, 1080))"; Get-Process WWAHost, CloudExperienceHost*, UserOOBEBroker -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2
+$zip = Get-ChildItem next -Recurse -Filter hemoglobin-windows-x86_64.zip | Select-Object -First 1; & "$env:SystemRoot\System32\tar.exe" -xf $zip.FullName hemo.exe; "ours: $(.\hemo.exe --version)"
+$more = "$env:ONLY"; $python = Start-Process python "-u .github\probe\table.py `"$PWD\hemo.exe`" out=out $more" -NoNewWindow -PassThru; $null = $python.Handle; if (-not $python.WaitForExit(720000)) { 'STOPPED AFTER TWELVE MINUTES'; taskkill /T /F /PID $python.Id | Out-Null }
+Get-Process hemo -ErrorAction SilentlyContinue | Stop-Process -Force; Get-ChildItem out -Filter '?.png' | Remove-Item; exit 0

@@ -103,7 +103,7 @@ The keys here are for Linux and Windows. On a Mac the menu bar shows yours.
     <img src="docs/assets/window-light.png" alt="An empty tab in the Hemoglobin window on the next day: the logo, the address bar in the middle, and below it Reopen the last 6 tabs, with the names Salt marsh, Coastal walks, Along the harbour wall and 3 more. Then three sites that the user often goes to.">
 </picture>
 
-An empty tab lists your bookmarks and where you often go. If others see your screen, turn off "Show bookmarks and where I often go" in Settings. The Bookmarks menu imports bookmarks from Safari, Chrome, Firefox and others.
+An empty tab lists your bookmarks and where you often go. If others see your screen, turn off "Show bookmarks and where I often go" in Settings. To bring those of Safari, Chrome, Firefox or others, choose "Bookmarks" in the menu, then "Import".
 
 **Reopen your last tabs** from an empty tab. To do it every time, turn on "Open my last tabs when Hemoglobin starts" in Settings. That also keeps you signed in to sites that would sign you out when you quit.
 

@@ -7,6 +7,9 @@ struct ListChecks {
     working: bool = false
     due: u64 = std.u64.MAX
     next: [u64; 9] = [0; 9]
+    /// Last attempts in wall seconds, including the ones for which no copy ever came.
+    tried: Vec<i64> = []
+    clock: Option<i64> = .None
     /// A table and the date of the same copy, in the same slot. A list without a checked copy has no slot.
     tables: Vec<filters.Table> = []
     dates: Vec<(u64, ListDate)> = []
@@ -17,6 +20,34 @@ struct ListChecks {
     id: u64 = 0
     received: Option<ListDate> = .None
     bytes: Vec<u8> = []
+}
+
+/// A wrong date can't put a list out of reach, nor should it trigger a download at every start.
+priv fn next_list_check(since: i64, hours: u32, now: u64, wall: i64) -> u64 {
+    let age = std.num.max(0, wall.saturating_sub(since)).to_u64()
+    now + (hours.to_u64() * 3600).saturating_sub(age) * SECOND
+}
+
+fn list_attempts(folder: str) -> Vec<i64> needs { std.sys.Fs } {
+    if (try std.sys.Fs.read_regular_bounded("$folder/quiet-tried", 128)) is .Ok(bytes) && (try unpack<Vec<i64>>(bytes)) is .Ok(times) && times.len() == filters.LISTS.len() && times.all({ x => x >= 0 }) { return times.clone() }
+    Vec.filled<i64>(filters.LISTS.len(), 0)
+}
+
+/// A laptop can sleep for hours while the timer of its windows stands still. Move only list deadlines forward, not a request in flight.
+fn ListChecks.adjust(mut l: ListChecks, now: u64, wall: i64) {
+    let clock = wall.saturating_sub((now / SECOND).to_i64())
+    let jump = clock.saturating_sub(l.clock ?? clock)
+    l.clock = .Some(clock)
+    if jump <= 1 { return }
+    let gap = std.num.min(jump.to_u64(), filters.MOST_HOURS.to_u64() * 3600) * SECOND
+    for i in 0..l.next.len() { l.next[i] = l.next[i].saturating_sub(gap) }
+    l.due = l.due.saturating_sub(gap)
+}
+
+fn ListChecks.ready(mut l: ListChecks, now: u64) -> bool needs { std.sys.Clock } {
+    if l.due == std.u64.MAX { return false }
+    if l.number == 0 { l.adjust(now, wall_seconds()) }
+    l.due <= now
 }
 
 priv fn ListChecks.date(l: ListChecks, id: u64) -> Option<ListDate> {
@@ -57,11 +88,15 @@ fn Browser.check_lists(mut b: Browser) needs { Machine } {
         return
     }
     if b.profile.folder == "" { return }
-    let now = std.sys.Clock.now()
+    let (now, wall) = (std.sys.Clock.now(), wall_seconds())
+    b.lists.clock = .Some(wall.saturating_sub((now / SECOND).to_i64()))
     for id in 0..filters.LISTS.len() {
         if b.lists.next[id] > now { b.lists.due = std.num.min(b.lists.due, b.lists.next[id]); continue }
         b.lists.id = id
-        b.lists.next[id] = now + filters.LEAST_HOURS.to_u64() * 3600 * SECOND
+        b.lists.next[id] = next_list_check(wall, filters.LEAST_HOURS, now, wall)
+        if b.lists.tried.len() != filters.LISTS.len() { b.lists.tried = Vec.filled<i64>(filters.LISTS.len(), 0) }
+        b.lists.tried[id] = wall
+        b.keep("${b.profile.folder}/quiet-tried", pack(b.lists.tried))
         b.lists.due = now + 60 * SECOND
         let number = b.take_number()
         let headers = if b.lists.date(id) is .Some(date) { validators(date) } else { [] }
@@ -71,14 +106,23 @@ fn Browser.check_lists(mut b: Browser) needs { Machine } {
     }
 }
 
+/// If the clock went back, let the eight hours begin once, not again at every start.
+priv fn ListChecks.resume(mut l: ListChecks, now: u64, wall: i64) -> bool {
+    let changed = false
+    for id in 0..l.tried.len() {
+        if l.tried[id] > wall { l.tried[id] = wall; changed = true }
+        if l.tried[id] > 0 { l.next[id] = std.num.max(l.next[id], next_list_check(l.tried[id], filters.LEAST_HOURS, now, wall)) }
+    }
+    changed
+}
+
 /// Both at start and after a download, only a worker which has checked the entire table can send it here.
 fn Browser.have_lists(mut b: Browser, move found: Vec<KeptList>) needs { Machine } {
     let (now, wall) = (std.sys.Clock.now(), wall_seconds())
     for kept in move found {
         let (id, hours) = (kept.id, kept.table.hours())
         let hours = if hours == 0 { filters.LISTS[id].2 } else { hours }
-        let age = if kept.date.since <= wall { (wall - kept.date.since).to_u64() } else { std.u64.MAX }
-        b.lists.next[id] = now + (hours.to_u64() * 3600).saturating_sub(age) * SECOND
+        b.lists.next[id] = if kept.date.since > wall { now } else { next_list_check(kept.date.since, hours, now, wall) }
         if b.lists.dates.find_index({ p => p.0 == id }) is .Some(i) {
             b.lists.tables[i] = move kept.table
             b.lists.dates[i] = (id, move kept.date)
@@ -91,6 +135,7 @@ fn Browser.have_lists(mut b: Browser, move found: Vec<KeptList>) needs { Machine
             b.lists.dates.push((id, move kept.date))
         }
     }
+    if !b.lists.opened && b.lists.resume(now, wall) && b.profile.folder != "" { b.keep("${b.profile.folder}/quiet-tried", pack(b.lists.tried)) }
     b.lists.opened = true
     b.lists.working = false
     b.check_lists()
@@ -132,5 +177,35 @@ fn Browser.hear_list(mut b: Browser, move m: page.In) needs { Machine } {
         }
         .Failed { .. } => b.check_lists()
         _ => {}
+    }
+}
+
+test "community filters: a failed attempt rests across starts and a sleeping computer catches up" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p")?
+        let times = list_attempts("/p")
+        assert times.len() == 9 && times.all({ t => t == 0 })
+        times[7] = 100000
+        write_safely("/p/quiet-tried", pack(times))?
+        let tried = list_attempts("/p")
+        let now = 100 * SECOND
+        let next = next_list_check(tried[7], filters.LEAST_HOURS, now, 103600)
+        assert next == now + 7 * 3600 * SECOND
+        assert next_list_check(tried[7], filters.LEAST_HOURS, now, 128800) == now
+        let rolled = ListChecks { tried: tried.clone() }
+        assert rolled.resume(now, 1) && rolled.next[7] == now + 8 * 3600 * SECOND
+        write_safely("/p/quiet-tried", pack(rolled.tried))?
+        let restarted = ListChecks { tried: list_attempts("/p") }
+        assert !restarted.resume(now, 1 + 8 * 3600) && restarted.next[7] == now
+        let l = ListChecks { due: next }
+        l.next[7] = next
+        l.next[4] = next + 48 * 3600 * SECOND
+        l.adjust(now, 103600)
+        l.adjust(now + SECOND, 103601)
+        assert l.due == next && l.next[7] == next
+        l.adjust(now + SECOND, 103601 + 13 * 3600)
+        assert l.due <= now && l.next[7] <= now && l.next[4] == next + 35 * 3600 * SECOND
+        write_safely("/p/quiet-tried", pack(times[..1].to_vec()))?
+        assert list_attempts("/p").all({ t => t == 0 })
     }
 }

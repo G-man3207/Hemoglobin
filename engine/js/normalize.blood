@@ -14,13 +14,19 @@ pub struct Normalizer {
     classes: Vec<(u32, u32, u32)>
     /// Pairs of characters and what they make.
     pairs: Map<u64, u32>
+    /// For each UTF-16 unit the forms, by `NormalForm.bit`, in which it may change or join what comes before, and `SPLITS` if it is in `chars`.
+    changes: Vec<u8>
 }
+
+priv const SPLITS: u8 = 16
 
 @derive(Copy)
 priv struct NormalForm {
     compose: bool
     compatible: bool
 }
+
+priv fn NormalForm.bit(f: NormalForm) -> u8 { if f.compose { if f.compatible { 8 } else { 2 } } else if f.compatible { 4 } else { 1 } }
 
 /// The form that a script names.
 priv fn normal_form(name: str) -> Option<NormalForm> {
@@ -42,15 +48,16 @@ priv fn text_normalize(mut p: page.Page, s: Str, form: Value) -> Value fails { T
     // Nothing below U+0300 composes with what comes before.
     if f.compose && !f.compatible && units.all({ u => u < 0x300 }) { return s.value() }
     p.vm.make_normalizer()
-    let out: Vec<u16> = []
-    if p.vm.normalizer is .Some(n) { out = n.normalize(units, f) }
+    let .Some(n) = p.vm.normalizer else { return s.value() }
+    if units.all({ u => n.changes[u] & f.bit() == 0 }) { return s.value() }
+    let out = n.normalize(units, f)
     let _ = text_length(mut p, out.len())?
     if out == units { return s.value() }
     p.vm.new_wide(move out).value()
 }
 
 pub fn Normalizer.new() -> Normalizer {
-    let n = Normalizer { chars: [], ends: [], parts: [], compatible: [], classes: [], pairs: Map.new() }
+    let n = Normalizer { chars: [], ends: [], parts: [], compatible: [], classes: [], pairs: Map.new(), changes: Vec.filled(0x10000, 0) }
     let c = TableReader.new(CLASS_TABLE)
     let at: u32 = 0
     while !c.is_done() {
@@ -90,12 +97,33 @@ pub fn Normalizer.new() -> Normalizer {
         at += x.number()
         excluded.push(at)
     }
+    // Marks may change in every form.
+    for (from, end, _) in n.classes { for u in from..std.num.min(end, 0x10000) { n.changes[u] = 15 } }
     for i in 0..n.chars.len() {
         let from = n.start_of(i)
+        if n.chars[i] < 0x10000 { n.changes[n.chars[i]] |= SPLITS }
         if n.compatible[i] || n.ends[i] - from.to_u32() != 2 || excluded.contains(n.chars[i]) { continue }
         // What starts with a mark, or is one, stays in pieces.
         if n.class(n.chars[i]) != 0 || n.class(n.parts[from]) != 0 { continue }
         n.pairs.insert(n.parts[from].to_u64() << 32 | n.parts[from + 1].to_u64(), n.chars[i])
+        // The second joins the first.
+        if n.parts[from + 1] < 0x10000 { n.changes[n.parts[from + 1]] |= 10 }
+    }
+    // So may halves of characters.
+    for u in 0xD800u64..0xE000 { n.changes[u] |= 15 }
+    for u in HANGUL..HANGUL + HANGUL_COUNT { n.changes[u] |= 5 }
+    for u in HANGUL_VOWEL..HANGUL_TAIL + 28 { n.changes[u] |= 10 }
+    let made: Vec<u32> = []
+    for i in 0..n.chars.len() {
+        let c = n.chars[i]
+        if c >= 0x10000 { break }
+        for compatible in [false, true] {
+            made.clear()
+            n.decompose(c, compatible, mut made)
+            if made != [c] { n.changes[c] |= NormalForm { compose: false, compatible }.bit() }
+            n.compose(mut made)
+            if made != [c] { n.changes[c] |= NormalForm { compose: true, compatible }.bit() }
+        }
     }
     n
 }
@@ -160,7 +188,7 @@ priv fn Normalizer.start_of(n: Normalizer, i: u64) -> u64 { if i == 0 { 0 } else
 
 /// The canonical combining class.
 priv fn Normalizer.class(n: Normalizer, c: u32) -> u32 {
-    if c < 0x300 { return 0 }
+    if c < 0x10000 && n.changes[c] & 15 != 15 { return 0 }
     let i = n.classes.view_of().partition_point({ r => r.1 <= c })
     if i < n.classes.len() && n.classes[i].0 <= c { n.classes[i].2 } else { 0 }
 }
@@ -173,43 +201,42 @@ const HANGUL_TAIL: u32 = 0x11A7
 const HANGUL_COUNT: u32 = 11172
 
 priv fn Normalizer.normalize(n: Normalizer, units: [u16], f: NormalForm) -> Vec<u16> {
-    let chars: Vec<u32> = Vec.with_capacity(units.len())
-    let i: u64 = 0
+    let (out, chars, i): (Vec<u16>, Vec<u32>, u64) = (Vec.with_capacity(units.len()), [], 0)
     while i < units.len() {
-        let (c, len) = unit_scalar(units, i)
-        i += len
-        n.decompose(c, f.compatible, mut chars)
+        // What no form changes is copied. Only the last of it can take in what follows.
+        let from = i
+        while i < units.len() && n.changes[units[i]] & f.bit() == 0 { i += 1 }
+        if f.compose && i > from && i < units.len() { i -= 1 }
+        for u in units[from..i] { out.push(u) }
+        chars.clear()
+        let first = i
+        while i < units.len() && (i == first || n.changes[units[i]] & f.bit() != 0) {
+            let (c, len) = unit_scalar(units, i)
+            i += len
+            n.decompose(c, f.compatible, mut chars)
+        }
+        n.order_marks(mut chars)
+        if f.compose { n.compose(mut chars) }
+        for c in chars { push_utf16(mut out, c) }
     }
-    n.order_marks(mut chars)
-    if f.compose { chars = n.compose(chars) }
-    let out: Vec<u16> = Vec.with_capacity(chars.len())
-    for c in chars { push_utf16(mut out, c) }
     out
 }
 
-priv fn Normalizer.decompose(n: Normalizer, first: u32, compatible: bool, mut out: Vec<u32>) {
-    if first < 0xA0 {
-        out.push(first)
+priv fn Normalizer.decompose(n: Normalizer, c: u32, compatible: bool, mut out: Vec<u32>) {
+    if c >= HANGUL && c < HANGUL + HANGUL_COUNT {
+        let s = c - HANGUL
+        out.push(HANGUL_LEAD + s / 588)
+        out.push(HANGUL_VOWEL + s % 588 / 28)
+        if s % 28 != 0 { out.push(HANGUL_TAIL + s % 28) }
         return
     }
-    let todo: Vec<u32> = [first]
-    while todo.try_pop() is .Some(c) {
-        if c >= HANGUL && c < HANGUL + HANGUL_COUNT {
-            let s = c - HANGUL
-            out.push(HANGUL_LEAD + s / 588)
-            out.push(HANGUL_VOWEL + s % 588 / 28)
-            if s % 28 != 0 { out.push(HANGUL_TAIL + s % 28) }
-            continue
-        }
-        let i = n.chars.view_of().partition_point({ x => x < c })
-        if i == n.chars.len() || n.chars[i] != c || n.compatible[i] && !compatible {
-            out.push(c)
-            continue
-        }
-        let from = n.start_of(i)
-        let to = n.ends[i].to_u64()
-        for k in from..to { todo.push(n.parts[from + to - 1 - k]) }
+    let i = if c < 0x10000 && n.changes[c] & SPLITS == 0 { n.chars.len() } else { n.chars.view_of().partition_point({ x => x < c }) }
+    if i == n.chars.len() || n.chars[i] != c || n.compatible[i] && !compatible {
+        out.push(c)
+        return
     }
+    // No character of Unicode is taken apart more than three times.
+    for k in n.start_of(i)..n.ends[i].to_u64() { n.decompose(n.parts[k], compatible, mut out) }
 }
 
 /// Sorts marks that follow each other by their class.
@@ -233,25 +260,25 @@ priv fn Normalizer.order_marks(n: Normalizer, mut chars: Vec<u32>) {
     }
 }
 
-priv fn Normalizer.compose(n: Normalizer, chars: Vec<u32>) -> Vec<u32> {
-    let out: Vec<u32> = Vec.with_capacity(chars.len())
-    // The last character that marks can join, plus one.
-    let starter: u64 = 0
-    let last: u32 = 0
-    for c in chars {
+priv fn Normalizer.compose(n: Normalizer, mut chars: Vec<u32>) {
+    // How many are done, the last character that marks can join, plus one, and the class of the last one.
+    let (end, starter, last): (u64, u64, u32) = (0, 0, 0)
+    for i in 0..chars.len() {
+        let c = chars[i]
         let class = n.class(c)
         // A mark is cut off by one of the same class, and anything by another starter. Nothing below U+0300 joins what comes before.
-        if c >= 0x300 && starter > 0 && (starter == out.len() || last != 0 && last < class) {
-            if n.join(out[starter - 1], c) is .Some(made) {
-                out[starter - 1] = made
+        if c >= 0x300 && starter > 0 && (starter == end || last != 0 && last < class) {
+            if n.join(chars[starter - 1], c) is .Some(made) {
+                chars[starter - 1] = made
                 continue
             }
         }
-        out.push(c)
+        chars[end] = c
+        end += 1
         last = class
-        if class == 0 { starter = out.len() }
+        if class == 0 { starter = end }
     }
-    out
+    chars.truncate(end)
 }
 
 priv fn Normalizer.join(n: Normalizer, a: u32, b: u32) -> Option<u32> {

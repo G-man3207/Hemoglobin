@@ -8,7 +8,7 @@ A plugin is a folder with up to five files. Nothing is built or packed, and nobo
 | `page.css` | How pages look |
 | `main.js` | What it does |
 | `icon.svg` | A picture for the button of a panel, instead of the first letter of the name |
-| `icon-on.svg` | The picture while that button is on, if it can be: see `hemo.button` below |
+| `icon-on.svg` | The picture when the button is on. Needs `icon.svg`. See `hemo.button` |
 
 The next four are plugins of their own, each in a new folder.
 

@@ -102,15 +102,15 @@ We hid ten bugs in each of three web apps. On 26 December 2026, with three teste
 
 ### Ads and trackers
 
-Hemoglobin leaves out what websites want from companies that show ads or follow people from one website to the next. Many of the empty places that ads leave behind close, too. The button at the front of the address says how many requests were left out. Our [list of companies](adblock/quiet_names.blood) comes from requests we and our readers saw. Test suites and agents browsing on their own see it all.
+Hemoglobin leaves out what websites want from companies that show ads or follow people from one website to the next. Many of the empty places that ads leave behind close, too. A shield in the address field shows where that happened, and behind it you see from whom and how often. Our [list of companies](adblock/quiet_names.blood) comes from requests we and our readers saw. Test suites and agents browsing on their own see it all.
 
-Some websites ask you to allow their ads again: "Allow ads and trackers on" with the name of the website, in the menu, does that for this one alone, and the settings list those that you allowed. To turn off blocking everywhere, uncheck "Block ads and trackers" in the settings.
+Some websites ask you to allow their ads again: "Allow on this website" behind the shield does that for this one alone, as does "Allow ads and trackers on" with its name in the menu, and the settings list those that you allowed. To turn off blocking everywhere, uncheck "Block ads and trackers" in the settings.
 
 On 30 December 2026 we visited 53 news sites, shops and forums from the United States, with nothing clicked, and 26 showed their page without a question over all of it. With blocking on, the middle one of these asks for 148 files instead of 386, is quiet after 2.9 seconds instead of 8.7, and takes 173 MiB instead of 360.
 
 ### Your tabs
 
-**Find a tab.** Press `Ctrl+Shift+A`. On a Mac use `Command+Shift+A` or choose "Find a Tab…" in the Window menu. Type part of a title or address. `Enter` takes you there, even in another window.
+**Find a tab.** Press `Ctrl+Shift+A`. On a Mac use `Command+Shift+A` or choose "Find a Tab…" in the Window menu. Once there are many, a magnifying glass beside them does the same. Type part of a title or address. `Enter` takes you there, even in another window.
 
 <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/window-dark.png">
@@ -121,7 +121,9 @@ An empty tab lists your bookmarks and where you often go. If others see your scr
 
 **Reopen your last tabs** below the address on an empty tab. To do it every time, turn on "Open my last tabs when Hemoglobin starts" in Settings under New tab. That also keeps you signed in to sites that would sign you out when you quit.
 
-Either way, your text, ticks and choices can come back in ordinary forms, not in rich text editors or embedded pages. Hemoglobin skips private windows and fields marked for passwords, one-time codes or card numbers. What you wrote lies encrypted in your profile, with its key beside it, and goes when you clear the history.
+Either way, your text, ticks and choices can come back in ordinary forms, not in rich text editors or embedded pages. What you wrote lies encrypted in your profile, with its key beside it, and goes when you clear the history.
+
+Hemoglobin skips private windows, password fields and fields marked for card details or one-time codes. It also skips one-line fields with names like `pin`, `cvv` or `otp`, and card numbers that stand alone in a field. A number in a longer message, part of a number or a code in a field called `entry` can come back.
 
 With the tabs above the page, "Pin" in the menu of a tab makes it an icon at the left end of the row, and "Unpin" a tab again. Once there is one, you can also drag tabs there and back. At the side these are your favourites.
 
@@ -249,6 +251,8 @@ You need Git. On Linux you also need `curl` and Clang 16 or newer (18 or newer o
     ./hemo --once open "data:text/html,Hello"
 
 The last line prints `Hello` and exits. Run `./hemo` by itself for a window. On 31 December 2026 the build of 0.8.0 took about 13 minutes and 15 GiB of memory on GitHub's Ubuntu 24.04 with four processors.
+
+For an older Linux PC with x86-64-v2, build on a newer PC: Blood itself needs x86-64-v3. Put `BLOOD_CPU=x86-64-v2` before `blood build` above, then copy `hemo` to the older PC. Use the same Linux distribution and version on both PCs and rebuild to update.
 
 `tools/pack.py` makes what others download. That also runs on older systems, and it is quicker: it brings its built-in scripts compiled, which each page of the build above does for itself, and it was built with a profile of what runs most. GitHub does that for tags matching `v*`, and `gh attestation verify FILE -R G-man3207/Hemoglobin` shows that a file comes from there. `AGENTS.md` has the map of the code and the rules for changing it.
 

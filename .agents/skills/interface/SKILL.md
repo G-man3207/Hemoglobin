@@ -42,6 +42,7 @@ Take what exists before you make something new. A page of Settings that has the 
 - What was just added shows where it is (`ring_at`). A notice below the page (`notify`) says it as well, and has the next step as a button: Undo, Open, Show in folder.
 - What is hidden until the mouse comes, such as the cross of a tab, gives its place to the name until then. An empty tab, a question or a menu that was only the way to something goes once that is there.
 - Whoever opens a list needs no notice that says the same. A notice never covers a row that somebody could want.
+- A list that hides some of its rows shows that there are more: a row that is cut, a bar, or the button that finds one of them. What can only be done by a key has a place in sight as soon as somebody needs it.
 - A notice is gone after some seconds. Steps that somebody has to take in another program stand in the place that they come back to.
 - The right button opens a menu of ours for what is below it (`open_menu`). Whatever in the bar has none gets that of the bar (`bar_menu`), and the one that the desktop has for windows is an entry in there.
 - Escape goes back by one step, and the keyboard returns to where it was.
@@ -63,7 +64,7 @@ Movement tells where something went or came from. If it tells nothing, leave it 
 
 - Every action goes with the keys alone, in an order that fits what one sees, and the ring shows where the keyboard is. Whoever clicked needs no ring.
 - A menu begins on its first entry when somebody pressed its button by the keys, and on none after a click or the right button. After an entry that leaves its tab where it is, or puts it into another list, whoever came by the keys is at that tab again: `'tab'` in the last place of that entry.
-- What a picture or a colour says, a screen reader says in words: `aria-label`, `aria-expanded`, `aria-current`, `role="status"`. Only once, and nothing at all for what is decoration. A `title` is read behind the name: let it be word for word the same, say something more (its keys), or come only with the mouse, as on the tabs.
+- What a picture or a colour says, a screen reader says in words: `aria-label`, `aria-expanded`, `aria-current`, `role="status"`. Only once, and nothing at all for what is decoration. A `title` is read behind the name: let it be word for word the same, say something more (its keys), or come only with the mouse, as on the tabs. A sheet that has the keyboard itself says what is in it with its name: Orca says a description twice there.
 - Text has a contrast of 4.5 to 1 with its ground, and signs that mean something have 3 to 1. Compute it for light, dark and each colour of a space.
 - Try it 320 pixels wide, in a low window, with text a third larger, and in a contrast theme.
 - What scrolls under a sticky head needs `scroll-padding`, or the keyboard goes to places that nobody sees.

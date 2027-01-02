@@ -1,6 +1,6 @@
 # Write a plugin in ten minutes
 
-A plugin is a folder with up to five files. Nothing is built or packed, and nobody has to approve it.
+A plugin is a folder with up to five files. Nothing is built or packed. [Install Hemoglobin](../README.md#install) and try `hemo --version` in a new terminal.
 
 | File | |
 |---|---|
@@ -10,9 +10,36 @@ A plugin is a folder with up to five files. Nothing is built or packed, and nobo
 | `icon.svg` | A picture for the button of a panel, instead of the first letter of the name |
 | `icon-on.svg` | The picture when the button is on. Needs `icon.svg`. See `hemo.button` |
 
-The next four are plugins of their own, each in a new folder.
+Pick one of the four examples. Make a folder for it and save the files in it as plain UTF-8 text. Run `hemo` from the folder **above** it.
 
-## Minute 1: a style
+Before trying a plugin in a window, quit Hemoglobin. To keep your usual window open instead, start a separate one with `--session try` before `--plugin`. Quit between examples and after changing a file.
+
+Keep `"api": 1` in `plugin.json`. Without `"api"` a folder is one of your own: it may do everything you may, with `hemo.run` for every command of the browser. It can't be added from an address.
+
+## Minute 1: a command
+
+Make a folder `shout`, and in it `plugin.json`:
+
+    {
+        "api": 1,
+        "name": "Shout",
+        "about": "Says it louder",
+        "commands": { "shout": "The words that you selected, louder" }
+    }
+
+and `main.js`:
+
+    hemo.command('shout', 'The words that you selected, louder', ({ selection, args }) => (selection || args.join(' ')).toUpperCase())
+
+Try it at the terminal:
+
+    hemo --once --plugin ./shout shout hello
+
+The answer is `"HELLO"`. Nothing is selected at a terminal, so the command takes the words after `shout` as `args`. `--once` closes the browser when the command ends.
+
+Now start `hemo --plugin ./shout https://example.com`. Select some words, right-click and choose "The words that you selected, louder". Or type `louder` in the address bar and choose the command, not the search. You can copy the answer. A command gets the selected words without any `pages`.
+
+## Minute 3: a style
 
 Make a folder `wide-wikipedia`, and in it `plugin.json`:
 
@@ -28,15 +55,13 @@ and `page.css`. What the page says itself is stronger, so add `!important`:
     .mw-page-container { max-width: none !important }
     .mw-body { grid-template-columns: minmax(0, 1fr) min-content !important }
 
-Close Hemoglobin and start it with the plugin, from the folder that contains `wide-wikipedia`:
+Start Hemoglobin with the plugin:
 
     hemo --plugin ./wide-wikipedia https://en.wikipedia.org/wiki/Blood
 
-The larger the window, the more you see of it. The plugin stays until you quit. After a change, quit and start again. To keep your own window open, try it in a separate browser:
+Make the window wider. The article now grows with it.
 
-    hemo --session try --plugin ./wide-wikipedia https://en.wikipedia.org/wiki/Blood
-
-## Minute 3: a key
+## Minute 6: a key
 
 Make a folder `faster`, and in it `plugin.json`:
 
@@ -56,30 +81,9 @@ and `main.js`. It runs on its own, apart from all pages, hears of each page that
         })
     })
 
-Start `hemo --plugin ./faster`, open a page with a film, start it and press `]`.
+Run `hemo --plugin ./faster` and start a film on a website that doesn't use `]` itself. Press `]` once to go from normal speed to 1.25×. [Film speed](../plugin/examples/film-speed/main.js) also slows a film down and shows the speed on the screen.
 
 `"*"` means all websites. Name only those that you need: whoever adds your plugin reads that list.
-
-## Minute 6: a command
-
-Make a folder `shout`, and in it `plugin.json`:
-
-    {
-        "api": 1,
-        "name": "Shout",
-        "about": "Says it louder",
-        "commands": { "shout": "The words that you selected, louder" }
-    }
-
-and `main.js`:
-
-    hemo.command('shout', 'The words that you selected, louder', ({ selection, args }) => (selection || args.join(' ')).toUpperCase())
-
-Start `hemo --plugin ./shout https://example.com`, select some words there, and choose "The words that you selected, louder" in the menu of the right mouse button. Or type `louder` in the address bar and choose it below. A command gets the selected words without any `pages`. What it answers is shown to the user, who can copy it. It has two minutes for that, and 30 seconds when an agent calls it.
-
-It is a command at a terminal as well. Nothing is selected there, and the words behind it come as `args`: `hemo --once --plugin ./shout shout hello` answers "HELLO". With `hemo --plugin ./shout mcp` an agent finds it among its `commands` and calls it with `do {"steps": [["shout", "hello"]]}`.
-
-By default a terminal command uses a browser of its own, not your usual window. Without `--once` it stays in the background. Give it a name with `hemo --session loud --plugin ./shout shout hello`. Repeat `--plugin ./shout` so Hemoglobin knows you mean the command, not the folder. It only loads the plugin at startup, so before trying a change run `hemo --session loud quit`.
 
 ## Minute 8: a panel
 
@@ -106,7 +110,7 @@ and `main.js`:
 
 Start `hemo --session note --plugin ./little-note`. Click the L beside the menu. If there isn't room for it, choose "Open Little note" in the menu instead. Type a line, press `Escape` and open it again. The panel is new, but the line is still there. Click "Copy" and paste it somewhere.
 
-The window puts the plugin's name above the panel. With `--plugin` the note lasts until you quit. To keep it for next time, add the plugin by its address as below.
+The window puts the plugin's name above the panel. When you quit a `--plugin` trial, the note goes away. To keep it for next time, add Little note by its address instead.
 
 In `note.on('input', 'input', …)` the first `input` is the event and the second says which fields to listen to. [Notes](../plugin/examples/notes/main.js) keeps more than one note, lists those for the current website first and searches as you type.
 
@@ -114,27 +118,38 @@ To try the panel with tabs at the side, quit and start `hemo --plugin ./little-n
 
 ## Minute 9: give it to others
 
-Put the folder on GitHub or on an `https:` server. The files can be at most 1 MiB together, each icon at most 256 KiB. For missing files such as `page.css` the server should answer `404`.
+Try it on your own computer first. In the folder with `plugin.json` (for example `shout`), run:
 
-One link in your README is all that people need. On GitHub it leads to the file itself, behind "Raw":
+    python3 -m http.server --bind 127.0.0.1
+
+Leave it running and open `http://localhost:8000/plugin.json` in an ordinary Hemoglobin window. On macOS 26, answer the question about Python finding devices on local networks. Either answer will do.
+
+The page shows the plugin's name, its picture if it has a panel, and its "about". Choose "Add to Hemoglobin" to see what it may do. You can choose "Read its files" before you say "No" or "Add". Press `Ctrl+C` in the terminal to stop the server.
+
+To share the plugin, put its folder on GitHub or on an `https:` server. The files can be at most 1 MiB together, each icon at most 256 KiB. For missing files such as `page.css` the server should answer `404`.
+
+Put **one** of these links in your README. On GitHub it leads to the file itself, behind "Raw":
 
     [Add to Hemoglobin](https://raw.githubusercontent.com/you/shout/HEAD/plugin.json)
     [Add to Hemoglobin](https://raw.githubusercontent.com/you/plugins/HEAD/shout/plugin.json)
     [Add to Hemoglobin](https://example.com/shout/plugin.json)
 
-The first is for a repository that is the plugin, the second for one with a folder for each. Open the link in Hemoglobin and you'll see a page with the name of your plugin, its picture if it has a panel, and its "about". Choose "Add to Hemoglobin" to see what it may do. You can then choose "Read its files" before you say "No" or "Add".
+The first is for a repository that is the plugin, the second for one with a folder for each plugin, the third for your own server.
 
-Whoever only knows its name writes `you/shout`, or that address, in Settings, "Plugins", and presses "Look at it". At a terminal it is one line, and the question comes in the window that is open:
+In Settings under Plugins, enter the address of `plugin.json` and press "Look at it". For the first link you can also enter `you/shout`, the GitHub owner and repository, not the plugin's display name. From a terminal this asks the same question in the open window:
 
     hemo plugin add you/shout
-
-To see the question before anybody else does, run `python3 -m http.server --bind 127.0.0.1` in the folder `shout` and open `http://localhost:8000/plugin.json`. On macOS 26 the system first asks whether Python may find devices on local networks: the page comes once you have answered, and either answer will do.
 
 Whoever adds it gets a copy. Hemoglobin checks for newer files at most once a day while the plugin and "Say when there is a newer version" are on. To check now, reopen `plugin.json` and choose "Look for a newer one".
 
 In Settings, "Plugins", the button beside the name says "Update…" instead of "Change" when there's a newer copy. Open that menu and choose "Update…" to see what's new before you decide. The same menu has "Turn off" and "Remove, with what it kept". To bring the plugin and its data back, choose "Undo" while the notice is there.
 
 Give your repository the topic `hemoglobin-plugin`, so that others find it.
+
+## While you write
+
+- [`plugin/examples`](../plugin/examples) has six plugins to learn from and to copy. Try one with `hemo --plugin DIR`, where `DIR` is the folder with `plugin.json`.
+- What goes wrong in `main.js` stands in Settings, below the plugin's name, but not "The page is gone": that comes when somebody leaves a page while you ask something of it.
 
 ## What it may do
 
@@ -155,14 +170,20 @@ It may do only what stands in `plugin.json`. Before people say yes, they read wh
 
 ## All that `hemo` has
 
+### Commands and storage
+
     hemo.on('page', p => ..)                    each page of `pages`, also those that are open already
     hemo.on('panel', p => ..)                   a new, empty panel each time somebody opens it
     hemo.command(name, help, f)                 f({ selection, args }) gives the answer: text, or whatever JSON can hold
     hemo.on('request', f)                       f({ url, method, kind, page }); { block: true } stops it, { redirect: url } asks for the same address without some parts of its query
-    hemo.kept, hemo.keep(value)                 one value that stays, up to 1 MiB of JSON. With `--plugin` it goes with the browser
+    hemo.kept, hemo.keep(value)                 one value of up to 1 MiB of JSON
     hemo.button({ on, title })                  with a `panel`: whether its button is on, and what it says at the mouse, up to 80 characters
     fetch(url, { method, headers, body })       only to `talks_to`: GET, POST, PUT, PATCH or DELETE, with headers of yours, such as `authorization`, and without cookies
     fetch(url, { signal })                      stop it with an AbortController, or use `signal: AbortSignal.timeout(10_000)` for a ten-second timeout
+
+A command has two minutes to answer, 30 seconds when an agent calls it. With `hemo --plugin ./shout mcp` an agent finds it among its `commands` and calls it with `do {"steps": [["shout", "hello"]]}`.
+
+By default a terminal command uses a browser of its own, not your usual window. Without `--once` it stays in the background. Give it a name with `hemo --session loud --plugin ./shout shout hello`. Repeat `--plugin ./shout` so Hemoglobin knows you mean the command, not the folder. It only loads the plugin at startup, so before trying a change run `hemo --session loud quit`.
 
 A variable at the top of `main.js` lives on when the panel closes, but not when you turn the plugin off or quit. What an installed plugin saves with `hemo.keep` is readable in your profile. Don't keep passwords or keys there in plain text. If you need to save a secret, encrypt it first with `crypto.subtle`. Keep the encryption key only in a variable. You'll need it again when the plugin starts next time.
 
@@ -172,11 +193,15 @@ Never answer a command with a password: whoever asked, even an agent, gets the a
 
 [Explain](../plugin/examples/explain/main.js) sends JSON with `fetch`, checks `answer.ok` and `answer.status` and reads `await answer.json()`. You also have `URL`, `URLSearchParams`, `TextEncoder`, `TextDecoder`, `atob`, `btoa`, `crypto.getRandomValues`, `crypto.subtle`, `AbortSignal`, `setTimeout` and `WebAssembly`.
 
-While a command runs or within five seconds of a click or key that your `p.on` heard, these work too, even after an `await`:
+### After a click or key
+
+These work while a command runs or within five seconds of a click or key that your `p.on` heard, even after an `await`:
 
     hemo.open(url)                              a tab, also only at `talks_to`
     hemo.copy(text)
     hemo.save(name, text)                       a file in Downloads
+
+### Pages
 
 On a page, and in a panel for what you put there:
 
@@ -189,6 +214,8 @@ On a page, and in a panel for what you put there:
     p.click(el), p.fill(el, text)               as a person does it
     p.film(), p.film({ rate, time, paused })    the film or song that somebody means
 
+### Panels
+
 In a panel, `p.url` is the address of the website in front when the panel opened, or `''` if there is none, the tab belongs to an agent or the plugin is off there. `p.page` is that page if `pages` lets the plugin read it, otherwise `null`. `p.close()` closes the panel.
 
 If `p.page` has a field with the ID `title`, fill it like this: `const [field] = await p.page.read('#title'); await p.page.fill(field, 'Summer')`.
@@ -197,17 +224,10 @@ The first text field gets the keyboard. `p.on('key', 'Enter', f)` works even whi
 
 `const part = await p.put(html)` adds to the panel, or shows something over a page. `part.read`, `part.on`, `part.click` and `part.fill` work just within it. `part.show(html)` changes it, keeping the cursor and typed text in a field that stays the same. Listeners set with `part.on` keep working. `part.remove()` takes it away.
 
-The HTML can have `<style>`, buttons, fields, tables and simple drawings. In a panel, buttons and fields look like those of the window, light and dark, until your `<style>` says otherwise. It loads nothing and has no scripts, links or frames: hear of a click with `on`, and use `hemo.open`. Don't put it inside a text that people edit: the website would save it with the text.
+The HTML you put on a page or in a panel can have `<style>`, buttons, fields, tables and simple drawings. In a panel, buttons and fields look like those of the window, light and dark, until your `<style>` says otherwise. It can't load pictures, fonts or scripts: an address can carry away what the plugin has read. It has no links or frames. Hear of a click with `on` and use `hemo.open`. Don't put it inside text that people edit: the website would save it with the text.
 
 ## What it can't do
 
 - **Read a password**, a code or the number of a card on a website. Such fields have the value `null`. In its own panel a plugin can read even what you type in a password field.
 - **Hold a part of the page.** An `el` is only a name for it, good for `click`, `fill` and `put`. So nothing of the page can reach your code, nor yours the page.
-- **Load anything**: no picture, no font, no script from elsewhere. An address can carry away what the plugin has read.
 - **Take a click by surprise.** On a website, a click on what `p.put` shows counts once it has been in sight at the same place for half a second. In the panel it counts at once.
-
-## While you write
-
-- `hemo --plugin DIR` starts Hemoglobin with it, and [`plugin/examples`](../plugin/examples) has six to learn from, and to copy.
-- What goes wrong in `main.js` stands in Settings, below the plugin's name, but not "The page is gone": that comes when somebody leaves a page while you ask something of it.
-- **A folder without `"api"` in `plugin.json` is one of your own** and may do everything that you may, with `hemo.run` for every command of the browser. It can't be added from an address.

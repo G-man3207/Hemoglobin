@@ -40,7 +40,7 @@ Reconnect or restart your agent. Its four tools from `hemo` are `open`, `do`, `l
 
 ## The first minute
 
-The same at a terminal, and with the tools of `hemo mcp`:
+For an app at `localhost:3000` with an Email field and a Join button, at a terminal or over `hemo mcp`:
 
     hemo --once open localhost:3000 then fill Email ada@example.com then click Join
 
@@ -48,7 +48,7 @@ The same at a terminal, and with the tools of `hemo mcp`:
     do   {"steps": [["fill", "Email", "ada@example.com"], ["click", "Join"]]}
 
 - A step is a list of words, numbers too: `["wait", "Saved", "5000"]`. `hemo help wait`, or `["help", "wait"]`, explains a command. `look {"what": "snapshot", "target": "main"}` shows a part of the page, and `eval {"script": "document.title"}` runs JavaScript.
-- `then` and `do` stop at the first step that fails, with the exit status 1, or `isError` over MCP. 2 means that the line itself was wrong. `--json` gives a line with `ok` for each step. A line with `!` need not mean the command failed: a click can work even if the page throws an error over it, so look for what should be there now.
+- `then` and `do` stop at the first step that fails, with exit status 1 or `isError` over MCP. Status 2 means `hemo` couldn't run the command, as when `--window` finds no window. `--json` gives a line with `ok` for each step that ran. A click can succeed even if the page throws an error (`!`), so check the result.
 - Read the answer first. Commands wait for the page to settle, so there is no need for a `wait` or a `snapshot` behind each. A click can tell you of a timer due in the next 3 s, but a page can change later without warning. If you expect something, wait for it: `wait '[role=alert]' 2000` gives up after 2 s.
 - `fill` replaces what a field holds, `type` adds to it, key by key. Many pages check a field only when it is left: `press Tab`. A dialog of the page is dismissed, unless `dialog accept` comes before the command that leads to it. `downloads` says where files were saved.
 - The first command starts a browser in the background. The next commands use it until you close its last tab, run `hemo quit` or leave it idle for 30 minutes. `--session NAME` keeps several apart, and belongs into each command, `quit` too. `--once` leaves nothing running, for scripts and CI. Over MCP the browser lives as long as `hemo mcp`.
@@ -78,7 +78,7 @@ The same at a terminal, and with the tools of `hemo mcp`:
 - `hemo audit` finds what the text can't show: things covered, out of reach, cut off, hard to read, too small, broken or without a name. `hemo resize 390x844 --touch then audit` tries a phone.
 - `hemo styles e5` says why something looks as it does: its box, the CSS rules that apply to it, the strongest first, and what it inherits. `(lost)` stands behind what others decide.
 
-      e5 <button class="btn primary">
+      e5 <button>Join</button>
       120 x 36 at 40,300: content 88 x 20, padding 8 16, margin 0 8 0 0; display inline-flex
 
       .primary { background: var(--accent) } (/app.css:12:1)
@@ -98,11 +98,11 @@ The same at a terminal, and with the tools of `hemo mcp`:
 
 - Each `--session NAME` has its own tabs, cookies and storage until `hemo --behind --session NAME quit`, 30 minutes without a command, or the end of `hemo mcp`. Tabs still in a window then belong to the user.
 - While the user has such a tab in front of them, actions wait for a second of quiet, and `close`, `move`, `zoom` and `resize` are theirs. What they typed into a field or an editor is told as `(filled in by the user)`, with all else that is in it, until you `fill` it, and `network` leaves out what the page sent meanwhile; a script of yours could still read it in the page.
-- `show "Please sign in here"` asks them to do something and waits up to 45 s for the tab back. A number after the text sets the wait in milliseconds (under 1,000 means seconds), at most 10 minutes. Repeat the same words to wait on without telling them twice. In a browser of your own, `show` alone opens a window until they close it or you run `hide`.
+- `show "Please sign in here"` asks them to do something and waits up to 45 s for "Give it back". A number after the text sets the wait in milliseconds (under 1,000 means seconds), at most 10 minutes. Repeat the same words to wait on without telling them twice. In your own browser, `show` alone opens a window until they close it or you run `hide`. This doesn't work with `--once`.
 - `hemo --behind --session NAME open https://mail.example --as-user` asks for a tab there with their own sign-in, and nothing loads before they agree. The question stands for 45 s, and longer if you try again. The yes counts for that tab, that website and you, until the tab closes. If it goes elsewhere, whoever led it there, you hear only which website that is, and `open` asks before it does so. `cookies`, `login` and `network slow` don't work there, links open no tabs, and files of other websites aren't kept. Over MCP it needs no NAME.
 - Commands see ads and trackers, but not in the tab of a user who wants none, nor where you work as them. `hemo --window network` says what was blocked there.
 
-In a sandbox whose only way out is a proxy, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` count, and `SSL_CERT_FILE` for the certificate of a proxy that reads along. If the environment names no proxy, the settings of Windows, macOS, GNOME or Plasma count.
+In a sandbox whose only way out is a proxy, `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY` count, and `SSL_CERT_FILE` for the certificate of a proxy that reads along. If the environment names no proxy, the settings of Windows, macOS, GNOME or Plasma count.
 
 ## Playwright, Puppeteer, Selenium and WebdriverIO
 

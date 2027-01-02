@@ -32,7 +32,7 @@ Close Hemoglobin and start it with the plugin, from the folder that contains `wi
 
     hemo --plugin ./wide-wikipedia https://en.wikipedia.org/wiki/Blood
 
-The larger the window, the more you see of it. It is there until you close that window. After a change, start it again. To keep your own window open meanwhile, start a browser of its own for it:
+The larger the window, the more you see of it. The plugin stays until you quit. After a change, quit and start again. To keep your own window open, try it in a separate browser:
 
     hemo --session try --plugin ./wide-wikipedia https://en.wikipedia.org/wiki/Blood
 
@@ -77,7 +77,7 @@ and `main.js`:
 
 Start `hemo --plugin ./shout https://example.com`, select some words there, and choose "The words that you selected, louder" in the menu of the right mouse button. Or type `louder` in the address bar and choose it below. A command gets the selected words without any `pages`. What it answers is shown to the user, who can copy it. It has two minutes for that, and 30 seconds when an agent calls it.
 
-It is a command at a terminal as well. Nothing is selected there, and the words behind it come as `args`: `hemo --once --plugin ./shout shout hello` answers "HELLO". With `hemo --plugin ./shout mcp` an agent finds it among its `commands`, and calls `["shout", "hello"]`.
+It is a command at a terminal as well. Nothing is selected there, and the words behind it come as `args`: `hemo --once --plugin ./shout shout hello` answers "HELLO". With `hemo --plugin ./shout mcp` an agent finds it among its `commands` and calls it with `do {"steps": [["shout", "hello"]]}`.
 
 By default a terminal command uses a browser of its own, not your usual window. Without `--once` it stays in the background. Give it a name with `hemo --session loud --plugin ./shout shout hello`. Repeat `--plugin ./shout` so Hemoglobin knows you mean the command, not the folder. It only loads the plugin at startup, so before trying a change run `hemo --session loud quit`.
 
@@ -114,7 +114,9 @@ To try the panel with tabs at the side, quit and start `hemo --plugin ./little-n
 
 ## Minute 9: give it to others
 
-Put the folder on GitHub, or on any `https:` server. One link in your README is all that people need. On GitHub it leads to the file itself, behind "Raw":
+Put the folder on GitHub or on an `https:` server. The files can be at most 1 MiB together, each icon at most 256 KiB. For missing files such as `page.css` the server should answer `404`.
+
+One link in your README is all that people need. On GitHub it leads to the file itself, behind "Raw":
 
     [Add to Hemoglobin](https://raw.githubusercontent.com/you/shout/HEAD/plugin.json)
     [Add to Hemoglobin](https://raw.githubusercontent.com/you/plugins/HEAD/shout/plugin.json)
@@ -128,7 +130,7 @@ Whoever only knows its name writes `you/shout`, or that address, in Settings, "P
 
 To see the question before anybody else does, run `python3 -m http.server --bind 127.0.0.1` in the folder `shout` and open `http://localhost:8000/plugin.json`. On macOS 26 the system first asks whether Python may find devices on local networks: the page comes once you have answered, and either answer will do.
 
-Whoever adds it gets a copy of the files as they are at that moment. Hemoglobin checks for newer files on its own at most once a day. To check now, open the address of `plugin.json` again and choose "Look for a newer one".
+Whoever adds it gets a copy. Hemoglobin checks for newer files at most once a day while the plugin and "Say when there is a newer version" are on. To check now, reopen `plugin.json` and choose "Look for a newer one".
 
 In Settings, "Plugins", the button beside the name says "Update…" instead of "Change" when there's a newer copy. Open that menu and choose "Update…" to see what's new before you decide. The same menu has "Turn off" and "Remove, with what it kept". To bring the plugin and its data back, choose "Undo" while the notice is there.
 
@@ -136,7 +138,7 @@ Give your repository the topic `hemoglobin-plugin`, so that others find it.
 
 ## What it may do
 
-It may do what stands in `plugin.json`, and nothing else. Each key is a sentence in the question that people read before they say yes, such as "Read and change pages on example.com and do anything you can do there".
+It may do only what stands in `plugin.json`. Before people say yes, they read what that means, such as "Read and change pages on example.com and do anything you can do there".
 
 <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/add-dark.webp">
@@ -157,7 +159,7 @@ It may do what stands in `plugin.json`, and nothing else. Each key is a sentence
     hemo.on('panel', p => ..)                   a new, empty panel each time somebody opens it
     hemo.command(name, help, f)                 f({ selection, args }) gives the answer: text, or whatever JSON can hold
     hemo.on('request', f)                       f({ url, method, kind, page }); { block: true } stops it, { redirect: url } asks for the same address without some parts of its query
-    hemo.kept, hemo.keep(value)                 one value that stays, up to 1 MB. With `--plugin` it goes with the browser
+    hemo.kept, hemo.keep(value)                 one value that stays, up to 1 MiB of JSON. With `--plugin` it goes with the browser
     hemo.button({ on, title })                  with a `panel`: whether its button is on, and what it says at the mouse, up to 80 characters
     fetch(url, { method, headers, body })       only to `talks_to`: GET, POST, PUT, PATCH or DELETE, with headers of yours, such as `authorization`, and without cookies
     fetch(url, { signal })                      stop it with an AbortController, or use `signal: AbortSignal.timeout(10_000)` for a ten-second timeout
@@ -187,7 +189,7 @@ On a page, and in a panel for what you put there:
     p.click(el), p.fill(el, text)               as a person does it
     p.film(), p.film({ rate, time, paused })    the film or song that somebody means
 
-In a panel, `p.url` is the address of the website in front when the panel opened, or `''` if there is none or the plugin is off there. `p.page` is that page if `pages` lets the plugin read it, otherwise `null`. `p.close()` closes the panel.
+In a panel, `p.url` is the address of the website in front when the panel opened, or `''` if there is none, the tab belongs to an agent or the plugin is off there. `p.page` is that page if `pages` lets the plugin read it, otherwise `null`. `p.close()` closes the panel.
 
 If `p.page` has a field with the ID `title`, fill it like this: `const [field] = await p.page.read('#title'); await p.page.fill(field, 'Summer')`.
 
@@ -208,4 +210,4 @@ The HTML can have `<style>`, buttons, fields, tables and simple drawings. In a p
 
 - `hemo --plugin DIR` starts Hemoglobin with it, and [`plugin/examples`](../plugin/examples) has six to learn from, and to copy.
 - What goes wrong in `main.js` stands in Settings, below the plugin's name, but not "The page is gone": that comes when somebody leaves a page while you ask something of it.
-- **A folder without `"api": 1` is one of your own** and may do everything that you may, with `hemo.run` for every command of the browser. It can't be added from an address.
+- **A folder without `"api"` in `plugin.json` is one of your own** and may do everything that you may, with `hemo.run` for every command of the browser. It can't be added from an address.

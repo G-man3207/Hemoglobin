@@ -1,0 +1,7 @@
+#!/bin/bash
+. .github/mac-tools.sh; set +u; swiftc -o /tmp/things .github/mac-things.swift 2>&1 | grep error; H="$HOME/Library/Application Support/hemo"; U=http://127.0.0.1:8765; echo '<!doctype html><title>Kept</title><textarea style="width: 600px; height: 300px"></textarea>' > site/kept.html
+reopen() { /tmp/things tree 40 | grep 'Reopen the last' | sed -n 's/.* at \([0-9]*\),\([0-9]*\) \([0-9]*\)x\([0-9]*\)$/\1 \2 \3 \4/p' | head -1 | awk '{ print int($1 + $3 / 2), int($2 + $4 / 2) }'; }
+enter() { open $A; sleep ${1:-6}; events "set position of window 1 of $US to {25, 40}" > /dev/null; events "set size of window 1 of $US to {973, 653}" > /dev/null; sleep 1; }
+for which in ${WHO:-old trial}; do A=/tmp/m/Hemoglobin.app; for wait in ${WAITS:-0 1 3 8 0 3}; do pkill -x hemo; sleep 1; rm -rf "$H" ~/Library/Caches/hemo /tmp/m; mkdir /tmp/m; ditto -xk /tmp/$which.zip /tmp/m; enter; hands key 37 cmd wait 300 type "$U/kept.html" key 36 wait 1800; hands key 17 cmd wait 500 key 37 cmd wait 300 type "$U/second.html" key 36 wait 1800; sleep $wait
+  pkill -9 -x hemo; sleep 1.5; f=$(ls "$H"/default | tr '\n' ' '); enter; for i in 1 2 3 4 5 6; do m=$(reopen); [ -n "$m" ] && break; sleep 1; done; echo "  $which, killed $wait s after that: Reopen at [$m] after $i tries, $(title 'in front'), there was: $f"; shot "$which-$wait"; [ -n "$m" ] && { hands click $m wait 3000; title '    after it'; }; done; done
+ls ~/Library/Logs/DiagnosticReports 2>/dev/null | grep -i hemo; rm -rf /tmp/m "$H"; true

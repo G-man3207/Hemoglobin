@@ -1,0 +1,34 @@
+#!/bin/bash
+. .github/mac-tools.sh; set +u; swiftc -o /tmp/things .github/mac-things.swift 2>&1 | grep error
+cat > /tmp/quick.swift <<'Q'
+import Cocoa
+let a = CommandLine.arguments.dropFirst().map { Double($0)! }, at = CGPoint(x: a[0], y: a[1])
+func post(_ kind: CGEventType) { let e = CGEvent(mouseEventSource: nil, mouseType: kind, mouseCursorPosition: at, mouseButton: .left)!; e.setIntegerValueField(.mouseEventClickState, value: kind == .mouseMoved ? 0 : 1); e.post(tap: .cghidEventTap) }
+post(.mouseMoved); usleep(60000); post(.leftMouseDown); if a[2] > 0 { usleep(UInt32(a[2] * 1000)) }; post(.leftMouseUp); usleep(20000)
+Q
+swiftc -o /tmp/quick /tmp/quick.swift 2>&1 | grep error
+cat > site/top.html <<'PAGE'
+<!doctype html><html lang=en><meta charset=utf-8><title>top</title><style>body { margin: 0; font: 15px/24px sans-serif } header { position: fixed; inset: 0 0 auto 0; height: 44px; background: #dde } header > * { position: absolute; top: 8px; height: 26px; margin: 0 } main { padding: 60px 40px }</style>
+<header><a href="#gone" style="left: 40px; width: 120px">a link up here</a><button style="left: 180px; width: 90px">button</button></header><main id=m></main><script>m.innerHTML = Array.from({ length: 40 }, (_, i) => `<p>Line ${i}.</p>`).join('')
+let links = 0, buttons = 0; const say = () => document.title = `Top ${innerWidth}x${innerHeight}, link ${links}, button ${buttons}, selected ${getSelection().toString().length}`
+document.querySelector('a').onclick = () => { links++; say() }; document.querySelector('button').onclick = () => { buttons++; say() }; document.addEventListener('selectionchange', say); addEventListener('resize', say); say()</script>
+PAGE
+[ -f /tmp/trial.zip ] || [ ! -f hemo ] || { make_app; ditto -ck --keepParent out/Hemoglobin.app /tmp/trial.zip; rm -rf out/Hemoglobin.app; }; case " ${WHO:-trial} " in *' old '*) curl -fsSL -o /tmp/old.zip https://github.com/G-man3207/Hemoglobin/releases/download/v${OLD:-0.7.1}/Hemoglobin-macos-arm64.zip;; esac
+W=$US; D="$HOME/Library/Application Support/hemo"; name() { events "get name of window 1 of $W" | sed 's/ — Hemoglobin//'; }; go() { hands key 37 cmd wait 300 type "$1" key 36 wait 1300; }
+begin() { rm -rf "$D" /tmp/m; mkdir -p "$D/default" /tmp/m; [ -n "$1" ] && echo "$1" > "$D/default/side"; ditto -xk /tmp/$which.zip /tmp/m; open /tmp/m/Hemoglobin.app; sleep 6; go http://127.0.0.1:8765/top.html; hands key 17 cmd wait 700 type http://127.0.0.1:8765/second.html key 36 wait 1300; events "set position of window 1 of $W to {60, 60}" > /dev/null; events "set size of window 1 of $W to {800, 560}" > /dev/null; sleep 0.8; }
+end() { hands key 12 cmd wait 2000; pkill -x hemo; sleep 0.5; }
+tab() { /tmp/things tree 40 | grep 'AXRadioButton\|AXTab' | grep "$1" | head -1 | grep -oE 'at -?[0-9]+,-?[0-9]+ [0-9]+x[0-9]+' | tr ',x' '  ' | awk '{ print $2 + $4 / 2, $3 + $5 / 2 }'; }
+for which in ${WHO:-trial}; do [ -f /tmp/$which.zip ] || continue
+  for part in ${PARTS:-away split}; do case $part in
+    away) begin 'away 240'; for where in usual full; do L=60 T=60; [ $where = full ] && { L=0 T=0; hands key 3 cmd ctrl wait 2800; }; hands move $((L + 500)) $((T + 400)) wait 900; echo "  $which, the side away, $where: $(name)"; shot "$which-$where-1-away"
+      for i in 1 2 3; do hands move $((L + 1)) $((T + 300)) wait 700; [ $i = 1 ] && shot "$which-$where-2-out"; p=$(tab Top); q=$(tab Second); hands click ${p:-1 1} wait 600; a=$(name); r=$(tab Second); hands click ${r:-1 1} wait 600; b=$(name); hands move $((L + 600)) $((T + 400)) wait 1300; echo "    at the left edge: tabs at ${p:-NOWHERE} and ${q:-NOWHERE}; a click on the first gives \"$a\", on the second \"$b\""; done; shot "$which-$where-3-away-again"
+      hands move $((L + 300)) $((T + 200)) wait 100 move $((L - (L > 0 ? 40 : 0))) $((T + 200)) wait 700; p=$(tab Top); hands click ${p:-1 1} wait 600 move $((L + 600)) $((T + 400)) wait 1300; echo "    thrown to the edge: \"$(name)\""
+      y=$([ $where = full ] && echo 21 || echo $((60 + 36 + 21))); for ms in 0 5 90; do /tmp/quick $((L + 100)) $y $ms; sleep 0.4; /tmp/quick $((L + 225)) $y $ms; sleep 0.4; done; echo "    three clicks each on the page's top: $(name)"; shot "$which-$where-4-top"; p=$(tab Second); hands move $((L + 1)) $((T + 300)) wait 700; q=$(tab Second); hands click ${q:-1 1} wait 500 move $((L + 600)) $((T + 400)) wait 1200; done; end;;
+    split) begin; echo 'a text' > /tmp/a.txt; open -a TextEdit /tmp/a.txt; sleep 3; events "set frontmost of $W to true" > /dev/null; sleep 1; M="menu 1 of menu bar item \"Window\" of menu bar 1 of $W"; F=$(events "get name of every menu item of menu 1 of menu item \"Full Screen Tile\" of $M" | sed 's/missing value/-/g'); echo "  $which, split: the menu has $F"
+      events "click menu item \"${SIDE:-Left of Screen}\" of menu 1 of menu item \"Full Screen Tile\" of $M" > /dev/null 2>&1; sleep 3; shot "$which-split-1"; hands move 800 400 wait 300 click 800 400 wait 3500; shot "$which-split-2"; hands move 300 300 wait 200 click 300 300 wait 800
+      echo "    our window: $(events "get {position, size} of window 1 of $W"), $(name)"; for ms in 0 5 10 20 90; do for t in Top Second; do p=$(tab $t); /tmp/quick ${p:-1 1} $ms; sleep 0.6; echo "    tab \"$t\" at ${p:-NOWHERE} for $ms ms: \"$(name)\""; done; done
+      p=$(tab Top); /tmp/quick ${p:-1 1} 20; sleep 0.8; read -r px py <<< "$(/tmp/things tree 40 | grep 'a link up here' | head -1 | grep -oE 'at -?[0-9]+,-?[0-9]+ [0-9]+x[0-9]+' | tr ',x' '  ' | awk '{ print $2 + $4 / 2, $3 + $5 / 2 }')"; for i in 1 2 3; do /tmp/quick ${px:-1} ${py:-1} 20; sleep 0.4; done; echo "    three clicks on the link of the page at $px $py: $(name)"; go http://127.0.0.1:8765/second.html; echo "    an address typed there: $(name)"; shot "$which-split-3"
+      hands key 3 cmd ctrl wait 3000; echo "    out of it again: $(events "get {position, size} of window 1 of $W"), windows $(events "count windows of $W")"; shot "$which-split-4"; pkill -x TextEdit; end;;
+    splitsafari) S='process "Safari"'; echo 'a text' > /tmp/a.txt; open -a TextEdit /tmp/a.txt; sleep 2; open -a Safari http://127.0.0.1:8765/second.html; sleep 7; events "set position of window 1 of $S to {60, 60}" > /dev/null; events "set size of window 1 of $S to {800, 560}" > /dev/null; sleep 1; echo "  Safari before: $(events "get {position, size} of window 1 of $S")"
+      events "click menu item \"Left of Screen\" of menu 1 of menu item \"Full Screen Tile\" of menu 1 of menu bar item \"Window\" of menu bar 1 of $S" > /dev/null 2>&1; sleep 3; hands move 800 400 wait 300 click 800 400 wait 3500; echo "    split: $(events "get {position, size} of window 1 of $S")"; hands click 300 300 wait 500 key 3 cmd ctrl wait 3000; echo "    out of it: $(events "get {position, size} of window 1 of $S")"; shot safari-split; pkill -x Safari; pkill -x TextEdit;;
+  esac; done; done; rm -rf /tmp/m "$D"; true

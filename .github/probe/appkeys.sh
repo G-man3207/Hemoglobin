@@ -1,0 +1,21 @@
+#!/bin/bash
+. .github/mac-tools.sh; set +u; C='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+echo '<!doctype html><title>rich</title><div contenteditable id=e style="min-height: 200px; border: 1px solid">x</div><script>e.focus(); getSelection().selectAllChildren(e); const say = () => document.title = `${location.search.slice(1)} ${e.innerHTML}`; e.oninput = say; onkeydown = k => { if (k.key !== "Meta" && k.key !== "Alt") setTimeout(() => document.title += ` (heard ${k.key})`, 300) }; say()</script>' > site/rich.html
+echo '<!doctype html><title>x</title><h1>busy</h1><script>document.title = "busy " + location.search.slice(1); onkeydown = k => { const until = performance.now() + 150; while (performance.now() < until); }</script>' > site/busy.html
+[ -f /tmp/trial.zip ] || [ ! -f hemo ] || { make_app; ditto -ck --keepParent out/Hemoglobin.app /tmp/trial.zip; rm -rf out/Hemoglobin.app; }; case " ${WHO:-old} " in *' old '*) curl -fsSL -o /tmp/old.zip https://github.com/G-man3207/Hemoglobin/releases/download/v${OLD:-0.6.6}/Hemoglobin-macos-arm64.zip;; esac
+clip() { osascript -l JavaScript -e 'ObjC.import("AppKit"); const p = $.NSPasteboard.generalPasteboard; p.clearContents; p.setStringForType("<b>bold</b> words", "public.html"); p.setStringForType("bold words", "public.utf8-plain-text")' > /dev/null; }
+said() { echo "    $1: $(events "get name of every window of $W" | sed 's/ — Hemoglobin//g; s/ - Google Chrome//g'); it runs: $(pgrep -f -- "$all" > /dev/null && echo yes || echo no)"; }
+for which in ${WHO:-old trial chrome}; do case $which in chrome) ;; *) [ -f /tmp/$which.zip ] || continue;; esac; echo "  $which"
+  for own in no yes; do
+    case $which in chrome) D=com.google.Chrome; N='Google Chrome';; *) D=io.hemoglobin.hemo; N=Hemoglobin;; esac
+    defaults delete $D NSUserKeyEquivalents 2> /dev/null; [ $own = yes ] && defaults write $D NSUserKeyEquivalents -dict Downloads '@~k' "Quit $N" '@~q' 'Paste and Match Style' '@v' 'Paste' '@$v'; killall cfprefsd; sleep 1
+    case $which in chrome) W='process "Google Chrome"'; all='MacOS/Google Chrome'; ("$C" --user-data-dir=/tmp/c-appkeys --no-first-run --no-default-browser-check --disable-search-engine-choice-screen "http://127.0.0.1:8765/rich.html?a" > /dev/null 2>&1 < /dev/null) & sleep 10;;
+      *) W=$US; all='hemo --cocoa'; rm -rf "$HOME/Library/Application Support/hemo" /tmp/m; mkdir /tmp/m; ditto -xk /tmp/$which.zip /tmp/m; open /tmp/m/Hemoglobin.app; sleep 6; hands key 37 cmd wait 300 type "http://127.0.0.1:8765/rich.html?a" key 36 wait 1500;; esac
+    events "set frontmost of $W to true" > /dev/null; echo "   with keys of one's own: $own. The menus show: $(for i in "Downloads:Window" "Downloads:History" "Paste and Match Style:Edit" "Paste:Edit" "Quit $N:$N"; do echo -n "${i%%:*} $(events "get {value of attribute \"AXMenuItemCmdChar\", value of attribute \"AXMenuItemCmdModifiers\"} of menu item \"${i%%:*}\" of menu 1 of menu bar item \"${i##*:}\" of menu bar 1 of $W" | grep -v error); "; done)"
+    clip; hands key 9 cmd wait 900; said 'Command+V'; hands key 9 cmd shift wait 900; said 'Command+Shift+V'
+    hands key 37 cmd wait 300 type "http://127.0.0.1:8765/rich.html?b" key 36 wait 1500; hands writes com.apple.keylayout.Swedish-Pro wait 1200; hands key 41 cmd wait 1200; said 'on a Swedish keyboard Command+Ö'; hands key 39 cmd wait 1200; said 'Command+Ä'; hands writes com.apple.keylayout.ABC wait 1000
+    for i in 1 2 3; do hands key 17 cmd wait 700 type "http://127.0.0.1:8765/busy.html?$i" key 36 wait 1200; done; hands click 400 500 wait 300 key 40 cmd key 13 cmd wait 1800; said 'three busy pages, then Command+K, which nobody has, and Command+W at once (busy 2 is right)'
+    hands key 40 cmd alt wait 2000; said 'Option+Command+K'; shot "$which-$own-downloads"; hands key 12 cmd wait 2500; said 'Command+Q'; pgrep -f -- "$all" > /dev/null && { hands key 12 cmd alt wait 2500; said 'Option+Command+Q'; }
+    case $which in chrome) pkill -f 'Google Chrome'; sleep 1; rm -rf /tmp/c-appkeys;; *) pkill -x hemo;; esac; defaults delete $D NSUserKeyEquivalents 2> /dev/null; sleep 2
+  done
+done; rm -rf /tmp/m "$HOME/Library/Application Support/hemo" ~/Library/Caches/hemo; true

@@ -1,0 +1,17 @@
+#!/bin/bash
+. .github/mac-tools.sh; set +u
+P=$PWD/.github/probe; which ffmpeg > /dev/null || HOMEBREW_NO_AUTO_UPDATE=1 brew install -q ffmpeg > /dev/null 2>&1; mkdir -p site/films; cp $P/chips.html site/; [ -f site/films/count-h264.mp4 ] || python3 $P/count.py; [ -f site/films/count-hevc.mp4 ] || python3 $P/count.py hevc
+now() { sleep ${2:-1.6}; echo "  $1: $(events "get name of (first window of $US whose name contains \"Chips\")" | sed 's/ — Hemoglobin//'), $(pgrep -f -- '--films' | wc -l | tr -d ' ') process for the chip"; }
+go() { hands key 37 cmd wait 300 type "$1" key 36 wait ${2:-2500}; }
+ffmpeg -v error -nostdin -y -i site/films/count-h264.mp4 -t 8 -vf "crop=iw-2:ih-2:0:0,scale=1278:718" -c:v libx264 -g 30 -an site/films/count-uneven.mp4; ffmpeg -v error -nostdin -y -f lavfi -i testsrc2=s=639x359:r=30:d=8 -c:v libx264 -pix_fmt yuv444p -g 30 -an site/films/count-444.mp4
+rm -rf "$HOME/Library/Application Support/hemo"; make_app; A=$PWD/out/Hemoglobin.app; open --env HEMO_SECRET=what-the-user-keeps --stderr $PWD/out/said-filmlock.txt $A; sleep 5; events "set position of window 1 of $US to {20, 40}" > /dev/null; events "set size of window 1 of $US to {960, 660}" > /dev/null; sleep 1
+go "http://127.0.0.1:8765/chips.html?count-h264.mp4" 5000; now 'a film'; F=$(pgrep -f -- '--films' | head -1); B=$(pgrep -x hemo | head -1)
+echo "  its environment: $(ps eww -o command= -p $F | cut -c1-300)"; echo "  the browser's: $(ps eww -o command= -p $B | tr ' ' '\n' | grep -c '=') names, $(ps eww -o command= -p $B | tr ' ' '\n' | grep HEMO)"
+sudo lsof -n -p $F 2>/dev/null | awk 'NR > 1 && $4 !~ /txt|cwd/ { print "  holds " $4, $5, $7, $9 }' | head -20; sudo footprint -p $F 2>/dev/null | grep -i "phys_footprint" | head -2
+echo '--- it stands still, as if a packet had broken it'; T=$(date +%s); kill -STOP $F; now 'at once' 1; now 'after 4 s' 3; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do kill -0 $F 2>/dev/null || break; sleep 1; done; echo "  gone after $(( $(date +%s) - T )) s"; now 'then'; now 'and later' 3; shot 'after-silence'
+echo '--- a pause of 15 s is no silence'; go "http://127.0.0.1:8765/chips.html?count-vp9.webm" 5000; now 'before'; F=$(pgrep -f -- '--films' | head -1); hands key 35; now 'stands'; sleep 14; now 'stands' 0; hands key 35; now 'goes on' 3; [ "$F" = "$(pgrep -f -- '--films' | head -1)" ] && echo '  the same process' || echo '  ANOTHER process'
+echo '--- a tab behind it for 15 s'; hands key 17 cmd wait 15000; echo "  $(pgrep -f -- '--films' | wc -l | tr -d ' ') process for the chip"; hands key 48 ctrl wait 1500; now 'in front again'; now 'and later' 3
+echo '--- uneven and other pictures'; go "http://127.0.0.1:8765/chips.html?count-uneven.mp4" 5000; now 'cut by two'; go "http://127.0.0.1:8765/chips.html?count-444.mp4" 5000; now '639x359, with all colours'; shot 'uneven'
+echo '--- HEVC, which only the chip can'; go "http://127.0.0.1:8765/chips.html?count-hevc.mp4" 5000; now 'a film'; shot 'hevc'; F=$(pgrep -f -- '--films' | head -1); [ -n "$F" ] && kill -STOP $F; sleep 14; now 'after it stood still'; shot 'hevc-after-silence'
+hands key 12 cmd wait 2500; echo "so many are left: $(pgrep hemo | wc -l)"; head -20 out/said-filmlock.txt; ls ~/Library/Logs/DiagnosticReports 2>/dev/null | grep -i hemo
+echo '--- what macOS refused'; log show --last 6m --style compact --predicate 'eventMessage CONTAINS "deny" AND eventMessage CONTAINS "hemo("' 2>/dev/null | sed 's/.*hemo([0-9]*) //' | sort | uniq -c | sort -rn | head -30 | cut -c1-200; rm -rf out/Hemoglobin.app; true

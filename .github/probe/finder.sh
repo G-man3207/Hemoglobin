@@ -1,0 +1,4 @@
+#!/bin/bash
+mkdir -p out; P=.github/probe; sw_vers -productVersion; cp $P/lock.sb /tmp/lock.sb; cc -O1 -fobjc-arc -framework Foundation -o /tmp/finder $P/finder.m 2>&1 | grep -A3 error; cc -O2 -fobjc-arc -framework Foundation -o /tmp/loads $P/loads.m 2>&1 | grep -A3 error
+D=~/Downloads; mkdir -p $D; rm -f $D/*; open $D; sleep 3; osascript -e 'tell application "Finder"' -e 'set bounds of window 1 to {300, 60, 1000, 500}' -e 'set current view of window 1 to icon view' -e 'end tell' > /dev/null 2>&1
+for way in free lock; do head -c 3000000 /dev/zero > $D/film-$way.zip.part; : > $D/film-$way.zip; sleep 2; echo "== $way"; /tmp/loads 14 & hears=$!; sleep 1; /tmp/finder $way $D/film-$way.zip.part 10 & says=$!; sleep 6; screencapture -x out/finder-$way.png; wait $says $hears; rm -f $D/film-$way*; done; true

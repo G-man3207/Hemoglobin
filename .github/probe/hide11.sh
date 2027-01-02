@@ -1,0 +1,10 @@
+#!/bin/bash
+. .github/mac-tools.sh; set +u; P=$PWD/.github/probe; H="$HOME/Library/Application Support/hemo"; U=http://127.0.0.1:8765; clang -fobjc-arc -framework Cocoa -Wno-deprecated-declarations -o /tmp/start9 $P/start9.m 2>&1 | grep -A3 error
+quit() { events "set frontmost of $US to true" > /dev/null; hands key 12 cmd; for i in $(seq 60); do [ "$(pgrep -x hemo | wc -l | tr -d ' ')" = 0 ] && break; sleep 0.1; done; pkill -9 -x hemo; sleep 1; }
+row() { local all= r; for i in $(seq ${TURNS:-6}); do [ -d "$H.kept" ] && { rm -rf "$H"; cp -R "$H.kept" "$H"; }; r=$(/tmp/start9 30 open -a $A $1); all+=" ${r%% *}"; sleep 1.5; [ $i = 1 ] && shot "$w-$2"; quit; done; echo "    $3:$all ms"; }
+for w in ${WHO:-trial old}; do [ -f /tmp/$w.zip ] || continue; rm -rf /tmp/m; mkdir /tmp/m; ditto -xk /tmp/$w.zip /tmp/m; A=/tmp/m/Hemoglobin.app; echo "=== $w, $($A/Contents/MacOS/hemo --version), macOS $(sw_vers -productVersion)"
+  for side in ${SIDES:-top side away}; do rm -rf "$H" "$H.kept"; mkdir -p "$H/default"; echo "$side 240" > "$H/default/side"; echo on > "$H/default/reopens"; open -a $A $U/second.html; sleep 5; quit; cp -R "$H" "$H.kept"; row '' "$side-last" "$side, its last tab, a website"
+    rm -rf "$H"; cp -R "$H.kept" "$H"; open -a $A; sleep 4; hands key 45 cmd wait 1200 key 37 cmd wait 300 type "127.0.0.1:8765/second.html" key 36 wait 1500; quit; rm -rf "$H.kept"; cp -R "$H" "$H.kept"; row '' "$side-two" "$side, two windows"
+    rm -rf "$H" "$H.kept"; mkdir -p "$H/default"; echo "$side 240" > "$H/default/side"; cp -R "$H" "$H.kept"; row "$U/second.html" "$side-link" "$side, by a link"; row '' "$side-empty" "$side, the empty tab"; done
+  rm -rf "$H" "$H.kept"; mkdir -p "$H/default"; echo on > "$H/default/reopens"; open -a $A $U/second.html; sleep 5; events "set frontmost of $US to true" > /dev/null; hands key 1 cmd shift wait 900 key 1 cmd shift wait 900; shot "$w-by-hand"; quit; echo "    (Command+Shift+S twice leaves: $(cat "$H/default/side" 2>&1 | tr '\n' ' '))"; cp -R "$H" "$H.kept"; row '' "$w-hand" 'made by hand, its last tab'; done
+rm -rf /tmp/m "$H" "$H.kept"; true

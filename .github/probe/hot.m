@@ -1,0 +1,3 @@
+#import <Carbon/Carbon.h>
+#import <Foundation/Foundation.h>
+int main(void) { double most = 0, all = 0; for (int i = 0; i < 200; i++) @autoreleasepool { double a = CFAbsoluteTimeGetCurrent(); CFArrayRef list = NULL; CopySymbolicHotKeys(&list); int hits = 0; for (NSDictionary *d in (__bridge NSArray *)list) if ([[d[@"kHISymbolicHotKeyCode"] description] isEqual:@"50"]) hits++; double b = (CFAbsoluteTimeGetCurrent() - a) * 1000; CFRelease(list); if (i) { all += b; if (b > most) most = b; } else printf("the first time %.2f ms, %d keys with number 50; ", b, hits); } printf("then %.2f ms, %.2f at most\n", all / 199, most); }

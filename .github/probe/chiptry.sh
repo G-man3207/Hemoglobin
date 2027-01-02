@@ -1,0 +1,3 @@
+#!/bin/bash
+. .github/mac-tools.sh; set +u; mkdir -p ~/Downloads; [ -f /tmp/trial.zip ] || exit 1; cp /tmp/trial.zip ~/Downloads/07rc1-mac.zip; cp .github/probe/chip-try.html ~/Downloads/chip.html
+(sh -c "$(sed -n 's/^# LINE //p' .github/probe/chiptry.sh)" > /tmp/line.txt 2>&1 < /dev/null) & sleep 18; shot chiptry-1; sleep 17; shot chiptry-2; echo "  the window says: $(events "get name of window 1 of $US")"; echo "  the terminal says:"; sed 's/^/    /' /tmp/line.txt | head; pkill -x hemo; sleep 1; echo "  left: $(pgrep -x hemo | wc -l | tr -d ' ')"; rm -rf ~/Downloads/rc1 ~/Downloads/07rc1-mac.zip ~/Downloads/chip.html; true

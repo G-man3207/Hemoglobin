@@ -1,0 +1,6 @@
+#!/bin/bash
+set +u; sh .github/blood.sh > /dev/null 2>&1; export PATH="$(tail -1 "$GITHUB_PATH"):$PATH"; blood --version || exit 1; rm -rf /tmp/v; mkdir /tmp/v; blood pkg fetch > /dev/null 2>&1; D=/tmp/v/here
+one() { local t0=$SECONDS; rm -rf $D /tmp/v/was; mkdir -p $D /tmp/v/was; git ls-files | grep -v '^\.github' | tar -cf - -T - | tar -xf - -C $D; curl -fsSL "https://codeload.github.com/G-man3207/Hemoglobin/tar.gz/$2" | tar -xz -C /tmp/v/was --strip-components 1 || { echo "  $1: not there"; return; }
+  for x in cocoa desk engine; do rm -rf $D/$x; mv /tmp/v/was/$x $D/; done; (cd $D && blood build calls.main --lto thin -o /tmp/v/calls 2>&1 | grep -i 'error' | head -3); [ -f /tmp/v/calls ] && echo "  $1: $(stat -f %z /tmp/v/calls) bytes, $(shasum -a 256 /tmp/v/calls | cut -c1-16), $((SECONDS - t0)) s"; mv /tmp/v/calls "/tmp/v/${1:0:9}.bin"; }
+for v in ${VERSIONS:-v0.6.6 v0.6.8 v0.7.0 v0.7.1 v0.7.2}; do one "$v" "refs/tags/$v"; done; for c in $COMMITS; do one "${c:0:9}" "$c"; done; one again "refs/tags/v0.7.2"
+for f in /tmp/v/*.bin; do [ "$f" = /tmp/v/v0.7.2.bin ] || echo "  $(basename $f) against v0.7.2: $(cmp -l /tmp/v/v0.7.2.bin $f 2>/dev/null | wc -l | tr -d ' ') bytes differ"; done

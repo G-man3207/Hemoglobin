@@ -89,7 +89,8 @@ def stop(why):
 
 def built(folder, cpu=CPU):
     """A release build. That for Linux has its relocations unpacked, as only glibc 2.36 and later can read them otherwise, and has in it what
-    it needs of libgcc, as that is from GCC 12. Its constants stay where they are used: the loop of the interpreter has no registers for them."""
+    it needs of libgcc, as that is from GCC 12. On x86-64 its constants stay where they are used: the loop of the interpreter has no registers
+    for them there. On ARM it has, and Speedometer is about 1 % quicker that way."""
     hemo = folder / ('hemo.exe' if WINDOWS else 'hemo')
     clang = clang_for_windows(folder) if WINDOWS else clang_for_all(folder)
     for_arm = ['--target', 'aarch64-pc-windows-msvc'] if WINDOWS and cpu == 'aarch64' else []
@@ -128,7 +129,7 @@ def clang_for_all(folder):
     # Of two such options the linker follows the last. And only what the profile knows to run seldom is made small: neither what it never saw, such as films,
     # nor all that isn't among the hottest, which LLVM makes small as well once a profile has more than 12,500 hot places. And in very large functions it
     # looks at what uses an address only up to 100 times, unless told otherwise: the interpreter of scripts read its largest lists by a detour by that.
-    more = '-Wl,-mllvm,-pgso-cold-code-only -Wl,-mllvm,-cgp-max-address-users-to-scan=100000' + ('' if MAC else ' -static-libgcc -Wl,-z,nopack-relative-relocs -Wl,-mllvm,-disable-constant-hoisting')
+    more = '-Wl,-mllvm,-pgso-cold-code-only -Wl,-mllvm,-cgp-max-address-users-to-scan=100000' + ('' if MAC else ' -static-libgcc -Wl,-z,nopack-relative-relocs' + (' -Wl,-mllvm,-disable-constant-hoisting' if CPU == 'x86_64' else ''))
     # The linker of a Mac takes the list of what a start runs, and then of what else ever ran, as it is. Nearly all of that is the same on Linux, only that each name
     # has a line in front here. A start from the disk reads 19 MB of the program with it, and 28 without.
     if MAC and fetched('hemo-linux-aarch64.order.xz', folder / 'order'):
@@ -362,6 +363,7 @@ def fill(app, hemo):
         put(SHARE / f'icons/hicolor/{size}x{size}/apps/hemoglobin.png', drawn(hemo, size))
     for path, name in [
         ('icons/hicolor/scalable/apps/hemoglobin.svg', 'brand/icon.svg'), ('applications/hemoglobin.desktop', 'packaging/hemoglobin.desktop'),
+        ('hemoglobin/Hemoglobin.py', 'packaging/Hemoglobin.py'),
     ]:
         put(SHARE / path, (HERE / name).read_bytes())
     # Software centres say from this which version it is, and of which day.

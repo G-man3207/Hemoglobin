@@ -43,6 +43,7 @@ for who, program in WHO:
     def case(name, down, up, hold=.45, keep=False):
         """`down` presses, `up` lets go. What came before that by the page's clock stands before the ^."""
         if ONLY and not any(o in name for o in ONLY): return
+        if u.GetForegroundWindow() != w and 'open' not in name and 'again' not in name: print(f'  (in front was {g.who()})'); g.bring(w); time.sleep(.3)
         del SAID[:]; had = len(every(KIND + ('#32768',))); down(); time.sleep(hold); held = len(every(KIND + ('#32768',))) - had; t = time.time() * 1000; up(); time.sleep(.6); after = len(every(KIND + ('#32768',))) - had
         said = sorted(SAID); one = [x[2] for x in said if x[1] < t]; two = [x[2] for x in said if x[1] >= t]
         print(f'  {name}: {" | ".join(one)} ^ {" | ".join(two)}   [menu {held} ^ {after}]', flush=True)
@@ -57,11 +58,11 @@ for who, program in WHO:
     case('moved to the next row', drag('a', 'b'), ru()); case('moved over a link and back', drag('link', 'last'), ru('link'))
     case('mousedown prevented', rb('nodown'), ru()); case('mouseup prevented', rb('noup'), ru()); case('contextmenu prevented', rb('nomenu'), ru()); case('pointerdown prevented', rb('noptr'), ru()); case('gone at the press', rb('gone'), ru())
     case('let go outside the window', rb('a'), ru(x=r[0] + r[2] + 60, y=top + 20)); case('let go over the address', rb('a'), ru(x=X + 300, y=top - 30))
-    case('pressed beside the page, let go in it', lambda: (to(r[0] + r[2] + 60, top + 20), button(RIGHT, 1)), ru('a'))
     case('the left one held', lambda: (to(X, Y('a')), button(LEFT, 1), time.sleep(.1), button(RIGHT, 1)), lambda: (button(RIGHT, 0), time.sleep(.3), button(LEFT, 0)))
     case('quick', rb('a'), ru(), hold=0)
     case('a menu opens', rb('a'), ru(), keep=True); case('a menu is open, right click elsewhere', rb('last'), ru(), keep=True); case('and again in the same place', rb('last'), ru(), keep=True); case('a menu is open, left click elsewhere', lambda: (to(X, Y('b')), button(LEFT, 1)), lambda: button(LEFT, 0))
     case('the menu key', lambda: g.press(0x5D, 1), lambda: g.press(0x5D, 0)); case('Shift and F10', lambda: (g.press(0x10, 1), g.press(0x79, 1)), lambda: (g.press(0x79, 0), g.press(0x10, 0)))
     to(X, Y('field')); button(LEFT, 1); button(LEFT, 0); time.sleep(.3); case('the menu key in a field', lambda: g.press(0x5D, 1), lambda: g.press(0x5D, 0))
     case('a finger held down', lambda: g.touch('down', X, Y('a')), lambda: g.touch('up'), hold=1.6); case('a finger that taps', lambda: g.touch('down', X, Y('b')), lambda: g.touch('up'), hold=.08)
+    case('pressed beside the page, let go in it', lambda: (to(r[0] + r[2] + 60, top + 20), button(RIGHT, 1)), ru('a'))
     sp.run(['taskkill', '/T', '/F', '/PID', str(b.pid)], capture_output=True); [sp.run(['taskkill', '/F', '/IM', f], capture_output=True) for f in ('hemo.exe', 'chrome.exe', 'msedge.exe')]; time.sleep(1.5)

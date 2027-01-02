@@ -20,6 +20,6 @@ def looks(c): return ''.join(like.get(ord(x), x) for x in like.get(c, chr(c)))
 parts = {looks(ord(s)) for s in ':/?#@&=.%'}
 # What people write with every day stays readable, such as the no of Katakana.
 apart = {c for c, x in table('IdentifierStatus') if x == 'Allowed'} | {c for c, x in table('DerivedCoreProperties') if x == 'Default_Ignorable_Code_Point'} | {c for c, x in table('DerivedBidiClass') if x in ('R', 'AL', 'AN')}
-found = sorted(c for c, x in table('DerivedGeneralCategory') if c > 127 and x[0] in 'LNM' and c not in apart and looks(c) and all(x in parts for x in looks(c)))
+found = sorted(c for c, x in table('DerivedGeneralCategory') if c > 127 and x[0] in 'LNM' and c not in apart and looks(c) and (looks(c) in parts or all(x in parts for x in looks(c))))
 for c in found: print(f'{c:05X} {chr(c)} looks like {looks(c)}')
 print(''.join(f'\\u{c:04X}' if c < 0x10000 else f'\\u{{{c:X}}}' for c in found))

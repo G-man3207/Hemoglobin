@@ -60,7 +60,7 @@ Open a page in Hemoglobin and ask your agent: "Use hemo to look at my front tab.
 Say "Fill in that form behind my window, and show it to me when I have to sign." Then the agent has tabs of its own in your browser, which nobody sees, and you go on reading. A button in the toolbar lists them and says what it does there, or the side if you have your tabs at the side.
 
 - `Show` brings one into your window as it is: the same page with all that stands in it, its history and its connections. `Put behind` sends it back, and the agent goes on there.
-- Where only a person can go on, it runs `show "Please sign in here"`. Your window tells you once and leaves the keyboard to you. The agent waits up to 45 seconds by default. When you give the tab back, its answer leaves out what you typed and what the page sent.
+- Where only you can go on, the agent runs `show "Please sign in here"` and waits up to 45 seconds by default. Your window tells you once and leaves you the keyboard. Choose `Show`, then `Give it back`. The answer leaves out what you typed and what the page sent.
 - Those tabs start with cookies and storage of their own, not your sign-ins. When the agent ends, its hidden tabs go away. A tab that you have in front of you stays yours.
 - Where it needs your sign-in it asks for a tab as you, and your window says which agent wants to work at which website. Nothing loads before you allow it. Your yes is for that one tab at that one website, also when a page or a server leads it on, and the toolbar says "as you" for as long as there is such a tab. It never gets your saved passwords, and can't read out your cookies.
 - At a terminal that is `hemo --behind open localhost:3000`, with tabs of its own for each `--session NAME`.
@@ -107,23 +107,23 @@ An empty tab lists your bookmarks and where you often go. If others see your scr
 
 **Reopen your last tabs** from an empty tab. To do it every time, turn on "Open my last tabs when Hemoglobin starts" in Settings. That also keeps you signed in to sites that would sign you out when you quit.
 
-Either way, unfinished forms come back, but never passwords, one-time codes or card numbers. What you wrote lies encrypted in your profile, with its key beside it, and goes when you clear the history. Nothing from a private window is saved this way.
+Either way, your text, ticks and choices can come back in ordinary forms, not in rich text editors or embedded pages. What you wrote lies encrypted in your profile, with its key beside it, and goes when you clear the history. Passwords, one-time codes, card numbers and anything in private windows are never saved this way.
 
 `Ctrl+,` opens Settings. Start typing to search them. No website can open or read Settings or the empty tab. Searches on the web go to DuckDuckGo unless you choose another engine. Suggestions are off at first: if you turn them on, the search engine hears what you type.
 
 PDF files open like pages, with Save and Print at the top. You can jump to a page by number or use the table of contents if there is one. You see the sheets before you print. You can fill in, print and save ordinary PDF forms. Some forms made with Adobe LiveCycle need Acrobat Reader. Scripts in such a file never run, so sums are yours to work out.
 
-Drag a tab out of the strip to give it a window of its own, or drop it in another window.
+With several tabs open, drag one out of the strip for a window of its own, or drop it in another window.
 
 The disk cache for what websites sent has a budget of 256 MiB and goes with the history. A private window (`hemo --private`) forgets where you went. Files you download, bookmarks and some settings stay.
 
-At startup and every few hours, a window asks GitHub for the address of the newest release, without cookies. You can turn this off in Settings. An empty tab and the menu say if a newer one is out. Where offered, choose "Update" to fetch it, then "Restart" to go on with your tabs.
+At startup and every four hours, a regular window asks GitHub for the address of the newest release, without cookies. Turn off "Say when there is a newer version" in Settings to stop this. An empty tab and the menu tell you of updates. Where offered, choose "Update", then "Restart" to go on with your tabs.
 
-The button at the front of the address shows what a site keeps on your computer and lets you delete it. A site has to ask to show notifications or see what you copied. You can take back your answer there or in Settings. A router or printer at home with a certificate of its own can be opened anyway, if you say so.
+The button at the front of the address shows what a site keeps on your computer and offers "Delete site data and reload". A site has to ask to show notifications or see what you copied. You can take back your answer there or in Settings. A router or printer at home with a certificate of its own can be opened anyway, if you say so.
 
 You can drop files and text from other programs on pages. On Linux the middle button pastes the last selection where enabled. Input methods for Chinese, Japanese and Korean work through IBus or Fcitx.
 
-The window speaks both Wayland and X11. Under Wayland it follows the scale of each screen. `HEMO_X11=1` chooses X11. The tab strip is the title bar. Its buttons are where the desktop puts them, unless the desktop lays out the windows itself, as sway and i3 do.
+On Linux the window speaks both Wayland and X11. Under Wayland it follows the scale of each screen. `HEMO_X11=1` chooses X11. The tab strip is the title bar. Its buttons are where the desktop puts them, unless the desktop lays out the windows itself, as sway and i3 do.
 
 When your computer runs short of memory, tabs that you haven't looked at for ten minutes can let go of theirs, the oldest first, and load again when you return. A tab stays awake if it plays something, downloads a file, can notify you, is pinned, has an agent in it or holds something you wrote. So does one where you are in a call. "Put to sleep" and "Put other tabs to sleep" in the menu of a tab do that at once, whether memory is short or not.
 
@@ -190,7 +190,9 @@ In Settings under Look, turn on “Home button” and choose an address for `Alt
 
 `Ctrl+L` address, `Ctrl+T` new tab, `Ctrl+Shift+A` find a tab, `Ctrl+W` close, `Ctrl+Shift+T` reopen, `Ctrl+N` new window, `Ctrl+Shift+N` private window, `Ctrl+F` find on the page, `Ctrl+D` bookmark, `Ctrl+Shift+O` all bookmarks, `Ctrl+Shift+B` bookmark bar, `Ctrl` with `+` or `-` zoom, `Alt+Left` back, `F5` reload, `F11` full screen, `Ctrl+P` print, `Ctrl+S` save, `Ctrl+Alt+S` a picture of the page, `Ctrl+Shift+S` tabs at the side, `Ctrl+O` open a file, `Ctrl+H` history, `Ctrl+Shift+Delete` clear history and data, `Ctrl+,` settings.
 
-`Ctrl+J` opens Downloads. Use the up and down arrows to choose a file. `Enter` opens a finished file or shows it in its folder. Right-click or press `Shift+F10` to copy its web address or remove it from the list. Removing a finished file from the list leaves it on the disk.
+To link straight to a sentence, select it, right-click and choose "Copy link to this text".
+
+`Ctrl+J` opens Downloads. Choose a file with the up and down arrows. `Enter` opens a finished file or shows it in its folder. Right-click or press `Shift+F10` for "Copy its address" or "Remove from the list", which leaves the file on disk. Outside private windows, the last 100 finished downloads stay listed after you quit, without their web addresses.
 
 `F12` opens developer tools beside the page or below it: its elements with the CSS rules behind each, a console, and its requests with what went out and came back. "Inspect" in the menu of the right button goes to one element, and `Ctrl+Shift+C` picks one. An agent in the same tab knows what you picked: "make this one wider" is enough.
 
@@ -236,7 +238,7 @@ Commands answer with what an agent, or a person at a terminal, wants to know nex
 
 [Six to use and to learn from](plugin/examples): notes to write, search and copy, the text of Wikipedia as wide as the window, keys for the speed of a film, letters that click links, words explained by a language model you run on your own computer, and a list of whom pages asked besides their own website. If you have no plugins yet, look for "Try Notes" in Settings under Plugins.
 
-A plugin with a panel gets a button beside the menu, or at the side if your tabs are there. If there isn't room, look in the menu itself. When you open the panel, the plugin learns the address of the website in front of you. `Escape` closes it.
+A plugin with a panel gets a button beside the menu, or at the side if your tabs are there. If there isn't room, look in the menu itself. Open the panel in your own tab and the plugin learns the website's address unless you turned it off there. `Escape` closes the panel.
 
 Right-click a button and choose "Hide the button". "Open Notes", for example, is then in the menu, and in the address bar when you type the plugin's name. To bring the button back, go to Settings, Plugins. Open the menu beside the plugin's name ("Change" or "Update…") and tick "Button in the window".
 
@@ -270,8 +272,8 @@ Right-click a button and choose "Hide the button". "Open Notes", for example, is
 
 - Extensions of other browsers.
 - WebGL on the graphics card of a Mac or a Windows computer: the page process draws it on the CPU.
-- Films and WebGL on the graphics card by default on Linux. To try it, turn on "Use the graphics card for films and 3D" in Settings. The switch appears only when your screen is on a card of NVIDIA, AMD or Intel.
-- Films with copy protection.
+- Films and WebGL on the graphics card by default on Linux. Try "Use the graphics card for films and 3D" in Settings. The switch appears only when your screen is on a card of NVIDIA, AMD or Intel. If Settings says 3D failed on the card, switch it off and on, then reload the page.
+- Films and music with copy protection (DRM, Encrypted Media Extensions), as on Netflix. That is on purpose: what unlocks them is a closed program of another company, and everything in here is our own.
 - Websites that open a folder of yours or write into your files (`showDirectoryPicker`, `showSaveFilePicker`). A page could do too much with that, so Firefox and Safari leave it out, too. You can choose files and folders for a page to read, and what it makes is a download.
 - In calls: the sound of what you show, AV1, and pictures of you in anything but VP8 and H.264.
 - `hyphens: auto` divides words of nineteen languages of Europe, but not of Czech, Slovak, Hungarian, Bulgarian or Latvian, and lines in Lao, Khmer and Burmese end between syllables, not always between words.
@@ -293,11 +295,11 @@ The last line prints `Hello` and exits. Run `./hemo` by itself for a window. On 
 
 `tools/pack.py` makes what others download. That also runs on older systems, and it is quicker: it brings its built-in scripts compiled, which each page of the build above does for itself, and it was built with a profile of what runs most. GitHub does that for tags matching `v*`, and `gh attestation verify FILE -R G-man3207/Hemoglobin` shows that a file comes from there. `AGENTS.md` has the map of the code and the rules for changing it.
 
-A release for Linux can be built again, to the byte, so you can check that ours came from this source. In a container (`docker run -it -e HOME=/home/runner ubuntu:24.04`) with Blood 0.0.26 and Ubuntu's `curl git python3 clang-20 lld-20 libgcc-14-dev squashfs-tools`, these lines build version 0.10.3 and compare it with the list that we published:
+A release for Linux can be built again, to the byte, so you can check that ours came from this source. In a container (`docker run -it -e HOME=/home/runner ubuntu:24.04`) with Blood 0.0.26 and Ubuntu's `curl git python3 clang-20 lld-20 libgcc-14-dev squashfs-tools`, these lines build version 0.10.4 and compare it with the list that we published:
 
-    git clone -b v0.10.3 https://github.com/G-man3207/Hemoglobin && cd Hemoglobin && blood pkg fetch
+    git clone -b v0.10.4 https://github.com/G-man3207/Hemoglobin && cd Hemoglobin && blood pkg fetch
     PATH=/usr/lib/llvm-20/bin:$PATH tools/pack.py out && cd out
-    curl -fsSL https://github.com/G-man3207/Hemoglobin/releases/download/v0.10.3/SHA256SUMS | sha256sum -c --ignore-missing
+    curl -fsSL https://github.com/G-man3207/Hemoglobin/releases/download/v0.10.4/SHA256SUMS | sha256sum -c --ignore-missing
 
 They end with `OK` for the archive and the AppImage of your processor. The packages have to be those of the day of the release: once Ubuntu has newer ones, take an older image and `apt-get --snapshot`.
 

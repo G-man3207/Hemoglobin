@@ -1,5 +1,4 @@
-/// "Block ads and trackers": what pages want from companies that show ads or follow people from website to website is left out, until the user turns
-/// that off or allows it on a website. Only their own tabs have it: agents and test suites see what a website does. `quiet_names.blood` has the names.
+/// "Block ads and trackers" applies to people's own tabs only. Until the first list arrives we have `quiet_names.blood`.
 /// The profile has the text file `quiet`: `on` or `off`, and below that the websites that may have all of it.
 namespace hemo
 
@@ -17,6 +16,15 @@ pub struct Omitted {
     count: u32 = 1
 }
 priv const MOST_OMITTED: u64 = 100
+
+/// Kept only on the page which explains the refusal, including when it was a redirect that stopped.
+struct Blocked {
+    address: str
+    method: str
+    list: str
+    rule: str
+    dangerous: bool
+}
 
 /// What the profile in this folder says.
 fn quiet_in(folder: str) -> Quiet needs { std.sys.Fs } {
@@ -100,8 +108,10 @@ pub fn Browser.quiet(b: Browser) -> str { if !b.may_quiet() { "" } else if b.pro
 
 /// The user turns it on or off. What shows stays as it is until it loads again.
 pub fn Browser.set_quiet(mut b: Browser, on: bool) needs { Machine } {
+    if b.profile.quiet.is_on == on { return }
     b.profile.quiet.is_on = on
     b.save_quiet()
+    b.check_lists()
     b.news.push(.Tabs)
 }
 
@@ -167,21 +177,118 @@ priv fn Browser.save_quiet(mut b: Browser) needs { Machine } {
     b.keep("${b.profile.folder}/quiet", std.bytes.of_str(std.text.join(lines, "")))
 }
 
-/// Whether what page `number` asks for is left out. Then the log of its requests says so, and the page hears no more than that it failed. What the
-/// website in the tab has itself is never left out.
-fn Browser.leaves_out(mut b: Browser, number: u32, address: str, method: str, purpose: page.Purpose) -> bool {
-    if !b.profile.quiet.is_on || !b.may_quiet() { return false }
-    let name = listed(address) ?? return false
-    // The page around all others. Its tab may have closed already, and a service worker has none.
-    let top = b.page(number) ?? return false
-    while b.pages[top].role is .Child(around) { top = b.page(around) ?? return false }
+/// Only requests of pages can ask about a redirect. Updates, plugins, downloads and the address bar never wait on the lists.
+fn Browser.checks_hops(b: Browser) -> bool { !b.lists.tables.is_empty() && b.profile.quiet.is_on && b.may_quiet() }
+
+fn Browser.fetch_page(b: Browser, number: u32, move r: page.Request, passes_on: bool = false, hops: u32 = 0) {
+    b.net.fetch(number, move r, passes_on, hops, b.checks_hops())
+}
+
+fn Browser.next_hop(mut b: Browser, r: net.Redirect) -> net.NextHop {
+    if !b.checks_hops() { return .Follow }
+    let number = r.number
+    if (r.frame || r.worker) && b.page(number) is .Some(i) && b.pages[i].role is .Child(parent) { number = parent }
+    let kind = if r.document && !r.frame { filters.DOCUMENT } else if r.beacon { filters.PING } else if r.xhr { filters.XHR } else { 0 }
+    match move b.leaves_out(number, r.address, r.method, r.purpose, kind) {
+        .Allow => .Follow
+        .Block => .Block
+        .Substitute(what) => { let (kind, bytes) = stand_in(what); .Local(kind, bytes) }
+        .Rewrite(next) => .Query((url.parse(next, .None) ?? return .Block).query)
+    }
+}
+
+fn Browser.instead(mut b: Browser, number: u32, mut r: page.Request, document: bool = false) -> Option<Vec<page.In>> {
+    let kind = if document { filters.DOCUMENT } else if r.is_beacon { filters.PING } else if r.is_xhr { filters.XHR } else { 0 }
+    match move b.leaves_out(number, r.url, r.method, r.purpose, kind) {
+        .Allow => .None
+        .Block => .Some(left_out(r, b.lists.tables.is_empty()))
+        .Substitute(what) => .Some(left_out(r, false, .Some(what)))
+        .Rewrite(next) => { r.url = move next; .None }
+    }
+}
+
+fn Browser.stops_request(mut b: Browser, number: u32, mut address: str, method: str, purpose: page.Purpose, kind: u32 = 0) -> bool {
+    match move b.leaves_out(number, address, method, purpose, kind) {
+        .Allow => false
+        .Block | .Substitute(_) => true
+        .Rewrite(next) => { address = move next; false }
+    }
+}
+
+priv fn quiet_kind(purpose: page.Purpose) -> u32 {
+    match purpose {
+        .Document => filters.FRAME, .Script | .Json | .Text => filters.SCRIPT, .Style => filters.STYLE, .Image => filters.IMAGE,
+        .Font => filters.FONT, .Media | .Track => filters.MEDIA, .Fetch => filters.XHR, .Other => filters.OTHER
+    }
+}
+
+priv fn page_host(address: str) -> str {
+    let u = url.parse(address, .None) catch { _ => return "" }
+    if u.scheme is "http" | "https" { u.host ?? "" } else { "" }
+}
+
+/// “Go on anyway” is for this host alone, not its parent, children or requests, and ends with the window.
+fn exact_host(address: str) -> str {
+    let host = page_host(address)
+    if host.ends_with(".") { host[..host.len() - 1].clone() } else { host }
+}
+
+/// The user allows a whole website, not a frame of it. Only the fallback names have a blanket exception for that website's own requests.
+fn Browser.leaves_out(mut b: Browser, number: u32, address: str, method: str, purpose: page.Purpose, kind: u32 = 0) -> filters.Action {
+    if !b.profile.quiet.is_on || !b.may_quiet() { return .Allow }
+    let fallback = b.lists.tables.is_empty()
+    let document = kind == filters.DOCUMENT
+    if fallback && document { return .Allow }
+    let name = if fallback { listed(address) ?? return .Allow } else { "" }
+    let frame = b.page(number) ?? return .Allow
+    let top = frame
+    while b.pages[top].role is .Child(around) { top = b.page(around) ?? return .Allow }
     // Agents see what a website does, but not with the cookies of the user.
-    if b.pages[top].role is .Tab(id) | .Resting(id) && b.tab(id) is .Some(t) && !is_ours(b.tabs[t].user) { return false }
-    let site = website_of(b.pages[top].url)
-    if site == website_of(address) || b.profile.quiet.but.contains(site) { return false }
-    b.omit(top, website_of(address), "")
-    b.net.log_refused(number, method, address, purpose, "${page.LEFT_OUT}: $name is on the list")
-    true
+    let host = if document { exact_host(address) } else { page_host(b.pages[top].url) }
+    match b.pages[top].role {
+        .Tab(id) | .Resting(id) => if b.tab(id) is .Some(t) {
+            if !is_ours(b.tabs[t].user) { return .Allow }
+            if document && b.fronts.any({ f => f.id == b.tabs[t].window && f.allowed_hosts.contains(host) }) { return .Allow }
+        }
+        .Leaving | .Service(_) => {
+            let (user, _, around) = owner_parts(b.pages[top].storage)
+            if !is_ours(user) { return .Allow }
+            if around != "" { host = page_host(around) }
+        }
+        _ => return .Allow
+    }
+    let list = ""
+    let site = url.registered(host)
+    let allow = b.profile.quiet.but.contains(site)
+    let action = filters.Action.Block
+    let reason = if fallback {
+        if allow || site == website_of(address) { return .Allow }
+        "$name is on the list"
+    } else {
+        if host == "" { return .Allow }
+        let asking = if document && b.pages[top].initiator is .Some(by) { page_host(by.url) }
+            else if top == frame && !(b.pages[top].role is .Service(_)) { host.clone() } else { page_host(b.pages[frame].url) }
+        if asking == "" { asking = page_host(b.pages[frame].origin) }
+        let what = if document && b.pages[top].unasked { filters.POPUP } else if kind == 0 { quiet_kind(purpose) } else { kind }
+        let hit = filters.decide(b.lists.tables, address, method, what, asking, host, b.lists.dangers, allow) ?? return .Allow
+        let id = b.lists.dates[hit.list].0
+        list = filters.LISTS[id].0.clone()
+        let rule = cut(one_line(hit.rule), 512)
+        let why = "$list: $rule"
+        if hit.action is .Rewrite(_) {
+            b.net.log_refused(number, method, address, purpose, "Sent with a shorter query: $why")
+            return move hit.action
+        }
+        if document {
+            b.pages[top].blocked = .Some(Blocked { address: address.clone(), method: method.clone(), list, rule, dangerous: hit.list < b.lists.dangers })
+            return .Block
+        }
+        action = move hit.action
+        why
+    }
+    b.omit(top, website_of(address), move list)
+    b.net.log_refused(number, method, address, purpose, "${page.LEFT_OUT}: $reason")
+    action
 }
 
 priv const SOME: str = "ads.example\nads.example.org /x\nbad-ads.example\nexample.com /tr /pixel/ /a.js\nm.example.net\nmost.example -/js/look.js -/ask\nz.example\n"

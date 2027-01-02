@@ -3,15 +3,17 @@ import ctypes, http.server, json, os, subprocess as sp, sys, tempfile, threading
 sys.stdout.reconfigure(encoding='utf-8'); HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE); import hands as g
 u = g.u; P = 28451; WHO = [x.split('=', 1) for x in sys.argv[1:]]; LEFT, MIDDLE, RIGHT = (2, 4), (32, 64), (8, 16)
 # The page asks for its next script all the time; what comes of it goes back.
-LISTEN = '''<script>(async () => { for (;;) { try { const r = await (await fetch('/next')).json(); if (r) { let a; try { a = await (0, eval)(r) } catch (e) { a = 'threw ' + e } await fetch('/gave', { method: 'POST', body: JSON.stringify(a === undefined ? null : a) }) } } catch (e) { await new Promise(r => setTimeout(r, 200)) } } })(); onload = onresize = () => document.title = 'beside ' + innerHeight</script>'''
-class State: page = ''; ask = None; gave = None; said = []
+LISTEN = '''<script>(async () => { for (;;) { try { const r = await (await fetch('/next' + location.search)).json(); if (r) { let a; try { a = await (0, eval)(r) } catch (e) { a = 'threw ' + e } await fetch('/gave', { method: 'POST', body: JSON.stringify(a === undefined ? null : a) }) } } catch (e) { await new Promise(r => setTimeout(r, 200)) } } })(); onload = onresize = () => document.title = 'beside ' + innerHeight</script>'''
+class State: page = ''; ask = None; gave = None; said = []; who = ''
 class Site(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def answer(self, body, kind='text/html; charset=utf-8'): self.send_response(200); self.send_header('Content-Type', kind); self.send_header('Cache-Control', 'no-store'); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
     def do_GET(self):
-        if self.path != '/next': return self.answer((State.page + LISTEN).encode())
+        if not self.path.startswith('/next'): return self.answer((State.page + LISTEN).encode())
+        # The page of the browser before this one may still ask, and its answer would be lost.
+        who = self.path.partition('?')[2]
         for _ in range(100):
-            if State.ask is not None: a, State.ask = State.ask, None; return self.answer(json.dumps(a).encode(), 'application/json')
+            if State.ask is not None and who == State.who: a, State.ask = State.ask, None; return self.answer(json.dumps(a).encode(), 'application/json')
             time.sleep(.02)
         self.answer(b'null', 'application/json')
     def do_POST(self):
@@ -49,8 +51,8 @@ def write(text):
 def browsers(page):
     State.page = page; server = http.server.ThreadingHTTPServer(('127.0.0.1', P), Site); threading.Thread(target=server.serve_forever, daemon=True).start()
     for who, program in WHO:
-        mine = who in ('next', 'old'); KIND = ('Hemoglobin',) if mine else ('Chrome_WidgetWin',); home = tempfile.mkdtemp(); before = every(KIND); State.said = []; b = Browser()
-        p = sp.Popen([program, *([] if mine else ['--user-data-dir=' + home, '--no-first-run', '--no-default-browser-check']), f'http://127.0.0.1:{P}/'], env={**os.environ, 'LOCALAPPDATA': home} if mine else None, stderr=sp.DEVNULL)
+        mine = who in ('next', 'old'); KIND = ('Hemoglobin',) if mine else ('Chrome_WidgetWin',); home = tempfile.mkdtemp(); before = every(KIND); State.said = []; State.who = who; b = Browser()
+        p = sp.Popen([program, *([] if mine else ['--user-data-dir=' + home, '--no-first-run', '--no-default-browser-check']), f'http://127.0.0.1:{P}/?{who}'], env={**os.environ, 'LOCALAPPDATA': home} if mine else None, stderr=sp.DEVNULL)
         for _ in range(120):
             new = [w for w in every(KIND) if w not in before and title(w).startswith('beside')]
             if new: break

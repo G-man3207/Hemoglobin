@@ -1,4 +1,3 @@
-# hands.py: what g.py is for GNOME, for Windows: a person's hands, and eyes that see the screen. table.py (fresh's, made for Windows by take-table.py) asks for the same words. Python 3 as it is, no packages.
 import ctypes as c, re, struct, time, zlib
 from ctypes import wintypes as wt
 u, gd, dwm = c.WinDLL('user32', use_last_error=True), c.WinDLL('gdi32'), c.WinDLL('dwmapi'); u.GetForegroundWindow.restype = c.c_void_p
@@ -15,7 +14,6 @@ NAMES = {'enter': 13, 'esc': 27, 'tab': 9, 'space': 32, ' ': 32, 'left': 0x25, '
 FAR = {0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x5B}
 def press(vk, on): u.keybd_event(vk, u.MapVirtualKeyW(vk, 0), (1 if vk in FAR else 0) | (0 if on else 2), 0)
 def key(name):
-    # Never into a window of somebody else: this one runs in a console that Ctrl+C or a closed window would end.
     w, f = ours(), u.GetForegroundWindow()
     if w and (not f or thread_of(f) != thread_of(w)): bring(w)
     f = u.GetForegroundWindow()

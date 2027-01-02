@@ -1,8 +1,6 @@
-# beside.py: a page in Chrome, Edge and ours one after another, each in a window at the same place, and what the page says of itself (win4, 2 January 2027). `for who, b in browsers(PAGE): b.at(x, y)` puts the mouse on a point of the page; `b.said` is what the page posts to /said; `b.ask(js)` has the page run a script and answers what it gives.
 import ctypes, http.server, json, os, subprocess as sp, sys, tempfile, threading, time
 sys.stdout.reconfigure(encoding='utf-8'); HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE); import hands as g
 u = g.u; P = 28451; WHO = [x.split('=', 1) for x in sys.argv[1:]]; LEFT, MIDDLE, RIGHT = (2, 4), (32, 64), (8, 16)
-# The page asks for its next script all the time; what comes of it goes back.
 LISTEN = '''<script>(async () => { for (;;) { try { const r = await (await fetch('/next' + location.search)).json(); if (r) { let a; try { a = await (0, eval)(r) } catch (e) { a = 'threw ' + e } await fetch('/gave', { method: 'POST', body: JSON.stringify(a === undefined ? null : a) }) } } catch (e) { await new Promise(r => setTimeout(r, 200)) } } })(); onload = onresize = () => document.title = 'beside ' + innerHeight</script>'''
 class State: page = ''; ask = None; gave = None; said = []; who = ''
 class Site(http.server.BaseHTTPRequestHandler):
@@ -10,7 +8,6 @@ class Site(http.server.BaseHTTPRequestHandler):
     def answer(self, body, kind='text/html; charset=utf-8'): self.send_response(200); self.send_header('Content-Type', kind); self.send_header('Cache-Control', 'no-store'); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
     def do_GET(self):
         if not self.path.startswith('/next'): return self.answer((State.page + LISTEN).encode())
-        # The page of the browser before this one may still ask, and its answer would be lost.
         who = self.path.partition('?')[2]
         for _ in range(100):
             if State.ask is not None and who == State.who: a, State.ask = State.ask, None; return self.answer(json.dumps(a).encode(), 'application/json')
@@ -60,7 +57,6 @@ def browsers(page):
         if not new: print(f'=== {who}: no window'); continue
         w = b.w = new[0]; time.sleep(2); u.SetWindowPos(w, None, 20, 20, 1000, 720, 0x40); time.sleep(1.5); g.all_ours = lambda: [w]; g.bring(w); time.sleep(.3)
         r = b.frame = g.frame(w); b.left, b.top = b.ask('[(outerWidth - innerWidth) / 2, innerHeight]'); b.top = r[1] + r[3] - b.top; b.left = r[0] + (1 if mine else 0); print(f'=== {who}', flush=True)
-        # Where the page begins to the left, asked with the mouse itself.
         b.ask('void addEventListener("mousemove", e => window.lastAt = [e.clientX, e.clientY])'); b.at(300, 300); time.sleep(.2); b.at(310, 310); time.sleep(.2); got = b.ask('window.lastAt')
         if isinstance(got, list): b.left += 310 - got[0]; b.top += 310 - got[1]
         yield who, b

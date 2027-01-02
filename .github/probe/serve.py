@@ -1,4 +1,3 @@
-# serve.py LOG: the page beside this file, and all that it says goes into LOG.
 import http.server, os, sys, urllib.parse
 D = os.path.dirname(os.path.abspath(__file__)); LOG = open(sys.argv[1], 'a', encoding='utf-8', buffering=1)
 class H(http.server.SimpleHTTPRequestHandler):

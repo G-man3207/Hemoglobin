@@ -2,11 +2,13 @@ import ctypes, http.server, json, os, subprocess as sp, sys, tempfile, threading
 sys.stdout.reconfigure(encoding='utf-8'); HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE); import hands as g
 u = g.u; P = 28451; WHO = [x.split('=', 1) for x in sys.argv[1:]]; LEFT, MIDDLE, RIGHT = (2, 4), (32, 64), (8, 16)
 LISTEN = '''<script>(async () => { for (;;) { try { const r = await (await fetch('/next' + location.search)).json(); if (r) { let a; try { a = await (0, eval)(r) } catch (e) { a = 'threw ' + e } await fetch('/gave', { method: 'POST', body: JSON.stringify(a === undefined ? null : a) }) } } catch (e) { await new Promise(r => setTimeout(r, 200)) } } })(); onload = onresize = () => document.title = 'beside ' + innerHeight</script>'''
-class State: page = ''; ask = None; gave = None; said = []; who = ''
+class State: page = ''; ask = None; gave = None; said = []; who = ''; files = {}
 class Site(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
-    def answer(self, body, kind='text/html; charset=utf-8'): self.send_response(200); self.send_header('Content-Type', kind); self.send_header('Cache-Control', 'no-store'); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
+    def answer(self, body, kind='text/html; charset=utf-8', *more): self.send_response(200); [self.send_header(*x) for x in more]; self.send_header('Content-Type', kind); self.send_header('Cache-Control', 'no-store'); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
     def do_GET(self):
+        plain = self.path.partition('?')[0]
+        if plain in State.files: return self.answer(State.files[plain][1], State.files[plain][0], *State.files[plain][2:])
         if not self.path.startswith('/next'): return self.answer((State.page + LISTEN).encode())
         who = self.path.partition('?')[2]
         for _ in range(100):
@@ -17,6 +19,8 @@ class Site(http.server.BaseHTTPRequestHandler):
         x = json.loads(self.rfile.read(int(self.headers['Content-Length']))); self.answer(b'')
         if self.path == '/gave': State.gave = (x,)
         else: State.said.append(x)
+class Quiet(http.server.ThreadingHTTPServer):
+    def handle_error(self, *a): pass
 def every(kinds):
     found = []; Each = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
     def each(w, _):
@@ -46,7 +50,7 @@ def write(text):
         if shift: g.press(0x10, 0)
         time.sleep(.01)
 def browsers(page):
-    State.page = page; server = http.server.ThreadingHTTPServer(('127.0.0.1', P), Site); threading.Thread(target=server.serve_forever, daemon=True).start()
+    State.page = page; server = Quiet(('127.0.0.1', P), Site); threading.Thread(target=server.serve_forever, daemon=True).start()
     for who, program in WHO:
         mine = who in ('next', 'old'); KIND = ('Hemoglobin',) if mine else ('Chrome_WidgetWin',); home = tempfile.mkdtemp(); before = every(KIND); State.said = []; State.who = who; b = Browser()
         p = sp.Popen([program, *([] if mine else ['--user-data-dir=' + home, '--no-first-run', '--no-default-browser-check']), f'http://127.0.0.1:{P}/?{who}'], env={**os.environ, 'LOCALAPPDATA': home} if mine else None, stderr=sp.DEVNULL)
@@ -55,7 +59,7 @@ def browsers(page):
             if new: break
             time.sleep(.25)
         if not new: print(f'=== {who}: no window'); continue
-        w = b.w = new[0]; time.sleep(2); u.SetWindowPos(w, None, 20, 20, 1000, 720, 0x40); time.sleep(1.5); g.all_ours = lambda: [w]; g.bring(w); time.sleep(.3)
+        w = b.w = new[0]; b.pid = p.pid; time.sleep(2); u.SetWindowPos(w, None, 20, 20, 1000, 720, 0x40); time.sleep(1.5); g.all_ours = lambda: [w]; g.bring(w); time.sleep(.3)
         r = b.frame = g.frame(w); b.left, b.top = b.ask('[(outerWidth - innerWidth) / 2, innerHeight]'); b.top = r[1] + r[3] - b.top; b.left = r[0] + (1 if mine else 0); print(f'=== {who}', flush=True)
         b.ask('void addEventListener("mousemove", e => window.lastAt = [e.clientX, e.clientY])'); b.at(300, 300); time.sleep(.2); b.at(310, 310); time.sleep(.2); got = b.ask('window.lastAt')
         if isinstance(got, list): b.left += 310 - got[0]; b.top += 310 - got[1]

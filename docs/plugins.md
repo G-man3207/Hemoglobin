@@ -1,6 +1,6 @@
 # Write a plugin in ten minutes
 
-A plugin is a folder with up to four files. Nothing is built or packed, and nobody has to approve it.
+A plugin is a folder with up to five files. Nothing is built or packed, and nobody has to approve it.
 
 | File | |
 |---|---|
@@ -8,6 +8,7 @@ A plugin is a folder with up to four files. Nothing is built or packed, and nobo
 | `page.css` | How pages look |
 | `main.js` | What it does |
 | `icon.svg` | A picture for the button of a panel, instead of the first letter of the name |
+| `icon-on.svg` | The picture while that button is on, if it can be: see `hemo.button` below |
 
 The next four are plugins of their own, each in a new folder.
 
@@ -157,10 +158,13 @@ It may do what stands in `plugin.json`, and nothing else. Each key is a sentence
     hemo.command(name, help, f)                 f({ selection, args }) gives the answer: text, or whatever JSON can hold
     hemo.on('request', f)                       f({ url, method, kind, page }); { block: true } stops it, { redirect: url } asks for the same address without some parts of its query
     hemo.kept, hemo.keep(value)                 one value that stays, up to 1 MB. With `--plugin` it goes with the browser
+    hemo.button({ on, title })                  with a `panel`: whether its button is on, and what it says at the mouse, up to 80 characters
     fetch(url, { method, headers, body })       only to `talks_to`: GET, POST, PUT, PATCH or DELETE, with headers of yours, such as `authorization`, and without cookies
     fetch(url, { signal })                      stop it with an AbortController, or use `signal: AbortSignal.timeout(10_000)` for a ten-second timeout
 
 A variable at the top of `main.js` lives on when the panel closes, but not when you turn the plugin off or quit. What an installed plugin saves with `hemo.keep` is readable in your profile. Don't keep passwords or keys there in plain text. If you need to save a secret, encrypt it first with `crypto.subtle`. Keep the encryption key only in a variable. You'll need it again when the plugin starts next time.
+
+A button that is on shows `icon-on.svg`: `hemo.button({ on: true, title: 'Connected to Stockholm' })`. The name of the plugin always stands before the title. `hemo.button()` makes it as it was, and so does a new start, so say it again at the top of `main.js` if it is still true.
 
 Never answer a command with a password: whoever asked, even an agent, gets the answer, and other programs can read what `hemo.copy` puts on the clipboard.
 

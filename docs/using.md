@@ -130,9 +130,11 @@ When a website asks for your location, they read the question. On reaching it wi
 
 ### VoiceOver
 
-It says what you type, delete and select in forms and editors, and names the buttons in the window as you go from one to the next with `Tab`.
+VoiceOver says what you type, delete and select in forms and editors, and names the buttons in the window as you go from one to the next with `Tab`.
 
 ### Orca
+
+Press `Ctrl+L`, type an address and press `Enter`. Wait for Orca to say the page title.
 
 In browse mode `H` finds the next heading, `K` the next link and `T` the next table. Move from cell to cell with `Alt+Shift` and the arrows. To hear messages such as "Tickets sent" without leaving your place, install [Hemoglobin.py](../packaging/Hemoglobin.py) and restart Orca. On older versions some keys need it too:
 
@@ -140,11 +142,15 @@ In browse mode `H` finds the next heading, `K` the next link and `T` the next ta
 - With Orca 50.1.2, `H` and `K` work without the file. To hear the messages and move between cells, put it in Orca's own `scripts` folder instead. On Ubuntu that's `/usr/lib/python3/dist-packages/orca/scripts/`.
 - With Orca 51.2 the keys work without the file. To hear the messages, copy `share/hemoglobin/Hemoglobin.py` from the Linux archive into Orca's `scripts` folder, for example `/usr/lib/python3.15/site-packages/orca/scripts/` on Fedora 45.
 
+When a page in English marks a word or paragraph as French, Orca can read it in French and switch back to English. This works with Orca 51.2, or 50.1.2 with the script, if your synthesizer has both voices.
+
+To hear "Address" and "Downloads" in English when Orca normally speaks Swedish, turn on "UI elements" under Speech → Global Voice Settings → Language Switching in Orca 51.2.
+
 On GNOME, turn on Zoom in Accessibility. The magnifier follows `Tab` from one place to the next and the caret as you type in a field or in the address bar. On GNOME 48 the on-screen keyboard can still cover a field the first time you tap it.
 
 ### Moving with the keyboard
 
-`F7` puts a caret in the page. Move it with the arrows, `Home`, `End`, `Page Up` and `Page Down`. Hold `Shift` as you go to select text. `Enter` opens the link at the caret. `F7` again turns it off. The first time it asks, and your profile remembers the choice. If Orca takes the arrows for reading, `Insert+A` puts it in focus mode.
+`F7` puts a caret in the page. Move it with the arrows, `Home`, `End`, `Page Up` and `Page Down`. Hold `Shift` as you go to select text. `Enter` opens the link at the caret. `F7` again turns it off. The first time it asks, and your profile remembers the choice. If Orca takes the arrows for reading, `Insert+A` (`Caps Lock+A` in Orca's laptop layout) puts it in focus mode.
 
 `F6` takes you from the page to its address, on to the tabs if they are visible, and back. On a Mac hold `fn` as you press it. While a website waits for an answer, such as whether it may know where you are, or the browser asks to save a password, it leads to the question first. The page goes on meanwhile. Move between the tabs with the left and right arrows, or up and down at the side. `Enter` goes to one, `Shift+F10` opens its menu, and `Escape` goes back.
 

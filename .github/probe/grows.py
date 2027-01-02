@@ -9,6 +9,7 @@ T = 'text/html; charset=utf-8'; parts = ''.join(f'<img src=/i.svg?{k}>' for k in
 State.files = {'/plain': (T, b'<!doctype html><title>plain</title><p>Plain</p><a href=/other>on</a>'), '/other': (T, b'<!doctype html><title>other</title><p>Other</p>'), '/many': (T, f'<!doctype html><title>many</title>{parts}'.encode()), '/i.svg': ('image/svg+xml', b'<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><path d="M0 0h9v9z"/></svg>'), '/tone.wav': ('audio/wav', t.getvalue()), '/file.bin': ('application/octet-stream', b'x' * 5000, ('Content-Disposition', 'attachment; filename="file.bin"')), '/frames': (T, b'<!doctype html><title>frames</title><iframe src=http://localhost:28451/plain></iframe><iframe src=/other></iframe>')}
 PAGE = '<!doctype html><meta charset=utf-8><title>x</title><style>body { margin: 0; height: 4000px; font: 20px Arial }</style><p>Words of a page</p><textarea id=t></textarea>'
 A = f'http://127.0.0.1:{P}'; only = (os.environ.get('ONLY') or '').split()
+if 'nocache' in only: only.remove('nocache'); os.environ['BLOOD_RT_NOCACHE'] = '1'; print('without the cache of the memory of Blood')
 for who, b in browsers(PAGE):
     if who not in ('next', 'old'): continue
     b.click(500, 400); SLEEP = time.sleep

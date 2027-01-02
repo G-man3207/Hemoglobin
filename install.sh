@@ -25,8 +25,15 @@ main() {
         *) stop 'So far there are only builds for Linux on x86-64 and arm64, and for Macs with a chip of Apple.' ;;
     esac
     [ -z "$loader" ] || [ -x "$loader" ] || stop "It needs $needs. The loader $loader is missing."
-    new=$(mktemp -d)
+    if [ -n "$app" ]; then
+        new=$(mktemp -d)
+    else
+        # /tmp may not run programs. On another disk mv could leave half a browser in place of the old one.
+        mkdir -p "$to/bin"
+        new=$(mktemp -d "$to/bin/.hemo.XXXXXXXX")
+    fi
     trap 'rm -rf "$new"' EXIT
+    [ -n "$app" ] || trap 'exit 1' HUP INT TERM
     curl -fL --progress-bar -o "$new/file" "https://github.com/G-man3207/Hemoglobin/releases/latest/download/$file" || stop 'The download failed.'
     curl -fsSL -o "$new/SHA256SUMS" "https://github.com/G-man3207/Hemoglobin/releases/latest/download/SHA256SUMS" || stop 'The list of sums failed.'
     want=$(awk -v f="$file" '$2 == f { print $1 }' "$new/SHA256SUMS")
@@ -35,9 +42,9 @@ main() {
     [ "$have" = "$want" ] || stop 'The file is not the one that its sum says.'
     tar -xf "$new/file" -C "$new"
     version=$("$new/${app:-bin}/hemo" --version) || stop "It does not run here. It needs $needs."
-    mkdir -p "$to/bin"
     # A browser that is running keeps the file that it was started from.
     if [ -n "$app" ]; then
+        mkdir -p "$to/bin"
         apps=${PREFIX:-$HOME}/Applications
         mkdir -p "$apps"
         [ ! -e "$apps/Hemoglobin.app" ] || mv "$apps/Hemoglobin.app" "$new/old"

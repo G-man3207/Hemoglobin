@@ -102,9 +102,9 @@ We hid ten bugs in each of three web apps. On 26 December 2026, with three teste
 
 ### Ads and trackers
 
-Hemoglobin leaves out what websites want from companies that show ads or follow people from one website to the next. Many of the empty places that ads leave behind close, too. The button at the front of the address says how many requests were left out. Our [list of companies](adblock/quiet_names.blood) comes from requests we and our readers saw. Test suites and agents browsing on their own see it all.
+Hemoglobin leaves out what websites want from companies that show ads or follow people from one website to the next. Many of the empty places that ads leave behind close, too. A shield in the address field shows where that happened, and behind it you see from whom and how often. Our [list of companies](adblock/quiet_names.blood) comes from requests we and our readers saw. Test suites and agents browsing on their own see it all.
 
-Some websites ask you to allow their ads again: "Allow ads and trackers on" with the name of the website, in the menu, does that for this one alone, and the settings list those that you allowed. To turn off blocking everywhere, uncheck "Block ads and trackers" in the settings.
+Some websites ask you to allow their ads again: "Allow on this website" behind the shield does that for this one alone, as does "Allow ads and trackers on" with its name in the menu, and the settings list those that you allowed. To turn off blocking everywhere, uncheck "Block ads and trackers" in the settings.
 
 On 30 December 2026 we visited 53 news sites, shops and forums from the United States, with nothing clicked, and 26 showed their page without a question over all of it. With blocking on, the middle one of these asks for 148 files instead of 386, is quiet after 2.9 seconds instead of 8.7, and takes 173 MiB instead of 360.
 

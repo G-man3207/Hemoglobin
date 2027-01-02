@@ -9,7 +9,6 @@ class H(http.server.BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
     def do_GET(s):
         p = s.path.split('?')[0]
-        if '?ms=' in s.path: time.sleep(int(s.path.split('?ms=')[1]) / 1000)
         try:
             if p.startswith('/p/') or p[:3] == '/n/' and p[3:] in NAMES:
                 n = NAMES[p[3:]] if p[:3] == '/n/' else p[3:].replace('-', ' '); b = ('<!doctype html><html lang=en><meta charset=utf-8><title>%s</title><link rel=icon href="%s"><style>body { font: 18px/28px sans-serif; margin: 48px; max-width: 640px }</style><h1>%s</h1><p>Everything about %s, for whoever is on the way.<p>%s' % (n, sign(n), n, n.lower(), ' '.join(['The train leaves on time, and the soup is warm.'] * 30))).encode()
